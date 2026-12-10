@@ -290,7 +290,157 @@ __global__ __launch_bounds__(256) void vae_spatial_attn_kernel(
     if (threadIdx.x + 256 < C) out[static_cast<size_t>(threadIdx.x + 256) * S + sq] = acc1 * inv_l;
 }
 
+__global__ __launch_bounds__(256) void im2col_nchw_k3p1_strip_kernel(
+    const float* __restrict__ x,      // [C_in, H, W]
+    float* __restrict__ col_out,      // [C_in * 9, strip_h * W]
+    int c_in,
+    int h,
+    int w,
+    int h_start,
+    int strip_h) {
+    const size_t strip_hw = static_cast<size_t>(strip_h) * w;
+    const size_t k_dim = static_cast<size_t>(c_in) * 9;
+    const size_t total = k_dim * strip_hw;
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+
+    const size_t col_pos = idx % strip_hw;
+    const size_t k_idx = idx / strip_hw;
+    const int ow = static_cast<int>(col_pos % static_cast<size_t>(w));
+    const int oh = h_start + static_cast<int>(col_pos / static_cast<size_t>(w));
+
+    const int ci = static_cast<int>(k_idx / 9);
+    const int k_rem = static_cast<int>(k_idx % 9);
+    const int ky = k_rem / 3;
+    const int kx = k_rem % 3;
+
+    const int ih = oh + ky - 1;
+    const int iw = ow + kx - 1;
+    float val = 0.0f;
+    if (ih >= 0 && ih < h && iw >= 0 && iw < w) {
+        val = x[(static_cast<size_t>(ci) * h + ih) * w + iw];
+    }
+    col_out[idx] = val;
+}
+
+__global__ __launch_bounds__(256) void add_bias_nchw_kernel(
+    float* __restrict__ y,           // [C_out, H, W]
+    const float* __restrict__ bias,  // [C_out]
+    int c_out,
+    int h,
+    int w) {
+    const size_t hw = static_cast<size_t>(h) * w;
+    const size_t total = static_cast<size_t>(c_out) * hw;
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int co = static_cast<int>(idx / hw);
+    y[idx] += bias[co];
+}
+
+__global__ __launch_bounds__(256) void row_softmax_f32_kernel(
+    float* __restrict__ x, // [rows, cols] in-place
+    int rows,
+    int cols) {
+    const int row = blockIdx.x;
+    if (row >= rows) return;
+
+    float* xr = x + static_cast<size_t>(row) * cols;
+    float local_max = -FLT_MAX;
+    for (int c = threadIdx.x; c < cols; c += 256) {
+        local_max = fmaxf(local_max, xr[c]);
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        local_max = fmaxf(local_max, __shfl_down_sync(0xFFFFFFFFu, local_max, off));
+    }
+    __shared__ float s_w[8];
+    const int lane = threadIdx.x & 31;
+    const int wid = threadIdx.x >> 5;
+    if (lane == 0) s_w[wid] = local_max;
+    __syncthreads();
+    if (wid == 0) {
+        float m = (lane < 8) ? s_w[lane] : -FLT_MAX;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            m = fmaxf(m, __shfl_down_sync(0xFFFFFFFFu, m, off));
+        }
+        if (lane == 0) s_w[0] = m;
+    }
+    __syncthreads();
+    const float row_max = s_w[0];
+    __syncthreads();
+
+    float local_sum = 0.0f;
+    for (int c = threadIdx.x; c < cols; c += 256) {
+        const float e = expf(xr[c] - row_max);
+        xr[c] = e;
+        local_sum += e;
+    }
+    local_sum = warp_sum(local_sum);
+    if (lane == 0) s_w[wid] = local_sum;
+    __syncthreads();
+    if (wid == 0) {
+        float s = (lane < 8) ? s_w[lane] : 0.0f;
+        s = warp_sum(s);
+        if (lane == 0) s_w[0] = 1.0f / s;
+    }
+    __syncthreads();
+    const float inv_sum = s_w[0];
+    for (int c = threadIdx.x; c < cols; c += 256) {
+        xr[c] *= inv_sum;
+    }
+}
+
 } // namespace
+
+mx_status launch_row_softmax_f32(
+    cudaStream_t stream,
+    float* x,
+    int32_t rows,
+    int32_t cols) noexcept {
+    if (rows <= 0 || cols <= 0 || !x) return MX_ERR_INVALID_ARGUMENT;
+    nvtxRangePushA("vae.row_softmax_f32");
+    row_softmax_f32_kernel<<<static_cast<unsigned int>(rows), 256, 0, stream>>>(x, rows, cols);
+    cudaError_t err = cudaGetLastError();
+    nvtxRangePop();
+    return mx::detail::map_cuda_error(err, "row_softmax_f32_kernel");
+}
+
+mx_status launch_im2col_nchw_k3p1_strip(
+    cudaStream_t stream,
+    const float* x,
+    float* col_out,
+    int32_t c_in,
+    int32_t h,
+    int32_t w,
+    int32_t h_start,
+    int32_t strip_h) noexcept {
+    if (c_in <= 0 || h <= 0 || w <= 0 || strip_h <= 0 || !x || !col_out) return MX_ERR_INVALID_ARGUMENT;
+    nvtxRangePushA("vae.im2col_k3p1");
+    const size_t total = static_cast<size_t>(c_in) * 9 * strip_h * w;
+    const dim3 grid(static_cast<unsigned int>((total + 255) / 256));
+    im2col_nchw_k3p1_strip_kernel<<<grid, 256, 0, stream>>>(x, col_out, c_in, h, w, h_start, strip_h);
+    cudaError_t err = cudaGetLastError();
+    nvtxRangePop();
+    return mx::detail::map_cuda_error(err, "im2col_nchw_k3p1_strip_kernel");
+}
+
+mx_status launch_add_bias_nchw(
+    cudaStream_t stream,
+    float* y,
+    const float* bias,
+    int32_t c_out,
+    int32_t h,
+    int32_t w) noexcept {
+    if (c_out <= 0 || h <= 0 || w <= 0 || !y || !bias) return MX_ERR_INVALID_ARGUMENT;
+    nvtxRangePushA("vae.add_bias_nchw");
+    const size_t total = static_cast<size_t>(c_out) * h * w;
+    const dim3 grid(static_cast<unsigned int>((total + 255) / 256));
+    add_bias_nchw_kernel<<<grid, 256, 0, stream>>>(y, bias, c_out, h, w);
+    cudaError_t err = cudaGetLastError();
+    nvtxRangePop();
+    return mx::detail::map_cuda_error(err, "add_bias_nchw_kernel");
+}
 
 mx_status launch_vae_bn_unpatchify(
     cudaStream_t stream,

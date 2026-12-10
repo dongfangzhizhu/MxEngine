@@ -179,6 +179,30 @@ mx_status launch_conv2d_nchw(
     int32_t ksize,
     int32_t pad) noexcept;
 
+mx_status launch_im2col_nchw_k3p1_strip(
+    cudaStream_t stream,
+    const float* x,
+    float* col_out,
+    int32_t c_in,
+    int32_t h,
+    int32_t w,
+    int32_t h_start,
+    int32_t strip_h) noexcept;
+
+mx_status launch_add_bias_nchw(
+    cudaStream_t stream,
+    float* y,
+    const float* bias,
+    int32_t c_out,
+    int32_t h,
+    int32_t w) noexcept;
+
+mx_status launch_row_softmax_f32(
+    cudaStream_t stream,
+    float* x,
+    int32_t rows,
+    int32_t cols) noexcept;
+
 mx_status launch_upsample_2x_nchw(
     cudaStream_t stream,
     const float* x,

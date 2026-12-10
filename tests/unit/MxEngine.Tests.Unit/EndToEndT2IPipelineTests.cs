@@ -14,6 +14,7 @@ using Xunit.Abstractions;
 
 namespace MxEngine.Tests.Unit;
 
+[Collection("GpuSerial")]
 public sealed class EndToEndT2IPipelineTests
 {
     private readonly ITestOutputHelper _output;

@@ -54,3 +54,6 @@ __pycache__/
 # OS files
 .DS_Store
 Thumbs.db
+
+# Generated preview images
+bench/*.png

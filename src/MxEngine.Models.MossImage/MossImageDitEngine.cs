@@ -441,8 +441,8 @@ public sealed class MossImageDitPlan : IDisposable
                 AddRope(0, textLength, dTextQ, dTextRope, dTextQ);
                 AddRope(0, textLength, dTextK, dTextRope, dTextK);
                 AddSdpa(0, textLength, dTextQ, dTextK, dTextV, dTextTmp);
-                AddLinearWithBias(0, textLength, dim, dim, dTextTmp, $"{p}.proj", dTextTmp);
-                MxElemBinaryDesc resAdd = new()
+                AddLinearWithBias(0, textLength, dim, dim, dTextTmp, $"{p}.proj", dTextQ);
+                MxElemBinaryDesc resAddQ = new()
                 {
                     StructSize = (uint)Marshal.SizeOf<MxElemBinaryDesc>(),
                     AbiVersion = MxNativeMethods.ExpectedAbiVersion,
@@ -450,10 +450,11 @@ public sealed class MossImageDitPlan : IDisposable
                     SegmentId = 0,
                     Count = (long)textLength * dim,
                     A = dText,
-                    B = dTextTmp,
+                    B = dTextQ,
                     Out = dText,
                 };
-                Check(MxNativeMethods.PlanAddAddResidual(plan, in resAdd), "PlanAddAddResidual(text attn)");
+                Check(MxNativeMethods.PlanAddAddResidual(plan, in resAddQ), "PlanAddAddResidual(text attn)");
+                MxElemBinaryDesc resAdd = resAddQ with { B = dTextTmp };
 
                 AddRmsNorm(0, textLength, dim, dText, weights.GetRequiredWeight($"{p}.norm2.weight"), IntPtr.Zero, IntPtr.Zero, dTextTmp);
                 AddLinearWithBias(0, textLength, ffnDim, dim, dTextTmp, $"{p}.ffn_up", dTextUp);

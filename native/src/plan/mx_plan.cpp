@@ -4,6 +4,7 @@
 #include <nvtx3/nvToolsExt.h>
 
 #include <new>
+#include <cmath>
 #include <set>
 #include <vector>
 
@@ -89,12 +90,27 @@ struct CompiledPlanOp {
     cublasLtMatrixLayout_t layout_c = nullptr;
     cublasLtMatmulAlgo_t algo{};
     bool has_algo = false;
+    int32_t conv_strip_h = 0;
+    bool conv_use_gemm = false;
+
+    // Second GEMM descriptor set for chunked TF32 VAE spatial attention (P @ V)
+    cublasLtMatmulDesc_t op_desc2 = nullptr;
+    cublasLtMatrixLayout_t layout_a2 = nullptr;
+    cublasLtMatrixLayout_t layout_b2 = nullptr;
+    cublasLtMatrixLayout_t layout_c2 = nullptr;
+    cublasLtMatmulAlgo_t algo2{};
+    int32_t attn_chunk_q = 0;
+    bool attn_use_gemm = false;
 
     void destroy() noexcept {
-        if (layout_c != nullptr) { cublasLtMatrixLayoutDestroy(layout_c); layout_c = nullptr; }
-        if (layout_b != nullptr) { cublasLtMatrixLayoutDestroy(layout_b); layout_b = nullptr; }
-        if (layout_a != nullptr) { cublasLtMatrixLayoutDestroy(layout_a); layout_a = nullptr; }
-        if (op_desc != nullptr)  { cublasLtMatmulDescDestroy(op_desc);   op_desc = nullptr; }
+        if (layout_c2 != nullptr) { cublasLtMatrixLayoutDestroy(layout_c2); layout_c2 = nullptr; }
+        if (layout_b2 != nullptr) { cublasLtMatrixLayoutDestroy(layout_b2); layout_b2 = nullptr; }
+        if (layout_a2 != nullptr) { cublasLtMatrixLayoutDestroy(layout_a2); layout_a2 = nullptr; }
+        if (op_desc2 != nullptr)  { cublasLtMatmulDescDestroy(op_desc2);   op_desc2 = nullptr; }
+        if (layout_c != nullptr)  { cublasLtMatrixLayoutDestroy(layout_c);  layout_c = nullptr; }
+        if (layout_b != nullptr)  { cublasLtMatrixLayoutDestroy(layout_b);  layout_b = nullptr; }
+        if (layout_a != nullptr)  { cublasLtMatrixLayoutDestroy(layout_a);  layout_a = nullptr; }
+        if (op_desc != nullptr)   { cublasLtMatmulDescDestroy(op_desc);    op_desc = nullptr; }
     }
 };
 
@@ -109,6 +125,8 @@ struct mx_plan_t {
 
     mx_buf_t* workspace_buf = nullptr;
     uint64_t workspace_bytes = 0;
+    mx_buf_t* conv_im2col_buf = nullptr;
+    uint64_t conv_im2col_bytes = 0;
 
     cudaGraph_t graph = nullptr;
     cudaGraphExec_t graph_exec = nullptr;
@@ -121,6 +139,10 @@ struct mx_plan_t {
         if (graph != nullptr) {
             cudaGraphDestroy(graph);
             graph = nullptr;
+        }
+        if (conv_im2col_buf != nullptr && ctx != nullptr) {
+            mx_buf_free(ctx, conv_im2col_buf);
+            conv_im2col_buf = nullptr;
         }
         if (workspace_buf != nullptr && ctx != nullptr) {
             mx_buf_free(ctx, workspace_buf);
@@ -295,15 +317,65 @@ mx_status execute_ops_eager(mx_plan_t* plan) noexcept {
                     op.groupnorm.c, op.groupnorm.h, op.groupnorm.w,
                     op.groupnorm.num_groups, op.groupnorm.eps, op.groupnorm.apply_silu);
                 break;
-            case PlanOpKind::Conv2d:
-                st = mx::kernels::launch_conv2d_nchw(
-                    stream,
-                    static_cast<const float*>(op.conv2d.x->ptr),
-                    static_cast<const float*>(op.conv2d.weight->ptr),
-                    op.conv2d.bias ? static_cast<const float*>(op.conv2d.bias->ptr) : nullptr,
-                    static_cast<float*>(op.conv2d.y->ptr),
-                    op.conv2d.c_in, op.conv2d.c_out, op.conv2d.h, op.conv2d.w, op.conv2d.ksize, op.conv2d.pad);
+            case PlanOpKind::Conv2d: {
+                if (op.conv_use_gemm) {
+                    const int32_t h = op.conv2d.h;
+                    const int32_t w = op.conv2d.w;
+                    const int32_t strip_h = op.conv_strip_h;
+                    const float alpha = 1.0f;
+                    const float beta = 0.0f;
+                    const float* x_ptr = static_cast<const float*>(op.conv2d.x->ptr);
+                    const float* w_ptr = static_cast<const float*>(op.conv2d.weight->ptr);
+                    float* y_ptr = static_cast<float*>(op.conv2d.y->ptr);
+                    float* col_ptr = plan->conv_im2col_buf ? static_cast<float*>(plan->conv_im2col_buf->ptr) : nullptr;
+
+                    nvtxRangePushA(op.conv2d.ksize == 3 ? "vae.conv2d_k3_tf32" : "vae.conv2d_k1_tf32");
+                    for (int32_t h_start = 0; h_start < h; h_start += strip_h) {
+                        const void* col_src = nullptr;
+                        if (op.conv2d.ksize == 3) {
+                            st = mx::kernels::launch_im2col_nchw_k3p1_strip(
+                                stream, x_ptr, col_ptr, op.conv2d.c_in, h, w, h_start, strip_h);
+                            if (st != MX_STATUS_OK) break;
+                            col_src = col_ptr;
+                        } else {
+                            col_src = x_ptr;
+                        }
+                        float* y_strip = y_ptr + static_cast<size_t>(h_start) * w;
+                        cublasStatus_t cst = cublasLtMatmul(
+                            plan->ctx->cublas_lt,
+                            op.op_desc,
+                            &alpha,
+                            col_src, op.layout_a,
+                            w_ptr,   op.layout_b,
+                            &beta,
+                            y_strip, op.layout_c,
+                            y_strip, op.layout_c,
+                            &op.algo,
+                            plan->workspace_buf ? plan->workspace_buf->ptr : nullptr,
+                            static_cast<size_t>(plan->workspace_bytes),
+                            stream);
+                        if (cst != CUBLAS_STATUS_SUCCESS) {
+                            st = mx::detail::map_cublas_error(cst, "cublasLtMatmul(Conv2d)");
+                            break;
+                        }
+                    }
+                    if (st == MX_STATUS_OK && op.conv2d.bias != nullptr) {
+                        st = mx::kernels::launch_add_bias_nchw(
+                            stream, y_ptr, static_cast<const float*>(op.conv2d.bias->ptr),
+                            op.conv2d.c_out, h, w);
+                    }
+                    nvtxRangePop();
+                } else {
+                    st = mx::kernels::launch_conv2d_nchw(
+                        stream,
+                        static_cast<const float*>(op.conv2d.x->ptr),
+                        static_cast<const float*>(op.conv2d.weight->ptr),
+                        op.conv2d.bias ? static_cast<const float*>(op.conv2d.bias->ptr) : nullptr,
+                        static_cast<float*>(op.conv2d.y->ptr),
+                        op.conv2d.c_in, op.conv2d.c_out, op.conv2d.h, op.conv2d.w, op.conv2d.ksize, op.conv2d.pad);
+                }
                 break;
+            }
             case PlanOpKind::Upsample2x:
                 st = mx::kernels::launch_upsample_2x_nchw(
                     stream,
@@ -311,15 +383,57 @@ mx_status execute_ops_eager(mx_plan_t* plan) noexcept {
                     static_cast<float*>(op.upsample2x.y->ptr),
                     op.upsample2x.c, op.upsample2x.h, op.upsample2x.w);
                 break;
-            case PlanOpKind::VaeAttn:
-                st = mx::kernels::launch_vae_spatial_attn(
-                    stream,
-                    static_cast<const float*>(op.vae_attn.q->ptr),
-                    static_cast<const float*>(op.vae_attn.k->ptr),
-                    static_cast<const float*>(op.vae_attn.v->ptr),
-                    static_cast<float*>(op.vae_attn.out->ptr),
-                    op.vae_attn.c, op.vae_attn.spatial_len);
+            case PlanOpKind::VaeAttn: {
+                if (op.attn_use_gemm) {
+                    const int32_t c = op.vae_attn.c;
+                    const int32_t L = op.vae_attn.spatial_len;
+                    const int32_t bq = op.attn_chunk_q;
+                    const float scale = 1.0f / std::sqrt(static_cast<float>(c));
+                    const float one = 1.0f;
+                    const float zero = 0.0f;
+                    const float* q_ptr = static_cast<const float*>(op.vae_attn.q->ptr);
+                    const float* k_ptr = static_cast<const float*>(op.vae_attn.k->ptr);
+                    const float* v_ptr = static_cast<const float*>(op.vae_attn.v->ptr);
+                    float* out_ptr = static_cast<float*>(op.vae_attn.out->ptr);
+                    float* s_buf = static_cast<float*>(plan->conv_im2col_buf->ptr);
+
+                    nvtxRangePushA("vae.spatial_attn_tf32");
+                    for (int32_t q_start = 0; q_start < L; q_start += bq) {
+                        // GEMM 1: S^T [L, bq] = scale * K^T [L, C] @ Q_chunk [C, bq]
+                        cublasStatus_t cst = cublasLtMatmul(
+                            plan->ctx->cublas_lt, op.op_desc,
+                            &scale, k_ptr, op.layout_a, q_ptr + q_start, op.layout_b,
+                            &zero, s_buf, op.layout_c, s_buf, op.layout_c,
+                            &op.algo, plan->workspace_buf->ptr, static_cast<size_t>(plan->workspace_bytes), stream);
+                        if (cst != CUBLAS_STATUS_SUCCESS) {
+                            st = mx::detail::map_cublas_error(cst, "vae_attn QK");
+                            break;
+                        }
+                        st = mx::kernels::launch_row_softmax_f32(stream, s_buf, bq, L);
+                        if (st != MX_STATUS_OK) break;
+                        // GEMM 2: Out_chunk^T [bq, C] = S [bq, L] @ V^T [L, C]
+                        cst = cublasLtMatmul(
+                            plan->ctx->cublas_lt, op.op_desc2,
+                            &one, s_buf, op.layout_a2, v_ptr, op.layout_b2,
+                            &zero, out_ptr + q_start, op.layout_c2, out_ptr + q_start, op.layout_c2,
+                            &op.algo2, plan->workspace_buf->ptr, static_cast<size_t>(plan->workspace_bytes), stream);
+                        if (cst != CUBLAS_STATUS_SUCCESS) {
+                            st = mx::detail::map_cublas_error(cst, "vae_attn PV");
+                            break;
+                        }
+                    }
+                    nvtxRangePop();
+                } else {
+                    st = mx::kernels::launch_vae_spatial_attn(
+                        stream,
+                        static_cast<const float*>(op.vae_attn.q->ptr),
+                        static_cast<const float*>(op.vae_attn.k->ptr),
+                        static_cast<const float*>(op.vae_attn.v->ptr),
+                        static_cast<float*>(op.vae_attn.out->ptr),
+                        op.vae_attn.c, op.vae_attn.spatial_len);
+                }
                 break;
+            }
             case PlanOpKind::NchwToNhwc:
                 st = mx::kernels::launch_nchw_to_nhwc_rgb01(
                     stream,
@@ -868,8 +982,47 @@ MX_API mx_status mx_plan_compile(mx_plan plan, int32_t enable_cuda_graph) {
     if (st != MX_STATUS_OK) return st;
 
     bool has_gemm = false;
-    for (const auto& op : plan->ops) {
-        if (op.kind == PlanOpKind::Gemm) { has_gemm = true; break; }
+    uint64_t max_im2col_bytes = 0;
+    constexpr uint64_t kMaxIm2ColBudget = 256ULL * 1024ULL * 1024ULL;
+    for (auto& op : plan->ops) {
+        if (op.kind == PlanOpKind::Gemm) {
+            has_gemm = true;
+        } else if (op.kind == PlanOpKind::Conv2d &&
+                   ((op.conv2d.ksize == 1 && op.conv2d.pad == 0) || (op.conv2d.ksize == 3 && op.conv2d.pad == 1))) {
+            has_gemm = true;
+            if (op.conv2d.ksize == 1) {
+                op.conv_strip_h = op.conv2d.h;
+                op.conv_use_gemm = true;
+            } else {
+                const uint64_t row_bytes = static_cast<uint64_t>(op.conv2d.c_in) * 9ULL *
+                                           static_cast<uint64_t>(op.conv2d.w) * sizeof(float);
+                int32_t strip_h = op.conv2d.h;
+                while (strip_h > 1 && static_cast<uint64_t>(strip_h) * row_bytes > kMaxIm2ColBudget) {
+                    if ((strip_h & 1) == 0) {
+                        strip_h >>= 1;
+                    } else {
+                        break;
+                    }
+                }
+                if (op.conv2d.h % strip_h == 0 && static_cast<uint64_t>(strip_h) * row_bytes <= kMaxIm2ColBudget) {
+                    op.conv_strip_h = strip_h;
+                    op.conv_use_gemm = true;
+                    const uint64_t needed = static_cast<uint64_t>(strip_h) * row_bytes;
+                    if (needed > max_im2col_bytes) max_im2col_bytes = needed;
+                }
+            }
+        } else if (op.kind == PlanOpKind::VaeAttn && op.vae_attn.spatial_len >= 256) {
+            has_gemm = true;
+            int32_t bq = 512;
+            if (bq > op.vae_attn.spatial_len) bq = op.vae_attn.spatial_len;
+            while (bq > 1 && (op.vae_attn.spatial_len % bq) != 0) bq >>= 1;
+            const uint64_t needed = static_cast<uint64_t>(bq) * static_cast<uint64_t>(op.vae_attn.spatial_len) * sizeof(float);
+            if (needed <= kMaxIm2ColBudget) {
+                op.attn_chunk_q = bq;
+                op.attn_use_gemm = true;
+                if (needed > max_im2col_bytes) max_im2col_bytes = needed;
+            }
+        }
     }
 
     constexpr uint64_t kWorkspaceBytes = 32ULL * 1024ULL * 1024ULL;
@@ -878,10 +1031,102 @@ MX_API mx_status mx_plan_compile(mx_plan plan, int32_t enable_cuda_graph) {
         if (st != MX_STATUS_OK) return st;
         plan->workspace_bytes = kWorkspaceBytes;
     }
+    if (max_im2col_bytes > 0) {
+        st = mx_buf_alloc(plan->ctx, MX_POOL_ACTIVATION, max_im2col_bytes, &plan->conv_im2col_buf);
+        if (st != MX_STATUS_OK) return st;
+        plan->conv_im2col_bytes = max_im2col_bytes;
+    }
 
     std::set<int32_t> segments;
     for (auto& op : plan->ops) {
         segments.insert(op.segment_id);
+        if (op.kind == PlanOpKind::Conv2d && op.conv_use_gemm) {
+            // TF32 Tensor Core GEMM for NCHW Conv2d: Y_strip^T [strip_h*w, c_out] = Col^T [strip_h*w, K] @ W^T [K, c_out]
+            const uint64_t m_cm = static_cast<uint64_t>(op.conv_strip_h) * static_cast<uint64_t>(op.conv2d.w);
+            const uint64_t n_cm = static_cast<uint64_t>(op.conv2d.c_out);
+            const uint64_t k_cm = static_cast<uint64_t>(op.conv2d.c_in) *
+                                  static_cast<uint64_t>(op.conv2d.ksize) * static_cast<uint64_t>(op.conv2d.ksize);
+            const int64_t ldc = static_cast<int64_t>(op.conv2d.h) * static_cast<int64_t>(op.conv2d.w);
+
+            cublasStatus_t cst = cublasLtMatmulDescCreate(&op.op_desc, CUBLAS_COMPUTE_32F_FAST_TF32, CUDA_R_32F);
+            if (cst != CUBLAS_STATUS_SUCCESS) return mx::detail::map_cublas_error(cst, "conv2d op_desc");
+            cublasOperation_t op_n = CUBLAS_OP_N;
+            cublasLtMatmulDescSetAttribute(op.op_desc, CUBLASLT_MATMUL_DESC_TRANSA, &op_n, sizeof(op_n));
+            cublasLtMatmulDescSetAttribute(op.op_desc, CUBLASLT_MATMUL_DESC_TRANSB, &op_n, sizeof(op_n));
+
+            cst = cublasLtMatrixLayoutCreate(&op.layout_a, CUDA_R_32F, m_cm, k_cm, static_cast<int64_t>(m_cm));
+            if (cst != CUBLAS_STATUS_SUCCESS) return mx::detail::map_cublas_error(cst, "conv2d layout_a");
+            cst = cublasLtMatrixLayoutCreate(&op.layout_b, CUDA_R_32F, k_cm, n_cm, static_cast<int64_t>(k_cm));
+            if (cst != CUBLAS_STATUS_SUCCESS) return mx::detail::map_cublas_error(cst, "conv2d layout_b");
+            cst = cublasLtMatrixLayoutCreate(&op.layout_c, CUDA_R_32F, m_cm, n_cm, ldc);
+            if (cst != CUBLAS_STATUS_SUCCESS) return mx::detail::map_cublas_error(cst, "conv2d layout_c");
+
+            cublasLtMatmulPreference_t pref = nullptr;
+            cst = cublasLtMatmulPreferenceCreate(&pref);
+            if (cst != CUBLAS_STATUS_SUCCESS) return mx::detail::map_cublas_error(cst, "conv2d pref");
+            const size_t ws = static_cast<size_t>(plan->workspace_bytes);
+            cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws));
+
+            cublasLtMatmulHeuristicResult_t heur{};
+            int returned = 0;
+            cst = cublasLtMatmulAlgoGetHeuristic(
+                plan->ctx->cublas_lt, op.op_desc,
+                op.layout_a, op.layout_b, op.layout_c, op.layout_c,
+                pref, 1, &heur, &returned);
+            cublasLtMatmulPreferenceDestroy(pref);
+            if (cst != CUBLAS_STATUS_SUCCESS || returned == 0) {
+                op.destroy();
+                op.conv_use_gemm = false;
+            } else {
+                op.algo = heur.algo;
+                op.has_algo = true;
+            }
+            continue;
+        }
+        if (op.kind == PlanOpKind::VaeAttn && op.attn_use_gemm) {
+            const uint64_t L = static_cast<uint64_t>(op.vae_attn.spatial_len);
+            const uint64_t C = static_cast<uint64_t>(op.vae_attn.c);
+            const uint64_t bq = static_cast<uint64_t>(op.attn_chunk_q);
+            cublasOperation_t op_n = CUBLAS_OP_N;
+            cublasOperation_t op_t = CUBLAS_OP_T;
+            const size_t ws = static_cast<size_t>(plan->workspace_bytes);
+
+            // GEMM 1: S^T [L, bq] = K^T [L, C] (OP_N, ld=L) @ Q_chunk [C, bq] (OP_T of [bq, C] with ld=L)
+            cublasLtMatmulDescCreate(&op.op_desc, CUBLAS_COMPUTE_32F_FAST_TF32, CUDA_R_32F);
+            cublasLtMatmulDescSetAttribute(op.op_desc, CUBLASLT_MATMUL_DESC_TRANSA, &op_n, sizeof(op_n));
+            cublasLtMatmulDescSetAttribute(op.op_desc, CUBLASLT_MATMUL_DESC_TRANSB, &op_t, sizeof(op_t));
+            cublasLtMatrixLayoutCreate(&op.layout_a, CUDA_R_32F, L, C, static_cast<int64_t>(L));
+            cublasLtMatrixLayoutCreate(&op.layout_b, CUDA_R_32F, bq, C, static_cast<int64_t>(L));
+            cublasLtMatrixLayoutCreate(&op.layout_c, CUDA_R_32F, L, bq, static_cast<int64_t>(L));
+
+            // GEMM 2: Out_chunk^T [bq, C] (ld=L) = S [bq, L] (OP_T of [L, bq] with ld=L) @ V^T [L, C] (OP_N, ld=L)
+            cublasLtMatmulDescCreate(&op.op_desc2, CUBLAS_COMPUTE_32F_FAST_TF32, CUDA_R_32F);
+            cublasLtMatmulDescSetAttribute(op.op_desc2, CUBLASLT_MATMUL_DESC_TRANSA, &op_t, sizeof(op_t));
+            cublasLtMatmulDescSetAttribute(op.op_desc2, CUBLASLT_MATMUL_DESC_TRANSB, &op_n, sizeof(op_n));
+            cublasLtMatrixLayoutCreate(&op.layout_a2, CUDA_R_32F, L, bq, static_cast<int64_t>(L));
+            cublasLtMatrixLayoutCreate(&op.layout_b2, CUDA_R_32F, L, C, static_cast<int64_t>(L));
+            cublasLtMatrixLayoutCreate(&op.layout_c2, CUDA_R_32F, bq, C, static_cast<int64_t>(L));
+
+            cublasLtMatmulPreference_t pref = nullptr;
+            cublasLtMatmulPreferenceCreate(&pref);
+            cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws));
+            cublasLtMatmulHeuristicResult_t h1{}, h2{};
+            int r1 = 0, r2 = 0;
+            cublasStatus_t s1 = cublasLtMatmulAlgoGetHeuristic(
+                plan->ctx->cublas_lt, op.op_desc, op.layout_a, op.layout_b, op.layout_c, op.layout_c, pref, 1, &h1, &r1);
+            cublasStatus_t s2 = cublasLtMatmulAlgoGetHeuristic(
+                plan->ctx->cublas_lt, op.op_desc2, op.layout_a2, op.layout_b2, op.layout_c2, op.layout_c2, pref, 1, &h2, &r2);
+            cublasLtMatmulPreferenceDestroy(pref);
+            if (s1 != CUBLAS_STATUS_SUCCESS || r1 == 0 || s2 != CUBLAS_STATUS_SUCCESS || r2 == 0) {
+                op.destroy();
+                op.attn_use_gemm = false;
+            } else {
+                op.algo = h1.algo;
+                op.algo2 = h2.algo;
+                op.has_algo = true;
+            }
+            continue;
+        }
         if (op.kind != PlanOpKind::Gemm) continue;
 
         cudaDataType_t dt_a{}, dt_b{}, dt_c{};

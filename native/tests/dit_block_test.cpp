@@ -157,17 +157,22 @@ void cpu_fwht256(std::vector<float>& x) {
     for (size_t g = 0; g < groups; ++g) {
         double buf[256];
         for (int i = 0; i < 256; ++i) buf[i] = x[g * 256 + i];
-        for (int len = 1; len < 256; len <<= 1) {
-            for (int i = 0; i < 256; i += (len << 1)) {
-                for (int j = 0; j < len; ++j) {
-                    const double u = buf[i + j];
-                    const double v = buf[i + j + len];
-                    buf[i + j] = u + v;
-                    buf[i + j + len] = u - v;
+        for (int stride = 1; stride < 256; stride <<= 2) {
+            for (int i = 0; i < 256; i += (stride << 2)) {
+                for (int j = 0; j < stride; ++j) {
+                    const double a = buf[i + j];
+                    const double b = buf[i + j + stride];
+                    const double c = buf[i + j + 2 * stride];
+                    const double d = buf[i + j + 3 * stride];
+                    const double hs = 0.5 * (a + b + c + d);
+                    buf[i + j]              = hs - d;
+                    buf[i + j + stride]     = hs - c;
+                    buf[i + j + 2 * stride] = hs - b;
+                    buf[i + j + 3 * stride] = hs - a;
                 }
             }
         }
-        for (int i = 0; i < 256; ++i) x[g * 256 + i] = static_cast<float>(buf[i] / 16.0);
+        for (int i = 0; i < 256; ++i) x[g * 256 + i] = static_cast<float>(buf[i]);
     }
 }
 

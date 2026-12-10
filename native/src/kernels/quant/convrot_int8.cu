@@ -47,7 +47,40 @@ __device__ __forceinline__ float from_f32<float>(float v) { return v; }
 template <>
 __device__ __forceinline__ __nv_bfloat16 from_f32<__nv_bfloat16>(float v) { return __float2bfloat16(v); }
 
-// 128 threads per block; each block transforms one 256-element group in shared memory
+// 128 threads per block; each block transforms one 256-element group using ConvRot Regular Hadamard H_4^{\otimes 4}
+// H_4 = 0.5 * [[1,1,1,-1],[1,1,-1,1],[1,-1,1,1],[-1,1,1,1]] (symmetric, involutive, row-sum = +1)
+__device__ __forceinline__ void convrot_regular_hadamard_256(float* s, int tid) {
+    #pragma unroll
+    for (int stage = 0; stage < 4; ++stage) {
+        const int shift = stage * 2;
+        const int stride = 1 << shift;
+        float r0 = 0.0f, r1 = 0.0f, r2 = 0.0f, r3 = 0.0f;
+        int i0 = 0;
+        if (tid < 64) {
+            const int block_id = tid >> shift;
+            const int offset = tid & (stride - 1);
+            i0 = (block_id << (shift + 2)) + offset;
+            const float a = s[i0];
+            const float b = s[i0 + stride];
+            const float c = s[i0 + 2 * stride];
+            const float d = s[i0 + 3 * stride];
+            const float half_sum = 0.5f * (a + b + c + d);
+            r0 = half_sum - d;
+            r1 = half_sum - c;
+            r2 = half_sum - b;
+            r3 = half_sum - a;
+        }
+        __syncthreads();
+        if (tid < 64) {
+            s[i0]              = r0;
+            s[i0 + stride]     = r1;
+            s[i0 + 2 * stride] = r2;
+            s[i0 + 3 * stride] = r3;
+        }
+        __syncthreads();
+    }
+}
+
 template <typename T>
 __global__ __launch_bounds__(128) void fwht256_kernel(
     const T* __restrict__ x,
@@ -64,25 +97,10 @@ __global__ __launch_bounds__(128) void fwht256_kernel(
     s[tid + 128] = to_f32(x[base + tid + 128]);
     __syncthreads();
 
-    #pragma unroll
-    for (int stage = 0; stage < 8; ++stage) {
-        const int half = 1 << stage;
-        const int block_id = tid >> stage;
-        const int offset = tid & (half - 1);
-        const int i0 = (block_id << (stage + 1)) + offset;
-        const int i1 = i0 + half;
+    convrot_regular_hadamard_256(s, tid);
 
-        const float a = s[i0];
-        const float b = s[i1];
-        __syncthreads();
-        s[i0] = a + b;
-        s[i1] = a - b;
-        __syncthreads();
-    }
-
-    constexpr float kNorm = 1.0f / 16.0f; // 1 / sqrt(256)
-    out[base + tid]       = from_f32<T>(s[tid] * kNorm);
-    out[base + tid + 128] = from_f32<T>(s[tid + 128] * kNorm);
+    out[base + tid]       = from_f32<T>(s[tid]);
+    out[base + tid + 128] = from_f32<T>(s[tid + 128]);
 }
 
 template <typename T>
@@ -134,7 +152,6 @@ __global__ __launch_bounds__(128) void fwht256_quant_i8_rowwise_kernel(
     int8_t* o_row = out_i8 + static_cast<size_t>(row) * cols;
 
     float local_max = 0.0f;
-    constexpr float kNorm = 1.0f / 16.0f;
 
     for (int g = 0; g < num_groups; ++g) {
         const int g_base = g << 8;
@@ -143,26 +160,9 @@ __global__ __launch_bounds__(128) void fwht256_quant_i8_rowwise_kernel(
         s[tid + 128] = to_f32(x_row[g_base + tid + 128]);
         __syncthreads();
 
-        #pragma unroll
-        for (int stage = 0; stage < 8; ++stage) {
-            const int half = 1 << stage;
-            const int block_id = tid >> stage;
-            const int offset = tid & (half - 1);
-            const int i0 = (block_id << (stage + 1)) + offset;
-            const int i1 = i0 + half;
-            const float a = s[i0];
-            const float b = s[i1];
-            __syncthreads();
-            s[i0] = a + b;
-            s[i1] = a - b;
-            __syncthreads();
-        }
+        convrot_regular_hadamard_256(s, tid);
 
-        const float v0 = s[tid] * kNorm;
-        const float v1 = s[tid + 128] * kNorm;
-        s[tid]       = v0;
-        s[tid + 128] = v1;
-        local_max = fmaxf(local_max, fmaxf(fabsf(v0), fabsf(v1)));
+        local_max = fmaxf(local_max, fmaxf(fabsf(s[tid]), fabsf(s[tid + 128])));
     }
 
     // Reduce absmax across 128 threads (4 warps)

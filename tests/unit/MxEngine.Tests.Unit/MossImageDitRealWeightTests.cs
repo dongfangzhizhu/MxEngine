@@ -9,6 +9,7 @@ using Xunit.Abstractions;
 
 namespace MxEngine.Tests.Unit;
 
+[Collection("GpuSerial")]
 public sealed class MossImageDitRealWeightTests
 {
     private readonly ITestOutputHelper _output;

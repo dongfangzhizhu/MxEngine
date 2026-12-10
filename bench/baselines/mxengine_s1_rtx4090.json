@@ -17,8 +17,13 @@
     "qwen35_9b_w4a8_weight_gib": 4.59,
     "qwen35_9b_w4a8_activation_peak_mib": 137.8,
     "flux2_small_vae_weight_gib": 0.31,
+    "flux2_small_vae_1024_decode_cold_ms": 627.7,
+    "flux2_small_vae_1024_decode_before_opt_ms": 9356.2,
+    "lora_8step_dmd_rank128_weight_mib": 567.0,
     "all_three_models_resident_weight_gib": 9.86,
-    "projected_8step_dmd_cfg1_dit_seconds": 1.92,
+    "all_four_with_lora_resident_weight_gib": 10.42,
+    "measured_1024x1024_8step_dmd_cold_total_s": 3.59,
+    "measured_1024x1024_8step_dmd_dit_8steps_cold_ms": 2535.6,
     "projected_50step_cfg3_dit_seconds": 24.05
   }
 }
