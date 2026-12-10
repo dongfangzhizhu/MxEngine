@@ -139,6 +139,8 @@ public sealed class VaeAndNodeSdkTests
 
         public IModelHandle LoadDiffusionModel(string filePath) => throw new NotSupportedException();
 
+        public ITextEncoderHandle LoadTextEncoder(string filePath) => throw new NotSupportedException();
+
         public IVaeHandle LoadVae(string filePath)
         {
             var weights = ResidentWeightStore.LoadFromSafeTensors(ctx, filePath);

@@ -31,6 +31,7 @@ add_library(mxengine_native SHARED
   src/kernels/attn/sdpa.cu
   src/kernels/quant/convrot_int8.cu
   src/kernels/vae/vae_ops.cu
+  src/kernels/llm/qwen35_ops.cu
 )
 
 target_include_directories(mxengine_native

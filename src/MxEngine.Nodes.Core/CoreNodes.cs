@@ -76,3 +76,75 @@ public sealed class VaeDecodeNode : INode
         return new Dictionary<string, object?>(StringComparer.Ordinal) { ["image"] = image };
     }
 }
+
+/// <summary>
+/// Generic reusable Text Encode node supporting any <see cref="ITextEncoderHandle"/> (A-03, A-40).
+/// </summary>
+public sealed class TextEncodeNode : INode
+{
+    /// <inheritdoc />
+    public NodeDescriptor Descriptor { get; } = new(
+        TypeId: "core.text_encode",
+        Version: 1,
+        IsDeterministic: true,
+        HasSideEffects: false,
+        Inputs:
+        [
+            new("text", PortTypes.Text),
+            new("text_encoder", PortTypes.TextEncoder),
+        ],
+        Outputs: [new("conditioning", PortTypes.Conditioning)]);
+
+    /// <inheritdoc />
+    public IReadOnlyDictionary<string, object?> Execute(NodeExecutionContext context)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        string text = context.GetInput<string>("text");
+        ITextEncoderHandle encoder = context.GetInput<ITextEncoderHandle>("text_encoder");
+        ConditioningPayload cond = encoder.Encode(text);
+        return new Dictionary<string, object?>(StringComparer.Ordinal) { ["conditioning"] = cond };
+    }
+}
+
+/// <summary>
+/// Generic reusable KSampler node delegating to host <see cref="IDiffusionSamplerService"/> (A-03, A-44).
+/// </summary>
+public sealed class KSamplerNode : INode
+{
+    /// <inheritdoc />
+    public NodeDescriptor Descriptor { get; } = new(
+        TypeId: "core.ksampler",
+        Version: 1,
+        IsDeterministic: true,
+        HasSideEffects: false,
+        Inputs:
+        [
+            new("model", PortTypes.Model),
+            new("positive", PortTypes.Conditioning),
+            new("negative", PortTypes.Conditioning),
+            new("latent", PortTypes.Latent),
+            new("seed", PortTypes.WholeNumber),
+            new("steps", PortTypes.WholeNumber),
+            new("cfg", PortTypes.Number),
+            new("shift", PortTypes.Number),
+        ],
+        Outputs: [new("latent", PortTypes.Latent)]);
+
+    /// <inheritdoc />
+    public IReadOnlyDictionary<string, object?> Execute(NodeExecutionContext context)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        IModelHandle model = context.GetInput<IModelHandle>("model");
+        ConditioningPayload pos = context.GetInput<ConditioningPayload>("positive");
+        ConditioningPayload neg = context.GetInput<ConditioningPayload>("negative");
+        LatentPayload latent = context.GetInput<LatentPayload>("latent");
+        long seed = context.GetInput<long>("seed");
+        int steps = context.GetInput<int>("steps");
+        float cfg = context.GetInput<float>("cfg");
+        float shift = context.GetInput<float>("shift");
+
+        IDiffusionSamplerService sampler = context.GetRequiredService<IDiffusionSamplerService>();
+        LatentPayload denoised = sampler.Sample(model, pos, neg, latent, seed, steps, cfg, shift, context.CancellationToken);
+        return new Dictionary<string, object?>(StringComparer.Ordinal) { ["latent"] = denoised };
+    }
+}

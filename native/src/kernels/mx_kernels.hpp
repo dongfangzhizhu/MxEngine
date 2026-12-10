@@ -203,4 +203,32 @@ mx_status launch_nchw_to_nhwc_rgb01(
     int32_t h,
     int32_t w) noexcept;
 
+mx_status launch_dequant_asym_w4a8(
+    cudaStream_t stream,
+    int32_t out_dtype,
+    const uint8_t* weight_packed,
+    const float* codebook,
+    const float* s_channel,
+    const uint8_t* s_rel_fp8,
+    void* out,
+    int32_t rows,
+    int32_t cols) noexcept;
+
+mx_status launch_swiglu_pair(
+    cudaStream_t stream,
+    int32_t dtype,
+    const void* gate,
+    const void* up,
+    void* out,
+    int64_t count) noexcept;
+
+mx_status launch_causal_conv1d_k4_silu(
+    cudaStream_t stream,
+    int32_t dtype,
+    const void* x,
+    const void* weight,
+    void* out,
+    int32_t seq_len,
+    int32_t channels) noexcept;
+
 } // namespace mx::kernels

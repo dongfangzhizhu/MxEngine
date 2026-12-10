@@ -78,6 +78,39 @@ public sealed record ImagePayload(
     int Width,
     float[] DataNhwc);
 
+/// <summary>Immutable text/layout conditioning payload passed between nodes (A-20, V-02).</summary>
+public sealed record ConditioningPayload(
+    int SequenceLength,
+    int HiddenDim,
+    ushort[] HiddenStatesBf16,
+    byte[] AttentionMask);
+
+/// <summary>Opaque handle to a loaded text encoder unit exposed to nodes via SDK (A-03, A-40).</summary>
+public interface ITextEncoderHandle
+{
+    /// <summary>Gets the model fingerprint of this text encoder.</summary>
+    string Fingerprint { get; }
+
+    /// <summary>Tokenizes and encodes a prompt string into conditioning hidden states.</summary>
+    ConditioningPayload Encode(string prompt);
+}
+
+/// <summary>Host-provided sampling service so <c>KSamplerNode</c> remains decoupled from L0/L1 (A-03, A-44).</summary>
+public interface IDiffusionSamplerService
+{
+    /// <summary>Runs a denoising sampling loop and returns the denoised latent payload.</summary>
+    LatentPayload Sample(
+        IModelHandle model,
+        ConditioningPayload positive,
+        ConditioningPayload negative,
+        LatentPayload initialLatent,
+        long seed,
+        int steps,
+        float cfgScale,
+        float shift,
+        CancellationToken cancellationToken);
+}
+
 /// <summary>Opaque handle to a loaded VAE unit exposed to nodes via SDK (A-03, A-40).</summary>
 public interface IVaeHandle
 {
@@ -160,6 +193,9 @@ public interface IModelAssetLoader
 
     /// <summary>Loads a VAE model by path and returns an opaque handle.</summary>
     IVaeHandle LoadVae(string filePath);
+
+    /// <summary>Loads a text encoder model by path and returns an opaque handle.</summary>
+    ITextEncoderHandle LoadTextEncoder(string filePath);
 }
 
 /// <summary>Stateless, reusable graph node contract (AGENTS.md A-03, A-20, A-49..A-52).</summary>
