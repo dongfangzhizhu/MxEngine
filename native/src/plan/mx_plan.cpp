@@ -34,6 +34,12 @@ enum class PlanOpKind : int32_t {
     AddResidual = 11,
     SituPair = 12,
     ConcatSeq = 13,
+    VaeUnpatch = 14,
+    GroupNorm = 15,
+    Conv2d = 16,
+    Upsample2x = 17,
+    VaeAttn = 18,
+    NchwToNhwc = 19,
 };
 
 struct CompiledPlanOp {
@@ -53,6 +59,12 @@ struct CompiledPlanOp {
     mx_add_bias_desc add_bias{};
     mx_elem_binary_desc binary{};
     mx_concat_seq_desc concat_seq{};
+    mx_vae_unpatch_desc vae_unpatch{};
+    mx_groupnorm_desc groupnorm{};
+    mx_conv2d_desc conv2d{};
+    mx_upsample2x_desc upsample2x{};
+    mx_vae_attn_desc vae_attn{};
+    mx_nchw_to_nhwc_desc nchw_to_nhwc{};
 
     cublasLtMatmulDesc_t op_desc = nullptr;
     cublasLtMatrixLayout_t layout_a = nullptr;
@@ -241,6 +253,57 @@ mx_status execute_ops_eager(mx_plan_t* plan) noexcept {
                 st = mx::kernels::launch_concat_seq(
                     stream, op.concat_seq.dtype, op.concat_seq.a->ptr, op.concat_seq.b->ptr,
                     op.concat_seq.out->ptr, op.concat_seq.count_a, op.concat_seq.count_b);
+                break;
+            case PlanOpKind::VaeUnpatch:
+                st = mx::kernels::launch_vae_bn_unpatchify(
+                    stream,
+                    static_cast<const float*>(op.vae_unpatch.x->ptr),
+                    static_cast<const float*>(op.vae_unpatch.bn_mean->ptr),
+                    static_cast<const float*>(op.vae_unpatch.bn_var->ptr),
+                    static_cast<float*>(op.vae_unpatch.out_nchw->ptr),
+                    op.vae_unpatch.h, op.vae_unpatch.w, op.vae_unpatch.bn_eps, op.vae_unpatch.layout_tokens);
+                break;
+            case PlanOpKind::GroupNorm:
+                st = mx::kernels::launch_groupnorm_nchw(
+                    stream,
+                    static_cast<const float*>(op.groupnorm.x->ptr),
+                    static_cast<const float*>(op.groupnorm.weight->ptr),
+                    static_cast<const float*>(op.groupnorm.bias->ptr),
+                    static_cast<float*>(op.groupnorm.y->ptr),
+                    op.groupnorm.c, op.groupnorm.h, op.groupnorm.w,
+                    op.groupnorm.num_groups, op.groupnorm.eps, op.groupnorm.apply_silu);
+                break;
+            case PlanOpKind::Conv2d:
+                st = mx::kernels::launch_conv2d_nchw(
+                    stream,
+                    static_cast<const float*>(op.conv2d.x->ptr),
+                    static_cast<const float*>(op.conv2d.weight->ptr),
+                    op.conv2d.bias ? static_cast<const float*>(op.conv2d.bias->ptr) : nullptr,
+                    static_cast<float*>(op.conv2d.y->ptr),
+                    op.conv2d.c_in, op.conv2d.c_out, op.conv2d.h, op.conv2d.w, op.conv2d.ksize, op.conv2d.pad);
+                break;
+            case PlanOpKind::Upsample2x:
+                st = mx::kernels::launch_upsample_2x_nchw(
+                    stream,
+                    static_cast<const float*>(op.upsample2x.x->ptr),
+                    static_cast<float*>(op.upsample2x.y->ptr),
+                    op.upsample2x.c, op.upsample2x.h, op.upsample2x.w);
+                break;
+            case PlanOpKind::VaeAttn:
+                st = mx::kernels::launch_vae_spatial_attn(
+                    stream,
+                    static_cast<const float*>(op.vae_attn.q->ptr),
+                    static_cast<const float*>(op.vae_attn.k->ptr),
+                    static_cast<const float*>(op.vae_attn.v->ptr),
+                    static_cast<float*>(op.vae_attn.out->ptr),
+                    op.vae_attn.c, op.vae_attn.spatial_len);
+                break;
+            case PlanOpKind::NchwToNhwc:
+                st = mx::kernels::launch_nchw_to_nhwc_rgb01(
+                    stream,
+                    static_cast<const float*>(op.nchw_to_nhwc.x_nchw->ptr),
+                    static_cast<float*>(op.nchw_to_nhwc.y_nhwc->ptr),
+                    op.nchw_to_nhwc.h, op.nchw_to_nhwc.w);
                 break;
         }
         if (st != MX_STATUS_OK) {
@@ -498,6 +561,78 @@ MX_API mx_status mx_plan_add_concat_seq(mx_plan plan, const mx_concat_seq_desc* 
     op.kind = PlanOpKind::ConcatSeq;
     op.segment_id = desc->segment_id;
     op.concat_seq = *desc;
+    plan->ops.push_back(op);
+    return MX_STATUS_OK;
+}
+
+MX_API mx_status mx_plan_add_vae_unpatchify(mx_plan plan, const mx_vae_unpatch_desc* desc) {
+    mx_status st = validate_plan_add(plan, desc, "mx_vae_unpatch_desc ABI mismatch");
+    if (st != MX_STATUS_OK) return st;
+    if (desc->h <= 0 || desc->w <= 0 || !desc->x || !desc->bn_mean || !desc->bn_var || !desc->out_nchw) return MX_ERR_INVALID_ARGUMENT;
+    CompiledPlanOp op{};
+    op.kind = PlanOpKind::VaeUnpatch;
+    op.segment_id = desc->segment_id;
+    op.vae_unpatch = *desc;
+    plan->ops.push_back(op);
+    return MX_STATUS_OK;
+}
+
+MX_API mx_status mx_plan_add_groupnorm(mx_plan plan, const mx_groupnorm_desc* desc) {
+    mx_status st = validate_plan_add(plan, desc, "mx_groupnorm_desc ABI mismatch");
+    if (st != MX_STATUS_OK) return st;
+    if (desc->c <= 0 || desc->h <= 0 || desc->w <= 0 || desc->num_groups <= 0 || !desc->x || !desc->weight || !desc->bias || !desc->y) return MX_ERR_INVALID_ARGUMENT;
+    CompiledPlanOp op{};
+    op.kind = PlanOpKind::GroupNorm;
+    op.segment_id = desc->segment_id;
+    op.groupnorm = *desc;
+    plan->ops.push_back(op);
+    return MX_STATUS_OK;
+}
+
+MX_API mx_status mx_plan_add_conv2d(mx_plan plan, const mx_conv2d_desc* desc) {
+    mx_status st = validate_plan_add(plan, desc, "mx_conv2d_desc ABI mismatch");
+    if (st != MX_STATUS_OK) return st;
+    if (desc->c_in <= 0 || desc->c_out <= 0 || desc->h <= 0 || desc->w <= 0 || !desc->x || !desc->weight || !desc->y) return MX_ERR_INVALID_ARGUMENT;
+    CompiledPlanOp op{};
+    op.kind = PlanOpKind::Conv2d;
+    op.segment_id = desc->segment_id;
+    op.conv2d = *desc;
+    plan->ops.push_back(op);
+    return MX_STATUS_OK;
+}
+
+MX_API mx_status mx_plan_add_upsample2x(mx_plan plan, const mx_upsample2x_desc* desc) {
+    mx_status st = validate_plan_add(plan, desc, "mx_upsample2x_desc ABI mismatch");
+    if (st != MX_STATUS_OK) return st;
+    if (desc->c <= 0 || desc->h <= 0 || desc->w <= 0 || !desc->x || !desc->y) return MX_ERR_INVALID_ARGUMENT;
+    CompiledPlanOp op{};
+    op.kind = PlanOpKind::Upsample2x;
+    op.segment_id = desc->segment_id;
+    op.upsample2x = *desc;
+    plan->ops.push_back(op);
+    return MX_STATUS_OK;
+}
+
+MX_API mx_status mx_plan_add_vae_attn(mx_plan plan, const mx_vae_attn_desc* desc) {
+    mx_status st = validate_plan_add(plan, desc, "mx_vae_attn_desc ABI mismatch");
+    if (st != MX_STATUS_OK) return st;
+    if (desc->c <= 0 || desc->spatial_len <= 0 || !desc->q || !desc->k || !desc->v || !desc->out) return MX_ERR_INVALID_ARGUMENT;
+    CompiledPlanOp op{};
+    op.kind = PlanOpKind::VaeAttn;
+    op.segment_id = desc->segment_id;
+    op.vae_attn = *desc;
+    plan->ops.push_back(op);
+    return MX_STATUS_OK;
+}
+
+MX_API mx_status mx_plan_add_nchw_to_nhwc(mx_plan plan, const mx_nchw_to_nhwc_desc* desc) {
+    mx_status st = validate_plan_add(plan, desc, "mx_nchw_to_nhwc_desc ABI mismatch");
+    if (st != MX_STATUS_OK) return st;
+    if (desc->h <= 0 || desc->w <= 0 || !desc->x_nchw || !desc->y_nhwc) return MX_ERR_INVALID_ARGUMENT;
+    CompiledPlanOp op{};
+    op.kind = PlanOpKind::NchwToNhwc;
+    op.segment_id = desc->segment_id;
+    op.nchw_to_nhwc = *desc;
     plan->ops.push_back(op);
     return MX_STATUS_OK;
 }

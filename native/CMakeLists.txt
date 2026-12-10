@@ -30,6 +30,7 @@ add_library(mxengine_native SHARED
   src/kernels/rope/rope4d.cu
   src/kernels/attn/sdpa.cu
   src/kernels/quant/convrot_int8.cu
+  src/kernels/vae/vae_ops.cu
 )
 
 target_include_directories(mxengine_native

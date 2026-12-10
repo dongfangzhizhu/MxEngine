@@ -29,7 +29,7 @@ extern "C" {
 #endif
 
 #define MX_ABI_VERSION_MAJOR 0u
-#define MX_ABI_VERSION_MINOR 4u
+#define MX_ABI_VERSION_MINOR 5u
 #define MX_ABI_VERSION ((MX_ABI_VERSION_MAJOR << 16u) | MX_ABI_VERSION_MINOR)
 
 #define MX_MAX_RANK 8
@@ -385,7 +385,104 @@ MX_API mx_status mx_plan_add_silu(mx_plan plan, const mx_elem_unary_desc* desc);
 MX_API mx_status mx_plan_add_add_bias(mx_plan plan, const mx_add_bias_desc* desc);
 MX_API mx_status mx_plan_add_add_residual(mx_plan plan, const mx_elem_binary_desc* desc);
 MX_API mx_status mx_plan_add_situ_pair(mx_plan plan, const mx_elem_binary_desc* desc);
+/* VAE decoder Plan op descriptors (FP32, AGENTS.md V-08, C-12) */
+typedef struct mx_vae_unpatch_desc {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int32_t  h;
+    int32_t  w;
+    int32_t  layout_tokens;       /* 1 if [H*W, 128], 0 if [128, H, W] */
+    int32_t  segment_id;
+    float    bn_eps;
+    uint32_t reserved_u32;
+    mx_buf   x;
+    mx_buf   bn_mean;
+    mx_buf   bn_var;
+    mx_buf   out_nchw;
+    uint64_t reserved[4];
+} mx_vae_unpatch_desc;
+
+typedef struct mx_groupnorm_desc {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int32_t  c;
+    int32_t  h;
+    int32_t  w;
+    int32_t  num_groups;
+    int32_t  apply_silu;
+    int32_t  segment_id;
+    float    eps;
+    uint32_t reserved_u32;
+    mx_buf   x;
+    mx_buf   weight;
+    mx_buf   bias;
+    mx_buf   y;
+    uint64_t reserved[4];
+} mx_groupnorm_desc;
+
+typedef struct mx_conv2d_desc {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int32_t  c_in;
+    int32_t  c_out;
+    int32_t  h;
+    int32_t  w;
+    int32_t  ksize;               /* 1 or 3 */
+    int32_t  pad;                 /* 0 or 1 */
+    int32_t  segment_id;
+    uint32_t reserved_u32;
+    mx_buf   x;
+    mx_buf   weight;
+    mx_buf   bias;                /* nullable */
+    mx_buf   y;
+    uint64_t reserved[4];
+} mx_conv2d_desc;
+
+typedef struct mx_upsample2x_desc {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int32_t  c;
+    int32_t  h;
+    int32_t  w;
+    int32_t  segment_id;
+    mx_buf   x;
+    mx_buf   y;
+    uint64_t reserved[4];
+} mx_upsample2x_desc;
+
+typedef struct mx_vae_attn_desc {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int32_t  c;
+    int32_t  spatial_len;
+    int32_t  segment_id;
+    uint32_t reserved_u32;
+    mx_buf   q;
+    mx_buf   k;
+    mx_buf   v;
+    mx_buf   out;
+    uint64_t reserved[4];
+} mx_vae_attn_desc;
+
+typedef struct mx_nchw_to_nhwc_desc {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int32_t  h;
+    int32_t  w;
+    int32_t  segment_id;
+    uint32_t reserved_u32;
+    mx_buf   x_nchw;
+    mx_buf   y_nhwc;
+    uint64_t reserved[4];
+} mx_nchw_to_nhwc_desc;
+
 MX_API mx_status mx_plan_add_concat_seq(mx_plan plan, const mx_concat_seq_desc* desc);
+MX_API mx_status mx_plan_add_vae_unpatchify(mx_plan plan, const mx_vae_unpatch_desc* desc);
+MX_API mx_status mx_plan_add_groupnorm(mx_plan plan, const mx_groupnorm_desc* desc);
+MX_API mx_status mx_plan_add_conv2d(mx_plan plan, const mx_conv2d_desc* desc);
+MX_API mx_status mx_plan_add_upsample2x(mx_plan plan, const mx_upsample2x_desc* desc);
+MX_API mx_status mx_plan_add_vae_attn(mx_plan plan, const mx_vae_attn_desc* desc);
+MX_API mx_status mx_plan_add_nchw_to_nhwc(mx_plan plan, const mx_nchw_to_nhwc_desc* desc);
 MX_API mx_status mx_plan_compile(mx_plan plan, int32_t enable_cuda_graph);
 MX_API mx_status mx_plan_get_info(mx_plan plan, mx_plan_info* out_info);
 MX_API mx_status mx_plan_run(mx_plan plan);

@@ -124,6 +124,21 @@
           "MxEngine.Tokenizers": "[0.1.0-dev, )"
         }
       },
+      "mxengine.nodes.core": {
+        "type": "Project",
+        "dependencies": {
+          "MxEngine.Nodes.Sdk": "[0.1.0-dev, )"
+        }
+      },
+      "mxengine.nodes.mossimage": {
+        "type": "Project",
+        "dependencies": {
+          "MxEngine.Nodes.Sdk": "[0.1.0-dev, )"
+        }
+      },
+      "mxengine.nodes.sdk": {
+        "type": "Project"
+      },
       "mxengine.platform": {
         "type": "Project"
       },

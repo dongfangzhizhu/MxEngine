@@ -1,0 +1,413 @@
+/*
+ * Kernel: FLUX.2 VAE Decoder Ops (FP32, K-15 naive-correct reference)
+ * Refs: AGENTS.md K-09, K-10, K-11, K-12, K-15, N-01, N-02, N-03, A-15, A-31, V-08
+ *
+ * Ops:
+ *   1) vae_bn_unpatchify: [128, H, W] -> BN denorm -> 2x2 unpatchify -> [32, 2H, 2W]
+ *   2) groupnorm_nchw:    GroupNorm(num_groups, eps=1e-6) + optional SiLU on [C, H, W]
+ *   3) conv2d_nchw:       Conv2d (k=1 p=0 or k=3 p=1, s=1) + bias on [C_in, H, W] -> [C_out, H, W]
+ *   4) upsample_2x_nchw:  Nearest-neighbor 2x spatial upsample [C, H, W] -> [C, 2H, 2W]
+ *   5) nchw_to_nhwc_rgb:  Convert NCHW [-1, 1] -> NHWC [0, 1] clamped sRGB (A-15)
+ *
+ * DType policy (N-01, N-02, V-08):
+ *   FP32 throughout (matching OpenMOSS official torch_dtype={"vae": torch.float32}).
+ * Determinism (N-03):
+ *   100% deterministic (zero atomicAdd).
+ */
+
+#include "kernels/mx_kernels.hpp"
+
+#include <nvtx3/nvToolsExt.h>
+
+#include <cfloat>
+#include <cmath>
+
+namespace mx::kernels {
+
+namespace {
+
+__global__ __launch_bounds__(256) void vae_bn_unpatchify_kernel(
+    const float* __restrict__ x_tokens, // [H*W, 128] or [128, H, W] (layout_tokens=1 if [H*W, 128])
+    const float* __restrict__ bn_mean,  // [128]
+    const float* __restrict__ bn_var,   // [128]
+    float* __restrict__ out_nchw,       // [32, 2*H, 2*W]
+    int H,
+    int W,
+    float bn_eps,
+    int layout_tokens) {
+    const int total = 128 * H * W;
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+
+    const int w = idx % W;
+    const int tmp = idx / W;
+    const int h = tmp % H;
+    const int c128 = tmp / H; // 0..127 = c32*4 + py*2 + px
+
+    const float raw = layout_tokens
+        ? x_tokens[(h * W + w) * 128 + c128]
+        : x_tokens[(c128 * H + h) * W + w];
+
+    const float val = raw * sqrtf(bn_var[c128] + bn_eps) + bn_mean[c128];
+
+    const int c32 = c128 >> 2;
+    const int sub = c128 & 3;
+    const int py = sub >> 1;
+    const int px = sub & 1;
+
+    const int out_h = h * 2 + py;
+    const int out_w = w * 2 + px;
+    out_nchw[(c32 * (2 * H) + out_h) * (2 * W) + out_w] = val;
+}
+
+__device__ __forceinline__ float warp_sum(float v) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        v += __shfl_down_sync(0xFFFFFFFFu, v, off);
+    }
+    return v;
+}
+
+// One block (256 threads) per group
+__global__ __launch_bounds__(256) void groupnorm_nchw_kernel(
+    const float* __restrict__ x,
+    const float* __restrict__ weight,
+    const float* __restrict__ bias,
+    float* __restrict__ y,
+    int C,
+    int H,
+    int W,
+    int num_groups,
+    float eps,
+    int apply_silu) {
+    const int g = blockIdx.x;
+    if (g >= num_groups) return;
+
+    const int c_per_g = C / num_groups;
+    const int hw = H * W;
+    const int group_elems = c_per_g * hw;
+    const int c_start = g * c_per_g;
+
+    float sum = 0.0f;
+    float sum_sq = 0.0f;
+    for (int i = threadIdx.x; i < group_elems; i += 256) {
+        const int c = c_start + (i / hw);
+        const int s = i % hw;
+        const float v = x[static_cast<size_t>(c) * hw + s];
+        sum += v;
+        sum_sq += v * v;
+    }
+
+    sum = warp_sum(sum);
+    sum_sq = warp_sum(sum_sq);
+
+    __shared__ float s_sum[8];
+    __shared__ float s_sq[8];
+    const int lane = threadIdx.x & 31;
+    const int wid = threadIdx.x >> 5;
+    if (lane == 0) {
+        s_sum[wid] = sum;
+        s_sq[wid] = sum_sq;
+    }
+    __syncthreads();
+
+    if (wid == 0) {
+        float ts = (lane < 8) ? s_sum[lane] : 0.0f;
+        float tq = (lane < 8) ? s_sq[lane] : 0.0f;
+        ts = warp_sum(ts);
+        tq = warp_sum(tq);
+        if (lane == 0) {
+            const float mean = ts / static_cast<float>(group_elems);
+            const float var = fmaxf(0.0f, tq / static_cast<float>(group_elems) - mean * mean);
+            s_sum[0] = mean;
+            s_sq[0] = rsqrtf(var + eps);
+        }
+    }
+    __syncthreads();
+
+    const float mean = s_sum[0];
+    const float inv_std = s_sq[0];
+    for (int i = threadIdx.x; i < group_elems; i += 256) {
+        const int c = c_start + (i / hw);
+        const int s = i % hw;
+        const size_t idx = static_cast<size_t>(c) * hw + s;
+        float v = (x[idx] - mean) * inv_std * weight[c] + bias[c];
+        if (apply_silu) {
+            v = v / (1.0f + expf(-v));
+        }
+        y[idx] = v;
+    }
+}
+
+__global__ __launch_bounds__(256) void conv2d_nchw_kernel(
+    const float* __restrict__ x,      // [C_in, H, W]
+    const float* __restrict__ weight, // [C_out, C_in, K, K]
+    const float* __restrict__ bias,   // [C_out] (nullable)
+    float* __restrict__ y,            // [C_out, H, W]
+    int c_in,
+    int c_out,
+    int H,
+    int W,
+    int ksize,
+    int pad) {
+    const size_t hw = static_cast<size_t>(H) * W;
+    const size_t total = static_cast<size_t>(c_out) * hw;
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+
+    const int oc = static_cast<int>(idx / hw);
+    const int rem = static_cast<int>(idx % hw);
+    const int oh = rem / W;
+    const int ow = rem % W;
+
+    float acc = bias ? bias[oc] : 0.0f;
+    const float* w_oc = weight + static_cast<size_t>(oc) * c_in * ksize * ksize;
+
+    if (ksize == 1 && pad == 0) {
+        for (int ic = 0; ic < c_in; ++ic) {
+            acc += x[static_cast<size_t>(ic) * hw + rem] * w_oc[ic];
+        }
+    } else {
+        for (int ic = 0; ic < c_in; ++ic) {
+            const float* x_ic = x + static_cast<size_t>(ic) * hw;
+            const float* w_ic = w_oc + static_cast<size_t>(ic) * ksize * ksize;
+            for (int kh = 0; kh < ksize; ++kh) {
+                const int ih = oh + kh - pad;
+                if (ih < 0 || ih >= H) continue;
+                for (int kw = 0; kw < ksize; ++kw) {
+                    const int iw = ow + kw - pad;
+                    if (iw < 0 || iw >= W) continue;
+                    acc += x_ic[ih * W + iw] * w_ic[kh * ksize + kw];
+                }
+            }
+        }
+    }
+    y[idx] = acc;
+}
+
+__global__ __launch_bounds__(256) void upsample_nearest2x_nchw_kernel(
+    const float* __restrict__ x, // [C, H, W]
+    float* __restrict__ y,       // [C, 2H, 2W]
+    int C,
+    int H,
+    int W) {
+    const int out_h = H * 2;
+    const int out_w = W * 2;
+    const size_t out_hw = static_cast<size_t>(out_h) * out_w;
+    const size_t total = static_cast<size_t>(C) * out_hw;
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+
+    const int c = static_cast<int>(idx / out_hw);
+    const int rem = static_cast<int>(idx % out_hw);
+    const int oy = rem / out_w;
+    const int ox = rem % out_w;
+    const int iy = oy >> 1;
+    const int ix = ox >> 1;
+    y[idx] = x[(static_cast<size_t>(c) * H + iy) * W + ix];
+}
+
+__global__ __launch_bounds__(256) void nchw_to_nhwc_rgb01_kernel(
+    const float* __restrict__ x_nchw, // [3, H, W] in [-1, 1]
+    float* __restrict__ y_nhwc,       // [H, W, 3] in [0, 1]
+    int H,
+    int W) {
+    const size_t hw = static_cast<size_t>(H) * W;
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= hw) return;
+
+    for (int c = 0; c < 3; ++c) {
+        float v = (x_nchw[static_cast<size_t>(c) * hw + idx] + 1.0f) * 0.5f;
+        v = fminf(1.0f, fmaxf(0.0f, v));
+        y_nhwc[idx * 3 + c] = v;
+    }
+}
+
+// Single-head spatial self-attention for VAE mid_block (arbitrary C, e.g. 384 or 512)
+// Input Q, K, V: [C, S] (NCHW flattened spatially, S = H * W), Output: [C, S]
+__global__ __launch_bounds__(256) void vae_spatial_attn_kernel(
+    const float* __restrict__ q,
+    const float* __restrict__ k,
+    const float* __restrict__ v,
+    float* __restrict__ out,
+    int C,
+    int S,
+    float inv_sqrt_c) {
+    const int sq = blockIdx.x;
+    if (sq >= S) return;
+
+    // Step 1: compute max score over all sk
+    // Each thread handles a subset of channels for dot products? Simpler & exact:
+    // Use 1 block per query position sq; each thread computes scores for sk = tid, tid+256, ...
+    // Wait: S can be 1024..4096. Online softmax per channel thread is clean and O(1) shared mem!
+    // One thread per channel c (up to 512 threads -> 256 threads with 2 channels/thread).
+    // Better: compute score(sq, sk) collaboratively in shared memory for each sk!
+    __shared__ float s_partial[8];
+    float m_i = -FLT_MAX;
+    float l_i = 0.0f;
+
+    // Max C = 512 => 2 channels per thread in a 256-thread block
+    float q0 = (threadIdx.x < C) ? q[static_cast<size_t>(threadIdx.x) * S + sq] : 0.0f;
+    float q1 = (threadIdx.x + 256 < C) ? q[static_cast<size_t>(threadIdx.x + 256) * S + sq] : 0.0f;
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+
+    const int lane = threadIdx.x & 31;
+    const int wid = threadIdx.x >> 5;
+
+    for (int sk = 0; sk < S; ++sk) {
+        float dot = 0.0f;
+        if (threadIdx.x < C) dot += q0 * k[static_cast<size_t>(threadIdx.x) * S + sk];
+        if (threadIdx.x + 256 < C) dot += q1 * k[static_cast<size_t>(threadIdx.x + 256) * S + sk];
+
+        dot = warp_sum(dot);
+        if (lane == 0) s_partial[wid] = dot;
+        __syncthreads();
+        if (wid == 0) {
+            float total = (lane < 8) ? s_partial[lane] : 0.0f;
+            total = warp_sum(total);
+            if (lane == 0) s_partial[0] = total * inv_sqrt_c;
+        }
+        __syncthreads();
+
+        const float score = s_partial[0];
+        const float m_new = fmaxf(m_i, score);
+        const float alpha = (m_i == -FLT_MAX) ? 0.0f : expf(m_i - m_new);
+        const float p = expf(score - m_new);
+        l_i = l_i * alpha + p;
+        m_i = m_new;
+
+        if (threadIdx.x < C) {
+            acc0 = acc0 * alpha + p * v[static_cast<size_t>(threadIdx.x) * S + sk];
+        }
+        if (threadIdx.x + 256 < C) {
+            acc1 = acc1 * alpha + p * v[static_cast<size_t>(threadIdx.x + 256) * S + sk];
+        }
+    }
+
+    const float inv_l = 1.0f / l_i;
+    if (threadIdx.x < C) out[static_cast<size_t>(threadIdx.x) * S + sq] = acc0 * inv_l;
+    if (threadIdx.x + 256 < C) out[static_cast<size_t>(threadIdx.x + 256) * S + sq] = acc1 * inv_l;
+}
+
+} // namespace
+
+mx_status launch_vae_bn_unpatchify(
+    cudaStream_t stream,
+    const float* x,
+    const float* bn_mean,
+    const float* bn_var,
+    float* out_nchw,
+    int32_t h,
+    int32_t w,
+    float bn_eps,
+    int32_t layout_tokens) noexcept {
+    if (h <= 0 || w <= 0 || !x || !bn_mean || !bn_var || !out_nchw) return MX_ERR_INVALID_ARGUMENT;
+    nvtxRangePushA("vae.bn_unpatchify");
+    const int total = 128 * h * w;
+    const dim3 grid(static_cast<unsigned int>((total + 255) / 256));
+    vae_bn_unpatchify_kernel<<<grid, 256, 0, stream>>>(x, bn_mean, bn_var, out_nchw, h, w, bn_eps, layout_tokens);
+    cudaError_t err = cudaGetLastError();
+    nvtxRangePop();
+    return mx::detail::map_cuda_error(err, "vae_bn_unpatchify_kernel");
+}
+
+mx_status launch_groupnorm_nchw(
+    cudaStream_t stream,
+    const float* x,
+    const float* weight,
+    const float* bias,
+    float* y,
+    int32_t c,
+    int32_t h,
+    int32_t w,
+    int32_t num_groups,
+    float eps,
+    int32_t apply_silu) noexcept {
+    if (c <= 0 || h <= 0 || w <= 0 || num_groups <= 0 || (c % num_groups) != 0 || !x || !weight || !bias || !y) {
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    nvtxRangePushA(apply_silu ? "vae.groupnorm_silu" : "vae.groupnorm");
+    groupnorm_nchw_kernel<<<static_cast<unsigned int>(num_groups), 256, 0, stream>>>(
+        x, weight, bias, y, c, h, w, num_groups, eps, apply_silu);
+    cudaError_t err = cudaGetLastError();
+    nvtxRangePop();
+    return mx::detail::map_cuda_error(err, "groupnorm_nchw_kernel");
+}
+
+mx_status launch_conv2d_nchw(
+    cudaStream_t stream,
+    const float* x,
+    const float* weight,
+    const float* bias,
+    float* y,
+    int32_t c_in,
+    int32_t c_out,
+    int32_t h,
+    int32_t w,
+    int32_t ksize,
+    int32_t pad) noexcept {
+    if (c_in <= 0 || c_out <= 0 || h <= 0 || w <= 0 || (ksize != 1 && ksize != 3) || !x || !weight || !y) {
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    nvtxRangePushA("vae.conv2d_nchw");
+    const size_t total = static_cast<size_t>(c_out) * h * w;
+    const dim3 grid(static_cast<unsigned int>((total + 255) / 256));
+    conv2d_nchw_kernel<<<grid, 256, 0, stream>>>(x, weight, bias, y, c_in, c_out, h, w, ksize, pad);
+    cudaError_t err = cudaGetLastError();
+    nvtxRangePop();
+    return mx::detail::map_cuda_error(err, "conv2d_nchw_kernel");
+}
+
+mx_status launch_upsample_2x_nchw(
+    cudaStream_t stream,
+    const float* x,
+    float* y,
+    int32_t c,
+    int32_t h,
+    int32_t w) noexcept {
+    if (c <= 0 || h <= 0 || w <= 0 || !x || !y) return MX_ERR_INVALID_ARGUMENT;
+    nvtxRangePushA("vae.upsample_2x");
+    const size_t total = static_cast<size_t>(c) * (2 * h) * (2 * w);
+    const dim3 grid(static_cast<unsigned int>((total + 255) / 256));
+    upsample_nearest2x_nchw_kernel<<<grid, 256, 0, stream>>>(x, y, c, h, w);
+    cudaError_t err = cudaGetLastError();
+    nvtxRangePop();
+    return mx::detail::map_cuda_error(err, "upsample_nearest2x_nchw_kernel");
+}
+
+mx_status launch_vae_spatial_attn(
+    cudaStream_t stream,
+    const float* q,
+    const float* k,
+    const float* v,
+    float* out,
+    int32_t c,
+    int32_t spatial_len) noexcept {
+    if (c <= 0 || c > 512 || spatial_len <= 0 || !q || !k || !v || !out) return MX_ERR_INVALID_ARGUMENT;
+    nvtxRangePushA("vae.spatial_attn");
+    const float inv_sqrt_c = 1.0f / std::sqrt(static_cast<float>(c));
+    vae_spatial_attn_kernel<<<static_cast<unsigned int>(spatial_len), 256, 0, stream>>>(
+        q, k, v, out, c, spatial_len, inv_sqrt_c);
+    cudaError_t err = cudaGetLastError();
+    nvtxRangePop();
+    return mx::detail::map_cuda_error(err, "vae_spatial_attn_kernel");
+}
+
+mx_status launch_nchw_to_nhwc_rgb01(
+    cudaStream_t stream,
+    const float* x_nchw,
+    float* y_nhwc,
+    int32_t h,
+    int32_t w) noexcept {
+    if (h <= 0 || w <= 0 || !x_nchw || !y_nhwc) return MX_ERR_INVALID_ARGUMENT;
+    nvtxRangePushA("vae.nchw_to_nhwc_rgb01");
+    const size_t hw = static_cast<size_t>(h) * w;
+    const dim3 grid(static_cast<unsigned int>((hw + 255) / 256));
+    nchw_to_nhwc_rgb01_kernel<<<grid, 256, 0, stream>>>(x_nchw, y_nhwc, h, w);
+    cudaError_t err = cudaGetLastError();
+    nvtxRangePop();
+    return mx::detail::map_cuda_error(err, "nchw_to_nhwc_rgb01_kernel");
+}
+
+} // namespace mx::kernels

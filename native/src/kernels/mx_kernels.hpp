@@ -123,4 +123,65 @@ mx_status launch_dequant_i8_rowwise(
     int32_t rows,
     int32_t cols) noexcept;
 
+mx_status launch_vae_bn_unpatchify(
+    cudaStream_t stream,
+    const float* x,
+    const float* bn_mean,
+    const float* bn_var,
+    float* out_nchw,
+    int32_t h,
+    int32_t w,
+    float bn_eps,
+    int32_t layout_tokens) noexcept;
+
+mx_status launch_groupnorm_nchw(
+    cudaStream_t stream,
+    const float* x,
+    const float* weight,
+    const float* bias,
+    float* y,
+    int32_t c,
+    int32_t h,
+    int32_t w,
+    int32_t num_groups,
+    float eps,
+    int32_t apply_silu) noexcept;
+
+mx_status launch_conv2d_nchw(
+    cudaStream_t stream,
+    const float* x,
+    const float* weight,
+    const float* bias,
+    float* y,
+    int32_t c_in,
+    int32_t c_out,
+    int32_t h,
+    int32_t w,
+    int32_t ksize,
+    int32_t pad) noexcept;
+
+mx_status launch_upsample_2x_nchw(
+    cudaStream_t stream,
+    const float* x,
+    float* y,
+    int32_t c,
+    int32_t h,
+    int32_t w) noexcept;
+
+mx_status launch_vae_spatial_attn(
+    cudaStream_t stream,
+    const float* q,
+    const float* k,
+    const float* v,
+    float* out,
+    int32_t c,
+    int32_t spatial_len) noexcept;
+
+mx_status launch_nchw_to_nhwc_rgb01(
+    cudaStream_t stream,
+    const float* x_nchw,
+    float* y_nhwc,
+    int32_t h,
+    int32_t w) noexcept;
+
 } // namespace mx::kernels

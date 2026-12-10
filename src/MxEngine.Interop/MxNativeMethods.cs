@@ -313,8 +313,8 @@ public sealed class MxPlanHandle : SafeHandle
 /// </summary>
 public static partial class MxNativeMethods
 {
-    /// <summary>Expected L0 ABI version (0.4).</summary>
-    public const uint ExpectedAbiVersion = (0u << 16) | 4u;
+    /// <summary>Expected L0 ABI version (0.5).</summary>
+    public const uint ExpectedAbiVersion = (0u << 16) | 5u;
 
     private const string LibraryName = "mxengine_native";
 
@@ -429,6 +429,30 @@ public static partial class MxNativeMethods
     [LibraryImport(LibraryName, EntryPoint = "mx_plan_add_concat_seq")]
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
     private static partial MxStatus NativePlanAddConcatSeq(MxPlanHandle plan, in MxConcatSeqDesc desc);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_plan_add_vae_unpatchify")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativePlanAddVaeUnpatchify(MxPlanHandle plan, in MxVaeUnpatchDesc desc);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_plan_add_groupnorm")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativePlanAddGroupNorm(MxPlanHandle plan, in MxGroupNormDesc desc);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_plan_add_conv2d")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativePlanAddConv2d(MxPlanHandle plan, in MxConv2dDesc desc);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_plan_add_upsample2x")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativePlanAddUpsample2x(MxPlanHandle plan, in MxUpsample2xDesc desc);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_plan_add_vae_attn")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativePlanAddVaeAttn(MxPlanHandle plan, in MxVaeAttnDesc desc);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_plan_add_nchw_to_nhwc")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativePlanAddNchwToNhwc(MxPlanHandle plan, in MxNchwToNhwcDesc desc);
 
     [LibraryImport(LibraryName, EntryPoint = "mx_plan_compile")]
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
@@ -555,6 +579,24 @@ public static partial class MxNativeMethods
 
     /// <summary>Appends a sequence concatenation op.</summary>
     public static MxStatus PlanAddConcatSeq(MxPlanHandle plan, in MxConcatSeqDesc desc) => NativePlanAddConcatSeq(plan, in desc);
+
+    /// <summary>Appends a FLUX.2 VAE BN-denorm + 2x2 unpatchify op.</summary>
+    public static MxStatus PlanAddVaeUnpatchify(MxPlanHandle plan, in MxVaeUnpatchDesc desc) => NativePlanAddVaeUnpatchify(plan, in desc);
+
+    /// <summary>Appends an NCHW GroupNorm (+ optional SiLU) op.</summary>
+    public static MxStatus PlanAddGroupNorm(MxPlanHandle plan, in MxGroupNormDesc desc) => NativePlanAddGroupNorm(plan, in desc);
+
+    /// <summary>Appends an NCHW FP32 Conv2d op.</summary>
+    public static MxStatus PlanAddConv2d(MxPlanHandle plan, in MxConv2dDesc desc) => NativePlanAddConv2d(plan, in desc);
+
+    /// <summary>Appends an NCHW 2x nearest-neighbor upsample op.</summary>
+    public static MxStatus PlanAddUpsample2x(MxPlanHandle plan, in MxUpsample2xDesc desc) => NativePlanAddUpsample2x(plan, in desc);
+
+    /// <summary>Appends a VAE single-head spatial self-attention op.</summary>
+    public static MxStatus PlanAddVaeAttn(MxPlanHandle plan, in MxVaeAttnDesc desc) => NativePlanAddVaeAttn(plan, in desc);
+
+    /// <summary>Appends an NCHW [-1,1] to NHWC [0,1] RGB conversion op.</summary>
+    public static MxStatus PlanAddNchwToNhwc(MxPlanHandle plan, in MxNchwToNhwcDesc desc) => NativePlanAddNchwToNhwc(plan, in desc);
 
     /// <summary>Compiles a Plan and optionally captures a CUDA Graph.</summary>
     public static MxStatus PlanCompile(MxPlanHandle plan, bool enableCudaGraph = true) =>

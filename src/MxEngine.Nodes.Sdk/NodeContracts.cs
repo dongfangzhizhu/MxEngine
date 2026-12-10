@@ -1,0 +1,173 @@
+namespace MxEngine.Nodes.Sdk;
+
+/// <summary>Built-in node port type identifiers (AGENTS.md A-48).</summary>
+public static class PortTypes
+{
+    /// <summary>NHWC float [0,1] sRGB image tensor (A-15).</summary>
+    public const string Image = "IMAGE";
+    /// <summary>Latent tensor carrying <see cref="LatentFormatInfo"/> metadata (A-16).</summary>
+    public const string Latent = "LATENT";
+    /// <summary>2D mask tensor.</summary>
+    public const string Mask = "MASK";
+    /// <summary>Text/layout conditioning tensor.</summary>
+    public const string Conditioning = "CONDITIONING";
+    /// <summary>Diffusion/DiT model handle.</summary>
+    public const string Model = "MODEL";
+    /// <summary>Text encoder handle.</summary>
+    public const string TextEncoder = "TEXT_ENCODER";
+    /// <summary>VAE encoder/decoder handle.</summary>
+    public const string Vae = "VAE";
+    /// <summary>UTF-8 string value (<c>STRING</c>).</summary>
+    public const string Text = "STRING";
+    /// <summary>64-bit integer value (<c>INT</c>).</summary>
+    public const string WholeNumber = "INT";
+    /// <summary>32-bit floating-point value (<c>FLOAT</c>).</summary>
+    public const string Number = "FLOAT";
+    /// <summary>Boolean value (<c>BOOL</c>).</summary>
+    public const string Boolean = "BOOL";
+    /// <summary>Structured bounding boxes for layout guidance.</summary>
+    public const string BBoxes = "BBOXES";
+}
+
+/// <summary>Centralized extensible port type compatibility registry (AGENTS.md A-48).</summary>
+public sealed class PortTypeRegistry
+{
+    private readonly HashSet<string> _registered = new(StringComparer.Ordinal)
+    {
+        PortTypes.Image, PortTypes.Latent, PortTypes.Mask, PortTypes.Conditioning,
+        PortTypes.Model, PortTypes.TextEncoder, PortTypes.Vae,
+        PortTypes.Text, PortTypes.WholeNumber, PortTypes.Number, PortTypes.Boolean, PortTypes.BBoxes,
+    };
+
+    /// <summary>Registers a custom plugin port type.</summary>
+    public void Register(string portType)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(portType);
+        _registered.Add(portType);
+    }
+
+    /// <summary>Returns whether a port type is registered.</summary>
+    public bool IsRegistered(string portType) => _registered.Contains(portType);
+
+    /// <summary>Centralized compatibility check between source and destination port types.</summary>
+    public bool AreCompatible(string sourceType, string targetType) =>
+        _registered.Contains(sourceType) &&
+        _registered.Contains(targetType) &&
+        string.Equals(sourceType, targetType, StringComparison.Ordinal);
+}
+
+/// <summary>Latent format metadata carried across <c>LATENT</c> ports (AGENTS.md A-16).</summary>
+public sealed record LatentFormatInfo(
+    string ModelFamilyId,
+    int Channels,
+    int SpatialDownsampleFactor,
+    bool HasTemporalDimension);
+
+/// <summary>Immutable latent payload passed between nodes (AGENTS.md A-16, A-20).</summary>
+public sealed record LatentPayload(
+    LatentFormatInfo Format,
+    int BatchSize,
+    int Height,
+    int Width,
+    float[] Data);
+
+/// <summary>Immutable NHWC [0,1] sRGB image payload passed between nodes (AGENTS.md A-15, A-20).</summary>
+public sealed record ImagePayload(
+    int BatchSize,
+    int Height,
+    int Width,
+    float[] DataNhwc);
+
+/// <summary>Opaque handle to a loaded VAE unit exposed to nodes via SDK (A-03, A-40).</summary>
+public interface IVaeHandle
+{
+    /// <summary>Gets the model fingerprint of this VAE.</summary>
+    string Fingerprint { get; }
+
+    /// <summary>Decodes a latent payload into an NHWC [0,1] sRGB image payload.</summary>
+    ImagePayload Decode(LatentPayload latent);
+}
+
+/// <summary>Opaque handle to a loaded diffusion model unit exposed to nodes via SDK (A-03, A-40).</summary>
+public interface IModelHandle
+{
+    /// <summary>Gets the architecture identifier.</summary>
+    string ArchitectureId { get; }
+
+    /// <summary>Gets the model fingerprint.</summary>
+    string Fingerprint { get; }
+}
+
+/// <summary>Port schema declaration for a node input or output (AGENTS.md A-47).</summary>
+public sealed record PortDescriptor(string Name, string PortType, bool Optional = false);
+
+/// <summary>Node metadata including cache versioning and determinism flags (AGENTS.md A-51, A-52).</summary>
+public sealed record NodeDescriptor(
+    string TypeId,
+    int Version,
+    bool IsDeterministic,
+    bool HasSideEffects,
+    IReadOnlyList<PortDescriptor> Inputs,
+    IReadOnlyList<PortDescriptor> Outputs);
+
+/// <summary>Execution context provided by the engine to a node (read-only inputs, DI services, cancellation).</summary>
+public sealed class NodeExecutionContext
+{
+    private readonly IReadOnlyDictionary<string, object?> _inputs;
+    private readonly IReadOnlyDictionary<Type, object> _services;
+
+    /// <summary>Initializes a new execution context.</summary>
+    public NodeExecutionContext(
+        IReadOnlyDictionary<string, object?> inputs,
+        IReadOnlyDictionary<Type, object>? services = null,
+        CancellationToken cancellationToken = default)
+    {
+        _inputs = inputs ?? throw new ArgumentNullException(nameof(inputs));
+        _services = services ?? new Dictionary<Type, object>();
+        CancellationToken = cancellationToken;
+    }
+
+    /// <summary>Gets the cancellation token for cooperative cancellation (K-07).</summary>
+    public CancellationToken CancellationToken { get; }
+
+    /// <summary>Reads a required strongly-typed input port value.</summary>
+    public T GetInput<T>(string name)
+    {
+        if (!_inputs.TryGetValue(name, out object? val) || val is not T typed)
+        {
+            throw new InvalidOperationException($"Missing or invalid input port '{name}' (expected {typeof(T).Name}).");
+        }
+        return typed;
+    }
+
+    /// <summary>Resolves a host service registered for the current execution.</summary>
+    public TService GetRequiredService<TService>()
+        where TService : class
+    {
+        if (!_services.TryGetValue(typeof(TService), out object? svc) || svc is not TService typed)
+        {
+            throw new InvalidOperationException($"Required host service '{typeof(TService).Name}' is not registered.");
+        }
+        return typed;
+    }
+}
+
+/// <summary>Host-provided loader service interface so loader nodes remain decoupled from L0/L1 (A-03).</summary>
+public interface IModelAssetLoader
+{
+    /// <summary>Loads a diffusion model by path and returns an opaque handle.</summary>
+    IModelHandle LoadDiffusionModel(string filePath);
+
+    /// <summary>Loads a VAE model by path and returns an opaque handle.</summary>
+    IVaeHandle LoadVae(string filePath);
+}
+
+/// <summary>Stateless, reusable graph node contract (AGENTS.md A-03, A-20, A-49..A-52).</summary>
+public interface INode
+{
+    /// <summary>Gets the static descriptor for schema generation and cache signature computation.</summary>
+    NodeDescriptor Descriptor { get; }
+
+    /// <summary>Executes the node without mutating inputs or storing input references in instance fields (A-20).</summary>
+    IReadOnlyDictionary<string, object?> Execute(NodeExecutionContext context);
+}
