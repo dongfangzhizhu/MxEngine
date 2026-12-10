@@ -43,6 +43,13 @@ enum class PlanOpKind : int32_t {
     NchwToNhwc = 19,
     Fwht256QuantI8 = 20,
     DequantI32 = 21,
+    DequantW4A8 = 22,
+    SwigluPair = 23,
+    Conv1dK4 = 24,
+    RmsNormUnitOffset = 25,
+    EmbedI8 = 26,
+    DeltaNet = 27,
+    Qwen35Gqa = 28,
 };
 
 struct CompiledPlanOp {
@@ -70,6 +77,11 @@ struct CompiledPlanOp {
     mx_nchw_to_nhwc_desc nchw_to_nhwc{};
     mx_fwht256_quant_i8_desc fwht_qi8{};
     mx_dequant_i32_desc dequant_i32{};
+    mx_dequant_w4a8_desc dequant_w4a8{};
+    mx_conv1d_k4_desc conv1d_k4{};
+    mx_embed_i8_desc embed_i8{};
+    mx_deltanet_desc deltanet{};
+    mx_qwen35_gqa_desc qwen35_gqa{};
 
     cublasLtMatmulDesc_t op_desc = nullptr;
     cublasLtMatrixLayout_t layout_a = nullptr;
@@ -333,6 +345,57 @@ mx_status execute_ops_eager(mx_plan_t* plan) noexcept {
                     static_cast<const float*>(op.dequant_i32.w_scale->ptr),
                     op.dequant_i32.out->ptr,
                     op.dequant_i32.rows, op.dequant_i32.cols);
+                break;
+            case PlanOpKind::DequantW4A8:
+                st = mx::kernels::launch_dequant_asym_w4a8(
+                    stream,
+                    op.dequant_w4a8.out_dtype,
+                    static_cast<const uint8_t*>(op.dequant_w4a8.weight_packed->ptr),
+                    static_cast<const float*>(op.dequant_w4a8.codebook->ptr),
+                    static_cast<const float*>(op.dequant_w4a8.s_channel->ptr),
+                    static_cast<const uint8_t*>(op.dequant_w4a8.s_rel_fp8->ptr),
+                    op.dequant_w4a8.out->ptr,
+                    op.dequant_w4a8.rows, op.dequant_w4a8.cols);
+                break;
+            case PlanOpKind::SwigluPair:
+                st = mx::kernels::launch_swiglu_pair(
+                    stream, op.binary.dtype, op.binary.a->ptr, op.binary.b->ptr, op.binary.out->ptr, op.binary.count);
+                break;
+            case PlanOpKind::Conv1dK4:
+                st = mx::kernels::launch_causal_conv1d_k4_silu(
+                    stream, op.conv1d_k4.dtype, op.conv1d_k4.x->ptr, op.conv1d_k4.weight->ptr,
+                    op.conv1d_k4.out->ptr, op.conv1d_k4.seq_len, op.conv1d_k4.channels);
+                break;
+            case PlanOpKind::RmsNormUnitOffset:
+                st = mx::kernels::launch_rmsnorm_unit_offset(
+                    stream, op.rmsnorm.x->ptr, op.rmsnorm.weight->ptr, op.rmsnorm.y->ptr,
+                    op.rmsnorm.rows, op.rmsnorm.hidden_dim, op.rmsnorm.eps);
+                break;
+            case PlanOpKind::EmbedI8:
+                st = mx::kernels::launch_embed_lookup_i8(
+                    stream,
+                    static_cast<const int32_t*>(op.embed_i8.token_ids->ptr),
+                    static_cast<const int8_t*>(op.embed_i8.weight_i8->ptr),
+                    static_cast<const float*>(op.embed_i8.weight_scale->ptr),
+                    op.embed_i8.out->ptr,
+                    op.embed_i8.seq_len, op.embed_i8.hidden_dim, op.embed_i8.vocab_size);
+                break;
+            case PlanOpKind::DeltaNet:
+                st = mx::kernels::launch_gated_deltanet(
+                    stream,
+                    op.deltanet.qkv_conv->ptr, op.deltanet.z_gate->ptr,
+                    op.deltanet.a_in->ptr, op.deltanet.b_in->ptr,
+                    static_cast<const float*>(op.deltanet.a_log->ptr),
+                    op.deltanet.dt_bias->ptr,
+                    static_cast<const float*>(op.deltanet.norm_w->ptr),
+                    op.deltanet.out->ptr, op.deltanet.seq_len);
+                break;
+            case PlanOpKind::Qwen35Gqa:
+                st = mx::kernels::launch_qwen35_causal_gqa(
+                    stream,
+                    op.qwen35_gqa.q_and_gate->ptr, op.qwen35_gqa.k_all->ptr, op.qwen35_gqa.v_all->ptr,
+                    op.qwen35_gqa.q_norm_w->ptr, op.qwen35_gqa.k_norm_w->ptr,
+                    op.qwen35_gqa.out->ptr, op.qwen35_gqa.seq_len);
                 break;
         }
         if (st != MX_STATUS_OK) {
@@ -690,6 +753,102 @@ MX_API mx_status mx_plan_add_dequant_i32(mx_plan plan, const mx_dequant_i32_desc
     op.kind = PlanOpKind::DequantI32;
     op.segment_id = desc->segment_id;
     op.dequant_i32 = *desc;
+    plan->ops.push_back(op);
+    return MX_STATUS_OK;
+}
+
+MX_API mx_status mx_plan_add_dequant_w4a8(mx_plan plan, const mx_dequant_w4a8_desc* desc) {
+    mx_status st = validate_plan_add(plan, desc, "mx_dequant_w4a8_desc ABI mismatch");
+    if (st != MX_STATUS_OK) return st;
+    if (desc->rows <= 0 || desc->cols <= 0 || (desc->cols % 16) != 0 ||
+        !desc->weight_packed || !desc->codebook || !desc->s_channel || !desc->s_rel_fp8 || !desc->out) {
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    CompiledPlanOp op{};
+    op.kind = PlanOpKind::DequantW4A8;
+    op.segment_id = desc->segment_id;
+    op.dequant_w4a8 = *desc;
+    plan->ops.push_back(op);
+    return MX_STATUS_OK;
+}
+
+MX_API mx_status mx_plan_add_swiglu_pair(mx_plan plan, const mx_elem_binary_desc* desc) {
+    mx_status st = validate_plan_add(plan, desc, "mx_elem_binary_desc ABI mismatch");
+    if (st != MX_STATUS_OK) return st;
+    if (desc->count <= 0 || !desc->a || !desc->b || !desc->out) return MX_ERR_INVALID_ARGUMENT;
+    CompiledPlanOp op{};
+    op.kind = PlanOpKind::SwigluPair;
+    op.segment_id = desc->segment_id;
+    op.binary = *desc;
+    plan->ops.push_back(op);
+    return MX_STATUS_OK;
+}
+
+MX_API mx_status mx_plan_add_conv1d_k4(mx_plan plan, const mx_conv1d_k4_desc* desc) {
+    mx_status st = validate_plan_add(plan, desc, "mx_conv1d_k4_desc ABI mismatch");
+    if (st != MX_STATUS_OK) return st;
+    if (desc->seq_len <= 0 || desc->channels <= 0 || !desc->x || !desc->weight || !desc->out) return MX_ERR_INVALID_ARGUMENT;
+    CompiledPlanOp op{};
+    op.kind = PlanOpKind::Conv1dK4;
+    op.segment_id = desc->segment_id;
+    op.conv1d_k4 = *desc;
+    plan->ops.push_back(op);
+    return MX_STATUS_OK;
+}
+
+MX_API mx_status mx_plan_add_rmsnorm_unit_offset(mx_plan plan, const mx_rmsnorm_desc* desc) {
+    mx_status st = validate_plan_add(plan, desc, "mx_rmsnorm_desc ABI mismatch");
+    if (st != MX_STATUS_OK) return st;
+    if (desc->rows <= 0 || desc->hidden_dim <= 0 || !desc->x || !desc->weight || !desc->y) return MX_ERR_INVALID_ARGUMENT;
+    CompiledPlanOp op{};
+    op.kind = PlanOpKind::RmsNormUnitOffset;
+    op.segment_id = desc->segment_id;
+    op.rmsnorm = *desc;
+    plan->ops.push_back(op);
+    return MX_STATUS_OK;
+}
+
+MX_API mx_status mx_plan_add_embed_i8(mx_plan plan, const mx_embed_i8_desc* desc) {
+    mx_status st = validate_plan_add(plan, desc, "mx_embed_i8_desc ABI mismatch");
+    if (st != MX_STATUS_OK) return st;
+    if (desc->seq_len <= 0 || desc->hidden_dim <= 0 || desc->vocab_size <= 0 ||
+        !desc->token_ids || !desc->weight_i8 || !desc->weight_scale || !desc->out) {
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    CompiledPlanOp op{};
+    op.kind = PlanOpKind::EmbedI8;
+    op.segment_id = desc->segment_id;
+    op.embed_i8 = *desc;
+    plan->ops.push_back(op);
+    return MX_STATUS_OK;
+}
+
+MX_API mx_status mx_plan_add_deltanet(mx_plan plan, const mx_deltanet_desc* desc) {
+    mx_status st = validate_plan_add(plan, desc, "mx_deltanet_desc ABI mismatch");
+    if (st != MX_STATUS_OK) return st;
+    if (desc->seq_len <= 0 || !desc->qkv_conv || !desc->z_gate || !desc->a_in || !desc->b_in ||
+        !desc->a_log || !desc->dt_bias || !desc->norm_w || !desc->out) {
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    CompiledPlanOp op{};
+    op.kind = PlanOpKind::DeltaNet;
+    op.segment_id = desc->segment_id;
+    op.deltanet = *desc;
+    plan->ops.push_back(op);
+    return MX_STATUS_OK;
+}
+
+MX_API mx_status mx_plan_add_qwen35_gqa(mx_plan plan, const mx_qwen35_gqa_desc* desc) {
+    mx_status st = validate_plan_add(plan, desc, "mx_qwen35_gqa_desc ABI mismatch");
+    if (st != MX_STATUS_OK) return st;
+    if (desc->seq_len <= 0 || !desc->q_and_gate || !desc->k_all || !desc->v_all ||
+        !desc->q_norm_w || !desc->k_norm_w || !desc->out) {
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    CompiledPlanOp op{};
+    op.kind = PlanOpKind::Qwen35Gqa;
+    op.segment_id = desc->segment_id;
+    op.qwen35_gqa = *desc;
     plan->ops.push_back(op);
     return MX_STATUS_OK;
 }

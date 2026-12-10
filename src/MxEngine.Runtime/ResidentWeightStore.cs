@@ -48,7 +48,8 @@ public sealed class ResidentWeightStore : IWeightProvider, IDisposable
     public static ResidentWeightStore LoadFromSafeTensors(
         MxContextHandle ctx,
         string filePath,
-        ulong stagingBytes = 32UL * 1024UL * 1024UL)
+        ulong stagingBytes = 32UL * 1024UL * 1024UL,
+        Func<string, bool>? tensorFilter = null)
     {
         ArgumentNullException.ThrowIfNull(ctx);
         ArgumentException.ThrowIfNullOrWhiteSpace(filePath);
@@ -85,6 +86,11 @@ public sealed class ResidentWeightStore : IWeightProvider, IDisposable
             // Sort by file offset for optimal sequential disk I/O
             foreach (SafeTensorEntry entry in header.Tensors.Values.OrderBy(static e => e.DataOffsetStart))
             {
+                if (tensorFilter is not null && !tensorFilter(entry.Name))
+                {
+                    continue;
+                }
+
                 fs.Seek(header.DataBaseOffset + entry.DataOffsetStart, SeekOrigin.Begin);
 
                 if (entry.Name.EndsWith(".comfy_quant", StringComparison.Ordinal))
@@ -146,6 +152,13 @@ public sealed class ResidentWeightStore : IWeightProvider, IDisposable
         }
 
         return new ResidentWeightStore(ctx, header, fingerprint, deviceBuffers, metadataTensors, totalUploaded);
+    }
+
+    /// <summary>Checks whether a weight tensor was loaded into GPU memory.</summary>
+    public bool HasWeight(string name)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        return _deviceBuffers.ContainsKey(name);
     }
 
     /// <summary>Gets the GPU buffer handle for a required weight tensor.</summary>

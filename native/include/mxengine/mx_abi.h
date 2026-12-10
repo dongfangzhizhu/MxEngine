@@ -29,7 +29,7 @@ extern "C" {
 #endif
 
 #define MX_ABI_VERSION_MAJOR 0u
-#define MX_ABI_VERSION_MINOR 6u
+#define MX_ABI_VERSION_MINOR 7u
 #define MX_ABI_VERSION ((MX_ABI_VERSION_MAJOR << 16u) | MX_ABI_VERSION_MINOR)
 
 #define MX_MAX_RANK 8
@@ -512,7 +512,87 @@ typedef struct mx_dequant_i32_desc {
 
 MX_API mx_status mx_plan_add_nchw_to_nhwc(mx_plan plan, const mx_nchw_to_nhwc_desc* desc);
 MX_API mx_status mx_plan_add_fwht256_quant_i8(mx_plan plan, const mx_fwht256_quant_i8_desc* desc);
+/* Qwen3.5-9B Text Encoder Plan op descriptors (C-12, V-01, V-10) */
+typedef struct mx_dequant_w4a8_desc {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int32_t  out_dtype;
+    int32_t  rows;
+    int32_t  cols;
+    int32_t  segment_id;
+    mx_buf   weight_packed;       /* I8/U8 [rows, cols/2] */
+    mx_buf   codebook;            /* F32 [16] */
+    mx_buf   s_channel;           /* F32 [rows] */
+    mx_buf   s_rel_fp8;           /* F8_E4M3 [rows, cols/16] */
+    mx_buf   out;
+    uint64_t reserved[4];
+} mx_dequant_w4a8_desc;
+
+typedef struct mx_conv1d_k4_desc {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int32_t  dtype;
+    int32_t  seq_len;
+    int32_t  channels;
+    int32_t  segment_id;
+    mx_buf   x;
+    mx_buf   weight;
+    mx_buf   out;
+    uint64_t reserved[4];
+} mx_conv1d_k4_desc;
+
+typedef struct mx_embed_i8_desc {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int32_t  seq_len;
+    int32_t  hidden_dim;
+    int32_t  vocab_size;
+    int32_t  segment_id;
+    mx_buf   token_ids;           /* I32 [seq_len] */
+    mx_buf   weight_i8;           /* I8 [vocab_size, hidden_dim] */
+    mx_buf   weight_scale;        /* F32 [vocab_size] */
+    mx_buf   out;                 /* BF16 [seq_len, hidden_dim] */
+    uint64_t reserved[4];
+} mx_embed_i8_desc;
+
+typedef struct mx_deltanet_desc {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int32_t  seq_len;
+    int32_t  segment_id;
+    mx_buf   qkv_conv;
+    mx_buf   z_gate;
+    mx_buf   a_in;
+    mx_buf   b_in;
+    mx_buf   a_log;
+    mx_buf   dt_bias;
+    mx_buf   norm_w;
+    mx_buf   out;
+    uint64_t reserved[4];
+} mx_deltanet_desc;
+
+typedef struct mx_qwen35_gqa_desc {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int32_t  seq_len;
+    int32_t  segment_id;
+    mx_buf   q_and_gate;
+    mx_buf   k_all;
+    mx_buf   v_all;
+    mx_buf   q_norm_w;
+    mx_buf   k_norm_w;
+    mx_buf   out;
+    uint64_t reserved[4];
+} mx_qwen35_gqa_desc;
+
 MX_API mx_status mx_plan_add_dequant_i32(mx_plan plan, const mx_dequant_i32_desc* desc);
+MX_API mx_status mx_plan_add_dequant_w4a8(mx_plan plan, const mx_dequant_w4a8_desc* desc);
+MX_API mx_status mx_plan_add_swiglu_pair(mx_plan plan, const mx_elem_binary_desc* desc);
+MX_API mx_status mx_plan_add_conv1d_k4(mx_plan plan, const mx_conv1d_k4_desc* desc);
+MX_API mx_status mx_plan_add_rmsnorm_unit_offset(mx_plan plan, const mx_rmsnorm_desc* desc);
+MX_API mx_status mx_plan_add_embed_i8(mx_plan plan, const mx_embed_i8_desc* desc);
+MX_API mx_status mx_plan_add_deltanet(mx_plan plan, const mx_deltanet_desc* desc);
+MX_API mx_status mx_plan_add_qwen35_gqa(mx_plan plan, const mx_qwen35_gqa_desc* desc);
 MX_API mx_status mx_plan_compile(mx_plan plan, int32_t enable_cuda_graph);
 MX_API mx_status mx_plan_get_info(mx_plan plan, mx_plan_info* out_info);
 MX_API mx_status mx_plan_run(mx_plan plan);

@@ -150,6 +150,12 @@
       "mxengine.platform": {
         "type": "Project"
       },
+      "mxengine.plugins": {
+        "type": "Project",
+        "dependencies": {
+          "MxEngine.Nodes.Sdk": "[0.1.0-dev, )"
+        }
+      },
       "mxengine.runtime": {
         "type": "Project",
         "dependencies": {
@@ -166,6 +172,18 @@
       },
       "mxengine.tokenizers": {
         "type": "Project"
+      },
+      "mxengine.worker": {
+        "type": "Project",
+        "dependencies": {
+          "MxEngine.Engine": "[0.1.0-dev, )",
+          "MxEngine.Models.MossImage": "[0.1.0-dev, )",
+          "MxEngine.Nodes.Core": "[0.1.0-dev, )",
+          "MxEngine.Nodes.MossImage": "[0.1.0-dev, )",
+          "MxEngine.Plugins": "[0.1.0-dev, )",
+          "MxEngine.Sampling": "[0.1.0-dev, )",
+          "MxEngine.Tokenizers": "[0.1.0-dev, )"
+        }
       }
     }
   }

@@ -29,10 +29,14 @@
 - 人工确认：否
 
 ### V-01.norm_and_formula_details
-- 值：Qwen3.5-9B 内部 RMSNorm `(1 + weight)` 偏移与 Gated DeltaNet 精确递推细节需在 M2 实现文本编码器前对照 HuggingFace `transformers` Qwen3.5 模型定义（Apache-2.0）逐行核实。
-- 来源：待接入 `transformers` Qwen3.5 参考定义
-- 核实方式：待核实
-- 核实人 / 日期：-
+- 值：
+  - `input_layernorm`、`post_attention_layernorm`、`self_attn.q_norm`、`self_attn.k_norm`、`model.language_model.norm` 为零中心 RMSNorm：`y = x * rsqrt(mean(x^2) + 1e-6) * (1.0 + weight)`（从权重均值核实：`input_layernorm mean=0.0331`, `q_norm mean=0.3410`, `k_norm mean=0.3257`, `norm min=-0.2227`）。
+  - `linear_attn.norm`（F32 `[128]`）为标准无偏移 RMSNorm：`y = rmsnorm(o) * weight * silu(z)`（从权重均值核实：`mean=0.8812, min=0.5332, max=0.9626`）。
+  - `embed_tokens` 为 `I8 [248320, 4096]` + `weight_scale F32 [248320, 1]` + `convrot=true (groupsize=256)`（查表后做 `FWHT-256`）。
+  - 文本编码仅需 `model.language_model.*`（4.59 GiB），可跳过 `model.visual.*`、`mtp.*`、`lm_head.*`（节省 ~2.5 GiB 显存）。
+- 来源：`qwen3.5_9b_w4a8_gptq.safetensors` 权重统计与 `comfy_quant` 元数据
+- 核实方式：读权重数值分布与元数据
+- 核实人 / 日期：Agent / 2026-12-10
 - 人工确认：否
 
 ---

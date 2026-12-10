@@ -231,4 +231,45 @@ mx_status launch_causal_conv1d_k4_silu(
     int32_t seq_len,
     int32_t channels) noexcept;
 
+mx_status launch_rmsnorm_unit_offset(
+    cudaStream_t stream,
+    const void* x,
+    const void* weight,
+    void* y,
+    int32_t rows,
+    int32_t hidden_dim,
+    float eps) noexcept;
+
+mx_status launch_embed_lookup_i8(
+    cudaStream_t stream,
+    const int32_t* token_ids,
+    const int8_t* weight_i8,
+    const float* weight_scale,
+    void* out,
+    int32_t seq_len,
+    int32_t hidden_dim,
+    int32_t vocab_size) noexcept;
+
+mx_status launch_gated_deltanet(
+    cudaStream_t stream,
+    const void* qkv_conv,
+    const void* z_gate,
+    const void* a_in,
+    const void* b_in,
+    const float* a_log,
+    const void* dt_bias,
+    const float* norm_w,
+    void* out,
+    int32_t seq_len) noexcept;
+
+mx_status launch_qwen35_causal_gqa(
+    cudaStream_t stream,
+    const void* q_and_gate,
+    const void* k_all,
+    const void* v_all,
+    const void* q_norm_w,
+    const void* k_norm_w,
+    void* out,
+    int32_t seq_len) noexcept;
+
 } // namespace mx::kernels

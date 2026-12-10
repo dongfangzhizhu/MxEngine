@@ -8,5 +8,7 @@
     <ProjectReference Include="..\MxEngine.Nodes.Core\MxEngine.Nodes.Core.csproj" />
     <ProjectReference Include="..\MxEngine.Nodes.MossImage\MxEngine.Nodes.MossImage.csproj" />
     <ProjectReference Include="..\MxEngine.Plugins\MxEngine.Plugins.csproj" />
+    <ProjectReference Include="..\MxEngine.Sampling\MxEngine.Sampling.csproj" />
+    <ProjectReference Include="..\MxEngine.Tokenizers\MxEngine.Tokenizers.csproj" />
   </ItemGroup>
 </Project>

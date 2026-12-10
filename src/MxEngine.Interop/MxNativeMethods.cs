@@ -313,8 +313,8 @@ public sealed class MxPlanHandle : SafeHandle
 /// </summary>
 public static partial class MxNativeMethods
 {
-    /// <summary>Expected L0 ABI version (0.6).</summary>
-    public const uint ExpectedAbiVersion = (0u << 16) | 6u;
+    /// <summary>Expected L0 ABI version (0.7).</summary>
+    public const uint ExpectedAbiVersion = (0u << 16) | 7u;
 
     private const string LibraryName = "mxengine_native";
 
@@ -461,6 +461,34 @@ public static partial class MxNativeMethods
     [LibraryImport(LibraryName, EntryPoint = "mx_plan_add_dequant_i32")]
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
     private static partial MxStatus NativePlanAddDequantI32(MxPlanHandle plan, in MxDequantI32Desc desc);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_plan_add_dequant_w4a8")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativePlanAddDequantW4A8(MxPlanHandle plan, in MxDequantW4A8Desc desc);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_plan_add_swiglu_pair")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativePlanAddSwigluPair(MxPlanHandle plan, in MxElemBinaryDesc desc);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_plan_add_conv1d_k4")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativePlanAddConv1dK4(MxPlanHandle plan, in MxConv1dK4Desc desc);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_plan_add_rmsnorm_unit_offset")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativePlanAddRmsNormUnitOffset(MxPlanHandle plan, in MxRmsNormDesc desc);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_plan_add_embed_i8")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativePlanAddEmbedI8(MxPlanHandle plan, in MxEmbedI8Desc desc);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_plan_add_deltanet")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativePlanAddDeltaNet(MxPlanHandle plan, in MxDeltaNetDesc desc);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_plan_add_qwen35_gqa")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativePlanAddQwen35Gqa(MxPlanHandle plan, in MxQwen35GqaDesc desc);
 
     [LibraryImport(LibraryName, EntryPoint = "mx_plan_compile")]
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
@@ -611,6 +639,27 @@ public static partial class MxNativeMethods
 
     /// <summary>Appends an INT32 GEMM output dequantization op.</summary>
     public static MxStatus PlanAddDequantI32(MxPlanHandle plan, in MxDequantI32Desc desc) => NativePlanAddDequantI32(plan, in desc);
+
+    /// <summary>Appends an asymmetric W4A8 GPTQ dequantization op.</summary>
+    public static MxStatus PlanAddDequantW4A8(MxPlanHandle plan, in MxDequantW4A8Desc desc) => NativePlanAddDequantW4A8(plan, in desc);
+
+    /// <summary>Appends a SwiGLU(gate, up) op.</summary>
+    public static MxStatus PlanAddSwigluPair(MxPlanHandle plan, in MxElemBinaryDesc desc) => NativePlanAddSwigluPair(plan, in desc);
+
+    /// <summary>Appends a causal depthwise Conv1d (k=4) + SiLU op.</summary>
+    public static MxStatus PlanAddConv1dK4(MxPlanHandle plan, in MxConv1dK4Desc desc) => NativePlanAddConv1dK4(plan, in desc);
+
+    /// <summary>Appends a Qwen3.5 zero-centered (1+weight) RMSNorm op.</summary>
+    public static MxStatus PlanAddRmsNormUnitOffset(MxPlanHandle plan, in MxRmsNormDesc desc) => NativePlanAddRmsNormUnitOffset(plan, in desc);
+
+    /// <summary>Appends an Int8 embedding lookup op.</summary>
+    public static MxStatus PlanAddEmbedI8(MxPlanHandle plan, in MxEmbedI8Desc desc) => NativePlanAddEmbedI8(plan, in desc);
+
+    /// <summary>Appends a Qwen3.5 Gated DeltaNet linear_attn op.</summary>
+    public static MxStatus PlanAddDeltaNet(MxPlanHandle plan, in MxDeltaNetDesc desc) => NativePlanAddDeltaNet(plan, in desc);
+
+    /// <summary>Appends a Qwen3.5 causal GQA self_attn op.</summary>
+    public static MxStatus PlanAddQwen35Gqa(MxPlanHandle plan, in MxQwen35GqaDesc desc) => NativePlanAddQwen35Gqa(plan, in desc);
 
     /// <summary>Compiles a Plan and optionally captures a CUDA Graph.</summary>
     public static MxStatus PlanCompile(MxPlanHandle plan, bool enableCudaGraph = true) =>
