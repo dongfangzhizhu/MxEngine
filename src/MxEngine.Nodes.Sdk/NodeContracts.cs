@@ -108,7 +108,8 @@ public interface IDiffusionSamplerService
         int steps,
         float cfgScale,
         float shift,
-        CancellationToken cancellationToken);
+        CancellationToken cancellationToken,
+        float denoise = 1.0f);
 }
 
 /// <summary>Opaque handle to a loaded VAE unit exposed to nodes via SDK (A-03, A-40).</summary>
@@ -175,6 +176,18 @@ public sealed class NodeExecutionContext
             throw new InvalidOperationException($"Missing or invalid input port '{name}' (expected {typeof(T).Name}).");
         }
         return typed;
+    }
+
+    /// <summary>Attempts to read an optional strongly-typed input port value.</summary>
+    public bool TryGetInput<T>(string name, out T value)
+    {
+        if (_inputs.TryGetValue(name, out object? val) && val is T typed)
+        {
+            value = typed;
+            return true;
+        }
+        value = default!;
+        return false;
     }
 
     /// <summary>Resolves a host service registered for the current execution.</summary>

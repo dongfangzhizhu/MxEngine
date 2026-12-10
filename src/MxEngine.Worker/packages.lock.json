@@ -74,6 +74,7 @@
       "mxengine.tokenizers": {
         "type": "Project"
       }
-    }
+    },
+    "net8.0/linux-x64": {}
   }
 }

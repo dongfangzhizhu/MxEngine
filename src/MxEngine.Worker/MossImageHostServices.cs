@@ -85,12 +85,17 @@ public sealed class MossImageHostServices : IModelAssetLoader, IDiffusionSampler
         int steps,
         float cfgScale,
         float shift,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        float denoise = 1.0f)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (model is not MossImageDitModelHandle ditHandle)
         {
             throw new InvalidOperationException($"Unsupported diffusion model handle type: {model.GetType().Name}");
+        }
+        if (denoise <= 0.0f || denoise > 1.0f)
+        {
+            throw new ArgumentOutOfRangeException(nameof(denoise), "Denoise must be in (0, 1].");
         }
 
         // Deterministic Box-Muller Gaussian initial noise on CPU (AGENTS.md V-15, N-03)
@@ -98,9 +103,27 @@ public sealed class MossImageHostServices : IModelAssetLoader, IDiffusionSampler
         var schedule = new FlowMatchingSd3Schedule(shift);
         float[] sigmas = schedule.ComputeSigmas(steps);
 
+        int startStep = denoise >= 0.9999f ? 0 : Math.Clamp((int)MathF.Floor((1.0f - denoise) * steps), 0, steps - 1);
+        float[] startLatent;
+        if (startStep == 0 && denoise >= 0.9999f)
+        {
+            startLatent = noise;
+        }
+        else
+        {
+            // Flow-Matching Img2Img forward noising: x_t = (1 - sigma) * x_0 + sigma * noise (V-09)
+            float s0 = sigmas[startStep];
+            float oneMinusS0 = 1.0f - s0;
+            startLatent = new float[noise.Length];
+            for (int j = 0; j < noise.Length; j++)
+            {
+                startLatent[j] = oneMinusS0 * initialLatent.Data[j] + s0 * noise[j];
+            }
+        }
+
         int h = initialLatent.Height;
         int w = initialLatent.Width;
-        long elemCount = noise.Length;
+        long elemCount = startLatent.Length;
         bool useCfg = MathF.Abs(cfgScale - 1.0f) >= 1e-6f;
 
         MossImageDitPlan condPlan = ditHandle.GetOrCompilePlan(h, w, positive.SequenceLength, skipLayer22: false);
@@ -126,10 +149,10 @@ public sealed class MossImageHostServices : IModelAssetLoader, IDiffusionSampler
 
         try
         {
-            st = MxNativeMethods.CopySpanH2DAsync<float>(_ctx, dLatentF32, noise);
+            st = MxNativeMethods.CopySpanH2DAsync<float>(_ctx, dLatentF32, startLatent);
             if (st != MxStatus.Ok) throw new InvalidOperationException($"H2D initial noise failed: {st}");
 
-            for (int i = 0; i < sigmas.Length - 1; i++)
+            for (int i = startStep; i < sigmas.Length - 1; i++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 float sigma = sigmas[i];

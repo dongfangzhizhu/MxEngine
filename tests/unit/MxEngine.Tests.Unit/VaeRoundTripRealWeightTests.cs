@@ -24,6 +24,33 @@ public sealed class VaeRoundTripRealWeightTests
     }
 
     [Fact]
+    public void SaveAndLoadImageNodes_LosslessRgbPngRoundTrip()
+    {
+        const int w = 32, h = 24;
+        float[] src = new float[w * h * 3];
+        for (int i = 0; i < src.Length; i++) src[i] = (i % 256) / 255.0f;
+
+        string path = Path.Combine(Path.GetTempPath(), $"mxengine_png_rt_{Guid.NewGuid():N}.png");
+        try
+        {
+            var img = new ImagePayload(BatchSize: 1, Height: h, Width: w, DataNhwc: src);
+            SaveImageNode.WritePng(img, path);
+            ImagePayload loaded = LoadImageNode.ReadPng(path);
+
+            Assert.Equal(w, loaded.Width);
+            Assert.Equal(h, loaded.Height);
+            for (int i = 0; i < src.Length; i++)
+            {
+                Assert.True(MathF.Abs(src[i] - loaded.DataNhwc[i]) < 1e-5f, $"Mismatch at {i}: {src[i]} vs {loaded.DataNhwc[i]}");
+            }
+        }
+        finally
+        {
+            if (File.Exists(path)) File.Delete(path);
+        }
+    }
+
+    [Fact]
     public void RealFlux2SmallVae_EncodeThenDecodeRoundTrip_PreservesImageWithHighPsnr()
     {
         DirectoryInfo? dir = new(AppContext.BaseDirectory);

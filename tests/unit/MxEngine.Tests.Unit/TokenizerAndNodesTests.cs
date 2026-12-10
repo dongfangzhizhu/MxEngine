@@ -153,6 +153,6 @@ public sealed class TokenizerAndNodesTests
     private sealed class FakeSamplerService : IDiffusionSamplerService
     {
         public LatentPayload Sample(IModelHandle model, ConditioningPayload positive, ConditioningPayload negative,
-            LatentPayload initialLatent, long seed, int steps, float cfgScale, float shift, CancellationToken ct) => initialLatent;
+            LatentPayload initialLatent, long seed, int steps, float cfgScale, float shift, CancellationToken ct, float denoise = 1.0f) => initialLatent;
     }
 }

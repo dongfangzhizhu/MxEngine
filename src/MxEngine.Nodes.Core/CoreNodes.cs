@@ -158,6 +158,7 @@ public sealed class KSamplerNode : INode
             new("steps", PortTypes.WholeNumber),
             new("cfg", PortTypes.Number),
             new("shift", PortTypes.Number),
+            new("denoise", PortTypes.Number, Optional: true),
         ],
         Outputs: [new("latent", PortTypes.Latent)]);
 
@@ -173,9 +174,10 @@ public sealed class KSamplerNode : INode
         int steps = context.GetInput<int>("steps");
         float cfg = context.GetInput<float>("cfg");
         float shift = context.GetInput<float>("shift");
+        float denoise = context.TryGetInput<float>("denoise", out float d) ? d : 1.0f;
 
         IDiffusionSamplerService sampler = context.GetRequiredService<IDiffusionSamplerService>();
-        LatentPayload denoised = sampler.Sample(model, pos, neg, latent, seed, steps, cfg, shift, context.CancellationToken);
+        LatentPayload denoised = sampler.Sample(model, pos, neg, latent, seed, steps, cfg, shift, context.CancellationToken, denoise);
         return new Dictionary<string, object?>(StringComparer.Ordinal) { ["latent"] = denoised };
     }
 }
@@ -326,5 +328,128 @@ public sealed class SaveImageNode : INode
             }
         }
         return crc;
+    }
+}
+
+/// <summary>
+/// Generic reusable LoadImage node reading standard 8-bit RGB/RGBA PNG files into NHWC FP32 [0,1] sRGB
+/// <see cref="ImagePayload"/> with zero third-party dependencies (AGENTS.md A-03, A-15, C-04).
+/// </summary>
+public sealed class LoadImageNode : INode
+{
+    /// <inheritdoc />
+    public NodeDescriptor Descriptor { get; } = new(
+        TypeId: "core.load_image",
+        Version: 1,
+        IsDeterministic: true,
+        HasSideEffects: false,
+        Inputs: [new("image_path", PortTypes.Text)],
+        Outputs: [new("image", PortTypes.Image)]);
+
+    /// <inheritdoc />
+    public IReadOnlyDictionary<string, object?> Execute(NodeExecutionContext context)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        string path = context.GetInput<string>("image_path");
+        ImagePayload img = ReadPng(path);
+        return new Dictionary<string, object?>(StringComparer.Ordinal) { ["image"] = img };
+    }
+
+    /// <summary>Decodes an 8-bit RGB or RGBA PNG file into an NHWC FP32 [0,1] <see cref="ImagePayload"/>.</summary>
+    public static ImagePayload ReadPng(string path)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(path);
+        byte[] file = File.ReadAllBytes(path);
+        if (file.Length < 33 ||
+            !file.AsSpan(0, 8).SequenceEqual(new byte[] { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A }))
+        {
+            throw new InvalidDataException($"File '{path}' is not a valid PNG.");
+        }
+
+        int width = 0, height = 0, bitDepth = 0, colorType = 0;
+        using var idat = new MemoryStream();
+        int offset = 8;
+        while (offset + 12 <= file.Length)
+        {
+            int len = BinaryPrimitives.ReadInt32BigEndian(file.AsSpan(offset, 4));
+            ReadOnlySpan<byte> type = file.AsSpan(offset + 4, 4);
+            ReadOnlySpan<byte> data = file.AsSpan(offset + 8, len);
+            offset += 12 + len;
+
+            if (type.SequenceEqual("IHDR"u8))
+            {
+                width = BinaryPrimitives.ReadInt32BigEndian(data[0..4]);
+                height = BinaryPrimitives.ReadInt32BigEndian(data[4..8]);
+                bitDepth = data[8];
+                colorType = data[9];
+                if (bitDepth != 8 || (colorType != 2 && colorType != 6) || data[12] != 0)
+                {
+                    throw new NotSupportedException($"Only non-interlaced 8-bit RGB/RGBA PNGs are supported (got depth={bitDepth}, colorType={colorType}).");
+                }
+            }
+            else if (type.SequenceEqual("IDAT"u8))
+            {
+                idat.Write(data);
+            }
+            else if (type.SequenceEqual("IEND"u8))
+            {
+                break;
+            }
+        }
+
+        int bpp = colorType == 6 ? 4 : 3;
+        int stride = width * bpp;
+        byte[] raw = new byte[height * (1 + stride)];
+        idat.Position = 0;
+        using (var zlib = new ZLibStream(idat, CompressionMode.Decompress))
+        {
+            zlib.ReadExactly(raw);
+        }
+
+        byte[] recon = new byte[height * stride];
+        for (int y = 0; y < height; y++)
+        {
+            byte filter = raw[y * (1 + stride)];
+            int srcOff = y * (1 + stride) + 1;
+            int dstOff = y * stride;
+            int prevOff = (y - 1) * stride;
+
+            for (int x = 0; x < stride; x++)
+            {
+                byte f = raw[srcOff + x];
+                byte a = x >= bpp ? recon[dstOff + x - bpp] : (byte)0;
+                byte b = y > 0 ? recon[prevOff + x] : (byte)0;
+                byte c = (x >= bpp && y > 0) ? recon[prevOff + x - bpp] : (byte)0;
+                recon[dstOff + x] = filter switch
+                {
+                    0 => f,
+                    1 => (byte)(f + a),
+                    2 => (byte)(f + b),
+                    3 => (byte)(f + ((a + b) >> 1)),
+                    4 => (byte)(f + Paeth(a, b, c)),
+                    _ => throw new InvalidDataException($"Unsupported PNG scanline filter {filter}."),
+                };
+            }
+        }
+
+        float[] nhwc = new float[height * width * 3];
+        const float inv255 = 1.0f / 255.0f;
+        for (int i = 0; i < height * width; i++)
+        {
+            nhwc[i * 3 + 0] = recon[i * bpp + 0] * inv255;
+            nhwc[i * 3 + 1] = recon[i * bpp + 1] * inv255;
+            nhwc[i * 3 + 2] = recon[i * bpp + 2] * inv255;
+        }
+        return new ImagePayload(BatchSize: 1, Height: height, Width: width, DataNhwc: nhwc);
+    }
+
+    private static byte Paeth(byte a, byte b, byte c)
+    {
+        int p = a + b - c;
+        int pa = Math.Abs(p - a);
+        int pb = Math.Abs(p - b);
+        int pc = Math.Abs(p - c);
+        if (pa <= pb && pa <= pc) return a;
+        return pb <= pc ? b : c;
     }
 }

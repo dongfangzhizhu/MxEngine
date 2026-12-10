@@ -22,6 +22,7 @@
           "MxEngine.Platform": "[0.1.0-dev, )"
         }
       }
-    }
+    },
+    "net8.0/linux-x64": {}
   }
 }
