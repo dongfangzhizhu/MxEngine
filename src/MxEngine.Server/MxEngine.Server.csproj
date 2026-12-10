@@ -6,4 +6,9 @@
     <!-- A-60: Server does NOT load CUDA or models; it supervises Worker processes -->
     <ProjectReference Include="..\MxEngine.Platform\MxEngine.Platform.csproj" />
   </ItemGroup>
+  <ItemGroup>
+    <Content Include="wwwroot\**\*">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+  </ItemGroup>
 </Project>

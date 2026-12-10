@@ -7,21 +7,22 @@ namespace MxEngine.Nodes.MossImage;
 /// <summary>
 /// Reusable node for loading a MOSS-Image DiT checkpoint (BF16 or Int8-ConvRot) via SDK <see cref="IModelAssetLoader"/> (A-03).
 /// </summary>
-public sealed class MossImageDitLoaderNode : INode
+public sealed class MossImageDitLoaderNode : NodeBase
 {
     /// <inheritdoc />
-    public NodeDescriptor Descriptor { get; } = new(
-        TypeId: "moss_image.dit_loader",
-        Version: 1,
-        IsDeterministic: true,
-        HasSideEffects: false,
-        Inputs: [new("checkpoint_path", PortTypes.Text)],
-        Outputs: [new("model", PortTypes.Model)]);
+    public override string TypeId => "moss_image.dit_loader";
+    /// <inheritdoc />
+    public override string DisplayName => "MOSS-Image DiT Loader";
+    /// <inheritdoc />
+    public override string Category => "Loaders";
+    /// <inheritdoc />
+    public override IReadOnlyList<PortDescriptor> Inputs { get; } = [new("checkpoint_path", PortTypes.Text)];
+    /// <inheritdoc />
+    public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("model", PortTypes.Model)];
 
     /// <inheritdoc />
-    public IReadOnlyDictionary<string, object?> Execute(NodeExecutionContext context)
+    protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)
     {
-        ArgumentNullException.ThrowIfNull(context);
         string path = context.GetInput<string>("checkpoint_path");
         IModelAssetLoader loader = context.GetRequiredService<IModelAssetLoader>();
         IModelHandle model = loader.LoadDiffusionModel(path);
@@ -32,21 +33,22 @@ public sealed class MossImageDitLoaderNode : INode
 /// <summary>
 /// Reusable node for loading a FLUX.2 VAE checkpoint via SDK <see cref="IModelAssetLoader"/> (A-03, A-40).
 /// </summary>
-public sealed class MossImageVaeLoaderNode : INode
+public sealed class MossImageVaeLoaderNode : NodeBase
 {
     /// <inheritdoc />
-    public NodeDescriptor Descriptor { get; } = new(
-        TypeId: "moss_image.vae_loader",
-        Version: 1,
-        IsDeterministic: true,
-        HasSideEffects: false,
-        Inputs: [new("vae_path", PortTypes.Text)],
-        Outputs: [new("vae", PortTypes.Vae)]);
+    public override string TypeId => "moss_image.vae_loader";
+    /// <inheritdoc />
+    public override string DisplayName => "FLUX.2 VAE Loader";
+    /// <inheritdoc />
+    public override string Category => "Loaders";
+    /// <inheritdoc />
+    public override IReadOnlyList<PortDescriptor> Inputs { get; } = [new("vae_path", PortTypes.Text)];
+    /// <inheritdoc />
+    public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("vae", PortTypes.Vae)];
 
     /// <inheritdoc />
-    public IReadOnlyDictionary<string, object?> Execute(NodeExecutionContext context)
+    protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)
     {
-        ArgumentNullException.ThrowIfNull(context);
         string path = context.GetInput<string>("vae_path");
         IModelAssetLoader loader = context.GetRequiredService<IModelAssetLoader>();
         IVaeHandle vae = loader.LoadVae(path);
@@ -57,21 +59,22 @@ public sealed class MossImageVaeLoaderNode : INode
 /// <summary>
 /// Reusable node for loading a Qwen3.5-9B text encoder checkpoint via SDK <see cref="IModelAssetLoader"/> (A-03, A-40).
 /// </summary>
-public sealed class MossImageTextEncoderLoaderNode : INode
+public sealed class MossImageTextEncoderLoaderNode : NodeBase
 {
     /// <inheritdoc />
-    public NodeDescriptor Descriptor { get; } = new(
-        TypeId: "moss_image.text_encoder_loader",
-        Version: 1,
-        IsDeterministic: true,
-        HasSideEffects: false,
-        Inputs: [new("text_encoder_path", PortTypes.Text)],
-        Outputs: [new("text_encoder", PortTypes.TextEncoder)]);
+    public override string TypeId => "moss_image.text_encoder_loader";
+    /// <inheritdoc />
+    public override string DisplayName => "Qwen3.5 Text Encoder Loader";
+    /// <inheritdoc />
+    public override string Category => "Loaders";
+    /// <inheritdoc />
+    public override IReadOnlyList<PortDescriptor> Inputs { get; } = [new("text_encoder_path", PortTypes.Text)];
+    /// <inheritdoc />
+    public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("text_encoder", PortTypes.TextEncoder)];
 
     /// <inheritdoc />
-    public IReadOnlyDictionary<string, object?> Execute(NodeExecutionContext context)
+    protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)
     {
-        ArgumentNullException.ThrowIfNull(context);
         string path = context.GetInput<string>("text_encoder_path");
         IModelAssetLoader loader = context.GetRequiredService<IModelAssetLoader>();
         ITextEncoderHandle te = loader.LoadTextEncoder(path);
@@ -84,21 +87,22 @@ public sealed class MossImageTextEncoderLoaderNode : INode
 /// center-origin <c>yxyx</c> prompt JSON (AGENTS.md V-11, A-03).
 /// Reference: OpenMOSS/MOSS-Image <c>skills/moss-image-prompt-enhancer/references/layout.md</c>.
 /// </summary>
-public sealed class MossImageLayoutPromptNode : INode
+public sealed class MossImageLayoutPromptNode : NodeBase
 {
     /// <inheritdoc />
-    public NodeDescriptor Descriptor { get; } = new(
-        TypeId: "moss_image.layout_prompt",
-        Version: 1,
-        IsDeterministic: true,
-        HasSideEffects: false,
-        Inputs: [new("layout_json", PortTypes.Text)],
-        Outputs: [new("prompt", PortTypes.Text)]);
+    public override string TypeId => "moss_image.layout_prompt";
+    /// <inheritdoc />
+    public override string DisplayName => "MOSS-Image Layout Prompt";
+    /// <inheritdoc />
+    public override string Category => "Conditioning";
+    /// <inheritdoc />
+    public override IReadOnlyList<PortDescriptor> Inputs { get; } = [new("layout_json", PortTypes.Text)];
+    /// <inheritdoc />
+    public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("prompt", PortTypes.Text)];
 
     /// <inheritdoc />
-    public IReadOnlyDictionary<string, object?> Execute(NodeExecutionContext context)
+    protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)
     {
-        ArgumentNullException.ThrowIfNull(context);
         string draftJson = context.GetInput<string>("layout_json");
         string compiled = CompileLayoutDraft(draftJson);
         return new Dictionary<string, object?>(StringComparer.Ordinal) { ["prompt"] = compiled };

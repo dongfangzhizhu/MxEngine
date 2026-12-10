@@ -17,6 +17,7 @@ public static class Program
         string listenPrefix = FindArg(args, "--listen") ?? "http://127.0.0.1:8188/";
         string workerExe = FindArg(args, "--worker") ?? "dotnet";
         string workerArgs = FindArg(args, "--worker-args") ?? "MxEngine.Worker.dll --ipc";
+        string wwwroot = Path.Combine(AppContext.BaseDirectory, "wwwroot");
 
         using var cts = new CancellationTokenSource();
         Console.CancelKeyPress += (_, e) => { e.Cancel = true; cts.Cancel(); };
@@ -25,14 +26,14 @@ public static class Program
         using var listener = new HttpListener();
         listener.Prefixes.Add(listenPrefix);
         listener.Start();
-        Console.WriteLine($"MxEngine.Server listening on {listenPrefix} (worker={workerExe})");
+        Console.WriteLine($"MxEngine.Server + WebUI listening on {listenPrefix} (wwwroot={wwwroot})");
 
         try
         {
             while (!cts.IsCancellationRequested)
             {
                 HttpListenerContext httpCtx = await listener.GetContextAsync().WaitAsync(cts.Token).ConfigureAwait(false);
-                _ = Task.Run(() => HandleRequestAsync(httpCtx, supervisor, cts.Token), cts.Token);
+                _ = Task.Run(() => HandleRequestAsync(httpCtx, supervisor, wwwroot, cts.Token), cts.Token);
             }
         }
         catch (OperationCanceledException)
@@ -43,7 +44,7 @@ public static class Program
         return 0;
     }
 
-    private static async Task HandleRequestAsync(HttpListenerContext ctx, WorkerSupervisor supervisor, CancellationToken ct)
+    private static async Task HandleRequestAsync(HttpListenerContext ctx, WorkerSupervisor supervisor, string wwwroot, CancellationToken ct)
     {
         try
         {
@@ -65,6 +66,34 @@ public static class Program
                 return;
             }
 
+            if (method == "POST" && path == "/api/v1/workflow")
+            {
+                using var reader = new StreamReader(ctx.Request.InputStream, Encoding.UTF8);
+                string workflowJson = await reader.ReadToEndAsync(ct).ConfigureAwait(false);
+                WorkerIpcResponse resp = await supervisor.SendAsync(
+                    new WorkerIpcRequest(WorkerIpcProtocol.CurrentVersion, Guid.NewGuid().ToString("N"), "workflow", WorkflowJson: workflowJson), ct).ConfigureAwait(false);
+                await WriteJsonAsync(ctx.Response, resp.Success ? 200 : 500, resp, ct).ConfigureAwait(false);
+                return;
+            }
+
+            if (method == "GET" && path == "/api/v1/image")
+            {
+                string? imgPath = ctx.Request.QueryString["path"];
+                if (string.IsNullOrWhiteSpace(imgPath) || !File.Exists(imgPath) ||
+                    !imgPath.EndsWith(".png", StringComparison.OrdinalIgnoreCase))
+                {
+                    await WriteJsonAsync(ctx.Response, 404, new { error = "Image not found." }, ct).ConfigureAwait(false);
+                    return;
+                }
+                byte[] png = await File.ReadAllBytesAsync(imgPath, ct).ConfigureAwait(false);
+                ctx.Response.StatusCode = 200;
+                ctx.Response.ContentType = "image/png";
+                ctx.Response.ContentLength64 = png.Length;
+                await ctx.Response.OutputStream.WriteAsync(png, ct).ConfigureAwait(false);
+                ctx.Response.OutputStream.Close();
+                return;
+            }
+
             if (method == "POST" && path == "/api/v1/t2i")
             {
                 using var reader = new StreamReader(ctx.Request.InputStream, Encoding.UTF8);
@@ -80,6 +109,33 @@ public static class Program
                     new WorkerIpcRequest(WorkerIpcProtocol.CurrentVersion, Guid.NewGuid().ToString("N"), "t2i", job), ct).ConfigureAwait(false);
                 await WriteJsonAsync(ctx.Response, resp.Success ? 200 : 500, resp, ct).ConfigureAwait(false);
                 return;
+            }
+
+            // Static WebUI files from wwwroot/ (safe path traversal guard)
+            if (method == "GET")
+            {
+                string rel = path == "/" ? "index.html" : path.TrimStart('/');
+                string full = Path.GetFullPath(Path.Combine(wwwroot, rel));
+                string rootFull = Path.GetFullPath(wwwroot);
+                if (full.StartsWith(rootFull, StringComparison.OrdinalIgnoreCase) && File.Exists(full))
+                {
+                    byte[] bytes = await File.ReadAllBytesAsync(full, ct).ConfigureAwait(false);
+                    ctx.Response.StatusCode = 200;
+                    ctx.Response.ContentType = Path.GetExtension(full).ToLowerInvariant() switch
+                    {
+                        ".html" => "text/html; charset=utf-8",
+                        ".css" => "text/css; charset=utf-8",
+                        ".js" => "application/javascript; charset=utf-8",
+                        ".json" => "application/json; charset=utf-8",
+                        ".png" => "image/png",
+                        ".svg" => "image/svg+xml",
+                        _ => "application/octet-stream",
+                    };
+                    ctx.Response.ContentLength64 = bytes.Length;
+                    await ctx.Response.OutputStream.WriteAsync(bytes, ct).ConfigureAwait(false);
+                    ctx.Response.OutputStream.Close();
+                    return;
+                }
             }
 
             await WriteJsonAsync(ctx.Response, 404, new { error = "Not Found" }, ct).ConfigureAwait(false);

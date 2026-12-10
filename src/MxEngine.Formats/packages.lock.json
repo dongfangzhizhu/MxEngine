@@ -5,7 +5,6 @@
       "mxengine.platform": {
         "type": "Project"
       }
-    },
-    "net8.0/linux-x64": {}
+    }
   }
 }

@@ -164,4 +164,68 @@ public sealed class ArchitectureRulesTests
             Assert.DoesNotContain("RuntimeInformation.IsOSPlatform", content, StringComparison.Ordinal);
         }
     }
+
+    [Fact]
+    public void Rule_AllBuiltInNodesInheritFromNodeBase()
+    {
+        string repoRoot = FindRepoRoot();
+        string[] nodeDirs =
+        [
+            Path.Combine(repoRoot, "src", "MxEngine.Nodes.Core"),
+            Path.Combine(repoRoot, "src", "MxEngine.Nodes.MossImage"),
+        ];
+
+        int checkedClasses = 0;
+        foreach (string dir in nodeDirs)
+        {
+            foreach (string csFile in Directory.EnumerateFiles(dir, "*.cs", SearchOption.AllDirectories))
+            {
+                if (csFile.Contains($"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}", StringComparison.Ordinal) ||
+                    csFile.Contains($"{Path.DirectorySeparatorChar}bin{Path.DirectorySeparatorChar}", StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                string content = File.ReadAllText(csFile);
+                Assert.DoesNotContain(": INode", content, StringComparison.Ordinal);
+                if (content.Contains(": NodeBase", StringComparison.Ordinal))
+                {
+                    checkedClasses++;
+                }
+            }
+        }
+
+        Assert.True(checkedClasses >= 2, "Expected built-in node classes inheriting from NodeBase.");
+    }
+
+    [Fact]
+    public void Rule_AllWebUiNodesInheritFromMxNodeBase()
+    {
+        string repoRoot = FindRepoRoot();
+        string wwwroot = Path.Combine(repoRoot, "src", "MxEngine.Server", "wwwroot");
+        string baseJs = Path.Combine(wwwroot, "js", "node-base.js");
+        string nodesJs = Path.Combine(wwwroot, "js", "nodes.js");
+
+        Assert.True(File.Exists(Path.Combine(wwwroot, "index.html")), "WebUI index.html missing.");
+        Assert.True(File.Exists(baseJs), "WebUI node-base.js missing.");
+        Assert.True(File.Exists(nodesJs), "WebUI nodes.js missing.");
+
+        string baseContent = File.ReadAllText(baseJs);
+        Assert.Contains("export class MxNodeBase", baseContent, StringComparison.Ordinal);
+        Assert.Contains("instanceof MxNodeBase", baseContent, StringComparison.Ordinal);
+
+        string nodesContent = File.ReadAllText(nodesJs);
+        string[] lines = nodesContent.Split('\n');
+        int nodeClasses = 0;
+        foreach (string line in lines)
+        {
+            string trimmed = line.Trim();
+            if (trimmed.StartsWith("export class ", StringComparison.Ordinal))
+            {
+                Assert.Contains(" extends MxNodeBase", trimmed, StringComparison.Ordinal);
+                nodeClasses++;
+            }
+        }
+        Assert.True(nodeClasses >= 12, $"Expected >= 12 WebUI nodes extending MxNodeBase, found {nodeClasses}.");
+    }
 }

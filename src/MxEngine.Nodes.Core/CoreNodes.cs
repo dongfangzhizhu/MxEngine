@@ -7,29 +7,30 @@ namespace MxEngine.Nodes.Core;
 /// <summary>
 /// Generic reusable node that allocates an empty zero-initialized latent for any model family (AGENTS.md A-03, A-16).
 /// </summary>
-public sealed class EmptyLatentNode : INode
+public sealed class EmptyLatentNode : NodeBase
 {
     /// <inheritdoc />
-    public NodeDescriptor Descriptor { get; } = new(
-        TypeId: "core.empty_latent",
-        Version: 1,
-        IsDeterministic: true,
-        HasSideEffects: false,
-        Inputs:
-        [
-            new("width", PortTypes.WholeNumber),
-            new("height", PortTypes.WholeNumber),
-            new("batch_size", PortTypes.WholeNumber),
-            new("channels", PortTypes.WholeNumber),
-            new("downsample", PortTypes.WholeNumber),
-            new("model_family", PortTypes.Text),
-        ],
-        Outputs: [new("latent", PortTypes.Latent)]);
+    public override string TypeId => "core.empty_latent";
+    /// <inheritdoc />
+    public override string DisplayName => "Empty Latent";
+    /// <inheritdoc />
+    public override string Category => "Latent";
+    /// <inheritdoc />
+    public override IReadOnlyList<PortDescriptor> Inputs { get; } =
+    [
+        new("width", PortTypes.WholeNumber),
+        new("height", PortTypes.WholeNumber),
+        new("batch_size", PortTypes.WholeNumber),
+        new("channels", PortTypes.WholeNumber),
+        new("downsample", PortTypes.WholeNumber),
+        new("model_family", PortTypes.Text),
+    ];
+    /// <inheritdoc />
+    public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("latent", PortTypes.Latent)];
 
     /// <inheritdoc />
-    public IReadOnlyDictionary<string, object?> Execute(NodeExecutionContext context)
+    protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)
     {
-        ArgumentNullException.ThrowIfNull(context);
         int width = context.GetInput<int>("width");
         int height = context.GetInput<int>("height");
         int batch = context.GetInput<int>("batch_size");
@@ -53,25 +54,26 @@ public sealed class EmptyLatentNode : INode
 /// <summary>
 /// Generic reusable VAE Decode node that decodes any compatible <c>LATENT</c> via an <see cref="IVaeHandle"/> (A-03, A-40).
 /// </summary>
-public sealed class VaeDecodeNode : INode
+public sealed class VaeDecodeNode : NodeBase
 {
     /// <inheritdoc />
-    public NodeDescriptor Descriptor { get; } = new(
-        TypeId: "core.vae_decode",
-        Version: 1,
-        IsDeterministic: true,
-        HasSideEffects: false,
-        Inputs:
-        [
-            new("latent", PortTypes.Latent),
-            new("vae", PortTypes.Vae),
-        ],
-        Outputs: [new("image", PortTypes.Image)]);
+    public override string TypeId => "core.vae_decode";
+    /// <inheritdoc />
+    public override string DisplayName => "VAE Decode";
+    /// <inheritdoc />
+    public override string Category => "VAE";
+    /// <inheritdoc />
+    public override IReadOnlyList<PortDescriptor> Inputs { get; } =
+    [
+        new("latent", PortTypes.Latent),
+        new("vae", PortTypes.Vae),
+    ];
+    /// <inheritdoc />
+    public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("image", PortTypes.Image)];
 
     /// <inheritdoc />
-    public IReadOnlyDictionary<string, object?> Execute(NodeExecutionContext context)
+    protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)
     {
-        ArgumentNullException.ThrowIfNull(context);
         LatentPayload latent = context.GetInput<LatentPayload>("latent");
         IVaeHandle vae = context.GetInput<IVaeHandle>("vae");
         ImagePayload image = vae.Decode(latent);
@@ -82,25 +84,26 @@ public sealed class VaeDecodeNode : INode
 /// <summary>
 /// Generic reusable VAE Encode node that encodes any NHWC [0,1] sRGB <c>IMAGE</c> via an <see cref="IVaeHandle"/> (A-03, A-40, V-12).
 /// </summary>
-public sealed class VaeEncodeNode : INode
+public sealed class VaeEncodeNode : NodeBase
 {
     /// <inheritdoc />
-    public NodeDescriptor Descriptor { get; } = new(
-        TypeId: "core.vae_encode",
-        Version: 1,
-        IsDeterministic: true,
-        HasSideEffects: false,
-        Inputs:
-        [
-            new("image", PortTypes.Image),
-            new("vae", PortTypes.Vae),
-        ],
-        Outputs: [new("latent", PortTypes.Latent)]);
+    public override string TypeId => "core.vae_encode";
+    /// <inheritdoc />
+    public override string DisplayName => "VAE Encode";
+    /// <inheritdoc />
+    public override string Category => "VAE";
+    /// <inheritdoc />
+    public override IReadOnlyList<PortDescriptor> Inputs { get; } =
+    [
+        new("image", PortTypes.Image),
+        new("vae", PortTypes.Vae),
+    ];
+    /// <inheritdoc />
+    public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("latent", PortTypes.Latent)];
 
     /// <inheritdoc />
-    public IReadOnlyDictionary<string, object?> Execute(NodeExecutionContext context)
+    protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)
     {
-        ArgumentNullException.ThrowIfNull(context);
         ImagePayload image = context.GetInput<ImagePayload>("image");
         IVaeHandle vae = context.GetInput<IVaeHandle>("vae");
         LatentPayload latent = vae.Encode(image);
@@ -111,25 +114,26 @@ public sealed class VaeEncodeNode : INode
 /// <summary>
 /// Generic reusable Text Encode node supporting any <see cref="ITextEncoderHandle"/> (A-03, A-40).
 /// </summary>
-public sealed class TextEncodeNode : INode
+public sealed class TextEncodeNode : NodeBase
 {
     /// <inheritdoc />
-    public NodeDescriptor Descriptor { get; } = new(
-        TypeId: "core.text_encode",
-        Version: 1,
-        IsDeterministic: true,
-        HasSideEffects: false,
-        Inputs:
-        [
-            new("text", PortTypes.Text),
-            new("text_encoder", PortTypes.TextEncoder),
-        ],
-        Outputs: [new("conditioning", PortTypes.Conditioning)]);
+    public override string TypeId => "core.text_encode";
+    /// <inheritdoc />
+    public override string DisplayName => "Text Encode";
+    /// <inheritdoc />
+    public override string Category => "Conditioning";
+    /// <inheritdoc />
+    public override IReadOnlyList<PortDescriptor> Inputs { get; } =
+    [
+        new("text", PortTypes.Text),
+        new("text_encoder", PortTypes.TextEncoder),
+    ];
+    /// <inheritdoc />
+    public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("conditioning", PortTypes.Conditioning)];
 
     /// <inheritdoc />
-    public IReadOnlyDictionary<string, object?> Execute(NodeExecutionContext context)
+    protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)
     {
-        ArgumentNullException.ThrowIfNull(context);
         string text = context.GetInput<string>("text");
         ITextEncoderHandle encoder = context.GetInput<ITextEncoderHandle>("text_encoder");
         ConditioningPayload cond = encoder.Encode(text);
@@ -140,32 +144,33 @@ public sealed class TextEncodeNode : INode
 /// <summary>
 /// Generic reusable KSampler node delegating to host <see cref="IDiffusionSamplerService"/> (A-03, A-44).
 /// </summary>
-public sealed class KSamplerNode : INode
+public sealed class KSamplerNode : NodeBase
 {
     /// <inheritdoc />
-    public NodeDescriptor Descriptor { get; } = new(
-        TypeId: "core.ksampler",
-        Version: 1,
-        IsDeterministic: true,
-        HasSideEffects: false,
-        Inputs:
-        [
-            new("model", PortTypes.Model),
-            new("positive", PortTypes.Conditioning),
-            new("negative", PortTypes.Conditioning),
-            new("latent", PortTypes.Latent),
-            new("seed", PortTypes.WholeNumber),
-            new("steps", PortTypes.WholeNumber),
-            new("cfg", PortTypes.Number),
-            new("shift", PortTypes.Number),
-            new("denoise", PortTypes.Number, Optional: true),
-        ],
-        Outputs: [new("latent", PortTypes.Latent)]);
+    public override string TypeId => "core.ksampler";
+    /// <inheritdoc />
+    public override string DisplayName => "KSampler";
+    /// <inheritdoc />
+    public override string Category => "Sampling";
+    /// <inheritdoc />
+    public override IReadOnlyList<PortDescriptor> Inputs { get; } =
+    [
+        new("model", PortTypes.Model),
+        new("positive", PortTypes.Conditioning),
+        new("negative", PortTypes.Conditioning),
+        new("latent", PortTypes.Latent),
+        new("seed", PortTypes.WholeNumber),
+        new("steps", PortTypes.WholeNumber),
+        new("cfg", PortTypes.Number),
+        new("shift", PortTypes.Number),
+        new("denoise", PortTypes.Number, Optional: true),
+    ];
+    /// <inheritdoc />
+    public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("latent", PortTypes.Latent)];
 
     /// <inheritdoc />
-    public IReadOnlyDictionary<string, object?> Execute(NodeExecutionContext context)
+    protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)
     {
-        ArgumentNullException.ThrowIfNull(context);
         IModelHandle model = context.GetInput<IModelHandle>("model");
         ConditioningPayload pos = context.GetInput<ConditioningPayload>("positive");
         ConditioningPayload neg = context.GetInput<ConditioningPayload>("negative");
@@ -186,26 +191,27 @@ public sealed class KSamplerNode : INode
 /// Generic reusable LoRA Loader node overlaying an immutable <c>WeightPatch</c> onto any <see cref="IModelHandle"/>
 /// without mutating base weights (AGENTS.md A-03, A-33).
 /// </summary>
-public sealed class LoraLoaderNode : INode
+public sealed class LoraLoaderNode : NodeBase
 {
     /// <inheritdoc />
-    public NodeDescriptor Descriptor { get; } = new(
-        TypeId: "core.lora_loader",
-        Version: 1,
-        IsDeterministic: true,
-        HasSideEffects: false,
-        Inputs:
-        [
-            new("model", PortTypes.Model),
-            new("lora_path", PortTypes.Text),
-            new("strength", PortTypes.Number),
-        ],
-        Outputs: [new("model", PortTypes.Model)]);
+    public override string TypeId => "core.lora_loader";
+    /// <inheritdoc />
+    public override string DisplayName => "LoRA Loader";
+    /// <inheritdoc />
+    public override string Category => "Loaders";
+    /// <inheritdoc />
+    public override IReadOnlyList<PortDescriptor> Inputs { get; } =
+    [
+        new("model", PortTypes.Model),
+        new("lora_path", PortTypes.Text),
+        new("strength", PortTypes.Number),
+    ];
+    /// <inheritdoc />
+    public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("model", PortTypes.Model)];
 
     /// <inheritdoc />
-    public IReadOnlyDictionary<string, object?> Execute(NodeExecutionContext context)
+    protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)
     {
-        ArgumentNullException.ThrowIfNull(context);
         IModelHandle baseModel = context.GetInput<IModelHandle>("model");
         string loraPath = context.GetInput<string>("lora_path");
         float strength = context.GetInput<float>("strength");
@@ -219,25 +225,28 @@ public sealed class LoraLoaderNode : INode
 /// Generic reusable SaveImage node writing NHWC FP32 [0,1] sRGB <see cref="ImagePayload"/> to a standard 24-bit RGB PNG file
 /// with zero third-party dependencies (AGENTS.md A-03, A-15, C-04).
 /// </summary>
-public sealed class SaveImageNode : INode
+public sealed class SaveImageNode : NodeBase
 {
     /// <inheritdoc />
-    public NodeDescriptor Descriptor { get; } = new(
-        TypeId: "core.save_image",
-        Version: 1,
-        IsDeterministic: true,
-        HasSideEffects: true,
-        Inputs:
-        [
-            new("image", PortTypes.Image),
-            new("output_path", PortTypes.Text),
-        ],
-        Outputs: [new("saved_path", PortTypes.Text)]);
+    public override string TypeId => "core.save_image";
+    /// <inheritdoc />
+    public override string DisplayName => "Save Image";
+    /// <inheritdoc />
+    public override string Category => "Image";
+    /// <inheritdoc />
+    public override bool HasSideEffects => true;
+    /// <inheritdoc />
+    public override IReadOnlyList<PortDescriptor> Inputs { get; } =
+    [
+        new("image", PortTypes.Image),
+        new("output_path", PortTypes.Text),
+    ];
+    /// <inheritdoc />
+    public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("saved_path", PortTypes.Text)];
 
     /// <inheritdoc />
-    public IReadOnlyDictionary<string, object?> Execute(NodeExecutionContext context)
+    protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)
     {
-        ArgumentNullException.ThrowIfNull(context);
         ImagePayload image = context.GetInput<ImagePayload>("image");
         string outputPath = context.GetInput<string>("output_path");
         WritePng(image, outputPath);
@@ -335,21 +344,22 @@ public sealed class SaveImageNode : INode
 /// Generic reusable LoadImage node reading standard 8-bit RGB/RGBA PNG files into NHWC FP32 [0,1] sRGB
 /// <see cref="ImagePayload"/> with zero third-party dependencies (AGENTS.md A-03, A-15, C-04).
 /// </summary>
-public sealed class LoadImageNode : INode
+public sealed class LoadImageNode : NodeBase
 {
     /// <inheritdoc />
-    public NodeDescriptor Descriptor { get; } = new(
-        TypeId: "core.load_image",
-        Version: 1,
-        IsDeterministic: true,
-        HasSideEffects: false,
-        Inputs: [new("image_path", PortTypes.Text)],
-        Outputs: [new("image", PortTypes.Image)]);
+    public override string TypeId => "core.load_image";
+    /// <inheritdoc />
+    public override string DisplayName => "Load Image";
+    /// <inheritdoc />
+    public override string Category => "Image";
+    /// <inheritdoc />
+    public override IReadOnlyList<PortDescriptor> Inputs { get; } = [new("image_path", PortTypes.Text)];
+    /// <inheritdoc />
+    public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("image", PortTypes.Image)];
 
     /// <inheritdoc />
-    public IReadOnlyDictionary<string, object?> Execute(NodeExecutionContext context)
+    protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)
     {
-        ArgumentNullException.ThrowIfNull(context);
         string path = context.GetInput<string>("image_path");
         ImagePayload img = ReadPng(path);
         return new Dictionary<string, object?>(StringComparer.Ordinal) { ["image"] = img };

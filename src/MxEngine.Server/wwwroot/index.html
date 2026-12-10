@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>MxEngine — Visual Node Workflow Studio</title>
+    <link rel="stylesheet" href="/css/style.css">
+</head>
+<body>
+    <header id="topbar">
+        <div class="brand">
+            <span>MxEngine Studio</span>
+            <span class="brand-badge">Zero-Python CUDA</span>
+        </div>
+        <div class="toolbar-group">
+            <select id="preset-select" class="btn" title="Load preset workflow">
+                <option value="dmd8">Preset: MOSS-Image 8-Step DMD (1024×1024)</option>
+                <option value="img2img">Preset: MOSS-Image Img2Img (VAE Encode + Denoise)</option>
+            </select>
+            <button id="btn-run" class="btn btn-primary">▶ Queue Workflow</button>
+            <button id="btn-import" class="btn">Import JSON</button>
+            <input id="file-import" type="file" accept=".json" style="display:none">
+            <button id="btn-export" class="btn">Export JSON</button>
+            <button id="btn-reset-view" class="btn">Reset View</button>
+            <button id="btn-restart" class="btn" title="Restart isolated GPU Worker">↻ Restart Worker</button>
+            <div id="worker-status" class="status-pill">
+                <span class="status-dot"></span>
+                <span class="status-text">Checking...</span>
+            </div>
+        </div>
+    </header>
+
+    <main id="workspace">
+        <aside id="sidebar">
+            <input id="node-search" type="search" placeholder="Search nodes (click or drag)...">
+            <div id="palette-list"></div>
+        </aside>
+        <section id="canvas-viewport">
+            <div id="canvas-world">
+                <svg id="wire-layer"></svg>
+            </div>
+        </section>
+    </main>
+
+    <footer id="logbar">
+        <span id="log-msg">Ready. Drag nodes from left palette or connect ports to build a workflow.</span>
+        <span id="log-stats">All nodes inherit MxNodeBase</span>
+    </footer>
+
+    <script type="module" src="/js/app.js"></script>
+</body>
+</html>

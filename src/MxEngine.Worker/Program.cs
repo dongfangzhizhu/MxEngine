@@ -1,5 +1,7 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using MxEngine.Engine;
 using MxEngine.Interop;
 using MxEngine.Nodes.Core;
@@ -113,6 +115,26 @@ public static class Program
                                 : null;
                             host ??= new MossImageHostServices(ctx, tok);
                             resp = ExecuteT2I(ctx, host, executor, req.RequestId, req.T2I);
+                        }
+                    }
+                    else if (req.Command == "workflow")
+                    {
+                        if (ctx is null || string.IsNullOrWhiteSpace(req.WorkflowJson))
+                        {
+                            resp = new WorkerIpcResponse(
+                                WorkerIpcProtocol.CurrentVersion, req.RequestId, Success: false,
+                                ErrorCode: "INVALID_STATE", ErrorMessage: "GPU context or workflow_json missing.",
+                                WorkerPid: Environment.ProcessId);
+                        }
+                        else
+                        {
+                            string? modelsDir = FindArgValue(args, "--models-dir");
+                            string? tokDir = FindArgValue(args, "--tokenizer-dir");
+                            BpeTokenizer? tok = !string.IsNullOrWhiteSpace(tokDir) && Directory.Exists(tokDir)
+                                ? BpeTokenizer.LoadFromDirectory(tokDir)
+                                : null;
+                            host ??= new MossImageHostServices(ctx, tok);
+                            resp = ExecuteDynamicWorkflow(ctx, host, executor, req.RequestId, req.WorkflowJson, modelsDir);
                         }
                     }
                     else
@@ -233,6 +255,156 @@ public static class Program
             WeightVramBytes: mem.WeightCurrentBytes,
             ActPeakVramBytes: mem.ActivationPeakBytes,
             WorkerPid: Environment.ProcessId);
+    }
+
+    private static readonly Dictionary<string, Func<NodeBase>> s_nodeFactory = new(StringComparer.Ordinal)
+    {
+        ["moss_image.text_encoder_loader"] = static () => new MossImageTextEncoderLoaderNode(),
+        ["moss_image.dit_loader"] = static () => new MossImageDitLoaderNode(),
+        ["moss_image.vae_loader"] = static () => new MossImageVaeLoaderNode(),
+        ["moss_image.layout_prompt"] = static () => new MossImageLayoutPromptNode(),
+        ["core.lora_loader"] = static () => new LoraLoaderNode(),
+        ["core.text_encode"] = static () => new TextEncodeNode(),
+        ["core.empty_latent"] = static () => new EmptyLatentNode(),
+        ["core.load_image"] = static () => new LoadImageNode(),
+        ["core.vae_encode"] = static () => new VaeEncodeNode(),
+        ["core.ksampler"] = static () => new KSamplerNode(),
+        ["core.vae_decode"] = static () => new VaeDecodeNode(),
+        ["core.save_image"] = static () => new SaveImageNode(),
+    };
+
+    private static WorkerIpcResponse ExecuteDynamicWorkflow(
+        MxContextHandle ctx,
+        MossImageHostServices host,
+        GraphExecutor executor,
+        string requestId,
+        string workflowJson,
+        string? modelsDir)
+    {
+        Stopwatch sw = Stopwatch.StartNew();
+        JsonObject root = JsonNode.Parse(workflowJson)?.AsObject()
+            ?? throw new InvalidDataException("Workflow JSON must be an object.");
+
+        int schemaVer = root["schema_version"]?.GetValue<int>() ?? 0;
+        if (schemaVer != 1)
+        {
+            throw new InvalidDataException($"Unsupported workflow schema_version={schemaVer} (expected 1).");
+        }
+
+        JsonArray nodesArr = root["nodes"]?.AsArray() ?? throw new InvalidDataException("Missing 'nodes' array.");
+        JsonArray edgesArr = root["edges"]?.AsArray() ?? new JsonArray();
+
+        var nodes = new List<GraphNodeInstance>(nodesArr.Count);
+        foreach (JsonNode? nNode in nodesArr)
+        {
+            JsonObject nObj = nNode?.AsObject() ?? throw new InvalidDataException("Invalid node entry.");
+            string id = nObj["id"]?.GetValue<string>() ?? throw new InvalidDataException("Node missing 'id'.");
+            string typeId = nObj["type_id"]?.GetValue<string>() ?? throw new InvalidDataException("Node missing 'type_id'.");
+            if (!s_nodeFactory.TryGetValue(typeId, out Func<NodeBase>? factory))
+            {
+                throw new InvalidDataException($"Unknown node type_id '{typeId}'.");
+            }
+
+            NodeBase nodeInst = factory();
+            var literals = new Dictionary<string, object?>(StringComparer.Ordinal);
+            if (nObj["widgets"] is JsonObject wObj)
+            {
+                foreach (KeyValuePair<string, JsonNode?> kv in wObj)
+                {
+                    literals[kv.Key] = ConvertWidgetValue(typeId, kv.Key, kv.Value, modelsDir);
+                }
+            }
+
+            // Fill standard defaults for EmptyLatentNode if omitted by WebUI
+            if (typeId == "core.empty_latent")
+            {
+                literals.TryAdd("batch_size", 1);
+                literals.TryAdd("channels", 128);
+                literals.TryAdd("downsample", 16);
+                literals.TryAdd("model_family", "moss_image_r4");
+            }
+
+            nodes.Add(new GraphNodeInstance(id, nodeInst, literals));
+        }
+
+        var edges = new List<GraphEdge>(edgesArr.Count);
+        foreach (JsonNode? eNode in edgesArr)
+        {
+            JsonObject eObj = eNode?.AsObject() ?? throw new InvalidDataException("Invalid edge entry.");
+            edges.Add(new GraphEdge(
+                eObj["from_node"]!.GetValue<string>(),
+                eObj["from_port"]!.GetValue<string>(),
+                eObj["to_node"]!.GetValue<string>(),
+                eObj["to_port"]!.GetValue<string>()));
+        }
+
+        var services = new Dictionary<Type, object>
+        {
+            [typeof(IModelAssetLoader)] = host,
+            [typeof(IDiffusionSamplerService)] = host,
+        };
+
+        GraphExecutionResult result = executor.Execute(new WorkflowGraph(FormatVersion: 1, nodes, edges), services);
+        sw.Stop();
+
+        string? savedPath = null;
+        foreach (IReadOnlyDictionary<string, object?> outMap in result.Outputs.Values)
+        {
+            if (outMap.TryGetValue("saved_path", out object? sp) && sp is string s)
+            {
+                savedPath = s;
+            }
+        }
+
+        MxMemStats mem = new()
+        {
+            StructSize = (uint)Marshal.SizeOf<MxMemStats>(),
+            AbiVersion = MxNativeMethods.ExpectedAbiVersion,
+        };
+        _ = MxNativeMethods.ContextMemStats(ctx, ref mem);
+
+        return new WorkerIpcResponse(
+            WorkerIpcProtocol.CurrentVersion,
+            requestId,
+            Success: true,
+            OutputPath: savedPath,
+            ElapsedMs: sw.Elapsed.TotalMilliseconds,
+            WeightVramBytes: mem.WeightCurrentBytes,
+            ActPeakVramBytes: mem.ActivationPeakBytes,
+            WorkerPid: Environment.ProcessId);
+    }
+
+    private static object? ConvertWidgetValue(string typeId, string key, JsonNode? val, string? modelsDir)
+    {
+        if (val is null) return null;
+        if (val is JsonValue jv)
+        {
+            if (jv.TryGetValue(out string? s))
+            {
+                if (!string.IsNullOrWhiteSpace(modelsDir) && !Path.IsPathRooted(s))
+                {
+                    string? sub = (typeId, key) switch
+                    {
+                        ("moss_image.text_encoder_loader", "text_encoder_path") => "text_encoders",
+                        ("moss_image.dit_loader", "checkpoint_path") => "diffusion_models",
+                        ("moss_image.vae_loader", "vae_path") => "vae",
+                        ("core.lora_loader", "lora_path") => "loras",
+                        _ => null,
+                    };
+                    if (sub is not null)
+                    {
+                        string candidate = Path.Combine(modelsDir, sub, s);
+                        if (File.Exists(candidate)) return candidate;
+                    }
+                }
+                return s;
+            }
+            if (key == "seed" && jv.TryGetValue(out long l)) return l;
+            if ((key is "width" or "height" or "steps" or "batch_size" or "channels" or "downsample") && jv.TryGetValue(out int i)) return i;
+            if (jv.TryGetValue(out double d)) return (float)d;
+            if (jv.TryGetValue(out bool b)) return b;
+        }
+        return val.ToJsonString();
     }
 
     private static string? FindArgValue(string[] args, string flag)

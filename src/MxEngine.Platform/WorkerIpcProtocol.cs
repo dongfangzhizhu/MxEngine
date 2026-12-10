@@ -74,7 +74,8 @@ public sealed record WorkerIpcRequest(
     int ProtocolVersion,
     string RequestId,
     string Command,
-    T2IJobPayload? T2I = null);
+    T2IJobPayload? T2I = null,
+    string? WorkflowJson = null);
 
 /// <summary>Versioned Worker → Server IPC response envelope.</summary>
 public sealed record WorkerIpcResponse(
