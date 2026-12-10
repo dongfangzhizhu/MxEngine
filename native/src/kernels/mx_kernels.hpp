@@ -26,6 +26,31 @@ mx_status launch_residual_gate(
     int32_t rows,
     int32_t hidden_dim) noexcept;
 
+mx_status launch_add_residual(
+    cudaStream_t stream,
+    int32_t dtype,
+    const void* a,
+    const void* b,
+    void* out,
+    int64_t count) noexcept;
+
+mx_status launch_situ_pair(
+    cudaStream_t stream,
+    int32_t dtype,
+    const void* hidden,
+    const void* gate,
+    void* out,
+    int64_t count) noexcept;
+
+mx_status launch_concat_seq(
+    cudaStream_t stream,
+    int32_t dtype,
+    const void* a,
+    const void* b,
+    void* out,
+    int64_t count_a,
+    int64_t count_b) noexcept;
+
 mx_status launch_silu(
     cudaStream_t stream,
     int32_t dtype,

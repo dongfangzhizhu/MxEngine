@@ -60,6 +60,7 @@
       "mxengine.runtime": {
         "type": "Project",
         "dependencies": {
+          "MxEngine.Formats": "[0.1.0-dev, )",
           "MxEngine.Interop": "[0.1.0-dev, )",
           "MxEngine.Platform": "[0.1.0-dev, )"
         }

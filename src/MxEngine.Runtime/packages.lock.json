@@ -2,6 +2,12 @@
   "version": 2,
   "dependencies": {
     "net8.0": {
+      "mxengine.formats": {
+        "type": "Project",
+        "dependencies": {
+          "MxEngine.Platform": "[0.1.0-dev, )"
+        }
+      },
       "mxengine.interop": {
         "type": "Project"
       },

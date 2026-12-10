@@ -97,6 +97,11 @@ MX_API mx_status mx_buf_free(mx_ctx ctx, mx_buf buf) {
         return MX_ERR_INVALID_ARGUMENT;
     }
 
+    if (buf->is_view) {
+        delete buf;
+        return MX_STATUS_OK;
+    }
+
     mx_status st = mx::detail::map_cuda_error(cudaSetDevice(ctx->device_index), "cudaSetDevice");
     if (st != MX_STATUS_OK) {
         return st;
@@ -137,6 +142,36 @@ MX_API mx_status mx_buf_host_ptr(mx_buf buf, void** out_ptr) {
         return MX_ERR_INVALID_ARGUMENT;
     }
     *out_ptr = buf->ptr;
+    return MX_STATUS_OK;
+}
+
+MX_API mx_status mx_buf_slice(mx_ctx ctx, mx_buf parent, uint64_t offset_bytes, uint64_t size_bytes, mx_buf* out_view) {
+    mx::detail::set_last_error("");
+    if (ctx == nullptr || parent == nullptr || out_view == nullptr || size_bytes == 0) {
+        mx::detail::set_last_error("invalid arguments to mx_buf_slice");
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    *out_view = nullptr;
+    if (parent->owner != ctx) {
+        mx::detail::set_last_error("parent buffer does not belong to context");
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    if (offset_bytes + size_bytes > parent->size_bytes) {
+        mx::detail::set_last_error("slice exceeds parent buffer bounds");
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+
+    mx_buf_t* view = new (std::nothrow) mx_buf_t();
+    if (view == nullptr) {
+        mx::detail::set_last_error("host allocation failed for mx_buf_t view");
+        return MX_ERR_RESOURCE_EXHAUSTED;
+    }
+    view->owner = ctx;
+    view->pool = parent->pool;
+    view->size_bytes = size_bytes;
+    view->ptr = static_cast<uint8_t*>(parent->ptr) + offset_bytes;
+    view->is_view = true;
+    *out_view = view;
     return MX_STATUS_OK;
 }
 

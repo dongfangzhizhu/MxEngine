@@ -1,5 +1,6 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <ItemGroup>
+    <ProjectReference Include="..\MxEngine.Formats\MxEngine.Formats.csproj" />
     <ProjectReference Include="..\MxEngine.Interop\MxEngine.Interop.csproj" />
     <ProjectReference Include="..\MxEngine.Platform\MxEngine.Platform.csproj" />
   </ItemGroup>

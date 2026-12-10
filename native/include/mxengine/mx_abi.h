@@ -29,7 +29,7 @@ extern "C" {
 #endif
 
 #define MX_ABI_VERSION_MAJOR 0u
-#define MX_ABI_VERSION_MINOR 3u
+#define MX_ABI_VERSION_MINOR 4u
 #define MX_ABI_VERSION ((MX_ABI_VERSION_MAJOR << 16u) | MX_ABI_VERSION_MINOR)
 
 #define MX_MAX_RANK 8
@@ -202,6 +202,7 @@ MX_API mx_status mx_ctx_mem_stats(mx_ctx ctx, mx_mem_stats* out_stats);
 /* Three-pool buffer management (AGENTS.md A-18, A-22, A-23) */
 MX_API mx_status mx_buf_alloc(mx_ctx ctx, int32_t pool, uint64_t bytes, mx_buf* out_buf);
 MX_API mx_status mx_buf_free(mx_ctx ctx, mx_buf buf);
+MX_API mx_status mx_buf_slice(mx_ctx ctx, mx_buf parent, uint64_t offset_bytes, uint64_t size_bytes, mx_buf* out_view);
 MX_API mx_status mx_buf_host_ptr(mx_buf buf, void** out_ptr);
 MX_API mx_status mx_buf_copy_h2d_async(mx_ctx ctx, mx_buf dst_device, const void* src_host, uint64_t bytes, uint64_t dst_offset);
 MX_API mx_status mx_buf_copy_d2h_async(mx_ctx ctx, void* dst_host, mx_buf src_device, uint64_t bytes, uint64_t src_offset);
@@ -320,6 +321,55 @@ typedef struct mx_dequant_i8_desc {
     uint64_t reserved[4];
 } mx_dequant_i8_desc;
 
+typedef struct mx_elem_unary_desc {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int32_t  dtype;
+    int32_t  segment_id;
+    int64_t  count;
+    mx_buf   x;
+    mx_buf   out;
+    uint64_t reserved[4];
+} mx_elem_unary_desc;
+
+typedef struct mx_add_bias_desc {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int32_t  dtype;
+    int32_t  rows;
+    int32_t  cols;
+    int32_t  segment_id;
+    mx_buf   x;
+    mx_buf   bias;
+    mx_buf   out;
+    uint64_t reserved[4];
+} mx_add_bias_desc;
+
+typedef struct mx_elem_binary_desc {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int32_t  dtype;
+    int32_t  segment_id;
+    int64_t  count;
+    mx_buf   a;
+    mx_buf   b;
+    mx_buf   out;
+    uint64_t reserved[4];
+} mx_elem_binary_desc;
+
+typedef struct mx_concat_seq_desc {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int32_t  dtype;
+    int32_t  segment_id;
+    int64_t  count_a;
+    int64_t  count_b;
+    mx_buf   a;
+    mx_buf   b;
+    mx_buf   out;
+    uint64_t reserved[4];
+} mx_concat_seq_desc;
+
 /* Plan lifecycle: build -> compile (with CUDA Graph capture) -> run (AGENTS.md A-24..A-31) */
 MX_API mx_status mx_plan_create(mx_ctx ctx, mx_plan* out_plan);
 MX_API mx_status mx_plan_add_gemm(mx_plan plan, const mx_gemm_desc* desc);
@@ -331,6 +381,11 @@ MX_API mx_status mx_plan_add_rope(mx_plan plan, const mx_rope_desc* desc);
 MX_API mx_status mx_plan_add_sdpa(mx_plan plan, const mx_sdpa_desc* desc);
 MX_API mx_status mx_plan_add_fwht256(mx_plan plan, const mx_fwht256_desc* desc);
 MX_API mx_status mx_plan_add_dequant_i8(mx_plan plan, const mx_dequant_i8_desc* desc);
+MX_API mx_status mx_plan_add_silu(mx_plan plan, const mx_elem_unary_desc* desc);
+MX_API mx_status mx_plan_add_add_bias(mx_plan plan, const mx_add_bias_desc* desc);
+MX_API mx_status mx_plan_add_add_residual(mx_plan plan, const mx_elem_binary_desc* desc);
+MX_API mx_status mx_plan_add_situ_pair(mx_plan plan, const mx_elem_binary_desc* desc);
+MX_API mx_status mx_plan_add_concat_seq(mx_plan plan, const mx_concat_seq_desc* desc);
 MX_API mx_status mx_plan_compile(mx_plan plan, int32_t enable_cuda_graph);
 MX_API mx_status mx_plan_get_info(mx_plan plan, mx_plan_info* out_info);
 MX_API mx_status mx_plan_run(mx_plan plan);

@@ -66,7 +66,146 @@ __global__ __launch_bounds__(256) void add_bias_kernel(
     out[idx] = from_f32<T>(to_f32(x[idx]) + to_f32(bias[col]));
 }
 
+template <typename T>
+__global__ __launch_bounds__(256) void add_residual_kernel(
+    const T* __restrict__ a,
+    const T* __restrict__ b,
+    T* __restrict__ out,
+    size_t n) {
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+    out[idx] = from_f32<T>(to_f32(a[idx]) + to_f32(b[idx]));
+}
+
+template <typename T>
+__global__ __launch_bounds__(256) void situ_pair_kernel(
+    const T* __restrict__ hidden,
+    const T* __restrict__ gate,
+    T* __restrict__ out,
+    size_t n) {
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+    const float h = to_f32(hidden[idx]);
+    const float g = to_f32(gate[idx]);
+    const float sig = 1.0f / (1.0f + expf(-g));
+    out[idx] = from_f32<T>((4.0f * tanhf(g * 0.25f) * sig) * (25.0f * tanhf(h * 0.04f)));
+}
+
+template <typename T>
+__global__ __launch_bounds__(256) void concat_seq_kernel(
+    const T* __restrict__ a,
+    const T* __restrict__ b,
+    T* __restrict__ out,
+    size_t n_a,
+    size_t n_b) {
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < n_a) {
+        out[idx] = a[idx];
+    } else if (idx < n_a + n_b) {
+        out[idx] = b[idx - n_a];
+    }
+}
+
 } // namespace
+
+mx_status launch_add_residual(
+    cudaStream_t stream,
+    int32_t dtype,
+    const void* a,
+    const void* b,
+    void* out,
+    int64_t count) noexcept {
+    if (count <= 0 || a == nullptr || b == nullptr || out == nullptr) {
+        mx::detail::set_last_error("invalid arguments to launch_add_residual");
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    nvtxRangePushA("act.add_residual");
+    constexpr int kThreads = 256;
+    const size_t n = static_cast<size_t>(count);
+    const dim3 grid(static_cast<unsigned int>((n + kThreads - 1) / kThreads));
+    const dim3 block(kThreads);
+    if (dtype == MX_DTYPE_F32) {
+        add_residual_kernel<float><<<grid, block, 0, stream>>>(
+            static_cast<const float*>(a), static_cast<const float*>(b), static_cast<float*>(out), n);
+    } else if (dtype == MX_DTYPE_BF16) {
+        add_residual_kernel<__nv_bfloat16><<<grid, block, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(a), static_cast<const __nv_bfloat16*>(b), static_cast<__nv_bfloat16*>(out), n);
+    } else {
+        nvtxRangePop();
+        mx::detail::set_last_error("unsupported dtype for add_residual");
+        return MX_ERR_UNSUPPORTED;
+    }
+    cudaError_t err = cudaGetLastError();
+    nvtxRangePop();
+    return mx::detail::map_cuda_error(err, "add_residual_kernel");
+}
+
+mx_status launch_situ_pair(
+    cudaStream_t stream,
+    int32_t dtype,
+    const void* hidden,
+    const void* gate,
+    void* out,
+    int64_t count) noexcept {
+    if (count <= 0 || hidden == nullptr || gate == nullptr || out == nullptr) {
+        mx::detail::set_last_error("invalid arguments to launch_situ_pair");
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    nvtxRangePushA("act.situ_pair");
+    constexpr int kThreads = 256;
+    const size_t n = static_cast<size_t>(count);
+    const dim3 grid(static_cast<unsigned int>((n + kThreads - 1) / kThreads));
+    const dim3 block(kThreads);
+    if (dtype == MX_DTYPE_F32) {
+        situ_pair_kernel<float><<<grid, block, 0, stream>>>(
+            static_cast<const float*>(hidden), static_cast<const float*>(gate), static_cast<float*>(out), n);
+    } else if (dtype == MX_DTYPE_BF16) {
+        situ_pair_kernel<__nv_bfloat16><<<grid, block, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(hidden), static_cast<const __nv_bfloat16*>(gate), static_cast<__nv_bfloat16*>(out), n);
+    } else {
+        nvtxRangePop();
+        mx::detail::set_last_error("unsupported dtype for situ_pair");
+        return MX_ERR_UNSUPPORTED;
+    }
+    cudaError_t err = cudaGetLastError();
+    nvtxRangePop();
+    return mx::detail::map_cuda_error(err, "situ_pair_kernel");
+}
+
+mx_status launch_concat_seq(
+    cudaStream_t stream,
+    int32_t dtype,
+    const void* a,
+    const void* b,
+    void* out,
+    int64_t count_a,
+    int64_t count_b) noexcept {
+    if (count_a <= 0 || count_b <= 0 || a == nullptr || b == nullptr || out == nullptr) {
+        mx::detail::set_last_error("invalid arguments to launch_concat_seq");
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    nvtxRangePushA("act.concat_seq");
+    constexpr int kThreads = 256;
+    const size_t total = static_cast<size_t>(count_a + count_b);
+    const dim3 grid(static_cast<unsigned int>((total + kThreads - 1) / kThreads));
+    const dim3 block(kThreads);
+    if (dtype == MX_DTYPE_F32) {
+        concat_seq_kernel<float><<<grid, block, 0, stream>>>(
+            static_cast<const float*>(a), static_cast<const float*>(b), static_cast<float*>(out),
+            static_cast<size_t>(count_a), static_cast<size_t>(count_b));
+    } else if (dtype == MX_DTYPE_BF16) {
+        concat_seq_kernel<__nv_bfloat16><<<grid, block, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(a), static_cast<const __nv_bfloat16*>(b), static_cast<__nv_bfloat16*>(out),
+            static_cast<size_t>(count_a), static_cast<size_t>(count_b));
+    } else {
+        nvtxRangePop();
+        mx::detail::set_last_error("unsupported dtype for concat_seq");
+        return MX_ERR_UNSUPPORTED;
+    }
+    cudaError_t err = cudaGetLastError();
+    nvtxRangePop();
+    return mx::detail::map_cuda_error(err, "concat_seq_kernel");
+}
 
 mx_status launch_silu(
     cudaStream_t stream,

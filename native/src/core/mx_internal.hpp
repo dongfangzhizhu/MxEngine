@@ -22,6 +22,7 @@ struct mx_buf_t {
     int32_t pool = MX_POOL_ACTIVATION;
     uint64_t size_bytes = 0;
     void* ptr = nullptr; // device ptr for WEIGHT/ACTIVATION, pinned host ptr for PINNED_STAGING
+    bool is_view = false; // true for zero-copy slices created by mx_buf_slice (A-19)
 };
 
 struct mx_ctx_t {

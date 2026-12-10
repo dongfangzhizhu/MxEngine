@@ -29,6 +29,11 @@ enum class PlanOpKind : int32_t {
     Sdpa = 6,
     Fwht256 = 7,
     DequantI8 = 8,
+    Silu = 9,
+    AddBias = 10,
+    AddResidual = 11,
+    SituPair = 12,
+    ConcatSeq = 13,
 };
 
 struct CompiledPlanOp {
@@ -44,6 +49,10 @@ struct CompiledPlanOp {
     mx_sdpa_desc sdpa{};
     mx_fwht256_desc fwht256{};
     mx_dequant_i8_desc dequant_i8{};
+    mx_elem_unary_desc unary{};
+    mx_add_bias_desc add_bias{};
+    mx_elem_binary_desc binary{};
+    mx_concat_seq_desc concat_seq{};
 
     cublasLtMatmulDesc_t op_desc = nullptr;
     cublasLtMatrixLayout_t layout_a = nullptr;
@@ -211,6 +220,27 @@ mx_status execute_ops_eager(mx_plan_t* plan) noexcept {
                     op.dequant_i8.out->ptr,
                     op.dequant_i8.rows,
                     op.dequant_i8.cols);
+                break;
+            case PlanOpKind::Silu:
+                st = mx::kernels::launch_silu(stream, op.unary.dtype, op.unary.x->ptr, op.unary.out->ptr, op.unary.count);
+                break;
+            case PlanOpKind::AddBias:
+                st = mx::kernels::launch_add_bias(
+                    stream, op.add_bias.dtype, op.add_bias.x->ptr, op.add_bias.bias->ptr,
+                    op.add_bias.out->ptr, op.add_bias.rows, op.add_bias.cols);
+                break;
+            case PlanOpKind::AddResidual:
+                st = mx::kernels::launch_add_residual(
+                    stream, op.binary.dtype, op.binary.a->ptr, op.binary.b->ptr, op.binary.out->ptr, op.binary.count);
+                break;
+            case PlanOpKind::SituPair:
+                st = mx::kernels::launch_situ_pair(
+                    stream, op.binary.dtype, op.binary.a->ptr, op.binary.b->ptr, op.binary.out->ptr, op.binary.count);
+                break;
+            case PlanOpKind::ConcatSeq:
+                st = mx::kernels::launch_concat_seq(
+                    stream, op.concat_seq.dtype, op.concat_seq.a->ptr, op.concat_seq.b->ptr,
+                    op.concat_seq.out->ptr, op.concat_seq.count_a, op.concat_seq.count_b);
                 break;
         }
         if (st != MX_STATUS_OK) {
@@ -404,6 +434,70 @@ MX_API mx_status mx_plan_add_dequant_i8(mx_plan plan, const mx_dequant_i8_desc* 
     op.kind = PlanOpKind::DequantI8;
     op.segment_id = desc->segment_id;
     op.dequant_i8 = *desc;
+    plan->ops.push_back(op);
+    return MX_STATUS_OK;
+}
+
+MX_API mx_status mx_plan_add_silu(mx_plan plan, const mx_elem_unary_desc* desc) {
+    mx_status st = validate_plan_add(plan, desc, "mx_elem_unary_desc ABI mismatch");
+    if (st != MX_STATUS_OK) return st;
+    if (desc->count <= 0 || desc->x == nullptr || desc->out == nullptr) return MX_ERR_INVALID_ARGUMENT;
+    CompiledPlanOp op{};
+    op.kind = PlanOpKind::Silu;
+    op.segment_id = desc->segment_id;
+    op.unary = *desc;
+    plan->ops.push_back(op);
+    return MX_STATUS_OK;
+}
+
+MX_API mx_status mx_plan_add_add_bias(mx_plan plan, const mx_add_bias_desc* desc) {
+    mx_status st = validate_plan_add(plan, desc, "mx_add_bias_desc ABI mismatch");
+    if (st != MX_STATUS_OK) return st;
+    if (desc->rows <= 0 || desc->cols <= 0 || desc->x == nullptr || desc->bias == nullptr || desc->out == nullptr) {
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    CompiledPlanOp op{};
+    op.kind = PlanOpKind::AddBias;
+    op.segment_id = desc->segment_id;
+    op.add_bias = *desc;
+    plan->ops.push_back(op);
+    return MX_STATUS_OK;
+}
+
+MX_API mx_status mx_plan_add_add_residual(mx_plan plan, const mx_elem_binary_desc* desc) {
+    mx_status st = validate_plan_add(plan, desc, "mx_elem_binary_desc ABI mismatch");
+    if (st != MX_STATUS_OK) return st;
+    if (desc->count <= 0 || desc->a == nullptr || desc->b == nullptr || desc->out == nullptr) return MX_ERR_INVALID_ARGUMENT;
+    CompiledPlanOp op{};
+    op.kind = PlanOpKind::AddResidual;
+    op.segment_id = desc->segment_id;
+    op.binary = *desc;
+    plan->ops.push_back(op);
+    return MX_STATUS_OK;
+}
+
+MX_API mx_status mx_plan_add_situ_pair(mx_plan plan, const mx_elem_binary_desc* desc) {
+    mx_status st = validate_plan_add(plan, desc, "mx_elem_binary_desc ABI mismatch");
+    if (st != MX_STATUS_OK) return st;
+    if (desc->count <= 0 || desc->a == nullptr || desc->b == nullptr || desc->out == nullptr) return MX_ERR_INVALID_ARGUMENT;
+    CompiledPlanOp op{};
+    op.kind = PlanOpKind::SituPair;
+    op.segment_id = desc->segment_id;
+    op.binary = *desc;
+    plan->ops.push_back(op);
+    return MX_STATUS_OK;
+}
+
+MX_API mx_status mx_plan_add_concat_seq(mx_plan plan, const mx_concat_seq_desc* desc) {
+    mx_status st = validate_plan_add(plan, desc, "mx_concat_seq_desc ABI mismatch");
+    if (st != MX_STATUS_OK) return st;
+    if (desc->count_a <= 0 || desc->count_b <= 0 || desc->a == nullptr || desc->b == nullptr || desc->out == nullptr) {
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    CompiledPlanOp op{};
+    op.kind = PlanOpKind::ConcatSeq;
+    op.segment_id = desc->segment_id;
+    op.concat_seq = *desc;
     plan->ops.push_back(op);
     return MX_STATUS_OK;
 }

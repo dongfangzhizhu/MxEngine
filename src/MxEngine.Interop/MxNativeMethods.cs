@@ -313,8 +313,8 @@ public sealed class MxPlanHandle : SafeHandle
 /// </summary>
 public static partial class MxNativeMethods
 {
-    /// <summary>Expected L0 ABI version (0.3).</summary>
-    public const uint ExpectedAbiVersion = (0u << 16) | 3u;
+    /// <summary>Expected L0 ABI version (0.4).</summary>
+    public const uint ExpectedAbiVersion = (0u << 16) | 4u;
 
     private const string LibraryName = "mxengine_native";
 
@@ -354,6 +354,10 @@ public static partial class MxNativeMethods
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
     private static partial MxStatus NativeBufFree(MxContextHandle context, IntPtr buf);
 
+    [LibraryImport(LibraryName, EntryPoint = "mx_buf_slice")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativeBufSlice(MxContextHandle context, IntPtr parent, ulong offsetBytes, ulong sizeBytes, out IntPtr view);
+
     [LibraryImport(LibraryName, EntryPoint = "mx_buf_host_ptr")]
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
     private static partial MxStatus NativeBufHostPtr(IntPtr buf, out IntPtr ptr);
@@ -373,6 +377,58 @@ public static partial class MxNativeMethods
     [LibraryImport(LibraryName, EntryPoint = "mx_plan_add_gemm")]
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
     private static partial MxStatus NativePlanAddGemm(MxPlanHandle plan, in MxGemmDesc desc);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_plan_add_rmsnorm")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativePlanAddRmsNorm(MxPlanHandle plan, in MxRmsNormDesc desc);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_plan_add_residual_gate")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativePlanAddResidualGate(MxPlanHandle plan, in MxResidualGateDesc desc);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_plan_add_situ")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativePlanAddSitu(MxPlanHandle plan, in MxSituDesc desc);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_plan_add_split_qkv")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativePlanAddSplitQkv(MxPlanHandle plan, in MxSplitQkvDesc desc);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_plan_add_rope")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativePlanAddRope(MxPlanHandle plan, in MxRopeDesc desc);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_plan_add_sdpa")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativePlanAddSdpa(MxPlanHandle plan, in MxSdpaDesc desc);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_plan_add_fwht256")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativePlanAddFwht256(MxPlanHandle plan, in MxFwht256Desc desc);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_plan_add_dequant_i8")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativePlanAddDequantI8(MxPlanHandle plan, in MxDequantI8Desc desc);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_plan_add_silu")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativePlanAddSilu(MxPlanHandle plan, in MxElemUnaryDesc desc);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_plan_add_add_bias")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativePlanAddAddBias(MxPlanHandle plan, in MxAddBiasDesc desc);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_plan_add_add_residual")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativePlanAddAddResidual(MxPlanHandle plan, in MxElemBinaryDesc desc);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_plan_add_situ_pair")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativePlanAddSituPair(MxPlanHandle plan, in MxElemBinaryDesc desc);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_plan_add_concat_seq")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativePlanAddConcatSeq(MxPlanHandle plan, in MxConcatSeqDesc desc);
 
     [LibraryImport(LibraryName, EntryPoint = "mx_plan_compile")]
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
@@ -409,8 +465,12 @@ public static partial class MxNativeMethods
     public static MxStatus BufAlloc(MxContextHandle context, MxMemPool pool, ulong bytes, out IntPtr buf) =>
         NativeBufAlloc(context, pool, bytes, out buf);
 
-    /// <summary>Frees a buffer previously allocated by <see cref="BufAlloc"/>.</summary>
+    /// <summary>Frees a buffer or slice view previously created by <see cref="BufAlloc"/> or <see cref="BufSlice"/>.</summary>
     public static MxStatus BufFree(MxContextHandle context, IntPtr buf) => NativeBufFree(context, buf);
+
+    /// <summary>Creates a zero-copy sub-buffer view into an existing buffer (AGENTS.md A-19).</summary>
+    public static MxStatus BufSlice(MxContextHandle context, IntPtr parent, ulong offsetBytes, ulong sizeBytes, out IntPtr view) =>
+        NativeBufSlice(context, parent, offsetBytes, sizeBytes, out view);
 
     /// <summary>Gets the host address for a pinned staging buffer.</summary>
     public static MxStatus BufHostPtr(IntPtr buf, out IntPtr hostAddress) => NativeBufHostPtr(buf, out hostAddress);
@@ -457,6 +517,45 @@ public static partial class MxNativeMethods
     /// <summary>Appends a GEMM op to an uncompiled Plan.</summary>
     public static MxStatus PlanAddGemm(MxPlanHandle plan, in MxGemmDesc desc) => NativePlanAddGemm(plan, in desc);
 
+    /// <summary>Appends an RMSNorm (with optional AdaLN modulation) op.</summary>
+    public static MxStatus PlanAddRmsNorm(MxPlanHandle plan, in MxRmsNormDesc desc) => NativePlanAddRmsNorm(plan, in desc);
+
+    /// <summary>Appends a Residual+Gate op.</summary>
+    public static MxStatus PlanAddResidualGate(MxPlanHandle plan, in MxResidualGateDesc desc) => NativePlanAddResidualGate(plan, in desc);
+
+    /// <summary>Appends a MOSS-Image _situ split activation op.</summary>
+    public static MxStatus PlanAddSitu(MxPlanHandle plan, in MxSituDesc desc) => NativePlanAddSitu(plan, in desc);
+
+    /// <summary>Appends a QKV split op.</summary>
+    public static MxStatus PlanAddSplitQkv(MxPlanHandle plan, in MxSplitQkvDesc desc) => NativePlanAddSplitQkv(plan, in desc);
+
+    /// <summary>Appends a 4D RoPE rotation op.</summary>
+    public static MxStatus PlanAddRope(MxPlanHandle plan, in MxRopeDesc desc) => NativePlanAddRope(plan, in desc);
+
+    /// <summary>Appends an SDPA attention op.</summary>
+    public static MxStatus PlanAddSdpa(MxPlanHandle plan, in MxSdpaDesc desc) => NativePlanAddSdpa(plan, in desc);
+
+    /// <summary>Appends a Group-256 FWHT op.</summary>
+    public static MxStatus PlanAddFwht256(MxPlanHandle plan, in MxFwht256Desc desc) => NativePlanAddFwht256(plan, in desc);
+
+    /// <summary>Appends a row-wise Int8 dequantization op.</summary>
+    public static MxStatus PlanAddDequantI8(MxPlanHandle plan, in MxDequantI8Desc desc) => NativePlanAddDequantI8(plan, in desc);
+
+    /// <summary>Appends a SiLU activation op.</summary>
+    public static MxStatus PlanAddSilu(MxPlanHandle plan, in MxElemUnaryDesc desc) => NativePlanAddSilu(plan, in desc);
+
+    /// <summary>Appends a row-broadcast AddBias op.</summary>
+    public static MxStatus PlanAddAddBias(MxPlanHandle plan, in MxAddBiasDesc desc) => NativePlanAddAddBias(plan, in desc);
+
+    /// <summary>Appends an elementwise residual add op.</summary>
+    public static MxStatus PlanAddAddResidual(MxPlanHandle plan, in MxElemBinaryDesc desc) => NativePlanAddAddResidual(plan, in desc);
+
+    /// <summary>Appends a two-input _situ(hidden, gate) op.</summary>
+    public static MxStatus PlanAddSituPair(MxPlanHandle plan, in MxElemBinaryDesc desc) => NativePlanAddSituPair(plan, in desc);
+
+    /// <summary>Appends a sequence concatenation op.</summary>
+    public static MxStatus PlanAddConcatSeq(MxPlanHandle plan, in MxConcatSeqDesc desc) => NativePlanAddConcatSeq(plan, in desc);
+
     /// <summary>Compiles a Plan and optionally captures a CUDA Graph.</summary>
     public static MxStatus PlanCompile(MxPlanHandle plan, bool enableCudaGraph = true) =>
         NativePlanCompile(plan, enableCudaGraph ? 1 : 0);
@@ -474,12 +573,20 @@ public static partial class MxNativeMethods
         return Marshal.PtrToStringUTF8(ptr) ?? string.Empty;
     }
 
-    /// <summary>Registers an explicit native library resolver for a specific directory (AGENTS.md §11).</summary>
+    private static readonly object s_resolverLock = new();
+    private static bool s_resolverRegistered;
+
+    /// <summary>Registers an explicit native library resolver for a specific directory (idempotent, thread-safe, AGENTS.md §11).</summary>
     public static void SetNativeLibrarySearchPath(string nativeLibraryFullPath)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(nativeLibraryFullPath);
-        NativeLibrary.SetDllImportResolver(
-            typeof(MxNativeMethods).Assembly,
-            (name, _, _) => name == LibraryName ? NativeLibrary.Load(nativeLibraryFullPath) : IntPtr.Zero);
+        lock (s_resolverLock)
+        {
+            if (s_resolverRegistered) return;
+            NativeLibrary.SetDllImportResolver(
+                typeof(MxNativeMethods).Assembly,
+                (name, _, _) => name == LibraryName ? NativeLibrary.Load(nativeLibraryFullPath) : IntPtr.Zero);
+            s_resolverRegistered = true;
+        }
     }
 }
