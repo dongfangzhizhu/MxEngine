@@ -116,10 +116,42 @@ public sealed class MossImageDitRealWeightTests
             double weightGiB = statsAfter.WeightPeakBytes / (1024.0 * 1024.0 * 1024.0);
             double actMiB = statsAfter.ActivationPeakBytes / (1024.0 * 1024.0);
             _output.WriteLine(
-                $"42-layer DiT Plan: ops={ditPlan.PlanInfo.OpCount}, segments={ditPlan.PlanInfo.SegmentCount}, " +
+                $"42-layer DiT Plan (256x256, 288 tok): ops={ditPlan.PlanInfo.OpCount}, segments={ditPlan.PlanInfo.SegmentCount}, " +
                 $"cuda_graph={ditPlan.PlanInfo.UsingCudaGraph}, compile={compileSw.Elapsed.TotalMilliseconds:F1} ms, " +
                 $"step={stepSw.Elapsed.TotalMilliseconds:F2} ms, weight_peak={weightGiB:F2} GiB, act_peak={actMiB:F1} MiB, " +
                 $"mean_abs={sumAbs / out1.Length:F4}");
+
+            // Also benchmark S1 target resolution: 1024x1024 (64x64 latent = 4096 img + 32 text = 4128 tokens)
+            ditPlan.Dispose();
+            const int h1024 = 64, w1024 = 64, t1024 = 32;
+            Stopwatch c1024 = Stopwatch.StartNew();
+            using MossImageDitPlan plan1024 = MossImageDitPlan.Compile(
+                ctx, weights, latentHeight: h1024, latentWidth: w1024, textLength: t1024,
+                skipLayers: null, enableCudaGraph: true);
+            c1024.Stop();
+
+            ushort[] lat1024 = new ushort[h1024 * w1024 * 128];
+            for (int i = 0; i < lat1024.Length; i++) lat1024[i] = MossImageDitPlan.FloatToBf16(MathF.Sin(i * 0.003f) * 0.5f);
+            float[] rope1024 = MossImageEmbeddings.BuildRope4DTable(h1024, w1024, t1024, headDim: 128);
+
+            // Warmup + measure 3 steps
+            _ = plan1024.RunStep(lat1024, contextIn, timestep: 500.0f, rope1024);
+            Stopwatch s1024 = Stopwatch.StartNew();
+            ushort[] out1024 = plan1024.RunStep(lat1024, contextIn, timestep: 500.0f, rope1024);
+            s1024.Stop();
+
+            MxMemStats st1024 = new()
+            {
+                StructSize = (uint)Marshal.SizeOf<MxMemStats>(),
+                AbiVersion = MxNativeMethods.ExpectedAbiVersion,
+            };
+            Assert.Equal(MxStatus.Ok, MxNativeMethods.ContextMemStats(ctx, ref st1024));
+            Assert.True(float.IsFinite(MossImageDitPlan.Bf16ToFloat(out1024[0])));
+            _output.WriteLine(
+                $"42-layer DiT Plan S1 (1024x1024, 4128 tok): cuda_graph={plan1024.PlanInfo.UsingCudaGraph}, " +
+                $"compile={c1024.Elapsed.TotalMilliseconds:F1} ms, step={s1024.Elapsed.TotalMilliseconds:F2} ms, " +
+                $"weight_peak={st1024.WeightPeakBytes / (1024.0 * 1024.0 * 1024.0):F2} GiB, " +
+                $"act_peak={st1024.ActivationPeakBytes / (1024.0 * 1024.0):F1} MiB");
         }
     }
 }

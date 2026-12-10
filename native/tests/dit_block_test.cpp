@@ -590,6 +590,63 @@ int test_convrot_int8_linear_bf16(mx_ctx ctx) {
     return 0;
 }
 
+int test_flash_sdpa_bf16(mx_ctx ctx) {
+    // Non-multiple of Br=64 and Bc=32 to thoroughly exercise boundary masking!
+    constexpr int seq = 77;
+    constexpr int heads = 4;
+    constexpr int hdim = 128;
+    const size_t total = static_cast<size_t>(seq) * heads * hdim;
+
+    std::vector<float> h_q(total), h_k(total), h_v(total);
+    std::vector<uint16_t> q_bf(total), k_bf(total), v_bf(total);
+    for (size_t i = 0; i < total; ++i) {
+        h_q[i] = std::sin(static_cast<float>(i + 1) * 0.011f) * 0.8f;
+        h_k[i] = std::cos(static_cast<float>(i + 1) * 0.017f) * 0.8f;
+        h_v[i] = std::sin(static_cast<float>(i + 1) * 0.023f) * 0.6f;
+        q_bf[i] = f32_to_bf16_rne(h_q[i]);
+        k_bf[i] = f32_to_bf16_rne(h_k[i]);
+        v_bf[i] = f32_to_bf16_rne(h_v[i]);
+        // Quantize CPU reference inputs to BF16 so we measure kernel math error cleanly
+        h_q[i] = bf16_to_f32(q_bf[i]);
+        h_k[i] = bf16_to_f32(k_bf[i]);
+        h_v[i] = bf16_to_f32(v_bf[i]);
+    }
+
+    std::vector<float> ref_out;
+    cpu_sdpa(h_q, h_k, h_v, ref_out, seq, heads, hdim);
+
+    mx_buf d_q = alloc_and_upload(ctx, MX_POOL_ACTIVATION, q_bf.data(), total * sizeof(uint16_t));
+    mx_buf d_k = alloc_and_upload(ctx, MX_POOL_ACTIVATION, k_bf.data(), total * sizeof(uint16_t));
+    mx_buf d_v = alloc_and_upload(ctx, MX_POOL_ACTIVATION, v_bf.data(), total * sizeof(uint16_t));
+    mx_buf d_o = alloc_and_upload(ctx, MX_POOL_ACTIVATION, nullptr, total * sizeof(uint16_t));
+
+    mx_plan plan = nullptr;
+    mx_status st = mx_plan_create(ctx, &plan);
+    if (st != MX_STATUS_OK) return fail("flash_sdpa plan_create", st);
+
+    mx_sdpa_desc sd{sizeof(mx_sdpa_desc), MX_ABI_VERSION, MX_DTYPE_BF16, seq, heads, hdim, 0, 0, d_q, d_k, d_v, d_o, {}};
+    if ((st = mx_plan_add_sdpa(plan, &sd)) != MX_STATUS_OK) return fail("flash_sdpa add", st);
+    if ((st = mx_plan_compile(plan, 1)) != MX_STATUS_OK) return fail("flash_sdpa compile", st);
+    if ((st = mx_plan_run(plan)) != MX_STATUS_OK) return fail("flash_sdpa run", st);
+
+    std::vector<uint16_t> got_bf(total);
+    mx_buf_copy_d2h_async(ctx, got_bf.data(), d_o, total * sizeof(uint16_t), 0);
+    mx_ctx_sync(ctx);
+
+    std::vector<float> got_f32(total);
+    for (size_t i = 0; i < total; ++i) got_f32[i] = bf16_to_f32(got_bf[i]);
+
+    Metrics m = compute_metrics(got_f32, ref_out);
+    std::printf("L-op FlashAttention-2 MMA BF16 (seq=%d, H=%d, D=%d): cosine=%.8f, rel_l2=%.3e, max_abs=%.3e (threshold cos>=0.9999)\n",
+                seq, heads, hdim, m.cosine, m.rel_l2, m.max_abs);
+
+    mx_plan_destroy(plan);
+    mx_buf_free(ctx, d_o); mx_buf_free(ctx, d_v); mx_buf_free(ctx, d_k); mx_buf_free(ctx, d_q);
+
+    if (m.cosine < 0.9999) return fail("FlashAttention-2 BF16 cosine < 0.9999");
+    return 0;
+}
+
 } // namespace
 
 int main() {
@@ -606,6 +663,7 @@ int main() {
     int rc = test_fwht256_and_dequant(ctx);
     if (rc == 0) rc = test_dit_single_block(ctx);
     if (rc == 0) rc = test_convrot_int8_linear_bf16(ctx);
+    if (rc == 0) rc = test_flash_sdpa_bf16(ctx);
 
     mx_ctx_destroy(ctx);
     return rc;
