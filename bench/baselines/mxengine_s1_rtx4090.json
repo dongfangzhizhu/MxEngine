@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "recorded_at_utc": "2026-12-10T13:50:00Z",
+  "hardware": {
+    "gpu": "NVIDIA GeForce RTX 4090",
+    "sm": "sm_89",
+    "vram_mib": 24563,
+    "platforms_verified": ["Windows 11 (CUDA 13.3)", "WSL2 Debian 12 (CUDA 13.0)"]
+  },
+  "s1_1024x1024_int8_convrot": {
+    "dit_42l_step_ms": 240.52,
+    "dit_42l_tokens": 4128,
+    "dit_42l_cuda_graph": true,
+    "dit_42l_weight_gib": 5.04,
+    "dit_42l_activation_peak_mib": 877.7,
+    "qwen35_9b_w4a8_seq64_ms": 55.90,
+    "qwen35_9b_w4a8_weight_gib": 4.59,
+    "qwen35_9b_w4a8_activation_peak_mib": 137.8,
+    "flux2_small_vae_weight_gib": 0.31,
+    "all_three_models_resident_weight_gib": 9.86,
+    "projected_8step_dmd_cfg1_dit_seconds": 1.92,
+    "projected_50step_cfg3_dit_seconds": 24.05
+  }
+}

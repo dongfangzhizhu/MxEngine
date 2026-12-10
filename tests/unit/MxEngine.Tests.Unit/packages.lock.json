@@ -170,6 +170,12 @@
           "MxEngine.Models.Abstractions": "[0.1.0-dev, )"
         }
       },
+      "mxengine.server": {
+        "type": "Project",
+        "dependencies": {
+          "MxEngine.Platform": "[0.1.0-dev, )"
+        }
+      },
       "mxengine.tokenizers": {
         "type": "Project"
       },

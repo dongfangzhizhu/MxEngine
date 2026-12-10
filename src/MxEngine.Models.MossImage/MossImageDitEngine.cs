@@ -75,7 +75,8 @@ public sealed class MossImageDitPlan : IDisposable
         int latentWidth,
         int textLength,
         IReadOnlySet<int>? skipLayers = null,
-        bool enableCudaGraph = true)
+        bool enableCudaGraph = true,
+        WeightPatch? loraPatch = null)
     {
         ArgumentNullException.ThrowIfNull(ctx);
         ArgumentNullException.ThrowIfNull(weights);
@@ -185,9 +186,12 @@ public sealed class MossImageDitPlan : IDisposable
             IntPtr dGemmI32 = cfg.PrimaryQuantScheme == MxQuantScheme.Int8ConvRot
                 ? AllocAct((ulong)totalSeq * 2UL * (ulong)ffnDim * sizeof(int)) // max outCols = 2*ffnDim (16384), 4 bytes/elem
                 : IntPtr.Zero;
+            IntPtr dLoraMid = loraPatch is not null && loraPatch.MaxRank > 0
+                ? AllocAct((ulong)totalSeq * (ulong)loraPatch.MaxRank * elemBytes)
+                : IntPtr.Zero;
 
             // Helpers to emit ops
-            void AddGemm(int seg, int m, int n, int k, IntPtr a, IntPtr b, IntPtr c)
+            void AddGemmEx(int seg, int m, int n, int k, IntPtr a, IntPtr b, IntPtr c, float alpha, float beta)
             {
                 MxGemmDesc gd = new()
                 {
@@ -203,13 +207,26 @@ public sealed class MossImageDitPlan : IDisposable
                     TransB = 1,
                     QuantScheme = MxQuantScheme.None,
                     SegmentId = seg,
-                    Alpha = 1.0f,
-                    Beta = 0.0f,
+                    Alpha = alpha,
+                    Beta = beta,
                     A = a,
                     B = b,
                     C = c,
                 };
                 Check(MxNativeMethods.PlanAddGemm(plan, in gd), "PlanAddGemm");
+            }
+
+            void AddGemm(int seg, int m, int n, int k, IntPtr a, IntPtr b, IntPtr c) =>
+                AddGemmEx(seg, m, n, k, a, b, c, 1.0f, 0.0f);
+
+            void AddLoraBypass(int seg, int rows, IntPtr x, string loraKey, IntPtr outBuf)
+            {
+                if (loraPatch is null || !loraPatch.TryGetLayer(loraKey, out LoraLayerEntry lora))
+                {
+                    return;
+                }
+                AddGemmEx(seg, rows, lora.Rank, lora.InDim, x, lora.DownBufferBf16, dLoraMid, 1.0f, 0.0f);
+                AddGemmEx(seg, rows, lora.OutDim, lora.Rank, dLoraMid, lora.UpBufferBf16, outBuf, lora.Scale, 1.0f);
             }
 
             void AddBias(int seg, int rows, int cols, IntPtr x, IntPtr bias, IntPtr outBuf)
@@ -486,16 +503,21 @@ public sealed class MossImageDitPlan : IDisposable
                 AddRmsNorm(seg, totalSeq, dim, dX, weights.GetRequiredWeight($"{lp}.norm1.weight"), dShiftA, dScaleA, dY);
                 AddConvRotOrDenseLinear(seg, totalSeq, 3 * dim, dim, dY, dYRot, $"{lp}.proj.qkv", dQkv);
                 AddSplitQkv(seg, totalSeq, dim, dQkv, dQ, dK, dV);
+                AddLoraBypass(seg, totalSeq, dY, $"{lp}.proj.q", dQ);
+                AddLoraBypass(seg, totalSeq, dY, $"{lp}.proj.k", dK);
+                AddLoraBypass(seg, totalSeq, dY, $"{lp}.proj.v", dV);
                 AddRmsNorm(seg, totalSeq * heads, headDim, dQ, weights.GetRequiredWeight($"{lp}.q_norm.weight"), IntPtr.Zero, IntPtr.Zero, dQ);
                 AddRmsNorm(seg, totalSeq * heads, headDim, dK, weights.GetRequiredWeight($"{lp}.k_norm.weight"), IntPtr.Zero, IntPtr.Zero, dK);
                 AddRope(seg, totalSeq, dQ, dRopeIn, dQ);
                 AddRope(seg, totalSeq, dK, dRopeIn, dK);
                 AddSdpa(seg, totalSeq, dQ, dK, dV, dAttn);
                 AddConvRotOrDenseLinear(seg, totalSeq, dim, dim, dAttn, dAttnRot, $"{lp}.proj.o", dY);
+                AddLoraBypass(seg, totalSeq, dAttn, $"{lp}.proj.o", dY);
                 AddResidualGate(seg, totalSeq, dim, dX, dY, dGateA, dX);
 
                 AddRmsNorm(seg, totalSeq, dim, dX, weights.GetRequiredWeight($"{lp}.norm2.weight"), dShiftF, dScaleF, dY);
                 AddConvRotOrDenseLinear(seg, totalSeq, 2 * ffnDim, dim, dY, dYRot, $"{lp}.proj.ffn_up_gate", dUg);
+                AddLoraBypass(seg, totalSeq, dY, $"{lp}.proj.ffn_up_gate", dUg);
                 MxSituDesc situDesc = new()
                 {
                     StructSize = (uint)Marshal.SizeOf<MxSituDesc>(),
@@ -509,6 +531,7 @@ public sealed class MossImageDitPlan : IDisposable
                 };
                 Check(MxNativeMethods.PlanAddSitu(plan, in situDesc), "PlanAddSitu");
                 AddConvRotOrDenseLinear(seg, totalSeq, dim, ffnDim, dAct, dActRot, $"{lp}.proj.ffn_down", dY);
+                AddLoraBypass(seg, totalSeq, dAct, $"{lp}.proj.ffn_down", dY);
                 AddResidualGate(seg, totalSeq, dim, dX, dY, dGateF, dX);
             }
 

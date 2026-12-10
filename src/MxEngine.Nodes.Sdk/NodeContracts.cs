@@ -196,6 +196,10 @@ public interface IModelAssetLoader
 
     /// <summary>Loads a text encoder model by path and returns an opaque handle.</summary>
     ITextEncoderHandle LoadTextEncoder(string filePath);
+
+    /// <summary>Overlays an immutable LoRA weight patch onto a base model handle without mutating base weights (A-33).</summary>
+    IModelHandle ApplyLora(IModelHandle baseModel, string loraPath, float strength) =>
+        throw new NotSupportedException("LoRA overlay is not supported by this loader.");
 }
 
 /// <summary>Stateless, reusable graph node contract (AGENTS.md A-03, A-20, A-49..A-52).</summary>

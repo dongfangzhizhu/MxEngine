@@ -7,6 +7,7 @@ using MxEngine.Nodes.Core;
 using MxEngine.Nodes.MossImage;
 using MxEngine.Nodes.Sdk;
 using MxEngine.Platform;
+using MxEngine.Tokenizers;
 using MxEngine.Worker;
 using Xunit;
 using Xunit.Abstractions;
@@ -85,6 +86,15 @@ public sealed class EndToEndT2IPipelineTests
         string libPath = Path.Combine(repoRoot!, "native", "build", preset, PlatformServices.GetNativeLibraryFileName("mxengine_native"));
         MxNativeMethods.SetNativeLibrarySearchPath(libPath);
 
+        string tokDir = Path.GetFullPath(Path.Combine(repoRoot!, "..", "ComfyUI_MOSS-Image-V3", "ComfyUI", "comfy", "text_encoders", "qwen35_tokenizer"));
+        BpeTokenizer? tokenizer = Directory.Exists(tokDir) ? BpeTokenizer.LoadFromDirectory(tokDir) : null;
+        if (tokenizer is not null)
+        {
+            int[] probe = tokenizer.Encode(MossImagePromptFormatter.FormatPrompt("a red apple"));
+            Assert.True(probe.Length >= 8, $"Unexpectedly short BPE token sequence: {probe.Length}");
+            _output.WriteLine($"Loaded real Qwen3.5 BpeTokenizer (vocab={tokenizer.VocabSize}), probe tokens=[{string.Join(',', probe)}]");
+        }
+
         MxCtxOptions opts = new()
         {
             StructSize = (uint)Marshal.SizeOf<MxCtxOptions>(),
@@ -98,7 +108,7 @@ public sealed class EndToEndT2IPipelineTests
         try
         {
             using (ctx)
-            using (var host = new MossImageHostServices(ctx))
+            using (var host = new MossImageHostServices(ctx, tokenizer))
             {
                 var executor = new GraphExecutor();
 

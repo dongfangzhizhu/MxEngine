@@ -100,6 +100,83 @@ public sealed class BpeTokenizer
         return new BpeTokenizer(vocab, merges, specials);
     }
 
+    /// <summary>
+    /// Loads a BPE tokenizer from separate HuggingFace <c>vocab.json</c>, <c>merges.txt</c>,
+    /// and optional <c>tokenizer_config.json</c> (which provides <c>added_tokens_decoder</c>).
+    /// </summary>
+    public static BpeTokenizer LoadFromVocabAndMerges(
+        string vocabJsonPath,
+        string mergesTxtPath,
+        string? tokenizerConfigJsonPath = null)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(vocabJsonPath);
+        ArgumentException.ThrowIfNullOrWhiteSpace(mergesTxtPath);
+
+        var vocab = new Dictionary<string, int>(StringComparer.Ordinal);
+        using (FileStream vfs = File.OpenRead(vocabJsonPath))
+        using (JsonDocument vdoc = JsonDocument.Parse(vfs))
+        {
+            foreach (JsonProperty p in vdoc.RootElement.EnumerateObject())
+            {
+                vocab[p.Name] = p.Value.GetInt32();
+            }
+        }
+
+        var merges = new List<(string, string)>();
+        foreach (string line in File.ReadLines(mergesTxtPath, Encoding.UTF8))
+        {
+            if (string.IsNullOrWhiteSpace(line) || line.StartsWith('#')) continue;
+            int sp = line.IndexOf(' ');
+            if (sp > 0) merges.Add((line[..sp], line[(sp + 1)..]));
+        }
+
+        var specials = new Dictionary<string, int>(StringComparer.Ordinal);
+        if (!string.IsNullOrWhiteSpace(tokenizerConfigJsonPath) && File.Exists(tokenizerConfigJsonPath))
+        {
+            using FileStream cfs = File.OpenRead(tokenizerConfigJsonPath);
+            using JsonDocument cdoc = JsonDocument.Parse(cfs);
+            if (cdoc.RootElement.TryGetProperty("added_tokens_decoder", out JsonElement atd) &&
+                atd.ValueKind == JsonValueKind.Object)
+            {
+                foreach (JsonProperty prop in atd.EnumerateObject())
+                {
+                    if (int.TryParse(prop.Name, out int id) &&
+                        prop.Value.TryGetProperty("content", out JsonElement contentEl) &&
+                        contentEl.GetString() is string content)
+                    {
+                        specials[content] = id;
+                    }
+                }
+            }
+        }
+
+        return new BpeTokenizer(vocab, merges, specials);
+    }
+
+    /// <summary>
+    /// Loads a BPE tokenizer from a directory containing either <c>tokenizer.json</c> or
+    /// <c>vocab.json</c> + <c>merges.txt</c> (+ optional <c>tokenizer_config.json</c>).
+    /// </summary>
+    public static BpeTokenizer LoadFromDirectory(string directoryPath)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(directoryPath);
+        string tokJson = Path.Combine(directoryPath, "tokenizer.json");
+        if (File.Exists(tokJson))
+        {
+            return LoadFromHuggingFaceJson(tokJson);
+        }
+
+        string vocabJson = Path.Combine(directoryPath, "vocab.json");
+        string mergesTxt = Path.Combine(directoryPath, "merges.txt");
+        string configJson = Path.Combine(directoryPath, "tokenizer_config.json");
+        if (File.Exists(vocabJson) && File.Exists(mergesTxt))
+        {
+            return LoadFromVocabAndMerges(vocabJson, mergesTxt, File.Exists(configJson) ? configJson : null);
+        }
+
+        throw new FileNotFoundException($"No tokenizer.json or vocab.json+merges.txt found in '{directoryPath}'.");
+    }
+
     /// <summary>Encodes UTF-8 text into token IDs, honoring special tokens and optional max length truncation.</summary>
     public int[] Encode(string text, int maxLength = 4096)
     {

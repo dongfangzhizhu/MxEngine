@@ -250,6 +250,7 @@ __global__ __launch_bounds__(128) void gated_deltanet_bf16_kernel(
         }
         __syncthreads();
         s_q[j] = q_raw * s_tmp[0];
+        __syncthreads();
 
         float k_sq = warp_sum_q35(k_raw * k_raw);
         if (lane == 0) s_tmp[wid] = k_sq;
@@ -299,6 +300,7 @@ __global__ __launch_bounds__(128) void gated_deltanet_bf16_kernel(
         const float z_val = __bfloat162float(z_gate[static_cast<size_t>(t) * 4096 + h * D + j]);
         const float silu_z = z_val / (1.0f + expf(-z_val));
         out[static_cast<size_t>(t) * 4096 + h * D + j] = __float2bfloat16(o_val * s_tmp[0] * nw * silu_z);
+        __syncthreads();
     }
 }
 

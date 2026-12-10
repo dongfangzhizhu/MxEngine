@@ -152,6 +152,39 @@ public sealed class KSamplerNode : INode
 }
 
 /// <summary>
+/// Generic reusable LoRA Loader node overlaying an immutable <c>WeightPatch</c> onto any <see cref="IModelHandle"/>
+/// without mutating base weights (AGENTS.md A-03, A-33).
+/// </summary>
+public sealed class LoraLoaderNode : INode
+{
+    /// <inheritdoc />
+    public NodeDescriptor Descriptor { get; } = new(
+        TypeId: "core.lora_loader",
+        Version: 1,
+        IsDeterministic: true,
+        HasSideEffects: false,
+        Inputs:
+        [
+            new("model", PortTypes.Model),
+            new("lora_path", PortTypes.Text),
+            new("strength", PortTypes.Number),
+        ],
+        Outputs: [new("model", PortTypes.Model)]);
+
+    /// <inheritdoc />
+    public IReadOnlyDictionary<string, object?> Execute(NodeExecutionContext context)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        IModelHandle baseModel = context.GetInput<IModelHandle>("model");
+        string loraPath = context.GetInput<string>("lora_path");
+        float strength = context.GetInput<float>("strength");
+        IModelAssetLoader loader = context.GetRequiredService<IModelAssetLoader>();
+        IModelHandle patched = loader.ApplyLora(baseModel, loraPath, strength);
+        return new Dictionary<string, object?>(StringComparer.Ordinal) { ["model"] = patched };
+    }
+}
+
+/// <summary>
 /// Generic reusable SaveImage node writing NHWC FP32 [0,1] sRGB <see cref="ImagePayload"/> to a standard 24-bit RGB PNG file
 /// with zero third-party dependencies (AGENTS.md A-03, A-15, C-04).
 /// </summary>

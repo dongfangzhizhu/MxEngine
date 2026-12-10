@@ -60,6 +60,22 @@ public sealed class MossImageHostServices : IModelAssetLoader, IDiffusionSampler
     }
 
     /// <inheritdoc />
+    public IModelHandle ApplyLora(IModelHandle baseModel, string loraPath, float strength)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (baseModel is not MossImageDitModelHandle ditHandle)
+        {
+            throw new InvalidOperationException($"Unsupported base model handle type for LoRA: {baseModel.GetType().Name}");
+        }
+
+        WeightPatch patch = WeightPatch.LoadFromSafeTensors(_ctx, loraPath, strength);
+        _ownedResources.Add(patch);
+        var patched = ditHandle.WithLoraPatch(patch);
+        _ownedResources.Add(patched);
+        return patched;
+    }
+
+    /// <inheritdoc />
     public LatentPayload Sample(
         IModelHandle model,
         ConditioningPayload positive,
@@ -130,16 +146,25 @@ public sealed class MossImageHostServices : IModelAssetLoader, IDiffusionSampler
     {
         private readonly MxContextHandle _ctx;
         private readonly ResidentWeightStore _weights;
+        private readonly bool _ownsWeights;
+        private readonly WeightPatch? _loraPatch;
         private readonly Dictionary<(int H, int W, int TextLen, bool Skip22), MossImageDitPlan> _planCache = new();
 
         public string ArchitectureId => "moss_image_dit_42l";
-        public string Fingerprint => _weights.ModelFingerprint;
+        public string Fingerprint => _loraPatch is null
+            ? _weights.ModelFingerprint
+            : $"{_weights.ModelFingerprint}+lora:{_loraPatch.PatchFingerprint}";
 
-        public MossImageDitModelHandle(MxContextHandle ctx, ResidentWeightStore weights)
+        public MossImageDitModelHandle(MxContextHandle ctx, ResidentWeightStore weights, WeightPatch? loraPatch = null, bool ownsWeights = true)
         {
             _ctx = ctx;
             _weights = weights;
+            _loraPatch = loraPatch;
+            _ownsWeights = ownsWeights;
         }
+
+        public MossImageDitModelHandle WithLoraPatch(WeightPatch patch) =>
+            new(_ctx, _weights, patch, ownsWeights: false);
 
         public MossImageDitPlan GetOrCompilePlan(int h, int w, int textLen, bool skipLayer22)
         {
@@ -153,7 +178,8 @@ public sealed class MossImageHostServices : IModelAssetLoader, IDiffusionSampler
                     latentWidth: w,
                     textLength: textLen,
                     skipLayers: skipLayer22 ? new HashSet<int> { 22 } : null,
-                    enableCudaGraph: true);
+                    enableCudaGraph: true,
+                    loraPatch: _loraPatch);
                 _planCache[key] = plan;
             }
             return plan;
@@ -163,7 +189,10 @@ public sealed class MossImageHostServices : IModelAssetLoader, IDiffusionSampler
         {
             foreach (MossImageDitPlan p in _planCache.Values) p.Dispose();
             _planCache.Clear();
-            _weights.Dispose();
+            if (_ownsWeights)
+            {
+                _weights.Dispose();
+            }
         }
     }
 
