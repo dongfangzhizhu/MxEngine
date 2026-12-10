@@ -80,6 +80,35 @@ public sealed class VaeDecodeNode : INode
 }
 
 /// <summary>
+/// Generic reusable VAE Encode node that encodes any NHWC [0,1] sRGB <c>IMAGE</c> via an <see cref="IVaeHandle"/> (A-03, A-40, V-12).
+/// </summary>
+public sealed class VaeEncodeNode : INode
+{
+    /// <inheritdoc />
+    public NodeDescriptor Descriptor { get; } = new(
+        TypeId: "core.vae_encode",
+        Version: 1,
+        IsDeterministic: true,
+        HasSideEffects: false,
+        Inputs:
+        [
+            new("image", PortTypes.Image),
+            new("vae", PortTypes.Vae),
+        ],
+        Outputs: [new("latent", PortTypes.Latent)]);
+
+    /// <inheritdoc />
+    public IReadOnlyDictionary<string, object?> Execute(NodeExecutionContext context)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        ImagePayload image = context.GetInput<ImagePayload>("image");
+        IVaeHandle vae = context.GetInput<IVaeHandle>("vae");
+        LatentPayload latent = vae.Encode(image);
+        return new Dictionary<string, object?>(StringComparer.Ordinal) { ["latent"] = latent };
+    }
+}
+
+/// <summary>
 /// Generic reusable Text Encode node supporting any <see cref="ITextEncoderHandle"/> (A-03, A-40).
 /// </summary>
 public sealed class TextEncodeNode : INode

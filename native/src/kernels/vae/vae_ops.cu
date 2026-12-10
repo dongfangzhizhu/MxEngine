@@ -391,7 +391,138 @@ __global__ __launch_bounds__(256) void row_softmax_f32_kernel(
     }
 }
 
+__global__ __launch_bounds__(256) void nhwc_rgb01_to_nchw_neg11_kernel(
+    const float* __restrict__ x_nhwc, // [H, W, 3] in [0, 1]
+    float* __restrict__ y_nchw,       // [3, H, W] in [-1, 1]
+    int h,
+    int w) {
+    const size_t hw = static_cast<size_t>(h) * w;
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= hw) return;
+    y_nchw[0 * hw + idx] = x_nhwc[idx * 3 + 0] * 2.0f - 1.0f;
+    y_nchw[1 * hw + idx] = x_nhwc[idx * 3 + 1] * 2.0f - 1.0f;
+    y_nchw[2 * hw + idx] = x_nhwc[idx * 3 + 2] * 2.0f - 1.0f;
+}
+
+// Diffusers AutoencoderKL Downsample2D: F.pad(x, (0, 1, 0, 1)) then Conv2d(k=3, stride=2, pad=0)
+__global__ __launch_bounds__(256) void im2col_nchw_k3s2_asym_kernel(
+    const float* __restrict__ x,      // [C_in, H_in, W_in]
+    float* __restrict__ col_out,      // [C_in * 9, strip_h_out * W_out]
+    int c_in,
+    int h_in,
+    int w_in,
+    int h_out_start,
+    int strip_h_out) {
+    const int w_out = w_in >> 1;
+    const size_t strip_hw = static_cast<size_t>(strip_h_out) * w_out;
+    const size_t k_dim = static_cast<size_t>(c_in) * 9;
+    const size_t total = k_dim * strip_hw;
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+
+    const size_t col_pos = idx % strip_hw;
+    const size_t k_idx = idx / strip_hw;
+    const int ow = static_cast<int>(col_pos % static_cast<size_t>(w_out));
+    const int oh = h_out_start + static_cast<int>(col_pos / static_cast<size_t>(w_out));
+
+    const int ci = static_cast<int>(k_idx / 9);
+    const int k_rem = static_cast<int>(k_idx % 9);
+    const int ky = k_rem / 3;
+    const int kx = k_rem % 3;
+
+    const int ih = oh * 2 + ky; // asym pad (0,1,0,1): no top/left pad, 1-pixel zero pad on bottom/right
+    const int iw = ow * 2 + kx;
+    float val = 0.0f;
+    if (ih < h_in && iw < w_in) {
+        val = x[(static_cast<size_t>(ci) * h_in + ih) * w_in + iw];
+    }
+    col_out[idx] = val;
+}
+
+// Takes first 32 mean channels of [64, 2*lh, 2*lw] -> 2x2 patchify -> BN normalize -> [lh*lw, 128]
+__global__ __launch_bounds__(256) void vae_patchify_bn_norm_kernel(
+    const float* __restrict__ x_nchw_64,
+    const float* __restrict__ bn_mean,
+    const float* __restrict__ bn_var,
+    float* __restrict__ out_tokens,
+    int lh,
+    int lw,
+    float bn_eps) {
+    const int total = 128 * lh * lw;
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+
+    const int c128 = idx % 128;
+    const int tok = idx / 128;
+    const int h = tok / lw;
+    const int w = tok % lw;
+
+    const int c32 = c128 >> 2;
+    const int sub = c128 & 3;
+    const int py = sub >> 1;
+    const int px = sub & 1;
+
+    const int in_h = h * 2 + py;
+    const int in_w = w * 2 + px;
+    const float raw = x_nchw_64[(static_cast<size_t>(c32) * (2 * lh) + in_h) * (2 * lw) + in_w];
+    out_tokens[idx] = (raw - bn_mean[c128]) * rsqrtf(bn_var[c128] + bn_eps);
+}
+
 } // namespace
+
+mx_status launch_nhwc_rgb01_to_nchw_neg11(
+    cudaStream_t stream,
+    const float* x_nhwc,
+    float* y_nchw,
+    int32_t h,
+    int32_t w) noexcept {
+    if (h <= 0 || w <= 0 || !x_nhwc || !y_nchw) return MX_ERR_INVALID_ARGUMENT;
+    nvtxRangePushA("vae.nhwc_to_nchw");
+    const size_t hw = static_cast<size_t>(h) * w;
+    const dim3 grid(static_cast<unsigned int>((hw + 255) / 256));
+    nhwc_rgb01_to_nchw_neg11_kernel<<<grid, 256, 0, stream>>>(x_nhwc, y_nchw, h, w);
+    cudaError_t err = cudaGetLastError();
+    nvtxRangePop();
+    return mx::detail::map_cuda_error(err, "nhwc_rgb01_to_nchw_neg11_kernel");
+}
+
+mx_status launch_im2col_nchw_k3s2_asym(
+    cudaStream_t stream,
+    const float* x,
+    float* col_out,
+    int32_t c_in,
+    int32_t h_in,
+    int32_t w_in,
+    int32_t h_out_start,
+    int32_t strip_h_out) noexcept {
+    if (c_in <= 0 || h_in <= 0 || w_in <= 0 || strip_h_out <= 0 || !x || !col_out) return MX_ERR_INVALID_ARGUMENT;
+    nvtxRangePushA("vae.im2col_k3s2");
+    const size_t total = static_cast<size_t>(c_in) * 9 * strip_h_out * (w_in >> 1);
+    const dim3 grid(static_cast<unsigned int>((total + 255) / 256));
+    im2col_nchw_k3s2_asym_kernel<<<grid, 256, 0, stream>>>(x, col_out, c_in, h_in, w_in, h_out_start, strip_h_out);
+    cudaError_t err = cudaGetLastError();
+    nvtxRangePop();
+    return mx::detail::map_cuda_error(err, "im2col_nchw_k3s2_asym_kernel");
+}
+
+mx_status launch_vae_patchify_bn_norm(
+    cudaStream_t stream,
+    const float* x_nchw_64,
+    const float* bn_mean,
+    const float* bn_var,
+    float* out_tokens,
+    int32_t lh,
+    int32_t lw,
+    float bn_eps) noexcept {
+    if (lh <= 0 || lw <= 0 || !x_nchw_64 || !bn_mean || !bn_var || !out_tokens) return MX_ERR_INVALID_ARGUMENT;
+    nvtxRangePushA("vae.patchify_bn_norm");
+    const size_t total = static_cast<size_t>(128) * lh * lw;
+    const dim3 grid(static_cast<unsigned int>((total + 255) / 256));
+    vae_patchify_bn_norm_kernel<<<grid, 256, 0, stream>>>(x_nchw_64, bn_mean, bn_var, out_tokens, lh, lw, bn_eps);
+    cudaError_t err = cudaGetLastError();
+    nvtxRangePop();
+    return mx::detail::map_cuda_error(err, "vae_patchify_bn_norm_kernel");
+}
 
 mx_status launch_row_softmax_f32(
     cudaStream_t stream,

@@ -51,6 +51,9 @@ enum class PlanOpKind : int32_t {
     EmbedI8 = 26,
     DeltaNet = 27,
     Qwen35Gqa = 28,
+    NhwcToNchw = 29,
+    Conv2dS2 = 30,
+    VaePatchify = 31,
 };
 
 struct CompiledPlanOp {
@@ -511,6 +514,59 @@ mx_status execute_ops_eager(mx_plan_t* plan) noexcept {
                     op.qwen35_gqa.q_norm_w->ptr, op.qwen35_gqa.k_norm_w->ptr,
                     op.qwen35_gqa.out->ptr, op.qwen35_gqa.seq_len);
                 break;
+            case PlanOpKind::NhwcToNchw:
+                st = mx::kernels::launch_nhwc_rgb01_to_nchw_neg11(
+                    stream,
+                    static_cast<const float*>(op.nchw_to_nhwc.x_nchw->ptr),
+                    static_cast<float*>(op.nchw_to_nhwc.y_nhwc->ptr),
+                    op.nchw_to_nhwc.h, op.nchw_to_nhwc.w);
+                break;
+            case PlanOpKind::VaePatchify:
+                st = mx::kernels::launch_vae_patchify_bn_norm(
+                    stream,
+                    static_cast<const float*>(op.vae_unpatch.x->ptr),
+                    static_cast<const float*>(op.vae_unpatch.bn_mean->ptr),
+                    static_cast<const float*>(op.vae_unpatch.bn_var->ptr),
+                    static_cast<float*>(op.vae_unpatch.out_nchw->ptr),
+                    op.vae_unpatch.h, op.vae_unpatch.w, op.vae_unpatch.bn_eps);
+                break;
+            case PlanOpKind::Conv2dS2: {
+                const int32_t h_in = op.conv2d.h;
+                const int32_t w_in = op.conv2d.w;
+                const int32_t h_out = h_in >> 1;
+                const int32_t w_out = w_in >> 1;
+                const int32_t strip_h = op.conv_strip_h;
+                const float alpha = 1.0f;
+                const float beta = 0.0f;
+                const float* x_ptr = static_cast<const float*>(op.conv2d.x->ptr);
+                const float* w_ptr = static_cast<const float*>(op.conv2d.weight->ptr);
+                float* y_ptr = static_cast<float*>(op.conv2d.y->ptr);
+                float* col_ptr = static_cast<float*>(plan->conv_im2col_buf->ptr);
+
+                nvtxRangePushA("vae.conv2d_k3s2_tf32");
+                for (int32_t h_start = 0; h_start < h_out; h_start += strip_h) {
+                    st = mx::kernels::launch_im2col_nchw_k3s2_asym(
+                        stream, x_ptr, col_ptr, op.conv2d.c_in, h_in, w_in, h_start, strip_h);
+                    if (st != MX_STATUS_OK) break;
+                    float* y_strip = y_ptr + static_cast<size_t>(h_start) * w_out;
+                    cublasStatus_t cst = cublasLtMatmul(
+                        plan->ctx->cublas_lt, op.op_desc,
+                        &alpha, col_ptr, op.layout_a, w_ptr, op.layout_b,
+                        &beta, y_strip, op.layout_c, y_strip, op.layout_c,
+                        &op.algo, plan->workspace_buf->ptr, static_cast<size_t>(plan->workspace_bytes), stream);
+                    if (cst != CUBLAS_STATUS_SUCCESS) {
+                        st = mx::detail::map_cublas_error(cst, "cublasLtMatmul(Conv2dS2)");
+                        break;
+                    }
+                }
+                if (st == MX_STATUS_OK && op.conv2d.bias != nullptr) {
+                    st = mx::kernels::launch_add_bias_nchw(
+                        stream, y_ptr, static_cast<const float*>(op.conv2d.bias->ptr),
+                        op.conv2d.c_out, h_out, w_out);
+                }
+                nvtxRangePop();
+                break;
+            }
         }
         if (st != MX_STATUS_OK) {
             nvtxRangePop();
@@ -967,6 +1023,65 @@ MX_API mx_status mx_plan_add_qwen35_gqa(mx_plan plan, const mx_qwen35_gqa_desc* 
     return MX_STATUS_OK;
 }
 
+MX_API mx_status mx_plan_add_nhwc_to_nchw(mx_plan plan, const mx_nchw_to_nhwc_desc* desc) {
+    mx_status st = validate_plan_add(plan, desc, "mx_nchw_to_nhwc_desc ABI mismatch");
+    if (st != MX_STATUS_OK) return st;
+    if (desc->h <= 0 || desc->w <= 0 || !desc->x_nchw || !desc->y_nhwc) return MX_ERR_INVALID_ARGUMENT;
+    CompiledPlanOp op{};
+    op.kind = PlanOpKind::NhwcToNchw;
+    op.segment_id = desc->segment_id;
+    op.nchw_to_nhwc = *desc;
+    plan->ops.push_back(op);
+    return MX_STATUS_OK;
+}
+
+MX_API mx_status mx_plan_add_conv2d_s2(mx_plan plan, const mx_conv2d_desc* desc) {
+    mx_status st = validate_plan_add(plan, desc, "mx_conv2d_desc ABI mismatch");
+    if (st != MX_STATUS_OK) return st;
+    if (desc->c_in <= 0 || desc->c_out <= 0 || desc->h <= 0 || desc->w <= 0 ||
+        (desc->h & 1) != 0 || (desc->w & 1) != 0 || !desc->x || !desc->weight || !desc->y) {
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    CompiledPlanOp op{};
+    op.kind = PlanOpKind::Conv2dS2;
+    op.segment_id = desc->segment_id;
+    op.conv2d = *desc;
+    plan->ops.push_back(op);
+    return MX_STATUS_OK;
+}
+
+MX_API mx_status mx_plan_add_vae_patchify(mx_plan plan, const mx_vae_unpatch_desc* desc) {
+    mx_status st = validate_plan_add(plan, desc, "mx_vae_unpatch_desc ABI mismatch");
+    if (st != MX_STATUS_OK) return st;
+    if (desc->h <= 0 || desc->w <= 0 || !desc->x || !desc->bn_mean || !desc->bn_var || !desc->out_nchw) {
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    CompiledPlanOp op{};
+    op.kind = PlanOpKind::VaePatchify;
+    op.segment_id = desc->segment_id;
+    op.vae_unpatch = *desc;
+    plan->ops.push_back(op);
+    return MX_STATUS_OK;
+}
+
+MX_API mx_status mx_sampler_f32_to_bf16(mx_ctx ctx, mx_buf src_f32, mx_buf dst_bf16, int64_t count) {
+    if (!ctx || !src_f32 || !dst_bf16 || count <= 0) return MX_ERR_INVALID_ARGUMENT;
+    return mx::kernels::launch_f32_to_bf16(
+        ctx->compute_stream, static_cast<const float*>(src_f32->ptr), dst_bf16->ptr, count);
+}
+
+MX_API mx_status mx_sampler_euler_step(
+    mx_ctx ctx, mx_buf x_f32, mx_buf v_cond_bf16, mx_buf v_uncond_bf16,
+    float cfg_scale, float dt, int64_t count) {
+    if (!ctx || !x_f32 || !v_cond_bf16 || count <= 0) return MX_ERR_INVALID_ARGUMENT;
+    return mx::kernels::launch_euler_step_bf16(
+        ctx->compute_stream,
+        static_cast<float*>(x_f32->ptr),
+        v_cond_bf16->ptr,
+        v_uncond_bf16 ? v_uncond_bf16->ptr : nullptr,
+        cfg_scale, dt, count);
+}
+
 MX_API mx_status mx_plan_compile(mx_plan plan, int32_t enable_cuda_graph) {
     mx::detail::set_last_error("");
     if (plan == nullptr) {
@@ -1011,6 +1126,21 @@ MX_API mx_status mx_plan_compile(mx_plan plan, int32_t enable_cuda_graph) {
                     if (needed > max_im2col_bytes) max_im2col_bytes = needed;
                 }
             }
+        } else if (op.kind == PlanOpKind::Conv2dS2) {
+            has_gemm = true;
+            const int32_t h_out = op.conv2d.h >> 1;
+            const int32_t w_out = op.conv2d.w >> 1;
+            const uint64_t row_bytes = static_cast<uint64_t>(op.conv2d.c_in) * 9ULL *
+                                       static_cast<uint64_t>(w_out) * sizeof(float);
+            int32_t strip_h = h_out;
+            while (strip_h > 1 && static_cast<uint64_t>(strip_h) * row_bytes > kMaxIm2ColBudget) {
+                if ((strip_h & 1) == 0) strip_h >>= 1;
+                else break;
+            }
+            op.conv_strip_h = strip_h;
+            op.conv_use_gemm = true;
+            const uint64_t needed = static_cast<uint64_t>(strip_h) * row_bytes;
+            if (needed > max_im2col_bytes) max_im2col_bytes = needed;
         } else if (op.kind == PlanOpKind::VaeAttn && op.vae_attn.spatial_len >= 256) {
             has_gemm = true;
             int32_t bq = 512;
@@ -1081,6 +1211,41 @@ MX_API mx_status mx_plan_compile(mx_plan plan, int32_t enable_cuda_graph) {
                 op.algo = heur.algo;
                 op.has_algo = true;
             }
+            continue;
+        }
+        if (op.kind == PlanOpKind::Conv2dS2) {
+            const int32_t h_out = op.conv2d.h >> 1;
+            const int32_t w_out = op.conv2d.w >> 1;
+            const uint64_t m_cm = static_cast<uint64_t>(op.conv_strip_h) * static_cast<uint64_t>(w_out);
+            const uint64_t n_cm = static_cast<uint64_t>(op.conv2d.c_out);
+            const uint64_t k_cm = static_cast<uint64_t>(op.conv2d.c_in) * 9ULL;
+            const int64_t ldc = static_cast<int64_t>(h_out) * static_cast<int64_t>(w_out);
+
+            cublasStatus_t cst = cublasLtMatmulDescCreate(&op.op_desc, CUBLAS_COMPUTE_32F_FAST_TF32, CUDA_R_32F);
+            if (cst != CUBLAS_STATUS_SUCCESS) return mx::detail::map_cublas_error(cst, "conv2d_s2 op_desc");
+            cublasOperation_t op_n = CUBLAS_OP_N;
+            cublasLtMatmulDescSetAttribute(op.op_desc, CUBLASLT_MATMUL_DESC_TRANSA, &op_n, sizeof(op_n));
+            cublasLtMatmulDescSetAttribute(op.op_desc, CUBLASLT_MATMUL_DESC_TRANSB, &op_n, sizeof(op_n));
+            cublasLtMatrixLayoutCreate(&op.layout_a, CUDA_R_32F, m_cm, k_cm, static_cast<int64_t>(m_cm));
+            cublasLtMatrixLayoutCreate(&op.layout_b, CUDA_R_32F, k_cm, n_cm, static_cast<int64_t>(k_cm));
+            cublasLtMatrixLayoutCreate(&op.layout_c, CUDA_R_32F, m_cm, n_cm, ldc);
+
+            cublasLtMatmulPreference_t pref = nullptr;
+            cublasLtMatmulPreferenceCreate(&pref);
+            const size_t ws = static_cast<size_t>(plan->workspace_bytes);
+            cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws));
+            cublasLtMatmulHeuristicResult_t heur{};
+            int returned = 0;
+            cst = cublasLtMatmulAlgoGetHeuristic(
+                plan->ctx->cublas_lt, op.op_desc, op.layout_a, op.layout_b, op.layout_c, op.layout_c,
+                pref, 1, &heur, &returned);
+            cublasLtMatmulPreferenceDestroy(pref);
+            if (cst != CUBLAS_STATUS_SUCCESS || returned == 0) {
+                return mx::detail::map_cublas_error(
+                    cst != CUBLAS_STATUS_SUCCESS ? cst : CUBLAS_STATUS_NOT_SUPPORTED, "conv2d_s2 heuristic");
+            }
+            op.algo = heur.algo;
+            op.has_algo = true;
             continue;
         }
         if (op.kind == PlanOpKind::VaeAttn && op.attn_use_gemm) {

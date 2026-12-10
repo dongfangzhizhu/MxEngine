@@ -32,6 +32,12 @@ public sealed class MossImageDitPlan : IDisposable
     /// <summary>Gets the text sequence length.</summary>
     public int TextLength { get; }
 
+    /// <summary>Gets the device buffer handle for BF16 latent input (zero-copy GPU sampling loop).</summary>
+    public IntPtr LatentInDeviceBuffer => _dLatentIn;
+
+    /// <summary>Gets the device buffer handle for BF16 velocity output (zero-copy GPU sampling loop).</summary>
+    public IntPtr LatentOutDeviceBuffer => _dLatentOut;
+
     /// <summary>Gets the model configuration.</summary>
     public MossImageDitConfig Config { get; }
 
@@ -565,6 +571,34 @@ public sealed class MossImageDitPlan : IDisposable
             }
             throw;
         }
+    }
+
+    /// <summary>
+    /// Uploads static per-generation <paramref name="contextBf16"/> and <paramref name="ropeTable"/> once
+    /// before a multi-step GPU sampling loop (eliminates redundant PCIe traffic across 8-50 steps).
+    /// </summary>
+    public void SetStaticInputs(ReadOnlySpan<ushort> contextBf16, ReadOnlySpan<float> ropeTable)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        Check(MxNativeMethods.CopySpanH2DAsync(_ctx, _dContextIn, contextBf16), "H2D static context");
+        Check(MxNativeMethods.CopySpanH2DAsync(_ctx, _dRopeIn, ropeTable), "H2D static rope");
+    }
+
+    /// <summary>
+    /// Executes one denoising step asynchronously on GPU using already-populated <see cref="LatentInDeviceBuffer"/>
+    /// and static context/RoPE buffers (zero D2H/H2D latent round-trip, zero host sync, C-09).
+    /// </summary>
+    public void RunStepOnDevice(float timestep)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        float[] timeF32 = MossImageEmbeddings.BuildTimestepSinusoid(timestep, Config.FreqDim);
+        Span<ushort> timeBf16 = stackalloc ushort[timeF32.Length];
+        for (int i = 0; i < timeF32.Length; i++)
+        {
+            timeBf16[i] = FloatToBf16(timeF32[i]);
+        }
+        Check(MxNativeMethods.CopySpanH2DAsync<ushort>(_ctx, _dTimeEmbIn, timeBf16), "H2D timeEmb");
+        Check(MxNativeMethods.PlanRun(_plan), "PlanRun(42-layer DiT on-device)");
     }
 
     /// <summary>

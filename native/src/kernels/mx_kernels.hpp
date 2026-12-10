@@ -203,6 +203,48 @@ mx_status launch_row_softmax_f32(
     int32_t rows,
     int32_t cols) noexcept;
 
+mx_status launch_nhwc_rgb01_to_nchw_neg11(
+    cudaStream_t stream,
+    const float* x_nhwc,
+    float* y_nchw,
+    int32_t h,
+    int32_t w) noexcept;
+
+mx_status launch_im2col_nchw_k3s2_asym(
+    cudaStream_t stream,
+    const float* x,
+    float* col_out,
+    int32_t c_in,
+    int32_t h_in,
+    int32_t w_in,
+    int32_t h_out_start,
+    int32_t strip_h_out) noexcept;
+
+mx_status launch_vae_patchify_bn_norm(
+    cudaStream_t stream,
+    const float* x_nchw_64,
+    const float* bn_mean,
+    const float* bn_var,
+    float* out_tokens,
+    int32_t lh,
+    int32_t lw,
+    float bn_eps) noexcept;
+
+mx_status launch_f32_to_bf16(
+    cudaStream_t stream,
+    const float* src_f32,
+    void* dst_bf16,
+    int64_t count) noexcept;
+
+mx_status launch_euler_step_bf16(
+    cudaStream_t stream,
+    float* x_f32,
+    const void* v_cond_bf16,
+    const void* v_uncond_bf16,
+    float cfg_scale,
+    float dt,
+    int64_t count) noexcept;
+
 mx_status launch_upsample_2x_nchw(
     cudaStream_t stream,
     const float* x,

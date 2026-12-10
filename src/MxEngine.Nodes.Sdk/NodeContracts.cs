@@ -119,6 +119,10 @@ public interface IVaeHandle
 
     /// <summary>Decodes a latent payload into an NHWC [0,1] sRGB image payload.</summary>
     ImagePayload Decode(LatentPayload latent);
+
+    /// <summary>Encodes an NHWC [0,1] sRGB image payload into a latent payload (V-08, V-12).</summary>
+    LatentPayload Encode(ImagePayload image) =>
+        throw new NotSupportedException("VAE encoding is not supported by this VAE handle.");
 }
 
 /// <summary>Opaque handle to a loaded diffusion model unit exposed to nodes via SDK (A-03, A-40).</summary>

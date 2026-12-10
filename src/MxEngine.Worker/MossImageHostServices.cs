@@ -98,17 +98,76 @@ public sealed class MossImageHostServices : IModelAssetLoader, IDiffusionSampler
         var schedule = new FlowMatchingSd3Schedule(shift);
         float[] sigmas = schedule.ComputeSigmas(steps);
 
-        var baseEvaluator = new MossImageDitEvaluator(
-            ditHandle,
-            initialLatent.Height,
-            initialLatent.Width,
-            positive,
-            negative);
-        var cfgEvaluator = new CfgEvaluatorDecorator(baseEvaluator, cfgScale, uncondSkipLayers: [22]);
-        var state = new SamplerState();
+        int h = initialLatent.Height;
+        int w = initialLatent.Width;
+        long elemCount = noise.Length;
+        bool useCfg = MathF.Abs(cfgScale - 1.0f) >= 1e-6f;
 
-        float[] denoised = EulerFlowSampler.Sample(noise, sigmas, cfgEvaluator, state, cancellationToken);
-        return initialLatent with { Data = denoised };
+        MossImageDitPlan condPlan = ditHandle.GetOrCompilePlan(h, w, positive.SequenceLength, skipLayer22: false);
+        float[] ropePos = MossImageEmbeddings.BuildRope4DTable(h, w, positive.SequenceLength, headDim: 128);
+        condPlan.SetStaticInputs(positive.HiddenStatesBf16, ropePos);
+
+        MossImageDitPlan? uncondPlan = null;
+        if (useCfg)
+        {
+            uncondPlan = ditHandle.GetOrCompilePlan(h, w, negative.SequenceLength, skipLayer22: true);
+            float[] ropeNeg = positive.SequenceLength == negative.SequenceLength
+                ? ropePos
+                : MossImageEmbeddings.BuildRope4DTable(h, w, negative.SequenceLength, headDim: 128);
+            uncondPlan.SetStaticInputs(negative.HiddenStatesBf16, ropeNeg);
+        }
+
+        // Pure-GPU hot-path Euler+CFG sampling loop: zero per-step D2H/H2D latent round-trips, zero per-step sync (C-09)
+        MxStatus st = MxNativeMethods.BufAlloc(_ctx, MxMemPool.Activation, (ulong)elemCount * sizeof(float), out IntPtr dLatentF32);
+        if (st != MxStatus.Ok)
+        {
+            throw new InvalidOperationException($"Failed to allocate GPU sampling latent buffer: {st}");
+        }
+
+        try
+        {
+            st = MxNativeMethods.CopySpanH2DAsync<float>(_ctx, dLatentF32, noise);
+            if (st != MxStatus.Ok) throw new InvalidOperationException($"H2D initial noise failed: {st}");
+
+            for (int i = 0; i < sigmas.Length - 1; i++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                float sigma = sigmas[i];
+                float dt = sigmas[i + 1] - sigma;
+                float t = sigma * 1000.0f;
+
+                st = MxNativeMethods.SamplerF32ToBf16(_ctx, dLatentF32, condPlan.LatentInDeviceBuffer, elemCount);
+                if (st != MxStatus.Ok) throw new InvalidOperationException($"SamplerF32ToBf16(cond) failed: {st}");
+                condPlan.RunStepOnDevice(t);
+
+                if (useCfg && uncondPlan is not null)
+                {
+                    st = MxNativeMethods.SamplerF32ToBf16(_ctx, dLatentF32, uncondPlan.LatentInDeviceBuffer, elemCount);
+                    if (st != MxStatus.Ok) throw new InvalidOperationException($"SamplerF32ToBf16(uncond) failed: {st}");
+                    uncondPlan.RunStepOnDevice(t);
+                    st = MxNativeMethods.SamplerEulerStep(
+                        _ctx, dLatentF32, condPlan.LatentOutDeviceBuffer, uncondPlan.LatentOutDeviceBuffer, cfgScale, dt, elemCount);
+                }
+                else
+                {
+                    st = MxNativeMethods.SamplerEulerStep(
+                        _ctx, dLatentF32, condPlan.LatentOutDeviceBuffer, IntPtr.Zero, 1.0f, dt, elemCount);
+                }
+                if (st != MxStatus.Ok) throw new InvalidOperationException($"SamplerEulerStep failed: {st}");
+            }
+
+            float[] denoised = new float[elemCount];
+            st = MxNativeMethods.CopySpanD2HAsync<float>(_ctx, denoised, dLatentF32);
+            if (st != MxStatus.Ok) throw new InvalidOperationException($"D2H denoised latent failed: {st}");
+            st = MxNativeMethods.ContextSync(_ctx);
+            if (st != MxStatus.Ok) throw new InvalidOperationException($"ContextSync after sampling failed: {st}");
+
+            return initialLatent with { Data = denoised };
+        }
+        finally
+        {
+            _ = MxNativeMethods.BufFree(_ctx, dLatentF32);
+        }
     }
 
     private static float[] GenerateGaussianNoise(int count, long seed)
@@ -196,66 +255,12 @@ public sealed class MossImageHostServices : IModelAssetLoader, IDiffusionSampler
         }
     }
 
-    private sealed class MossImageDitEvaluator : IModelEvaluator
-    {
-        private readonly MossImageDitModelHandle _handle;
-        private readonly int _h;
-        private readonly int _w;
-        private readonly ConditioningPayload _pos;
-        private readonly ConditioningPayload _neg;
-        private readonly float[] _ropePos;
-        private readonly float[] _ropeNeg;
-
-        public MossImageDitEvaluator(
-            MossImageDitModelHandle handle,
-            int h,
-            int w,
-            ConditioningPayload pos,
-            ConditioningPayload neg)
-        {
-            _handle = handle;
-            _h = h;
-            _w = w;
-            _pos = pos;
-            _neg = neg;
-            _ropePos = MossImageEmbeddings.BuildRope4DTable(h, w, pos.SequenceLength, headDim: 128);
-            _ropeNeg = pos.SequenceLength == neg.SequenceLength
-                ? _ropePos
-                : MossImageEmbeddings.BuildRope4DTable(h, w, neg.SequenceLength, headDim: 128);
-        }
-
-        public float[] Evaluate(ModelEvalRequest request)
-        {
-            ConditioningPayload cond = request.IsUnconditional ? _neg : _pos;
-            float[] rope = request.IsUnconditional ? _ropeNeg : _ropePos;
-            bool skip22 = request.SkipLayers.Contains(22);
-
-            MossImageDitPlan plan = _handle.GetOrCompilePlan(_h, _w, cond.SequenceLength, skip22);
-
-            ReadOnlySpan<float> latF32 = request.Latent.Span;
-            ushort[] latBf16 = new ushort[latF32.Length];
-            for (int i = 0; i < latF32.Length; i++)
-            {
-                latBf16[i] = MossImageDitPlan.FloatToBf16(latF32[i]);
-            }
-
-            // MOSS-Image flow-matching timestep scaling: t = sigma * 1000.0f (V-09)
-            ushort[] outBf16 = plan.RunStep(latBf16, cond.HiddenStatesBf16, timestep: request.Sigma * 1000.0f, rope);
-
-            float[] outF32 = new float[outBf16.Length];
-            for (int i = 0; i < outBf16.Length; i++)
-            {
-                outF32[i] = BitConverter.Int32BitsToSingle(outBf16[i] << 16);
-            }
-            return outF32;
-        }
-    }
-
     private sealed class Flux2VaeModelHandle : IVaeHandle, IDisposable
     {
         private readonly MxContextHandle _ctx;
         private readonly ResidentWeightStore _weights;
-        private readonly Dictionary<(int H, int W), Flux2VaeDecoderPlan> _planCache = new();
+        private readonly Dictionary<(int H, int W), Flux2VaeDecoderPlan> _decCache = new();
+        private readonly Dictionary<(int H, int W), Flux2VaeEncoderPlan> _encCache = new();
 
         public string Fingerprint => _weights.ModelFingerprint;
 
@@ -268,20 +273,36 @@ public sealed class MossImageHostServices : IModelAssetLoader, IDiffusionSampler
         public ImagePayload Decode(LatentPayload latent)
         {
             var key = (latent.Height, latent.Width);
-            if (!_planCache.TryGetValue(key, out Flux2VaeDecoderPlan? plan))
+            if (!_decCache.TryGetValue(key, out Flux2VaeDecoderPlan? plan))
             {
                 plan = Flux2VaeDecoderPlan.Compile(_ctx, _weights, latent.Height, latent.Width, enableCudaGraph: true);
-                _planCache[key] = plan;
+                _decCache[key] = plan;
             }
 
             float[] imgNhwc = plan.Decode(latent.Data);
             return new ImagePayload(latent.BatchSize, plan.ImageHeight, plan.ImageWidth, imgNhwc);
         }
 
+        public LatentPayload Encode(ImagePayload image)
+        {
+            var key = (image.Height, image.Width);
+            if (!_encCache.TryGetValue(key, out Flux2VaeEncoderPlan? plan))
+            {
+                plan = Flux2VaeEncoderPlan.Compile(_ctx, _weights, image.Height, image.Width, enableCudaGraph: true);
+                _encCache[key] = plan;
+            }
+
+            float[] latent = plan.Encode(image.DataNhwc);
+            var format = new LatentFormatInfo("moss_image_r4", 128, 16, HasTemporalDimension: false);
+            return new LatentPayload(format, image.BatchSize, plan.LatentHeight, plan.LatentWidth, latent);
+        }
+
         public void Dispose()
         {
-            foreach (Flux2VaeDecoderPlan p in _planCache.Values) p.Dispose();
-            _planCache.Clear();
+            foreach (Flux2VaeDecoderPlan p in _decCache.Values) p.Dispose();
+            _decCache.Clear();
+            foreach (Flux2VaeEncoderPlan p in _encCache.Values) p.Dispose();
+            _encCache.Clear();
             _weights.Dispose();
         }
     }
