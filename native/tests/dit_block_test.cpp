@@ -10,7 +10,9 @@
 #include "mxengine/mx_abi.h"
 
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <vector>
 
 namespace {
@@ -456,6 +458,100 @@ int test_dit_single_block(mx_ctx ctx) {
     return 0;
 }
 
+uint16_t f32_to_bf16_rne(float v) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &v, sizeof(bits));
+    uint32_t lsb = (bits >> 16) & 1u;
+    uint32_t rounding_bias = 0x7FFFu + lsb;
+    return static_cast<uint16_t>((bits + rounding_bias) >> 16);
+}
+
+float bf16_to_f32(uint16_t b) {
+    uint32_t bits = static_cast<uint32_t>(b) << 16;
+    float v = 0.0f;
+    std::memcpy(&v, &bits, sizeof(v));
+    return v;
+}
+
+int test_convrot_int8_linear_bf16(mx_ctx ctx) {
+    constexpr int M = 29;
+    constexpr int K = 512; // 2 groups of 256
+    constexpr int N = 256;
+
+    std::vector<float> h_x(M * K), h_w(N * K);
+    for (size_t i = 0; i < h_x.size(); ++i) h_x[i] = std::sin(static_cast<float>(i + 1) * 0.017f) * 0.7f;
+    for (size_t i = 0; i < h_w.size(); ++i) h_w[i] = std::cos(static_cast<float>(i + 1) * 0.013f) * 0.3f;
+
+    // Ground truth Y = X @ W^T
+    std::vector<float> ref_y;
+    cpu_matmul_nt(h_x, h_w, ref_y, M, N, K);
+
+    // Offline weight preparation (matching int8-convrot checkpoint creation):
+    // W_rot = FWHT256(W), then symmetric per-row absmax int8 quantization
+    std::vector<float> w_rot = h_w;
+    cpu_fwht256(w_rot);
+    std::vector<int8_t> w_i8(N * K);
+    std::vector<float> w_scale(N);
+    for (int n = 0; n < N; ++n) {
+        float max_abs = 1e-8f;
+        for (int k = 0; k < K; ++k) {
+            float a = std::fabs(w_rot[n * K + k]);
+            if (a > max_abs) max_abs = a;
+        }
+        float sc = max_abs / 127.0f;
+        w_scale[n] = sc;
+        for (int k = 0; k < K; ++k) {
+            int q = static_cast<int>(std::lround(w_rot[n * K + k] / sc));
+            if (q > 127) q = 127;
+            if (q < -127) q = -127;
+            w_i8[n * K + k] = static_cast<int8_t>(q);
+        }
+    }
+
+    // Upload X as BF16
+    std::vector<uint16_t> h_x_bf16(M * K);
+    for (size_t i = 0; i < h_x.size(); ++i) h_x_bf16[i] = f32_to_bf16_rne(h_x[i]);
+
+    mx_buf d_x = alloc_and_upload(ctx, MX_POOL_ACTIVATION, h_x_bf16.data(), h_x_bf16.size() * sizeof(uint16_t));
+    mx_buf d_x_rot = alloc_and_upload(ctx, MX_POOL_ACTIVATION, nullptr, h_x_bf16.size() * sizeof(uint16_t));
+    mx_buf d_wi8 = alloc_and_upload(ctx, MX_POOL_WEIGHT, w_i8.data(), w_i8.size());
+    mx_buf d_sc = alloc_and_upload(ctx, MX_POOL_WEIGHT, w_scale.data(), w_scale.size() * sizeof(float));
+    mx_buf d_w_dq = alloc_and_upload(ctx, MX_POOL_ACTIVATION, nullptr, static_cast<size_t>(N) * K * sizeof(uint16_t));
+    mx_buf d_y = alloc_and_upload(ctx, MX_POOL_ACTIVATION, nullptr, static_cast<size_t>(M) * N * sizeof(uint16_t));
+
+    mx_plan plan = nullptr;
+    mx_status st = mx_plan_create(ctx, &plan);
+    if (st != MX_STATUS_OK) return fail("convrot plan_create", st);
+
+    mx_fwht256_desc op_rot{sizeof(mx_fwht256_desc), MX_ABI_VERSION, MX_DTYPE_BF16, M, K, 0, d_x, d_x_rot, {}};
+    mx_dequant_i8_desc op_dq{sizeof(mx_dequant_i8_desc), MX_ABI_VERSION, MX_DTYPE_BF16, N, K, 0, d_wi8, d_sc, d_w_dq, {}};
+    mx_gemm_desc op_mm{sizeof(mx_gemm_desc), MX_ABI_VERSION, M, N, K, MX_DTYPE_BF16, MX_DTYPE_BF16, MX_DTYPE_BF16, 0, 1, MX_QUANT_NONE, 0, 1.0f, 0.0f, d_x_rot, d_w_dq, d_y, {}};
+
+    if ((st = mx_plan_add_fwht256(plan, &op_rot)) != MX_STATUS_OK) return fail("convrot add_fwht", st);
+    if ((st = mx_plan_add_dequant_i8(plan, &op_dq)) != MX_STATUS_OK) return fail("convrot add_dq", st);
+    if ((st = mx_plan_add_gemm(plan, &op_mm)) != MX_STATUS_OK) return fail("convrot add_gemm", st);
+    if ((st = mx_plan_compile(plan, 1)) != MX_STATUS_OK) return fail("convrot compile", st);
+    if ((st = mx_plan_run(plan)) != MX_STATUS_OK) return fail("convrot run", st);
+
+    std::vector<uint16_t> got_bf16(M * N);
+    mx_buf_copy_d2h_async(ctx, got_bf16.data(), d_y, got_bf16.size() * sizeof(uint16_t), 0);
+    mx_ctx_sync(ctx);
+
+    std::vector<float> got_f32(M * N);
+    for (size_t i = 0; i < got_bf16.size(); ++i) got_f32[i] = bf16_to_f32(got_bf16[i]);
+
+    Metrics m = compute_metrics(got_f32, ref_y);
+    std::printf("L-op Int8-ConvRot BF16 Linear: cosine=%.8f, rel_l2=%.3e (threshold cos>=0.999)\n",
+                m.cosine, m.rel_l2);
+
+    mx_plan_destroy(plan);
+    mx_buf_free(ctx, d_y); mx_buf_free(ctx, d_w_dq); mx_buf_free(ctx, d_sc);
+    mx_buf_free(ctx, d_wi8); mx_buf_free(ctx, d_x_rot); mx_buf_free(ctx, d_x);
+
+    if (m.cosine < 0.999) return fail("Int8-ConvRot BF16 linear cosine < 0.999");
+    return 0;
+}
+
 } // namespace
 
 int main() {
@@ -471,6 +567,7 @@ int main() {
 
     int rc = test_fwht256_and_dequant(ctx);
     if (rc == 0) rc = test_dit_single_block(ctx);
+    if (rc == 0) rc = test_convrot_int8_linear_bf16(ctx);
 
     mx_ctx_destroy(ctx);
     return rc;

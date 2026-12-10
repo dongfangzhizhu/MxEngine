@@ -134,6 +134,12 @@
           "MxEngine.Platform": "[0.1.0-dev, )"
         }
       },
+      "mxengine.sampling": {
+        "type": "Project",
+        "dependencies": {
+          "MxEngine.Models.Abstractions": "[0.1.0-dev, )"
+        }
+      },
       "mxengine.tokenizers": {
         "type": "Project"
       }

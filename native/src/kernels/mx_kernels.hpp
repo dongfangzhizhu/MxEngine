@@ -26,6 +26,22 @@ mx_status launch_residual_gate(
     int32_t rows,
     int32_t hidden_dim) noexcept;
 
+mx_status launch_silu(
+    cudaStream_t stream,
+    int32_t dtype,
+    const void* x,
+    void* out,
+    int64_t count) noexcept;
+
+mx_status launch_add_bias(
+    cudaStream_t stream,
+    int32_t dtype,
+    const void* x,
+    const void* bias,
+    void* out,
+    int32_t rows,
+    int32_t cols) noexcept;
+
 mx_status launch_situ(
     cudaStream_t stream,
     int32_t dtype,

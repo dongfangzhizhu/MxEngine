@@ -26,6 +26,7 @@ add_library(mxengine_native SHARED
   src/platform/mx_platform.cpp
   src/kernels/norm/rmsnorm.cu
   src/kernels/act/situ.cu
+  src/kernels/act/elementwise.cu
   src/kernels/rope/rope4d.cu
   src/kernels/attn/sdpa.cu
   src/kernels/quant/convrot_int8.cu
