@@ -15,6 +15,7 @@ bool map_cuda_dtype(int32_t dt, cudaDataType_t* out_dt) noexcept {
         case MX_DTYPE_F16:  *out_dt = CUDA_R_16F;  return true;
         case MX_DTYPE_BF16: *out_dt = CUDA_R_16BF; return true;
         case MX_DTYPE_I8:   *out_dt = CUDA_R_8I;   return true;
+        case MX_DTYPE_I32:  *out_dt = CUDA_R_32I;  return true;
         default:            return false;
     }
 }
@@ -40,6 +41,8 @@ enum class PlanOpKind : int32_t {
     Upsample2x = 17,
     VaeAttn = 18,
     NchwToNhwc = 19,
+    Fwht256QuantI8 = 20,
+    DequantI32 = 21,
 };
 
 struct CompiledPlanOp {
@@ -65,6 +68,8 @@ struct CompiledPlanOp {
     mx_upsample2x_desc upsample2x{};
     mx_vae_attn_desc vae_attn{};
     mx_nchw_to_nhwc_desc nchw_to_nhwc{};
+    mx_fwht256_quant_i8_desc fwht_qi8{};
+    mx_dequant_i32_desc dequant_i32{};
 
     cublasLtMatmulDesc_t op_desc = nullptr;
     cublasLtMatrixLayout_t layout_a = nullptr;
@@ -125,16 +130,21 @@ mx_status execute_ops_eager(mx_plan_t* plan) noexcept {
         mx_status st = MX_STATUS_OK;
         switch (op.kind) {
             case PlanOpKind::Gemm: {
-                nvtxRangePushA("blas.gemm.cublaslt");
-                const float alpha = op.gemm.alpha;
-                const float beta = op.gemm.beta;
+                const bool is_i8_gemm = (op.gemm.dtype_a == MX_DTYPE_I8 && op.gemm.dtype_b == MX_DTYPE_I8 && op.gemm.dtype_c == MX_DTYPE_I32);
+                nvtxRangePushA(is_i8_gemm ? "blas.gemm.cublaslt_int8" : "blas.gemm.cublaslt");
+                const float alpha_f = op.gemm.alpha;
+                const float beta_f = op.gemm.beta;
+                const int32_t alpha_i = static_cast<int32_t>(op.gemm.alpha);
+                const int32_t beta_i = static_cast<int32_t>(op.gemm.beta);
+                const void* alpha_ptr = is_i8_gemm ? static_cast<const void*>(&alpha_i) : static_cast<const void*>(&alpha_f);
+                const void* beta_ptr = is_i8_gemm ? static_cast<const void*>(&beta_i) : static_cast<const void*>(&beta_f);
                 cublasStatus_t cst = cublasLtMatmul(
                     plan->ctx->cublas_lt,
                     op.op_desc,
-                    &alpha,
+                    alpha_ptr,
                     op.gemm.b->ptr, op.layout_b,
                     op.gemm.a->ptr, op.layout_a,
-                    &beta,
+                    beta_ptr,
                     op.gemm.c->ptr, op.layout_c,
                     op.gemm.c->ptr, op.layout_c,
                     op.has_algo ? &op.algo : nullptr,
@@ -304,6 +314,25 @@ mx_status execute_ops_eager(mx_plan_t* plan) noexcept {
                     static_cast<const float*>(op.nchw_to_nhwc.x_nchw->ptr),
                     static_cast<float*>(op.nchw_to_nhwc.y_nhwc->ptr),
                     op.nchw_to_nhwc.h, op.nchw_to_nhwc.w);
+                break;
+            case PlanOpKind::Fwht256QuantI8:
+                st = mx::kernels::launch_fwht256_quant_i8(
+                    stream,
+                    op.fwht_qi8.in_dtype,
+                    op.fwht_qi8.x->ptr,
+                    static_cast<int8_t*>(op.fwht_qi8.out_i8->ptr),
+                    static_cast<float*>(op.fwht_qi8.out_scale->ptr),
+                    op.fwht_qi8.rows, op.fwht_qi8.cols);
+                break;
+            case PlanOpKind::DequantI32:
+                st = mx::kernels::launch_dequant_i32_to_out(
+                    stream,
+                    op.dequant_i32.out_dtype,
+                    static_cast<const int32_t*>(op.dequant_i32.c_i32->ptr),
+                    static_cast<const float*>(op.dequant_i32.x_scale->ptr),
+                    static_cast<const float*>(op.dequant_i32.w_scale->ptr),
+                    op.dequant_i32.out->ptr,
+                    op.dequant_i32.rows, op.dequant_i32.cols);
                 break;
         }
         if (st != MX_STATUS_OK) {
@@ -637,6 +666,34 @@ MX_API mx_status mx_plan_add_nchw_to_nhwc(mx_plan plan, const mx_nchw_to_nhwc_de
     return MX_STATUS_OK;
 }
 
+MX_API mx_status mx_plan_add_fwht256_quant_i8(mx_plan plan, const mx_fwht256_quant_i8_desc* desc) {
+    mx_status st = validate_plan_add(plan, desc, "mx_fwht256_quant_i8_desc ABI mismatch");
+    if (st != MX_STATUS_OK) return st;
+    if (desc->rows <= 0 || desc->cols <= 0 || (desc->cols % 256) != 0 || !desc->x || !desc->out_i8 || !desc->out_scale) {
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    CompiledPlanOp op{};
+    op.kind = PlanOpKind::Fwht256QuantI8;
+    op.segment_id = desc->segment_id;
+    op.fwht_qi8 = *desc;
+    plan->ops.push_back(op);
+    return MX_STATUS_OK;
+}
+
+MX_API mx_status mx_plan_add_dequant_i32(mx_plan plan, const mx_dequant_i32_desc* desc) {
+    mx_status st = validate_plan_add(plan, desc, "mx_dequant_i32_desc ABI mismatch");
+    if (st != MX_STATUS_OK) return st;
+    if (desc->rows <= 0 || desc->cols <= 0 || !desc->c_i32 || !desc->x_scale || !desc->w_scale || !desc->out) {
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    CompiledPlanOp op{};
+    op.kind = PlanOpKind::DequantI32;
+    op.segment_id = desc->segment_id;
+    op.dequant_i32 = *desc;
+    plan->ops.push_back(op);
+    return MX_STATUS_OK;
+}
+
 MX_API mx_status mx_plan_compile(mx_plan plan, int32_t enable_cuda_graph) {
     mx::detail::set_last_error("");
     if (plan == nullptr) {
@@ -676,12 +733,15 @@ MX_API mx_status mx_plan_compile(mx_plan plan, int32_t enable_cuda_graph) {
             return MX_ERR_UNSUPPORTED;
         }
 
-        // N-01: Always accumulate in FP32; use PEDANTIC for pure FP32 to avoid silent TF32 truncation
-        const cublasComputeType_t compute_type =
-            (op.gemm.dtype_a == MX_DTYPE_F32 && op.gemm.dtype_b == MX_DTYPE_F32)
+        // N-01: FP32 accumulate for float paths; INT32 accumulate for native W8A8 INT8 Tensor Cores (P-08 #1)
+        const bool is_i8_gemm = (op.gemm.dtype_a == MX_DTYPE_I8 && op.gemm.dtype_b == MX_DTYPE_I8 && op.gemm.dtype_c == MX_DTYPE_I32);
+        const cublasComputeType_t compute_type = is_i8_gemm
+            ? CUBLAS_COMPUTE_32I
+            : ((op.gemm.dtype_a == MX_DTYPE_F32 && op.gemm.dtype_b == MX_DTYPE_F32)
                 ? CUBLAS_COMPUTE_32F_PEDANTIC
-                : CUBLAS_COMPUTE_32F;
-        cublasStatus_t cst = cublasLtMatmulDescCreate(&op.op_desc, compute_type, CUDA_R_32F);
+                : CUBLAS_COMPUTE_32F);
+        const cudaDataType_t scale_type = is_i8_gemm ? CUDA_R_32I : CUDA_R_32F;
+        cublasStatus_t cst = cublasLtMatmulDescCreate(&op.op_desc, compute_type, scale_type);
         if (cst != CUBLAS_STATUS_SUCCESS) {
             return mx::detail::map_cublas_error(cst, "cublasLtMatmulDescCreate");
         }

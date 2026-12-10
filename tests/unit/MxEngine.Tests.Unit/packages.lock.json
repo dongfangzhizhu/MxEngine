@@ -101,6 +101,14 @@
           "xunit.extensibility.core": "[2.9.2]"
         }
       },
+      "mxengine.engine": {
+        "type": "Project",
+        "dependencies": {
+          "MxEngine.Models.Abstractions": "[0.1.0-dev, )",
+          "MxEngine.Nodes.Sdk": "[0.1.0-dev, )",
+          "MxEngine.Sampling": "[0.1.0-dev, )"
+        }
+      },
       "mxengine.formats": {
         "type": "Project",
         "dependencies": {

@@ -313,8 +313,8 @@ public sealed class MxPlanHandle : SafeHandle
 /// </summary>
 public static partial class MxNativeMethods
 {
-    /// <summary>Expected L0 ABI version (0.5).</summary>
-    public const uint ExpectedAbiVersion = (0u << 16) | 5u;
+    /// <summary>Expected L0 ABI version (0.6).</summary>
+    public const uint ExpectedAbiVersion = (0u << 16) | 6u;
 
     private const string LibraryName = "mxengine_native";
 
@@ -453,6 +453,14 @@ public static partial class MxNativeMethods
     [LibraryImport(LibraryName, EntryPoint = "mx_plan_add_nchw_to_nhwc")]
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
     private static partial MxStatus NativePlanAddNchwToNhwc(MxPlanHandle plan, in MxNchwToNhwcDesc desc);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_plan_add_fwht256_quant_i8")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativePlanAddFwht256QuantI8(MxPlanHandle plan, in MxFwht256QuantI8Desc desc);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_plan_add_dequant_i32")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativePlanAddDequantI32(MxPlanHandle plan, in MxDequantI32Desc desc);
 
     [LibraryImport(LibraryName, EntryPoint = "mx_plan_compile")]
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
@@ -597,6 +605,12 @@ public static partial class MxNativeMethods
 
     /// <summary>Appends an NCHW [-1,1] to NHWC [0,1] RGB conversion op.</summary>
     public static MxStatus PlanAddNchwToNhwc(MxPlanHandle plan, in MxNchwToNhwcDesc desc) => NativePlanAddNchwToNhwc(plan, in desc);
+
+    /// <summary>Appends a fused FWHT-256 + dynamic per-row INT8 quantization op.</summary>
+    public static MxStatus PlanAddFwht256QuantI8(MxPlanHandle plan, in MxFwht256QuantI8Desc desc) => NativePlanAddFwht256QuantI8(plan, in desc);
+
+    /// <summary>Appends an INT32 GEMM output dequantization op.</summary>
+    public static MxStatus PlanAddDequantI32(MxPlanHandle plan, in MxDequantI32Desc desc) => NativePlanAddDequantI32(plan, in desc);
 
     /// <summary>Compiles a Plan and optionally captures a CUDA Graph.</summary>
     public static MxStatus PlanCompile(MxPlanHandle plan, bool enableCudaGraph = true) =>

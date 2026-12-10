@@ -175,9 +175,15 @@ public sealed class MossImageDitPlan : IDisposable
             IntPtr dAct = AllocAct((ulong)totalSeq * (ulong)ffnDim * elemBytes);
             IntPtr dActRot = AllocAct((ulong)totalSeq * (ulong)ffnDim * elemBytes);
 
-            // Single shared BF16 dequant scratch buffer for Int8-ConvRot weights (max = 2*ffnDim * dim = 96 MiB)
-            IntPtr dWScratch = cfg.PrimaryQuantScheme == MxQuantScheme.Int8ConvRot
-                ? AllocAct(2UL * (ulong)ffnDim * (ulong)dim * elemBytes)
+            // W8A8 INT8 Tensor Core activation scratch buffers (reused across all 168 quantized linears; eliminates 96 MiB weight dequant!)
+            IntPtr dXQuantI8 = cfg.PrimaryQuantScheme == MxQuantScheme.Int8ConvRot
+                ? AllocAct((ulong)totalSeq * (ulong)ffnDim) // max inCols = ffnDim (8192), 1 byte/elem
+                : IntPtr.Zero;
+            IntPtr dXQuantScale = cfg.PrimaryQuantScheme == MxQuantScheme.Int8ConvRot
+                ? AllocAct((ulong)totalSeq * sizeof(float))
+                : IntPtr.Zero;
+            IntPtr dGemmI32 = cfg.PrimaryQuantScheme == MxQuantScheme.Int8ConvRot
+                ? AllocAct((ulong)totalSeq * 2UL * (ulong)ffnDim * sizeof(int)) // max outCols = 2*ffnDim (16384), 4 bytes/elem
                 : IntPtr.Zero;
 
             // Helpers to emit ops
@@ -229,37 +235,62 @@ public sealed class MossImageDitPlan : IDisposable
                 AddBias(seg, rows, outCols, outBuf, weights.GetRequiredWeight($"{weightPrefix}.bias"), outBuf);
             }
 
-            void AddConvRotOrDenseLinear(int seg, int rows, int outCols, int inCols, IntPtr x, IntPtr xRot, string weightPrefix, IntPtr outBuf)
+            void AddConvRotOrDenseLinear(int seg, int rows, int outCols, int inCols, IntPtr x, IntPtr unusedRot, string weightPrefix, IntPtr outBuf)
             {
+                _ = unusedRot;
                 if (cfg.PrimaryQuantScheme == MxQuantScheme.Int8ConvRot)
                 {
-                    MxFwht256Desc fd = new()
+                    // P-08 #1: Fused FWHT-256 + dynamic per-row INT8 quant -> native INT8 Tensor Core GEMM -> I32 dequant
+                    MxFwht256QuantI8Desc fq = new()
                     {
-                        StructSize = (uint)Marshal.SizeOf<MxFwht256Desc>(),
+                        StructSize = (uint)Marshal.SizeOf<MxFwht256QuantI8Desc>(),
                         AbiVersion = MxNativeMethods.ExpectedAbiVersion,
-                        DType = dt,
+                        InDType = dt,
                         Rows = rows,
                         Cols = inCols,
                         SegmentId = seg,
                         X = x,
-                        Out = xRot,
+                        OutI8 = dXQuantI8,
+                        OutScale = dXQuantScale,
                     };
-                    Check(MxNativeMethods.PlanAddFwht256(plan, in fd), "PlanAddFwht256");
+                    Check(MxNativeMethods.PlanAddFwht256QuantI8(plan, in fq), "PlanAddFwht256QuantI8");
 
-                    MxDequantI8Desc dq = new()
+                    MxGemmDesc i8mm = new()
                     {
-                        StructSize = (uint)Marshal.SizeOf<MxDequantI8Desc>(),
+                        StructSize = (uint)Marshal.SizeOf<MxGemmDesc>(),
+                        AbiVersion = MxNativeMethods.ExpectedAbiVersion,
+                        M = rows,
+                        N = outCols,
+                        K = inCols,
+                        DTypeA = MxDType.I8,
+                        DTypeB = MxDType.I8,
+                        DTypeC = MxDType.I32,
+                        TransA = 0,
+                        TransB = 1,
+                        QuantScheme = MxQuantScheme.None,
+                        SegmentId = seg,
+                        Alpha = 1.0f,
+                        Beta = 0.0f,
+                        A = dXQuantI8,
+                        B = weights.GetRequiredWeight($"{weightPrefix}.weight"),
+                        C = dGemmI32,
+                    };
+                    Check(MxNativeMethods.PlanAddGemm(plan, in i8mm), "PlanAddGemm(INT8)");
+
+                    MxDequantI32Desc dq32 = new()
+                    {
+                        StructSize = (uint)Marshal.SizeOf<MxDequantI32Desc>(),
                         AbiVersion = MxNativeMethods.ExpectedAbiVersion,
                         OutDType = dt,
-                        Rows = outCols,
-                        Cols = inCols,
+                        Rows = rows,
+                        Cols = outCols,
                         SegmentId = seg,
-                        WeightI8 = weights.GetRequiredWeight($"{weightPrefix}.weight"),
-                        WeightScale = weights.GetRequiredWeight($"{weightPrefix}.weight_scale"),
-                        Out = dWScratch,
+                        CI32 = dGemmI32,
+                        XScale = dXQuantScale,
+                        WScale = weights.GetRequiredWeight($"{weightPrefix}.weight_scale"),
+                        Out = outBuf,
                     };
-                    Check(MxNativeMethods.PlanAddDequantI8(plan, in dq), "PlanAddDequantI8");
-                    AddGemm(seg, rows, outCols, inCols, xRot, dWScratch, outBuf);
+                    Check(MxNativeMethods.PlanAddDequantI32(plan, in dq32), "PlanAddDequantI32");
                 }
                 else
                 {

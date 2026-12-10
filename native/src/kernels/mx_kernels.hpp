@@ -114,6 +114,25 @@ mx_status launch_fwht256(
     int32_t rows,
     int32_t cols) noexcept;
 
+mx_status launch_fwht256_quant_i8(
+    cudaStream_t stream,
+    int32_t in_dtype,
+    const void* x,
+    int8_t* out_i8,
+    float* out_scale,
+    int32_t rows,
+    int32_t cols) noexcept;
+
+mx_status launch_dequant_i32_to_out(
+    cudaStream_t stream,
+    int32_t out_dtype,
+    const int32_t* c_i32,
+    const float* x_scale,
+    const float* w_scale,
+    void* out,
+    int32_t rows,
+    int32_t cols) noexcept;
+
 mx_status launch_dequant_i8_rowwise(
     cudaStream_t stream,
     int32_t out_dtype,

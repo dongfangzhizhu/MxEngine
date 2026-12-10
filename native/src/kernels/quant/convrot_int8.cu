@@ -23,6 +23,8 @@
 #include <cuda_bf16.h>
 #include <nvtx3/nvToolsExt.h>
 
+#include <cmath>
+
 namespace mx::kernels {
 
 namespace {
@@ -98,7 +100,186 @@ __global__ __launch_bounds__(256) void dequant_i8_rowwise_kernel(
     out[idx] = from_f32<T>(val);
 }
 
+__device__ __forceinline__ float warp_max(float v) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        v = fmaxf(v, __shfl_down_sync(0xFFFFFFFFu, v, off));
+    }
+    return v;
+}
+
+/*
+ * Fused single-pass FWHT-256 + dynamic per-row symmetric INT8 quantization (P-08 #1).
+ * One block (128 threads) processes one row of length `cols` (multiple of 256, up to 8192):
+ *   1) Loads row into dynamic shared memory (cols * 4 bytes, <= 32 KiB for cols <= 8192)
+ *   2) Runs 8-stage FWHT-256 on every 256-element group in-place in shared memory
+ *   3) Computes row-wise absmax across all `cols` elements -> row_scale = absmax / 127.0f
+ *   4) Quantizes & stores int8_t out_i8[row, 0..cols-1] and float out_scale[row]
+ * Determinism (N-03): 100% deterministic (no atomicAdd).
+ */
+template <typename T>
+__global__ __launch_bounds__(128) void fwht256_quant_i8_rowwise_kernel(
+    const T* __restrict__ x,
+    int8_t* __restrict__ out_i8,
+    float* __restrict__ out_scale,
+    int rows,
+    int cols) {
+    const int row = blockIdx.x;
+    if (row >= rows) return;
+
+    extern __shared__ float smem[]; // size = cols floats
+    const int tid = threadIdx.x;    // 0..127
+    const int num_groups = cols >> 8;
+    const T* x_row = x + static_cast<size_t>(row) * cols;
+    int8_t* o_row = out_i8 + static_cast<size_t>(row) * cols;
+
+    float local_max = 0.0f;
+    constexpr float kNorm = 1.0f / 16.0f;
+
+    for (int g = 0; g < num_groups; ++g) {
+        const int g_base = g << 8;
+        float* s = smem + g_base;
+        s[tid]       = to_f32(x_row[g_base + tid]);
+        s[tid + 128] = to_f32(x_row[g_base + tid + 128]);
+        __syncthreads();
+
+        #pragma unroll
+        for (int stage = 0; stage < 8; ++stage) {
+            const int half = 1 << stage;
+            const int block_id = tid >> stage;
+            const int offset = tid & (half - 1);
+            const int i0 = (block_id << (stage + 1)) + offset;
+            const int i1 = i0 + half;
+            const float a = s[i0];
+            const float b = s[i1];
+            __syncthreads();
+            s[i0] = a + b;
+            s[i1] = a - b;
+            __syncthreads();
+        }
+
+        const float v0 = s[tid] * kNorm;
+        const float v1 = s[tid + 128] * kNorm;
+        s[tid]       = v0;
+        s[tid + 128] = v1;
+        local_max = fmaxf(local_max, fmaxf(fabsf(v0), fabsf(v1)));
+    }
+
+    // Reduce absmax across 128 threads (4 warps)
+    local_max = warp_max(local_max);
+    __shared__ float warp_maxes[4];
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    if (lane == 0) warp_maxes[wid] = local_max;
+    __syncthreads();
+
+    if (wid == 0) {
+        float m = (lane < 4) ? warp_maxes[lane] : 0.0f;
+        m = warp_max(m);
+        if (lane == 0) {
+            const float sc = fmaxf(m, 1e-8f) / 127.0f;
+            warp_maxes[0] = sc;
+            out_scale[row] = sc;
+        }
+    }
+    __syncthreads();
+
+    const float inv_scale = 1.0f / warp_maxes[0];
+    for (int i = tid; i < cols; i += 128) {
+        int q = __float2int_rn(smem[i] * inv_scale);
+        q = max(-127, min(127, q));
+        o_row[i] = static_cast<int8_t>(q);
+    }
+}
+
+/*
+ * Dequantize INT32 GEMM output using per-row activation scale and per-column weight scale:
+ *   out[m, n] = static_cast<T>(static_cast<float>(c_i32[m, n]) * x_scale[m] * w_scale[n])
+ */
+template <typename T>
+__global__ __launch_bounds__(256) void dequant_i32_to_out_kernel(
+    const int32_t* __restrict__ c_i32,
+    const float* __restrict__ x_scale,
+    const float* __restrict__ w_scale,
+    T* __restrict__ out,
+    int rows,
+    int cols) {
+    const size_t total = static_cast<size_t>(rows) * cols;
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int r = static_cast<int>(idx / static_cast<size_t>(cols));
+    const int c = static_cast<int>(idx % static_cast<size_t>(cols));
+    const float val = static_cast<float>(c_i32[idx]) * (x_scale[r] * w_scale[c]);
+    out[idx] = from_f32<T>(val);
+}
+
 } // namespace
+
+mx_status launch_fwht256_quant_i8(
+    cudaStream_t stream,
+    int32_t in_dtype,
+    const void* x,
+    int8_t* out_i8,
+    float* out_scale,
+    int32_t rows,
+    int32_t cols) noexcept {
+    if (rows <= 0 || cols <= 0 || (cols % 256) != 0 || cols > 8192 || !x || !out_i8 || !out_scale) {
+        mx::detail::set_last_error("invalid arguments to launch_fwht256_quant_i8 (cols must be multiple of 256, <= 8192)");
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    nvtxRangePushA("quant.fwht256_quant_i8");
+    const size_t smem_bytes = static_cast<size_t>(cols) * sizeof(float);
+    const dim3 grid(static_cast<unsigned int>(rows));
+    const dim3 block(128);
+
+    if (in_dtype == MX_DTYPE_F32) {
+        fwht256_quant_i8_rowwise_kernel<float><<<grid, block, smem_bytes, stream>>>(
+            static_cast<const float*>(x), out_i8, out_scale, rows, cols);
+    } else if (in_dtype == MX_DTYPE_BF16) {
+        fwht256_quant_i8_rowwise_kernel<__nv_bfloat16><<<grid, block, smem_bytes, stream>>>(
+            static_cast<const __nv_bfloat16*>(x), out_i8, out_scale, rows, cols);
+    } else {
+        nvtxRangePop();
+        mx::detail::set_last_error("unsupported in_dtype for fwht256_quant_i8");
+        return MX_ERR_UNSUPPORTED;
+    }
+    cudaError_t err = cudaGetLastError();
+    nvtxRangePop();
+    return mx::detail::map_cuda_error(err, "fwht256_quant_i8_rowwise_kernel");
+}
+
+mx_status launch_dequant_i32_to_out(
+    cudaStream_t stream,
+    int32_t out_dtype,
+    const int32_t* c_i32,
+    const float* x_scale,
+    const float* w_scale,
+    void* out,
+    int32_t rows,
+    int32_t cols) noexcept {
+    if (rows <= 0 || cols <= 0 || !c_i32 || !x_scale || !w_scale || !out) {
+        mx::detail::set_last_error("invalid arguments to launch_dequant_i32_to_out");
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    nvtxRangePushA("quant.dequant_i32_to_out");
+    const size_t total = static_cast<size_t>(rows) * cols;
+    constexpr int kThreads = 256;
+    const dim3 grid(static_cast<unsigned int>((total + kThreads - 1) / kThreads));
+    if (out_dtype == MX_DTYPE_F32) {
+        dequant_i32_to_out_kernel<float><<<grid, kThreads, 0, stream>>>(
+            c_i32, x_scale, w_scale, static_cast<float*>(out), rows, cols);
+    } else if (out_dtype == MX_DTYPE_BF16) {
+        dequant_i32_to_out_kernel<__nv_bfloat16><<<grid, kThreads, 0, stream>>>(
+            c_i32, x_scale, w_scale, static_cast<__nv_bfloat16*>(out), rows, cols);
+    } else {
+        nvtxRangePop();
+        mx::detail::set_last_error("unsupported out_dtype for dequant_i32_to_out");
+        return MX_ERR_UNSUPPORTED;
+    }
+    cudaError_t err = cudaGetLastError();
+    nvtxRangePop();
+    return mx::detail::map_cuda_error(err, "dequant_i32_to_out_kernel");
+}
 
 mx_status launch_fwht256(
     cudaStream_t stream,

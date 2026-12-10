@@ -549,6 +549,44 @@ int test_convrot_int8_linear_bf16(mx_ctx ctx) {
     mx_buf_free(ctx, d_wi8); mx_buf_free(ctx, d_x_rot); mx_buf_free(ctx, d_x);
 
     if (m.cosine < 0.999) return fail("Int8-ConvRot BF16 linear cosine < 0.999");
+
+    // Now test the fused W8A8 INT8 Tensor Core path (P-08 #1, P-06) against the exact same ref_y!
+    mx_buf d_x_i8 = alloc_and_upload(ctx, MX_POOL_ACTIVATION, nullptr, static_cast<size_t>(M) * K);
+    mx_buf d_x_sc = alloc_and_upload(ctx, MX_POOL_ACTIVATION, nullptr, static_cast<size_t>(M) * sizeof(float));
+    mx_buf d_c_i32 = alloc_and_upload(ctx, MX_POOL_ACTIVATION, nullptr, static_cast<size_t>(M) * N * sizeof(int32_t));
+    mx_buf d_y_w8a8 = alloc_and_upload(ctx, MX_POOL_ACTIVATION, nullptr, static_cast<size_t>(M) * N * sizeof(uint16_t));
+    mx_buf d_x2 = alloc_and_upload(ctx, MX_POOL_ACTIVATION, h_x_bf16.data(), h_x_bf16.size() * sizeof(uint16_t));
+    mx_buf d_wi8_2 = alloc_and_upload(ctx, MX_POOL_WEIGHT, w_i8.data(), w_i8.size());
+    mx_buf d_sc_2 = alloc_and_upload(ctx, MX_POOL_WEIGHT, w_scale.data(), w_scale.size() * sizeof(float));
+
+    mx_plan w8plan = nullptr;
+    if ((st = mx_plan_create(ctx, &w8plan)) != MX_STATUS_OK) return fail("w8a8 plan_create", st);
+    mx_fwht256_quant_i8_desc op_fq{sizeof(mx_fwht256_quant_i8_desc), MX_ABI_VERSION, MX_DTYPE_BF16, M, K, 0, d_x2, d_x_i8, d_x_sc, {}};
+    mx_gemm_desc op_i8mm{sizeof(mx_gemm_desc), MX_ABI_VERSION, M, N, K, MX_DTYPE_I8, MX_DTYPE_I8, MX_DTYPE_I32, 0, 1, MX_QUANT_NONE, 0, 1.0f, 0.0f, d_x_i8, d_wi8_2, d_c_i32, {}};
+    mx_dequant_i32_desc op_dq32{sizeof(mx_dequant_i32_desc), MX_ABI_VERSION, MX_DTYPE_BF16, M, N, 0, d_c_i32, d_x_sc, d_sc_2, d_y_w8a8, {}};
+
+    if ((st = mx_plan_add_fwht256_quant_i8(w8plan, &op_fq)) != MX_STATUS_OK) return fail("w8a8 add_fq", st);
+    if ((st = mx_plan_add_gemm(w8plan, &op_i8mm)) != MX_STATUS_OK) return fail("w8a8 add_i8mm", st);
+    if ((st = mx_plan_add_dequant_i32(w8plan, &op_dq32)) != MX_STATUS_OK) return fail("w8a8 add_dq32", st);
+    if ((st = mx_plan_compile(w8plan, 1)) != MX_STATUS_OK) return fail("w8a8 compile", st);
+    if ((st = mx_plan_run(w8plan)) != MX_STATUS_OK) return fail("w8a8 run", st);
+
+    std::vector<uint16_t> got_w8_bf16(M * N);
+    mx_buf_copy_d2h_async(ctx, got_w8_bf16.data(), d_y_w8a8, got_w8_bf16.size() * sizeof(uint16_t), 0);
+    mx_ctx_sync(ctx);
+
+    std::vector<float> got_w8_f32(M * N);
+    for (size_t i = 0; i < got_w8_bf16.size(); ++i) got_w8_f32[i] = bf16_to_f32(got_w8_bf16[i]);
+
+    Metrics mw8 = compute_metrics(got_w8_f32, ref_y);
+    std::printf("L-op W8A8-INT8 TensorCore ConvRot: cosine=%.8f, rel_l2=%.3e (threshold cos>=0.999)\n",
+                mw8.cosine, mw8.rel_l2);
+
+    mx_plan_destroy(w8plan);
+    mx_buf_free(ctx, d_sc_2); mx_buf_free(ctx, d_wi8_2); mx_buf_free(ctx, d_x2);
+    mx_buf_free(ctx, d_y_w8a8); mx_buf_free(ctx, d_c_i32); mx_buf_free(ctx, d_x_sc); mx_buf_free(ctx, d_x_i8);
+
+    if (mw8.cosine < 0.999) return fail("W8A8-INT8 ConvRot linear cosine < 0.999");
     return 0;
 }
 

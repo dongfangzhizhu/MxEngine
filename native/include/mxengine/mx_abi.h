@@ -29,7 +29,7 @@ extern "C" {
 #endif
 
 #define MX_ABI_VERSION_MAJOR 0u
-#define MX_ABI_VERSION_MINOR 5u
+#define MX_ABI_VERSION_MINOR 6u
 #define MX_ABI_VERSION ((MX_ABI_VERSION_MAJOR << 16u) | MX_ABI_VERSION_MINOR)
 
 #define MX_MAX_RANK 8
@@ -482,7 +482,37 @@ MX_API mx_status mx_plan_add_groupnorm(mx_plan plan, const mx_groupnorm_desc* de
 MX_API mx_status mx_plan_add_conv2d(mx_plan plan, const mx_conv2d_desc* desc);
 MX_API mx_status mx_plan_add_upsample2x(mx_plan plan, const mx_upsample2x_desc* desc);
 MX_API mx_status mx_plan_add_vae_attn(mx_plan plan, const mx_vae_attn_desc* desc);
+/* W8A8 Int8-ConvRot fused rotation+quant and I32 dequant epilogue descriptors (P-08 #1, C-12) */
+typedef struct mx_fwht256_quant_i8_desc {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int32_t  in_dtype;
+    int32_t  rows;
+    int32_t  cols;
+    int32_t  segment_id;
+    mx_buf   x;
+    mx_buf   out_i8;
+    mx_buf   out_scale;           /* F32 [rows] */
+    uint64_t reserved[4];
+} mx_fwht256_quant_i8_desc;
+
+typedef struct mx_dequant_i32_desc {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int32_t  out_dtype;
+    int32_t  rows;
+    int32_t  cols;
+    int32_t  segment_id;
+    mx_buf   c_i32;
+    mx_buf   x_scale;             /* F32 [rows] */
+    mx_buf   w_scale;             /* F32 [cols] */
+    mx_buf   out;
+    uint64_t reserved[4];
+} mx_dequant_i32_desc;
+
 MX_API mx_status mx_plan_add_nchw_to_nhwc(mx_plan plan, const mx_nchw_to_nhwc_desc* desc);
+MX_API mx_status mx_plan_add_fwht256_quant_i8(mx_plan plan, const mx_fwht256_quant_i8_desc* desc);
+MX_API mx_status mx_plan_add_dequant_i32(mx_plan plan, const mx_dequant_i32_desc* desc);
 MX_API mx_status mx_plan_compile(mx_plan plan, int32_t enable_cuda_graph);
 MX_API mx_status mx_plan_get_info(mx_plan plan, mx_plan_info* out_info);
 MX_API mx_status mx_plan_run(mx_plan plan);
