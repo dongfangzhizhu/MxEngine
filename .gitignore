@@ -1,0 +1,56 @@
+# .NET build outputs
+bin/
+obj/
+out/
+artifacts/
+TestResults/
+*.user
+*.suo
+*.cache
+.vs/
+.idea/
+.vscode/
+
+# Native CMake / C++ / CUDA build outputs
+native/build/
+native/out/
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+compile_commands.json
+*.obj
+*.o
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.dll
+*.so
+*.so.*
+*.dylib
+*.exe
+*.a
+
+# Model weights, large golden fixtures, and runtime caches (never commit)
+*.safetensors
+*.ckpt
+*.pt
+*.pth
+*.bin
+*.gguf
+*.npy
+*.npz
+models/
+weights/
+cache/
+diagnostics/
+
+# Python dev-only tools
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+
+# OS files
+.DS_Store
+Thumbs.db

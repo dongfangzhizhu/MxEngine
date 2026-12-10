@@ -1,0 +1,7 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <ProjectReference Include="..\MxEngine.Models.Abstractions\MxEngine.Models.Abstractions.csproj" />
+    <ProjectReference Include="..\MxEngine.Formats\MxEngine.Formats.csproj" />
+    <ProjectReference Include="..\MxEngine.Tokenizers\MxEngine.Tokenizers.csproj" />
+  </ItemGroup>
+</Project>

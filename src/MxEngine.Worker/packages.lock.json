@@ -1,0 +1,78 @@
+{
+  "version": 2,
+  "dependencies": {
+    "net8.0": {
+      "mxengine.engine": {
+        "type": "Project",
+        "dependencies": {
+          "MxEngine.Models.Abstractions": "[0.1.0-dev, )",
+          "MxEngine.Nodes.Sdk": "[0.1.0-dev, )",
+          "MxEngine.Sampling": "[0.1.0-dev, )"
+        }
+      },
+      "mxengine.formats": {
+        "type": "Project",
+        "dependencies": {
+          "MxEngine.Platform": "[0.1.0-dev, )"
+        }
+      },
+      "mxengine.interop": {
+        "type": "Project"
+      },
+      "mxengine.models.abstractions": {
+        "type": "Project",
+        "dependencies": {
+          "MxEngine.Runtime": "[0.1.0-dev, )"
+        }
+      },
+      "mxengine.models.mossimage": {
+        "type": "Project",
+        "dependencies": {
+          "MxEngine.Formats": "[0.1.0-dev, )",
+          "MxEngine.Models.Abstractions": "[0.1.0-dev, )",
+          "MxEngine.Tokenizers": "[0.1.0-dev, )"
+        }
+      },
+      "mxengine.nodes.core": {
+        "type": "Project",
+        "dependencies": {
+          "MxEngine.Nodes.Sdk": "[0.1.0-dev, )"
+        }
+      },
+      "mxengine.nodes.mossimage": {
+        "type": "Project",
+        "dependencies": {
+          "MxEngine.Nodes.Sdk": "[0.1.0-dev, )"
+        }
+      },
+      "mxengine.nodes.sdk": {
+        "type": "Project"
+      },
+      "mxengine.platform": {
+        "type": "Project"
+      },
+      "mxengine.plugins": {
+        "type": "Project",
+        "dependencies": {
+          "MxEngine.Nodes.Sdk": "[0.1.0-dev, )"
+        }
+      },
+      "mxengine.runtime": {
+        "type": "Project",
+        "dependencies": {
+          "MxEngine.Interop": "[0.1.0-dev, )",
+          "MxEngine.Platform": "[0.1.0-dev, )"
+        }
+      },
+      "mxengine.sampling": {
+        "type": "Project",
+        "dependencies": {
+          "MxEngine.Models.Abstractions": "[0.1.0-dev, )"
+        }
+      },
+      "mxengine.tokenizers": {
+        "type": "Project"
+      }
+    }
+  }
+}

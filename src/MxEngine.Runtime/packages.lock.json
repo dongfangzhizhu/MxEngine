@@ -1,0 +1,13 @@
+{
+  "version": 2,
+  "dependencies": {
+    "net8.0": {
+      "mxengine.interop": {
+        "type": "Project"
+      },
+      "mxengine.platform": {
+        "type": "Project"
+      }
+    }
+  }
+}

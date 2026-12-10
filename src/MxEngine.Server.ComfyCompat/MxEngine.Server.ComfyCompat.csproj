@@ -1,0 +1,6 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <!-- A-04: Completely standalone optional project; deleting it breaks nothing -->
+    <ProjectReference Include="..\MxEngine.Nodes.Sdk\MxEngine.Nodes.Sdk.csproj" />
+  </ItemGroup>
+</Project>

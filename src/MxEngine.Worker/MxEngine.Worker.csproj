@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\MxEngine.Engine\MxEngine.Engine.csproj" />
+    <ProjectReference Include="..\MxEngine.Models.MossImage\MxEngine.Models.MossImage.csproj" />
+    <ProjectReference Include="..\MxEngine.Nodes.Core\MxEngine.Nodes.Core.csproj" />
+    <ProjectReference Include="..\MxEngine.Nodes.MossImage\MxEngine.Nodes.MossImage.csproj" />
+    <ProjectReference Include="..\MxEngine.Plugins\MxEngine.Plugins.csproj" />
+  </ItemGroup>
+</Project>

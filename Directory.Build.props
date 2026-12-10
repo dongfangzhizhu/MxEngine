@@ -1,0 +1,34 @@
+<Project>
+  <PropertyGroup>
+    <!-- Root namespace/project prefix (D-07) -->
+    <MxRoot>MxEngine</MxRoot>
+
+    <!-- Target framework & language (D-06, K-01) -->
+    <TargetFramework>net8.0</TargetFramework>
+    <LangVersion>12.0</LangVersion>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+
+    <!-- Strict unsafe isolation: only MxEngine.Interop may override to true (C-10) -->
+    <AllowUnsafeBlocks>false</AllowUnsafeBlocks>
+
+    <!-- Analyzers & determinism (K-01, C-19) -->
+    <EnableNETAnalyzers>true</EnableNETAnalyzers>
+    <AnalysisLevel>latest-recommended</AnalysisLevel>
+    <Deterministic>true</Deterministic>
+    <Features>strict</Features>
+
+    <!-- Lock files for reproducible offline builds (C-06, C-19) -->
+    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+
+    <!-- Public API documentation comments (K-05) -->
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <!-- Disable CS1591 only in test projects via Directory.Build.props in tests/ -->
+
+    <!-- Metadata (D-08) -->
+    <Authors>MxEngine Contributors</Authors>
+    <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
+    <Version>0.1.0-dev</Version>
+  </PropertyGroup>
+</Project>

@@ -1,0 +1,30 @@
+# 第三方依赖与许可证登记册 (`docs/licenses/ledger.md`)
+
+> 受保护文件（AGENTS.md §15.2、C-04、C-16）。
+> 任何新增 NuGet / Native / Header-only 依赖必须经人类批准并登记在此表后方可合入。
+
+## 1. 托管依赖（NuGet，位于 `Directory.Packages.props`）
+
+| 名称 | 版本 | 许可证 | 用途 | 作用域 | 批准来源 |
+|---|---|---|---|---|---|
+| `Microsoft.NET.Test.Sdk` | `17.11.1` | MIT | 单元测试宿主 | 仅测试项目 | AGENTS.md §16.5 + M0 初始化 |
+| `xunit` | `2.9.2` | Apache-2.0 | 单元测试与架构测试框架 | 仅测试项目 | AGENTS.md §16.5 + M0 初始化 |
+| `xunit.runner.visualstudio` | `2.8.2` | Apache-2.0 | 测试运行器适配器 | 仅测试项目 | AGENTS.md §16.5 + M0 初始化 |
+
+## 2. 原生依赖（L0）
+
+| 名称 | 版本 | 许可证 | 用途 | 作用域 | 批准来源 |
+|---|---|---|---|---|---|
+| CUDA Runtime / Driver API / cuBLASLt / NVTX | 见 `docs/toolchain.lock.md` | NVIDIA CUDA EULA | L0 GPU 运行时、GEMM、Profiling | `native/` | AGENTS.md §16.5 |
+| cuDNN | `v9.17`（D-01） | NVIDIA cuDNN EULA | SDPA / Attention（M0 spike 验证） | `native/` | AGENTS.md §16.5 + 用户 M0 确认 |
+
+## 3. 开发期 Python 依赖（仅 `tools/`，不进入运行时，C-01）
+
+| 名称 | 版本 | 许可证 | 用途 | 作用域 | 批准来源 |
+|---|---|---|---|---|---|
+| *(待 `tools/golden/` 建立时登记并生成 `tools/requirements.lock`)* | - | - | - | `tools/` | AGENTS.md §16.5 |
+
+## 4. 禁止清单（C-02 / C-14 / §16.5）
+
+- 禁止：TorchSharp、libtorch、ONNX Runtime（Phase 1）、ILGPU、ManagedCuda、任何运行期 Python 组件。
+- 禁止：复制或翻译 ComfyUI `comfy/`（GPL-3.0）源码。

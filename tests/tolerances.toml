@@ -1,0 +1,31 @@
+# Protected file (AGENTS.md §6 N-05, §15.2)
+# Provisional defaults from AGENTS.md §6. Must be calibrated in M0/M2 and approved by human.
+format_version = 1
+status = "provisional"
+
+[op.fp32]
+max_rel_err = 1.0e-5
+
+[op.bf16]
+min_cosine = 0.9999
+
+[op.fp16]
+min_cosine = 0.9999
+
+[block]
+min_cosine = 0.999
+
+[model.dit_single_step_bf16]
+min_cosine = 0.998
+
+[model.dit_single_step_int8]
+min_cosine = 0.998
+
+[e2e.sampled_latent]
+# To be calibrated in M2
+min_cosine = -1.0
+
+[e2e.final_image]
+# To be calibrated in M2
+min_psnr = -1.0
+max_lpips = -1.0

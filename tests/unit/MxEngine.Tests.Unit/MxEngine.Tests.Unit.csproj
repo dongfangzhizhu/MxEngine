@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" />
+    <PackageReference Include="xunit" />
+    <PackageReference Include="xunit.runner.visualstudio" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\src\MxEngine.Formats\MxEngine.Formats.csproj" />
+    <ProjectReference Include="..\..\..\src\MxEngine.Interop\MxEngine.Interop.csproj" />
+    <ProjectReference Include="..\..\..\src\MxEngine.Platform\MxEngine.Platform.csproj" />
+  </ItemGroup>
+</Project>

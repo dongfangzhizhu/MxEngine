@@ -1,0 +1,9 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- A-60: Server does NOT load CUDA or models; it supervises Worker processes -->
+    <ProjectReference Include="..\MxEngine.Platform\MxEngine.Platform.csproj" />
+  </ItemGroup>
+</Project>

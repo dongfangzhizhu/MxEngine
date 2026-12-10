@@ -1,0 +1,26 @@
+{
+  "version": 2,
+  "dependencies": {
+    "net8.0": {
+      "mxengine.interop": {
+        "type": "Project"
+      },
+      "mxengine.models.abstractions": {
+        "type": "Project",
+        "dependencies": {
+          "MxEngine.Runtime": "[0.1.0-dev, )"
+        }
+      },
+      "mxengine.platform": {
+        "type": "Project"
+      },
+      "mxengine.runtime": {
+        "type": "Project",
+        "dependencies": {
+          "MxEngine.Interop": "[0.1.0-dev, )",
+          "MxEngine.Platform": "[0.1.0-dev, )"
+        }
+      }
+    }
+  }
+}
