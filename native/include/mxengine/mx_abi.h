@@ -2,7 +2,7 @@
 #define MXENGINE_MX_ABI_H
 
 /*
- * MxEngine L0 Public C ABI (v0.1 - pre-F-ABI-1 freeze)
+ * MxEngine L0 Public C ABI (v0.2 - pre-F-ABI-1 freeze)
  * Protected header (AGENTS.md §15.2, C-07, C-12, A-06..A-13).
  *
  * Rules:
@@ -29,7 +29,7 @@ extern "C" {
 #endif
 
 #define MX_ABI_VERSION_MAJOR 0u
-#define MX_ABI_VERSION_MINOR 1u
+#define MX_ABI_VERSION_MINOR 2u
 #define MX_ABI_VERSION ((MX_ABI_VERSION_MAJOR << 16u) | MX_ABI_VERSION_MINOR)
 
 #define MX_MAX_RANK 8
@@ -82,8 +82,18 @@ typedef enum mx_quant_scheme {
     MX_QUANT_MAX                 = 0x7FFFFFFF
 } mx_quant_scheme;
 
+/* Three-pool memory allocator categories (AGENTS.md A-18) */
+typedef enum mx_mem_pool {
+    MX_POOL_WEIGHT               = 0,
+    MX_POOL_ACTIVATION           = 1,
+    MX_POOL_PINNED_STAGING       = 2,
+    MX_POOL_MAX                  = 0x7FFFFFFF
+} mx_mem_pool;
+
 /* Opaque handles (AGENTS.md A-06, A-10) */
 typedef struct mx_ctx_t* mx_ctx;
+typedef struct mx_buf_t* mx_buf;
+typedef struct mx_plan_t* mx_plan;
 
 /* Context creation options (C-12) */
 typedef struct mx_ctx_options {
@@ -111,6 +121,22 @@ typedef struct mx_device_info {
     uint64_t reserved[4];
 } mx_device_info;
 
+/* Memory allocator observability snapshot (AGENTS.md A-22, A-23, C-12) */
+typedef struct mx_mem_stats {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    uint64_t vram_budget_bytes;
+    uint64_t weight_current_bytes;
+    uint64_t weight_peak_bytes;
+    uint64_t activation_current_bytes;
+    uint64_t activation_peak_bytes;
+    uint64_t pinned_current_bytes;
+    uint64_t pinned_peak_bytes;
+    uint64_t total_alloc_calls;
+    uint64_t total_free_calls;
+    uint64_t reserved[4];
+} mx_mem_stats;
+
 /* Arbitrary-rank tensor descriptor (AGENTS.md A-12, C-12) */
 typedef struct mx_tensor_desc {
     uint32_t struct_size;
@@ -124,6 +150,40 @@ typedef struct mx_tensor_desc {
     uint64_t reserved[4];
 } mx_tensor_desc;
 
+/* Row-major GEMM op descriptor: C[M, N] = alpha * op(A) @ op(B) + beta * C (C-12, N-01) */
+typedef struct mx_gemm_desc {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int32_t  m;
+    int32_t  n;
+    int32_t  k;
+    int32_t  dtype_a;             /* mx_dtype */
+    int32_t  dtype_b;             /* mx_dtype */
+    int32_t  dtype_c;             /* mx_dtype */
+    int32_t  trans_a;             /* 0 = N, 1 = T */
+    int32_t  trans_b;             /* 0 = N, 1 = T */
+    int32_t  quant_scheme;        /* mx_quant_scheme */
+    int32_t  segment_id;          /* Plan segment index (A-27) */
+    float    alpha;
+    float    beta;
+    mx_buf   a;
+    mx_buf   b;
+    mx_buf   c;
+    uint64_t reserved[4];
+} mx_gemm_desc;
+
+/* Compiled Plan metadata (AGENTS.md A-29, C-12, C-18) */
+typedef struct mx_plan_info {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    uint32_t op_count;
+    uint32_t segment_count;
+    uint32_t using_cuda_graph;    /* 1 if CUDA Graph captured, 0 if fallback */
+    uint32_t reserved_u32;
+    uint64_t workspace_bytes;
+    uint64_t reserved[4];
+} mx_plan_info;
+
 /* ABI version query (AGENTS.md A-08) */
 MX_API uint32_t mx_abi_version(void);
 
@@ -136,6 +196,23 @@ MX_API mx_status mx_device_query(int32_t device_index, mx_device_info* out_info)
 /* Context lifecycle (AGENTS.md A-06, A-10) */
 MX_API mx_status mx_ctx_create(const mx_ctx_options* options, mx_ctx* out_ctx);
 MX_API mx_status mx_ctx_destroy(mx_ctx ctx);
+MX_API mx_status mx_ctx_sync(mx_ctx ctx);
+MX_API mx_status mx_ctx_mem_stats(mx_ctx ctx, mx_mem_stats* out_stats);
+
+/* Three-pool buffer management (AGENTS.md A-18, A-22, A-23) */
+MX_API mx_status mx_buf_alloc(mx_ctx ctx, int32_t pool, uint64_t bytes, mx_buf* out_buf);
+MX_API mx_status mx_buf_free(mx_ctx ctx, mx_buf buf);
+MX_API mx_status mx_buf_host_ptr(mx_buf buf, void** out_ptr);
+MX_API mx_status mx_buf_copy_h2d_async(mx_ctx ctx, mx_buf dst_device, const void* src_host, uint64_t bytes, uint64_t dst_offset);
+MX_API mx_status mx_buf_copy_d2h_async(mx_ctx ctx, void* dst_host, mx_buf src_device, uint64_t bytes, uint64_t src_offset);
+
+/* Plan lifecycle: build -> compile (with CUDA Graph capture) -> run (AGENTS.md A-24..A-31) */
+MX_API mx_status mx_plan_create(mx_ctx ctx, mx_plan* out_plan);
+MX_API mx_status mx_plan_add_gemm(mx_plan plan, const mx_gemm_desc* desc);
+MX_API mx_status mx_plan_compile(mx_plan plan, int32_t enable_cuda_graph);
+MX_API mx_status mx_plan_get_info(mx_plan plan, mx_plan_info* out_info);
+MX_API mx_status mx_plan_run(mx_plan plan);
+MX_API mx_status mx_plan_destroy(mx_plan plan);
 
 #ifdef __cplusplus
 }

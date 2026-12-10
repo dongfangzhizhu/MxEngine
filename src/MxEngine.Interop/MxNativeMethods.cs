@@ -72,6 +72,19 @@ public enum MxQuantScheme : int
 }
 
 /// <summary>
+/// Three-pool memory allocator category matching <c>mx_mem_pool</c> (AGENTS.md A-18).
+/// </summary>
+public enum MxMemPool : int
+{
+    /// <summary>Immutable model weights pool.</summary>
+    Weight = 0,
+    /// <summary>Plan activation and workspace pool.</summary>
+    Activation = 1,
+    /// <summary>Pinned host staging pool for H2D/D2H.</summary>
+    PinnedStaging = 2,
+}
+
+/// <summary>
 /// Context creation options matching <c>mx_ctx_options</c> (AGENTS.md C-12).
 /// </summary>
 [StructLayout(LayoutKind.Sequential)]
@@ -136,6 +149,124 @@ public unsafe struct MxDeviceInfo
 }
 
 /// <summary>
+/// Memory allocator statistics matching <c>mx_mem_stats</c> (AGENTS.md A-22, C-12).
+/// </summary>
+[StructLayout(LayoutKind.Sequential)]
+public struct MxMemStats
+{
+    /// <summary>Size of this struct in bytes.</summary>
+    public uint StructSize;
+    /// <summary>Expected ABI version.</summary>
+    public uint AbiVersion;
+    /// <summary>Configured VRAM budget in bytes.</summary>
+    public ulong VramBudgetBytes;
+    /// <summary>Current weight pool allocation in bytes.</summary>
+    public ulong WeightCurrentBytes;
+    /// <summary>Peak weight pool allocation in bytes.</summary>
+    public ulong WeightPeakBytes;
+    /// <summary>Current activation pool allocation in bytes.</summary>
+    public ulong ActivationCurrentBytes;
+    /// <summary>Peak activation pool allocation in bytes.</summary>
+    public ulong ActivationPeakBytes;
+    /// <summary>Current pinned staging pool allocation in bytes.</summary>
+    public ulong PinnedCurrentBytes;
+    /// <summary>Peak pinned staging pool allocation in bytes.</summary>
+    public ulong PinnedPeakBytes;
+    /// <summary>Total allocation calls across all pools.</summary>
+    public ulong TotalAllocCalls;
+    /// <summary>Total free calls across all pools.</summary>
+    public ulong TotalFreeCalls;
+    /// <summary>Reserved padding.</summary>
+    public ulong Reserved0;
+    /// <summary>Reserved padding.</summary>
+    public ulong Reserved1;
+    /// <summary>Reserved padding.</summary>
+    public ulong Reserved2;
+    /// <summary>Reserved padding.</summary>
+    public ulong Reserved3;
+}
+
+/// <summary>
+/// Row-major GEMM op descriptor matching <c>mx_gemm_desc</c> (AGENTS.md C-12, N-01).
+/// </summary>
+[StructLayout(LayoutKind.Sequential)]
+public struct MxGemmDesc
+{
+    /// <summary>Size of this struct in bytes.</summary>
+    public uint StructSize;
+    /// <summary>Expected ABI version.</summary>
+    public uint AbiVersion;
+    /// <summary>Rows of op(A) and C.</summary>
+    public int M;
+    /// <summary>Columns of op(B) and C.</summary>
+    public int N;
+    /// <summary>Inner dimension K.</summary>
+    public int K;
+    /// <summary>DType of matrix A.</summary>
+    public MxDType DTypeA;
+    /// <summary>DType of matrix B.</summary>
+    public MxDType DTypeB;
+    /// <summary>DType of matrix C.</summary>
+    public MxDType DTypeC;
+    /// <summary>Transpose flag for A (0 or 1).</summary>
+    public int TransA;
+    /// <summary>Transpose flag for B (0 or 1).</summary>
+    public int TransB;
+    /// <summary>Quantization scheme.</summary>
+    public MxQuantScheme QuantScheme;
+    /// <summary>Plan segment index (AGENTS.md A-27).</summary>
+    public int SegmentId;
+    /// <summary>GEMM alpha scalar.</summary>
+    public float Alpha;
+    /// <summary>GEMM beta scalar.</summary>
+    public float Beta;
+    /// <summary>Opaque handle to buffer A.</summary>
+    public IntPtr A;
+    /// <summary>Opaque handle to buffer B.</summary>
+    public IntPtr B;
+    /// <summary>Opaque handle to buffer C.</summary>
+    public IntPtr C;
+    /// <summary>Reserved padding.</summary>
+    public ulong Reserved0;
+    /// <summary>Reserved padding.</summary>
+    public ulong Reserved1;
+    /// <summary>Reserved padding.</summary>
+    public ulong Reserved2;
+    /// <summary>Reserved padding.</summary>
+    public ulong Reserved3;
+}
+
+/// <summary>
+/// Compiled Plan metadata matching <c>mx_plan_info</c> (AGENTS.md A-29, C-12).
+/// </summary>
+[StructLayout(LayoutKind.Sequential)]
+public struct MxPlanInfo
+{
+    /// <summary>Size of this struct in bytes.</summary>
+    public uint StructSize;
+    /// <summary>Expected ABI version.</summary>
+    public uint AbiVersion;
+    /// <summary>Total op count in the Plan.</summary>
+    public uint OpCount;
+    /// <summary>Distinct segment count in the Plan.</summary>
+    public uint SegmentCount;
+    /// <summary>Non-zero if CUDA Graph capture succeeded.</summary>
+    public uint UsingCudaGraph;
+    /// <summary>Reserved alignment padding.</summary>
+    public uint ReservedU32;
+    /// <summary>Allocated workspace size in bytes.</summary>
+    public ulong WorkspaceBytes;
+    /// <summary>Reserved padding.</summary>
+    public ulong Reserved0;
+    /// <summary>Reserved padding.</summary>
+    public ulong Reserved1;
+    /// <summary>Reserved padding.</summary>
+    public ulong Reserved2;
+    /// <summary>Reserved padding.</summary>
+    public ulong Reserved3;
+}
+
+/// <summary>
 /// SafeHandle wrapper for opaque <c>mx_ctx</c> handle (AGENTS.md A-06, K-03).
 /// </summary>
 public sealed class MxContextHandle : SafeHandle
@@ -157,12 +288,33 @@ public sealed class MxContextHandle : SafeHandle
 }
 
 /// <summary>
+/// SafeHandle wrapper for opaque <c>mx_plan</c> handle (AGENTS.md A-06, K-03).
+/// </summary>
+public sealed class MxPlanHandle : SafeHandle
+{
+    /// <summary>Initializes an empty plan handle.</summary>
+    public MxPlanHandle()
+        : base(IntPtr.Zero, ownsHandle: true)
+    {
+    }
+
+    /// <inheritdoc />
+    public override bool IsInvalid => handle == IntPtr.Zero;
+
+    /// <inheritdoc />
+    protected override bool ReleaseHandle()
+    {
+        return MxNativeMethods.PlanDestroy(handle) == MxStatus.Ok;
+    }
+}
+
+/// <summary>
 /// Low-level P/Invoke bindings for <c>mxengine_native</c> (AGENTS.md C-02, C-10, A-08).
 /// </summary>
 public static partial class MxNativeMethods
 {
-    /// <summary>Expected L0 ABI version (0.1).</summary>
-    public const uint ExpectedAbiVersion = (0u << 16) | 1u;
+    /// <summary>Expected L0 ABI version (0.2).</summary>
+    public const uint ExpectedAbiVersion = (0u << 16) | 2u;
 
     private const string LibraryName = "mxengine_native";
 
@@ -186,6 +338,58 @@ public static partial class MxNativeMethods
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
     internal static partial MxStatus ContextDestroy(IntPtr context);
 
+    [LibraryImport(LibraryName, EntryPoint = "mx_ctx_sync")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativeContextSync(MxContextHandle context);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_ctx_mem_stats")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativeContextMemStats(MxContextHandle context, ref MxMemStats stats);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_buf_alloc")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativeBufAlloc(MxContextHandle context, MxMemPool pool, ulong bytes, out IntPtr buf);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_buf_free")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativeBufFree(MxContextHandle context, IntPtr buf);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_buf_host_ptr")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativeBufHostPtr(IntPtr buf, out IntPtr ptr);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_buf_copy_h2d_async")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativeBufCopyH2DAsync(MxContextHandle context, IntPtr dstDevice, IntPtr srcHost, ulong bytes, ulong dstOffset);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_buf_copy_d2h_async")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativeBufCopyD2HAsync(MxContextHandle context, IntPtr dstHost, IntPtr srcDevice, ulong bytes, ulong srcOffset);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_plan_create")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativePlanCreate(MxContextHandle context, out MxPlanHandle plan);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_plan_add_gemm")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativePlanAddGemm(MxPlanHandle plan, in MxGemmDesc desc);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_plan_compile")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativePlanCompile(MxPlanHandle plan, int enableCudaGraph);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_plan_get_info")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativePlanGetInfo(MxPlanHandle plan, ref MxPlanInfo info);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_plan_run")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativePlanRun(MxPlanHandle plan);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_plan_destroy")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    internal static partial MxStatus PlanDestroy(IntPtr plan);
+
     /// <summary>Returns the compiled L0 ABI version.</summary>
     public static uint GetAbiVersion() => NativeGetAbiVersion();
 
@@ -195,10 +399,87 @@ public static partial class MxNativeMethods
     /// <summary>Creates a new L0 execution context.</summary>
     public static MxStatus ContextCreate(in MxCtxOptions options, out MxContextHandle context) => NativeContextCreate(in options, out context);
 
+    /// <summary>Synchronizes the context's compute stream.</summary>
+    public static MxStatus ContextSync(MxContextHandle context) => NativeContextSync(context);
+
+    /// <summary>Queries current memory pool statistics.</summary>
+    public static MxStatus ContextMemStats(MxContextHandle context, ref MxMemStats stats) => NativeContextMemStats(context, ref stats);
+
+    /// <summary>Allocates a buffer in the specified memory pool.</summary>
+    public static MxStatus BufAlloc(MxContextHandle context, MxMemPool pool, ulong bytes, out IntPtr buf) =>
+        NativeBufAlloc(context, pool, bytes, out buf);
+
+    /// <summary>Frees a buffer previously allocated by <see cref="BufAlloc"/>.</summary>
+    public static MxStatus BufFree(MxContextHandle context, IntPtr buf) => NativeBufFree(context, buf);
+
+    /// <summary>Gets the host address for a pinned staging buffer.</summary>
+    public static MxStatus BufHostPtr(IntPtr buf, out IntPtr hostAddress) => NativeBufHostPtr(buf, out hostAddress);
+
+    /// <summary>Copies bytes asynchronously from pinned/host memory to a device buffer.</summary>
+    public static MxStatus BufCopyH2DAsync(MxContextHandle context, IntPtr dstDevice, IntPtr srcHost, ulong bytes, ulong dstOffset = 0) =>
+        NativeBufCopyH2DAsync(context, dstDevice, srcHost, bytes, dstOffset);
+
+    /// <summary>Copies bytes asynchronously from a device buffer to pinned/host memory.</summary>
+    public static MxStatus BufCopyD2HAsync(MxContextHandle context, IntPtr dstHost, IntPtr srcDevice, ulong bytes, ulong srcOffset = 0) =>
+        NativeBufCopyD2HAsync(context, dstHost, srcDevice, bytes, srcOffset);
+
+    /// <summary>Copies a managed span to a device buffer via a temporary fixed pin.</summary>
+    public static unsafe MxStatus CopySpanH2DAsync<T>(MxContextHandle context, IntPtr dstDevice, ReadOnlySpan<T> src, ulong dstOffset = 0)
+        where T : unmanaged
+    {
+        fixed (T* ptr = src)
+        {
+            return NativeBufCopyH2DAsync(context, dstDevice, (IntPtr)ptr, (ulong)src.Length * (ulong)sizeof(T), dstOffset);
+        }
+    }
+
+    /// <summary>Copies from a device buffer into a managed span via a temporary fixed pin.</summary>
+    public static unsafe MxStatus CopySpanD2HAsync<T>(MxContextHandle context, Span<T> dst, IntPtr srcDevice, ulong srcOffset = 0)
+        where T : unmanaged
+    {
+        fixed (T* ptr = dst)
+        {
+            return NativeBufCopyD2HAsync(context, (IntPtr)ptr, srcDevice, (ulong)dst.Length * (ulong)sizeof(T), srcOffset);
+        }
+    }
+
+    /// <summary>Copies bytes from a stream directly into a pinned staging buffer in chunks without full managed buffering.</summary>
+    public static unsafe void CopyStreamToPinned(Stream source, IntPtr pinnedHostPtr, long byteCount)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        Span<byte> dst = new((void*)pinnedHostPtr, checked((int)byteCount));
+        source.ReadExactly(dst);
+    }
+
+    /// <summary>Creates an empty Plan bound to a context.</summary>
+    public static MxStatus PlanCreate(MxContextHandle context, out MxPlanHandle plan) => NativePlanCreate(context, out plan);
+
+    /// <summary>Appends a GEMM op to an uncompiled Plan.</summary>
+    public static MxStatus PlanAddGemm(MxPlanHandle plan, in MxGemmDesc desc) => NativePlanAddGemm(plan, in desc);
+
+    /// <summary>Compiles a Plan and optionally captures a CUDA Graph.</summary>
+    public static MxStatus PlanCompile(MxPlanHandle plan, bool enableCudaGraph = true) =>
+        NativePlanCompile(plan, enableCudaGraph ? 1 : 0);
+
+    /// <summary>Queries compiled Plan metadata.</summary>
+    public static MxStatus PlanGetInfo(MxPlanHandle plan, ref MxPlanInfo info) => NativePlanGetInfo(plan, ref info);
+
+    /// <summary>Executes a compiled Plan on the context stream (zero allocations on hot path).</summary>
+    public static MxStatus PlanRun(MxPlanHandle plan) => NativePlanRun(plan);
+
     /// <summary>Returns the thread-local last error message as a managed string.</summary>
     public static string GetLastError()
     {
         IntPtr ptr = NativeGetLastErrorPtr();
         return Marshal.PtrToStringUTF8(ptr) ?? string.Empty;
+    }
+
+    /// <summary>Registers an explicit native library resolver for a specific directory (AGENTS.md §11).</summary>
+    public static void SetNativeLibrarySearchPath(string nativeLibraryFullPath)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(nativeLibraryFullPath);
+        NativeLibrary.SetDllImportResolver(
+            typeof(MxNativeMethods).Assembly,
+            (name, _, _) => name == LibraryName ? NativeLibrary.Load(nativeLibraryFullPath) : IntPtr.Zero);
     }
 }
