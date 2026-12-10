@@ -7,6 +7,7 @@
   <ItemGroup>
     <ProjectReference Include="..\..\..\src\MxEngine.Formats\MxEngine.Formats.csproj" />
     <ProjectReference Include="..\..\..\src\MxEngine.Interop\MxEngine.Interop.csproj" />
+    <ProjectReference Include="..\..\..\src\MxEngine.Models.MossImage\MxEngine.Models.MossImage.csproj" />
     <ProjectReference Include="..\..\..\src\MxEngine.Platform\MxEngine.Platform.csproj" />
   </ItemGroup>
 </Project>

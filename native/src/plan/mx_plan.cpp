@@ -1,4 +1,5 @@
 #include "core/mx_internal.hpp"
+#include "kernels/mx_kernels.hpp"
 
 #include <nvtx3/nvToolsExt.h>
 
@@ -18,8 +19,32 @@ bool map_cuda_dtype(int32_t dt, cudaDataType_t* out_dt) noexcept {
     }
 }
 
-struct CompiledGemmOp {
-    mx_gemm_desc desc{};
+enum class PlanOpKind : int32_t {
+    Gemm = 0,
+    RmsNorm = 1,
+    ResidualGate = 2,
+    Situ = 3,
+    SplitQkv = 4,
+    Rope = 5,
+    Sdpa = 6,
+    Fwht256 = 7,
+    DequantI8 = 8,
+};
+
+struct CompiledPlanOp {
+    PlanOpKind kind = PlanOpKind::Gemm;
+    int32_t segment_id = 0;
+
+    mx_gemm_desc gemm{};
+    mx_rmsnorm_desc rmsnorm{};
+    mx_residual_gate_desc res_gate{};
+    mx_situ_desc situ{};
+    mx_split_qkv_desc split_qkv{};
+    mx_rope_desc rope{};
+    mx_sdpa_desc sdpa{};
+    mx_fwht256_desc fwht256{};
+    mx_dequant_i8_desc dequant_i8{};
+
     cublasLtMatmulDesc_t op_desc = nullptr;
     cublasLtMatrixLayout_t layout_a = nullptr;
     cublasLtMatrixLayout_t layout_b = nullptr;
@@ -39,7 +64,7 @@ struct CompiledGemmOp {
 
 struct mx_plan_t {
     mx_ctx_t* ctx = nullptr;
-    std::vector<CompiledGemmOp> ops;
+    std::vector<CompiledPlanOp> ops;
     bool compiled = false;
     bool using_cuda_graph = false;
     uint32_t segment_count = 0;
@@ -73,32 +98,146 @@ namespace {
 
 mx_status execute_ops_eager(mx_plan_t* plan) noexcept {
     nvtxRangePushA("plan.execute_eager");
+    cudaStream_t stream = plan->ctx->compute_stream;
+
     for (const auto& op : plan->ops) {
-        nvtxRangePushA("blas.gemm.cublaslt");
-        // Row-major C[M, N] = op(A) @ op(B) mapped to column-major cuBLASLt:
-        // C^T[N, M] = op(B)^T @ op(A)^T
-        const float alpha = op.desc.alpha;
-        const float beta = op.desc.beta;
-        cublasStatus_t cst = cublasLtMatmul(
-            plan->ctx->cublas_lt,
-            op.op_desc,
-            &alpha,
-            op.desc.b->ptr, op.layout_b,
-            op.desc.a->ptr, op.layout_a,
-            &beta,
-            op.desc.c->ptr, op.layout_c,
-            op.desc.c->ptr, op.layout_c,
-            op.has_algo ? &op.algo : nullptr,
-            plan->workspace_buf ? plan->workspace_buf->ptr : nullptr,
-            static_cast<size_t>(plan->workspace_bytes),
-            plan->ctx->compute_stream);
-        nvtxRangePop();
-        if (cst != CUBLAS_STATUS_SUCCESS) {
+        mx_status st = MX_STATUS_OK;
+        switch (op.kind) {
+            case PlanOpKind::Gemm: {
+                nvtxRangePushA("blas.gemm.cublaslt");
+                const float alpha = op.gemm.alpha;
+                const float beta = op.gemm.beta;
+                cublasStatus_t cst = cublasLtMatmul(
+                    plan->ctx->cublas_lt,
+                    op.op_desc,
+                    &alpha,
+                    op.gemm.b->ptr, op.layout_b,
+                    op.gemm.a->ptr, op.layout_a,
+                    &beta,
+                    op.gemm.c->ptr, op.layout_c,
+                    op.gemm.c->ptr, op.layout_c,
+                    op.has_algo ? &op.algo : nullptr,
+                    plan->workspace_buf ? plan->workspace_buf->ptr : nullptr,
+                    static_cast<size_t>(plan->workspace_bytes),
+                    stream);
+                nvtxRangePop();
+                if (cst != CUBLAS_STATUS_SUCCESS) {
+                    st = mx::detail::map_cublas_error(cst, "cublasLtMatmul");
+                }
+                break;
+            }
+            case PlanOpKind::RmsNorm:
+                st = mx::kernels::launch_rmsnorm(
+                    stream,
+                    op.rmsnorm.dtype,
+                    op.rmsnorm.x->ptr,
+                    op.rmsnorm.weight->ptr,
+                    op.rmsnorm.shift ? op.rmsnorm.shift->ptr : nullptr,
+                    op.rmsnorm.scale ? op.rmsnorm.scale->ptr : nullptr,
+                    op.rmsnorm.y->ptr,
+                    op.rmsnorm.rows,
+                    op.rmsnorm.hidden_dim,
+                    op.rmsnorm.eps);
+                break;
+            case PlanOpKind::ResidualGate:
+                st = mx::kernels::launch_residual_gate(
+                    stream,
+                    op.res_gate.dtype,
+                    op.res_gate.x->ptr,
+                    op.res_gate.residual->ptr,
+                    op.res_gate.gate->ptr,
+                    op.res_gate.out->ptr,
+                    op.res_gate.rows,
+                    op.res_gate.hidden_dim);
+                break;
+            case PlanOpKind::Situ:
+                st = mx::kernels::launch_situ(
+                    stream,
+                    op.situ.dtype,
+                    op.situ.up_gate->ptr,
+                    op.situ.out->ptr,
+                    op.situ.rows,
+                    op.situ.ffn_dim);
+                break;
+            case PlanOpKind::SplitQkv:
+                st = mx::kernels::launch_split_qkv(
+                    stream,
+                    op.split_qkv.dtype,
+                    op.split_qkv.qkv->ptr,
+                    op.split_qkv.q->ptr,
+                    op.split_qkv.k->ptr,
+                    op.split_qkv.v->ptr,
+                    op.split_qkv.rows,
+                    op.split_qkv.dim);
+                break;
+            case PlanOpKind::Rope:
+                st = mx::kernels::launch_rope_apply(
+                    stream,
+                    op.rope.dtype,
+                    op.rope.x->ptr,
+                    op.rope.rope_sin_cos->ptr,
+                    op.rope.out->ptr,
+                    op.rope.seq_len,
+                    op.rope.num_heads,
+                    op.rope.head_dim);
+                break;
+            case PlanOpKind::Sdpa:
+                st = mx::kernels::launch_sdpa(
+                    stream,
+                    op.sdpa.dtype,
+                    op.sdpa.q->ptr,
+                    op.sdpa.k->ptr,
+                    op.sdpa.v->ptr,
+                    op.sdpa.out->ptr,
+                    op.sdpa.seq_len,
+                    op.sdpa.num_heads,
+                    op.sdpa.head_dim);
+                break;
+            case PlanOpKind::Fwht256:
+                st = mx::kernels::launch_fwht256(
+                    stream,
+                    op.fwht256.dtype,
+                    op.fwht256.x->ptr,
+                    op.fwht256.out->ptr,
+                    op.fwht256.rows,
+                    op.fwht256.cols);
+                break;
+            case PlanOpKind::DequantI8:
+                st = mx::kernels::launch_dequant_i8_rowwise(
+                    stream,
+                    op.dequant_i8.out_dtype,
+                    static_cast<const int8_t*>(op.dequant_i8.weight_i8->ptr),
+                    static_cast<const float*>(op.dequant_i8.weight_scale->ptr),
+                    op.dequant_i8.out->ptr,
+                    op.dequant_i8.rows,
+                    op.dequant_i8.cols);
+                break;
+        }
+        if (st != MX_STATUS_OK) {
             nvtxRangePop();
-            return mx::detail::map_cublas_error(cst, "cublasLtMatmul");
+            return st;
         }
     }
+
     nvtxRangePop();
+    return MX_STATUS_OK;
+}
+
+template <typename TDesc>
+mx_status validate_plan_add(mx_plan plan, const TDesc* desc, const char* name) noexcept {
+    mx::detail::set_last_error("");
+    if (plan == nullptr || desc == nullptr) {
+        mx::detail::set_last_error("plan or desc is null");
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    if (plan->compiled) {
+        mx::detail::set_last_error("cannot add ops to an already compiled plan");
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    if (desc->struct_size < sizeof(TDesc) || desc->abi_version != MX_ABI_VERSION) {
+        mx::detail::set_last_error(name);
+        return MX_ERR_ABI_MISMATCH;
+    }
     return MX_STATUS_OK;
 }
 
@@ -124,31 +263,147 @@ MX_API mx_status mx_plan_create(mx_ctx ctx, mx_plan* out_plan) {
 }
 
 MX_API mx_status mx_plan_add_gemm(mx_plan plan, const mx_gemm_desc* desc) {
-    mx::detail::set_last_error("");
-    if (plan == nullptr || desc == nullptr) {
-        mx::detail::set_last_error("plan or desc is null");
-        return MX_ERR_INVALID_ARGUMENT;
-    }
-    if (plan->compiled) {
-        mx::detail::set_last_error("cannot add ops to an already compiled plan");
-        return MX_ERR_INVALID_ARGUMENT;
-    }
-    if (desc->struct_size < sizeof(mx_gemm_desc) || desc->abi_version != MX_ABI_VERSION) {
-        mx::detail::set_last_error("mx_gemm_desc struct_size or abi_version mismatch");
-        return MX_ERR_ABI_MISMATCH;
-    }
+    mx_status st = validate_plan_add(plan, desc, "mx_gemm_desc ABI mismatch");
+    if (st != MX_STATUS_OK) return st;
     if (desc->m <= 0 || desc->n <= 0 || desc->k <= 0 ||
         desc->a == nullptr || desc->b == nullptr || desc->c == nullptr) {
         mx::detail::set_last_error("invalid GEMM dimensions or null buffer");
         return MX_ERR_INVALID_ARGUMENT;
     }
     if (desc->quant_scheme != MX_QUANT_NONE) {
-        mx::detail::set_last_error("quantized GEMM not yet implemented in Spike 1");
+        mx::detail::set_last_error("quantized GEMM direct op not yet enabled; use fwht256 + dequant_i8 + gemm");
         return MX_ERR_UNSUPPORTED;
     }
+    CompiledPlanOp op{};
+    op.kind = PlanOpKind::Gemm;
+    op.segment_id = desc->segment_id;
+    op.gemm = *desc;
+    plan->ops.push_back(op);
+    return MX_STATUS_OK;
+}
 
-    CompiledGemmOp op{};
-    op.desc = *desc;
+MX_API mx_status mx_plan_add_rmsnorm(mx_plan plan, const mx_rmsnorm_desc* desc) {
+    mx_status st = validate_plan_add(plan, desc, "mx_rmsnorm_desc ABI mismatch");
+    if (st != MX_STATUS_OK) return st;
+    if (desc->rows <= 0 || desc->hidden_dim <= 0 || desc->x == nullptr || desc->weight == nullptr || desc->y == nullptr) {
+        mx::detail::set_last_error("invalid rmsnorm args");
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    CompiledPlanOp op{};
+    op.kind = PlanOpKind::RmsNorm;
+    op.segment_id = desc->segment_id;
+    op.rmsnorm = *desc;
+    plan->ops.push_back(op);
+    return MX_STATUS_OK;
+}
+
+MX_API mx_status mx_plan_add_residual_gate(mx_plan plan, const mx_residual_gate_desc* desc) {
+    mx_status st = validate_plan_add(plan, desc, "mx_residual_gate_desc ABI mismatch");
+    if (st != MX_STATUS_OK) return st;
+    if (desc->rows <= 0 || desc->hidden_dim <= 0 ||
+        desc->x == nullptr || desc->residual == nullptr || desc->gate == nullptr || desc->out == nullptr) {
+        mx::detail::set_last_error("invalid residual_gate args");
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    CompiledPlanOp op{};
+    op.kind = PlanOpKind::ResidualGate;
+    op.segment_id = desc->segment_id;
+    op.res_gate = *desc;
+    plan->ops.push_back(op);
+    return MX_STATUS_OK;
+}
+
+MX_API mx_status mx_plan_add_situ(mx_plan plan, const mx_situ_desc* desc) {
+    mx_status st = validate_plan_add(plan, desc, "mx_situ_desc ABI mismatch");
+    if (st != MX_STATUS_OK) return st;
+    if (desc->rows <= 0 || desc->ffn_dim <= 0 || desc->up_gate == nullptr || desc->out == nullptr) {
+        mx::detail::set_last_error("invalid situ args");
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    CompiledPlanOp op{};
+    op.kind = PlanOpKind::Situ;
+    op.segment_id = desc->segment_id;
+    op.situ = *desc;
+    plan->ops.push_back(op);
+    return MX_STATUS_OK;
+}
+
+MX_API mx_status mx_plan_add_split_qkv(mx_plan plan, const mx_split_qkv_desc* desc) {
+    mx_status st = validate_plan_add(plan, desc, "mx_split_qkv_desc ABI mismatch");
+    if (st != MX_STATUS_OK) return st;
+    if (desc->rows <= 0 || desc->dim <= 0 ||
+        desc->qkv == nullptr || desc->q == nullptr || desc->k == nullptr || desc->v == nullptr) {
+        mx::detail::set_last_error("invalid split_qkv args");
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    CompiledPlanOp op{};
+    op.kind = PlanOpKind::SplitQkv;
+    op.segment_id = desc->segment_id;
+    op.split_qkv = *desc;
+    plan->ops.push_back(op);
+    return MX_STATUS_OK;
+}
+
+MX_API mx_status mx_plan_add_rope(mx_plan plan, const mx_rope_desc* desc) {
+    mx_status st = validate_plan_add(plan, desc, "mx_rope_desc ABI mismatch");
+    if (st != MX_STATUS_OK) return st;
+    if (desc->seq_len <= 0 || desc->num_heads <= 0 || desc->head_dim <= 0 ||
+        desc->x == nullptr || desc->rope_sin_cos == nullptr || desc->out == nullptr) {
+        mx::detail::set_last_error("invalid rope args");
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    CompiledPlanOp op{};
+    op.kind = PlanOpKind::Rope;
+    op.segment_id = desc->segment_id;
+    op.rope = *desc;
+    plan->ops.push_back(op);
+    return MX_STATUS_OK;
+}
+
+MX_API mx_status mx_plan_add_sdpa(mx_plan plan, const mx_sdpa_desc* desc) {
+    mx_status st = validate_plan_add(plan, desc, "mx_sdpa_desc ABI mismatch");
+    if (st != MX_STATUS_OK) return st;
+    if (desc->seq_len <= 0 || desc->num_heads <= 0 || desc->head_dim <= 0 ||
+        desc->q == nullptr || desc->k == nullptr || desc->v == nullptr || desc->out == nullptr) {
+        mx::detail::set_last_error("invalid sdpa args");
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    CompiledPlanOp op{};
+    op.kind = PlanOpKind::Sdpa;
+    op.segment_id = desc->segment_id;
+    op.sdpa = *desc;
+    plan->ops.push_back(op);
+    return MX_STATUS_OK;
+}
+
+MX_API mx_status mx_plan_add_fwht256(mx_plan plan, const mx_fwht256_desc* desc) {
+    mx_status st = validate_plan_add(plan, desc, "mx_fwht256_desc ABI mismatch");
+    if (st != MX_STATUS_OK) return st;
+    if (desc->rows <= 0 || desc->cols <= 0 || (desc->cols % 256) != 0 ||
+        desc->x == nullptr || desc->out == nullptr) {
+        mx::detail::set_last_error("invalid fwht256 args");
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    CompiledPlanOp op{};
+    op.kind = PlanOpKind::Fwht256;
+    op.segment_id = desc->segment_id;
+    op.fwht256 = *desc;
+    plan->ops.push_back(op);
+    return MX_STATUS_OK;
+}
+
+MX_API mx_status mx_plan_add_dequant_i8(mx_plan plan, const mx_dequant_i8_desc* desc) {
+    mx_status st = validate_plan_add(plan, desc, "mx_dequant_i8_desc ABI mismatch");
+    if (st != MX_STATUS_OK) return st;
+    if (desc->rows <= 0 || desc->cols <= 0 ||
+        desc->weight_i8 == nullptr || desc->weight_scale == nullptr || desc->out == nullptr) {
+        mx::detail::set_last_error("invalid dequant_i8 args");
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    CompiledPlanOp op{};
+    op.kind = PlanOpKind::DequantI8;
+    op.segment_id = desc->segment_id;
+    op.dequant_i8 = *desc;
     plan->ops.push_back(op);
     return MX_STATUS_OK;
 }
@@ -165,35 +420,36 @@ MX_API mx_status mx_plan_compile(mx_plan plan, int32_t enable_cuda_graph) {
     }
 
     mx_status st = mx::detail::map_cuda_error(cudaSetDevice(plan->ctx->device_index), "cudaSetDevice");
-    if (st != MX_STATUS_OK) {
-        return st;
+    if (st != MX_STATUS_OK) return st;
+
+    bool has_gemm = false;
+    for (const auto& op : plan->ops) {
+        if (op.kind == PlanOpKind::Gemm) { has_gemm = true; break; }
     }
 
-    // Reserve a fixed 32 MiB cuBLASLt workspace in the activation pool (A-18, C-09)
     constexpr uint64_t kWorkspaceBytes = 32ULL * 1024ULL * 1024ULL;
-    if (!plan->ops.empty()) {
+    if (has_gemm) {
         st = mx_buf_alloc(plan->ctx, MX_POOL_ACTIVATION, kWorkspaceBytes, &plan->workspace_buf);
-        if (st != MX_STATUS_OK) {
-            return st;
-        }
+        if (st != MX_STATUS_OK) return st;
         plan->workspace_bytes = kWorkspaceBytes;
     }
 
     std::set<int32_t> segments;
     for (auto& op : plan->ops) {
-        segments.insert(op.desc.segment_id);
+        segments.insert(op.segment_id);
+        if (op.kind != PlanOpKind::Gemm) continue;
 
         cudaDataType_t dt_a{}, dt_b{}, dt_c{};
-        if (!map_cuda_dtype(op.desc.dtype_a, &dt_a) ||
-            !map_cuda_dtype(op.desc.dtype_b, &dt_b) ||
-            !map_cuda_dtype(op.desc.dtype_c, &dt_c)) {
+        if (!map_cuda_dtype(op.gemm.dtype_a, &dt_a) ||
+            !map_cuda_dtype(op.gemm.dtype_b, &dt_b) ||
+            !map_cuda_dtype(op.gemm.dtype_c, &dt_c)) {
             mx::detail::set_last_error("unsupported GEMM dtype");
             return MX_ERR_UNSUPPORTED;
         }
 
         // N-01: Always accumulate in FP32; use PEDANTIC for pure FP32 to avoid silent TF32 truncation
         const cublasComputeType_t compute_type =
-            (op.desc.dtype_a == MX_DTYPE_F32 && op.desc.dtype_b == MX_DTYPE_F32)
+            (op.gemm.dtype_a == MX_DTYPE_F32 && op.gemm.dtype_b == MX_DTYPE_F32)
                 ? CUBLAS_COMPUTE_32F_PEDANTIC
                 : CUBLAS_COMPUTE_32F;
         cublasStatus_t cst = cublasLtMatmulDescCreate(&op.op_desc, compute_type, CUDA_R_32F);
@@ -201,65 +457,41 @@ MX_API mx_status mx_plan_compile(mx_plan plan, int32_t enable_cuda_graph) {
             return mx::detail::map_cublas_error(cst, "cublasLtMatmulDescCreate");
         }
 
-        // Row-major C[M, N] = op(A) @ op(B) => Col-major C^T[N, M] = op(B)^T @ op(A)^T
-        cublasOperation_t op_a_col = op.desc.trans_b ? CUBLAS_OP_T : CUBLAS_OP_N;
-        cublasOperation_t op_b_col = op.desc.trans_a ? CUBLAS_OP_T : CUBLAS_OP_N;
+        cublasOperation_t op_a_col = op.gemm.trans_b ? CUBLAS_OP_T : CUBLAS_OP_N;
+        cublasOperation_t op_b_col = op.gemm.trans_a ? CUBLAS_OP_T : CUBLAS_OP_N;
         cst = cublasLtMatmulDescSetAttribute(op.op_desc, CUBLASLT_MATMUL_DESC_TRANSA, &op_a_col, sizeof(op_a_col));
-        if (cst != CUBLAS_STATUS_SUCCESS) {
-            return mx::detail::map_cublas_error(cst, "cublasLtMatmulDescSetAttribute(TRANSA)");
-        }
+        if (cst != CUBLAS_STATUS_SUCCESS) return mx::detail::map_cublas_error(cst, "TRANSA");
         cst = cublasLtMatmulDescSetAttribute(op.op_desc, CUBLASLT_MATMUL_DESC_TRANSB, &op_b_col, sizeof(op_b_col));
-        if (cst != CUBLAS_STATUS_SUCCESS) {
-            return mx::detail::map_cublas_error(cst, "cublasLtMatmulDescSetAttribute(TRANSB)");
-        }
+        if (cst != CUBLAS_STATUS_SUCCESS) return mx::detail::map_cublas_error(cst, "TRANSB");
 
-        // In col-major view:
-        // B (row-major [K, N] if !trans_b, [N, K] if trans_b) -> col-major [N, K] or [K, N]
-        const uint64_t b_rows = op.desc.trans_b ? static_cast<uint64_t>(op.desc.k) : static_cast<uint64_t>(op.desc.n);
-        const uint64_t b_cols = op.desc.trans_b ? static_cast<uint64_t>(op.desc.n) : static_cast<uint64_t>(op.desc.k);
-        // A (row-major [M, K] if !trans_a, [K, M] if trans_a) -> col-major [K, M] or [M, K]
-        const uint64_t a_rows = op.desc.trans_a ? static_cast<uint64_t>(op.desc.m) : static_cast<uint64_t>(op.desc.k);
-        const uint64_t a_cols = op.desc.trans_a ? static_cast<uint64_t>(op.desc.k) : static_cast<uint64_t>(op.desc.m);
+        const uint64_t b_rows = op.gemm.trans_b ? static_cast<uint64_t>(op.gemm.k) : static_cast<uint64_t>(op.gemm.n);
+        const uint64_t b_cols = op.gemm.trans_b ? static_cast<uint64_t>(op.gemm.n) : static_cast<uint64_t>(op.gemm.k);
+        const uint64_t a_rows = op.gemm.trans_a ? static_cast<uint64_t>(op.gemm.m) : static_cast<uint64_t>(op.gemm.k);
+        const uint64_t a_cols = op.gemm.trans_a ? static_cast<uint64_t>(op.gemm.k) : static_cast<uint64_t>(op.gemm.m);
 
         cst = cublasLtMatrixLayoutCreate(&op.layout_b, dt_b, b_rows, b_cols, static_cast<int64_t>(b_rows));
-        if (cst != CUBLAS_STATUS_SUCCESS) {
-            return mx::detail::map_cublas_error(cst, "cublasLtMatrixLayoutCreate(B)");
-        }
+        if (cst != CUBLAS_STATUS_SUCCESS) return mx::detail::map_cublas_error(cst, "layout_b");
         cst = cublasLtMatrixLayoutCreate(&op.layout_a, dt_a, a_rows, a_cols, static_cast<int64_t>(a_rows));
-        if (cst != CUBLAS_STATUS_SUCCESS) {
-            return mx::detail::map_cublas_error(cst, "cublasLtMatrixLayoutCreate(A)");
-        }
+        if (cst != CUBLAS_STATUS_SUCCESS) return mx::detail::map_cublas_error(cst, "layout_a");
         cst = cublasLtMatrixLayoutCreate(
             &op.layout_c, dt_c,
-            static_cast<uint64_t>(op.desc.n),
-            static_cast<uint64_t>(op.desc.m),
-            static_cast<int64_t>(op.desc.n));
-        if (cst != CUBLAS_STATUS_SUCCESS) {
-            return mx::detail::map_cublas_error(cst, "cublasLtMatrixLayoutCreate(C)");
-        }
+            static_cast<uint64_t>(op.gemm.n),
+            static_cast<uint64_t>(op.gemm.m),
+            static_cast<int64_t>(op.gemm.n));
+        if (cst != CUBLAS_STATUS_SUCCESS) return mx::detail::map_cublas_error(cst, "layout_c");
 
-        // Heuristic algorithm selection cached at compile time (K-16)
         cublasLtMatmulPreference_t pref = nullptr;
         cst = cublasLtMatmulPreferenceCreate(&pref);
-        if (cst != CUBLAS_STATUS_SUCCESS) {
-            return mx::detail::map_cublas_error(cst, "cublasLtMatmulPreferenceCreate");
-        }
+        if (cst != CUBLAS_STATUS_SUCCESS) return mx::detail::map_cublas_error(cst, "pref_create");
         const size_t ws = static_cast<size_t>(plan->workspace_bytes);
         cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws));
 
         cublasLtMatmulHeuristicResult_t heur{};
         int returned_results = 0;
         cst = cublasLtMatmulAlgoGetHeuristic(
-            plan->ctx->cublas_lt,
-            op.op_desc,
-            op.layout_b,
-            op.layout_a,
-            op.layout_c,
-            op.layout_c,
-            pref,
-            1,
-            &heur,
-            &returned_results);
+            plan->ctx->cublas_lt, op.op_desc,
+            op.layout_b, op.layout_a, op.layout_c, op.layout_c,
+            pref, 1, &heur, &returned_results);
         cublasLtMatmulPreferenceDestroy(pref);
         if (cst != CUBLAS_STATUS_SUCCESS || returned_results == 0) {
             return mx::detail::map_cublas_error(
@@ -273,14 +505,10 @@ MX_API mx_status mx_plan_compile(mx_plan plan, int32_t enable_cuda_graph) {
     plan->segment_count = static_cast<uint32_t>(segments.size());
     plan->using_cuda_graph = false;
 
-    // CUDA Graph capture with explicit fallback (AGENTS.md A-29, C-18)
     if (enable_cuda_graph != 0 && !plan->ops.empty()) {
-        // Warmup once outside capture so cuBLASLt initializes lazy state
         st = execute_ops_eager(plan);
         if (st == MX_STATUS_OK) {
-            st = mx::detail::map_cuda_error(
-                cudaStreamSynchronize(plan->ctx->compute_stream),
-                "cudaStreamSynchronize(pre-capture)");
+            st = mx::detail::map_cuda_error(cudaStreamSynchronize(plan->ctx->compute_stream), "pre-capture sync");
         }
         if (st == MX_STATUS_OK) {
             cudaError_t cap_err = cudaStreamBeginCapture(plan->ctx->compute_stream, cudaStreamCaptureModeThreadLocal);
@@ -341,9 +569,7 @@ MX_API mx_status mx_plan_run(mx_plan plan) {
 
 MX_API mx_status mx_plan_destroy(mx_plan plan) {
     mx::detail::set_last_error("");
-    if (plan == nullptr) {
-        return MX_STATUS_OK;
-    }
+    if (plan == nullptr) return MX_STATUS_OK;
     delete plan;
     return MX_STATUS_OK;
 }

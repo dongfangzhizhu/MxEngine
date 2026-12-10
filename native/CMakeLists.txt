@@ -9,7 +9,7 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-set(CMAKE_CUDA_STANDARD 20)
+set(CMAKE_CUDA_STANDARD 17)
 set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 set(CMAKE_CUDA_EXTENSIONS OFF)
 
@@ -24,6 +24,11 @@ add_library(mxengine_native SHARED
   src/alloc/mx_alloc.cpp
   src/plan/mx_plan.cpp
   src/platform/mx_platform.cpp
+  src/kernels/norm/rmsnorm.cu
+  src/kernels/act/situ.cu
+  src/kernels/rope/rope4d.cu
+  src/kernels/attn/sdpa.cu
+  src/kernels/quant/convrot_int8.cu
 )
 
 target_include_directories(mxengine_native
@@ -43,6 +48,7 @@ target_compile_options(mxengine_native PRIVATE
   $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:MSVC>>:/W4 /WX /utf-8>
   $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<CXX_COMPILER_ID:MSVC>>>:-Wall -Wextra -Werror>
   $<$<COMPILE_LANGUAGE:CUDA>:--generate-line-info>
+  $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CXX_COMPILER_ID:MSVC>>:-Xcompiler=/utf-8>
 )
 
 target_link_libraries(mxengine_native PRIVATE
@@ -70,3 +76,9 @@ add_executable(mxengine_native_smoke
 )
 target_link_libraries(mxengine_native_smoke PRIVATE mxengine_native)
 add_test(NAME mxengine_native_smoke COMMAND mxengine_native_smoke)
+
+add_executable(mxengine_dit_block_test
+  tests/dit_block_test.cpp
+)
+target_link_libraries(mxengine_dit_block_test PRIVATE mxengine_native)
+add_test(NAME mxengine_dit_block_test COMMAND mxengine_dit_block_test)

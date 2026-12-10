@@ -110,7 +110,31 @@
       "mxengine.interop": {
         "type": "Project"
       },
+      "mxengine.models.abstractions": {
+        "type": "Project",
+        "dependencies": {
+          "MxEngine.Runtime": "[0.1.0-dev, )"
+        }
+      },
+      "mxengine.models.mossimage": {
+        "type": "Project",
+        "dependencies": {
+          "MxEngine.Formats": "[0.1.0-dev, )",
+          "MxEngine.Models.Abstractions": "[0.1.0-dev, )",
+          "MxEngine.Tokenizers": "[0.1.0-dev, )"
+        }
+      },
       "mxengine.platform": {
+        "type": "Project"
+      },
+      "mxengine.runtime": {
+        "type": "Project",
+        "dependencies": {
+          "MxEngine.Interop": "[0.1.0-dev, )",
+          "MxEngine.Platform": "[0.1.0-dev, )"
+        }
+      },
+      "mxengine.tokenizers": {
         "type": "Project"
       }
     }

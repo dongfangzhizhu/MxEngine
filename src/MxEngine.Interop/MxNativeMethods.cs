@@ -313,8 +313,8 @@ public sealed class MxPlanHandle : SafeHandle
 /// </summary>
 public static partial class MxNativeMethods
 {
-    /// <summary>Expected L0 ABI version (0.2).</summary>
-    public const uint ExpectedAbiVersion = (0u << 16) | 2u;
+    /// <summary>Expected L0 ABI version (0.3).</summary>
+    public const uint ExpectedAbiVersion = (0u << 16) | 3u;
 
     private const string LibraryName = "mxengine_native";
 

@@ -29,7 +29,7 @@ extern "C" {
 #endif
 
 #define MX_ABI_VERSION_MAJOR 0u
-#define MX_ABI_VERSION_MINOR 2u
+#define MX_ABI_VERSION_MINOR 3u
 #define MX_ABI_VERSION ((MX_ABI_VERSION_MAJOR << 16u) | MX_ABI_VERSION_MINOR)
 
 #define MX_MAX_RANK 8
@@ -206,9 +206,131 @@ MX_API mx_status mx_buf_host_ptr(mx_buf buf, void** out_ptr);
 MX_API mx_status mx_buf_copy_h2d_async(mx_ctx ctx, mx_buf dst_device, const void* src_host, uint64_t bytes, uint64_t dst_offset);
 MX_API mx_status mx_buf_copy_d2h_async(mx_ctx ctx, void* dst_host, mx_buf src_device, uint64_t bytes, uint64_t src_offset);
 
+/* Plan op descriptors for M0 Spike 2 & M1 DiT Block (C-12) */
+typedef struct mx_rmsnorm_desc {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int32_t  dtype;
+    int32_t  rows;
+    int32_t  hidden_dim;
+    int32_t  segment_id;
+    float    eps;
+    uint32_t reserved_u32;
+    mx_buf   x;
+    mx_buf   weight;
+    mx_buf   shift;               /* nullable */
+    mx_buf   scale;               /* nullable */
+    mx_buf   y;
+    uint64_t reserved[4];
+} mx_rmsnorm_desc;
+
+typedef struct mx_residual_gate_desc {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int32_t  dtype;
+    int32_t  rows;
+    int32_t  hidden_dim;
+    int32_t  segment_id;
+    mx_buf   x;
+    mx_buf   residual;
+    mx_buf   gate;
+    mx_buf   out;
+    uint64_t reserved[4];
+} mx_residual_gate_desc;
+
+typedef struct mx_situ_desc {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int32_t  dtype;
+    int32_t  rows;
+    int32_t  ffn_dim;
+    int32_t  segment_id;
+    mx_buf   up_gate;
+    mx_buf   out;
+    uint64_t reserved[4];
+} mx_situ_desc;
+
+typedef struct mx_split_qkv_desc {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int32_t  dtype;
+    int32_t  rows;
+    int32_t  dim;
+    int32_t  segment_id;
+    mx_buf   qkv;
+    mx_buf   q;
+    mx_buf   k;
+    mx_buf   v;
+    uint64_t reserved[4];
+} mx_split_qkv_desc;
+
+typedef struct mx_rope_desc {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int32_t  dtype;
+    int32_t  seq_len;
+    int32_t  num_heads;
+    int32_t  head_dim;
+    int32_t  segment_id;
+    uint32_t reserved_u32;
+    mx_buf   x;
+    mx_buf   rope_sin_cos;        /* F32 [seq_len, head_dim] */
+    mx_buf   out;
+    uint64_t reserved[4];
+} mx_rope_desc;
+
+typedef struct mx_sdpa_desc {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int32_t  dtype;
+    int32_t  seq_len;
+    int32_t  num_heads;
+    int32_t  head_dim;
+    int32_t  segment_id;
+    uint32_t reserved_u32;
+    mx_buf   q;
+    mx_buf   k;
+    mx_buf   v;
+    mx_buf   out;
+    uint64_t reserved[4];
+} mx_sdpa_desc;
+
+typedef struct mx_fwht256_desc {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int32_t  dtype;
+    int32_t  rows;
+    int32_t  cols;
+    int32_t  segment_id;
+    mx_buf   x;
+    mx_buf   out;
+    uint64_t reserved[4];
+} mx_fwht256_desc;
+
+typedef struct mx_dequant_i8_desc {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int32_t  out_dtype;
+    int32_t  rows;
+    int32_t  cols;
+    int32_t  segment_id;
+    mx_buf   weight_i8;
+    mx_buf   weight_scale;        /* F32 [rows] */
+    mx_buf   out;
+    uint64_t reserved[4];
+} mx_dequant_i8_desc;
+
 /* Plan lifecycle: build -> compile (with CUDA Graph capture) -> run (AGENTS.md A-24..A-31) */
 MX_API mx_status mx_plan_create(mx_ctx ctx, mx_plan* out_plan);
 MX_API mx_status mx_plan_add_gemm(mx_plan plan, const mx_gemm_desc* desc);
+MX_API mx_status mx_plan_add_rmsnorm(mx_plan plan, const mx_rmsnorm_desc* desc);
+MX_API mx_status mx_plan_add_residual_gate(mx_plan plan, const mx_residual_gate_desc* desc);
+MX_API mx_status mx_plan_add_situ(mx_plan plan, const mx_situ_desc* desc);
+MX_API mx_status mx_plan_add_split_qkv(mx_plan plan, const mx_split_qkv_desc* desc);
+MX_API mx_status mx_plan_add_rope(mx_plan plan, const mx_rope_desc* desc);
+MX_API mx_status mx_plan_add_sdpa(mx_plan plan, const mx_sdpa_desc* desc);
+MX_API mx_status mx_plan_add_fwht256(mx_plan plan, const mx_fwht256_desc* desc);
+MX_API mx_status mx_plan_add_dequant_i8(mx_plan plan, const mx_dequant_i8_desc* desc);
 MX_API mx_status mx_plan_compile(mx_plan plan, int32_t enable_cuda_graph);
 MX_API mx_status mx_plan_get_info(mx_plan plan, mx_plan_info* out_info);
 MX_API mx_status mx_plan_run(mx_plan plan);
