@@ -109,7 +109,8 @@ public interface IDiffusionSamplerService
         float cfgScale,
         float shift,
         CancellationToken cancellationToken,
-        float denoise = 1.0f);
+        float denoise = 1.0f,
+        string? uncondSkipLayers = "22");
 }
 
 /// <summary>Opaque handle to a loaded VAE unit exposed to nodes via SDK (A-03, A-40).</summary>

@@ -19,6 +19,11 @@ export class MxGraphCanvas {
         this.nextEdgeNum = 1;
         this.selectedNodeId = null;
 
+        this._undoStack = [];
+        this._redoStack = [];
+        this._restoringHistory = false;
+        this.onContextMenu = null;
+
         this.panX = 40;
         this.panY = 40;
         this.scale = 0.88;
@@ -89,12 +94,84 @@ export class MxGraphCanvas {
         }, { passive: false });
 
         window.addEventListener('keydown', (e) => {
+            const tag = document.activeElement?.tagName;
+            if (tag === 'INPUT' || tag === 'TEXTAREA') return;
             if ((e.key === 'Delete' || e.key === 'Backspace') && this.selectedNodeId) {
-                const tag = document.activeElement?.tagName;
-                if (tag === 'INPUT' || tag === 'TEXTAREA') return;
                 this.removeNode(this.selectedNodeId);
+            } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && !e.shiftKey) {
+                e.preventDefault();
+                this.undo();
+            } else if ((e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === 'y' || (e.shiftKey && e.key.toLowerCase() === 'z'))) {
+                e.preventDefault();
+                this.redo();
             }
         });
+
+        this.viewportEl.addEventListener('contextmenu', (e) => {
+            e.preventDefault();
+            if (this.onContextMenu) {
+                const nodeEl = e.target.closest?.('.mx-node');
+                const nodeId = nodeEl?.dataset?.nodeId || null;
+                this.onContextMenu(e.clientX, e.clientY, nodeId);
+            }
+        });
+    }
+
+    pushHistory() {
+        if (this._restoringHistory) return;
+        const snap = JSON.stringify(this.serializeWorkflow());
+        if (this._undoStack.length > 0 && this._undoStack[this._undoStack.length - 1] === snap) return;
+        this._undoStack.push(snap);
+        if (this._undoStack.length > 40) this._undoStack.shift();
+        this._redoStack = [];
+    }
+
+    undo() {
+        if (this._undoStack.length <= 1) return;
+        const cur = this._undoStack.pop();
+        this._redoStack.push(cur);
+        const prev = JSON.parse(this._undoStack[this._undoStack.length - 1]);
+        this._restoringHistory = true;
+        try { this.loadWorkflow(prev, false); } finally { this._restoringHistory = false; }
+        this.onLog('Undo');
+    }
+
+    redo() {
+        if (this._redoStack.length === 0) return;
+        const next = this._redoStack.pop();
+        this._undoStack.push(next);
+        this._restoringHistory = true;
+        try { this.loadWorkflow(JSON.parse(next), false); } finally { this._restoringHistory = false; }
+        this.onLog('Redo');
+    }
+
+    duplicateNode(id) {
+        const n = this.nodes.get(id);
+        if (!n) return null;
+        this.pushHistory();
+        const copy = this.addNode(n.typeId, n.x + 40, n.y + 40, { ...n.widgets });
+        this.selectNode(copy.id);
+        this.pushHistory();
+        return copy;
+    }
+
+    fitToView() {
+        if (this.nodes.size === 0) { this.resetView(); return; }
+        let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+        for (const n of this.nodes.values()) {
+            minX = Math.min(minX, n.x);
+            minY = Math.min(minY, n.y);
+            maxX = Math.max(maxX, n.x + n.width);
+            maxY = Math.max(maxY, n.y + 220);
+        }
+        const rect = this.viewportEl.getBoundingClientRect();
+        const pad = 60;
+        const sx = (rect.width - pad * 2) / Math.max(200, maxX - minX);
+        const sy = (rect.height - pad * 2) / Math.max(200, maxY - minY);
+        this.scale = Math.max(0.4, Math.min(1.15, Math.min(sx, sy)));
+        this.panX = pad - minX * this.scale;
+        this.panY = pad - minY * this.scale;
+        this._applyTransform();
     }
 
     screenToWorld(clientX, clientY) {
@@ -274,7 +351,7 @@ export class MxGraphCanvas {
         };
     }
 
-    loadWorkflow(wf) {
+    loadWorkflow(wf, recordHistory = true) {
         if (!wf || wf.schema_version !== 1) {
             throw new Error('Unsupported workflow schema_version (expected 1).');
         }
@@ -285,6 +362,10 @@ export class MxGraphCanvas {
         for (const e of wf.edges) {
             this.connect(e.from_node, e.from_port, e.to_node, e.to_port);
         }
-        requestAnimationFrame(() => this.renderWires());
+        if (recordHistory) this.pushHistory();
+        requestAnimationFrame(() => {
+            this.renderWires();
+            this.fitToView();
+        });
     }
 }

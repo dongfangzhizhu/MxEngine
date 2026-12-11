@@ -1,0 +1,239 @@
+/**
+ * Universal Workflow Importer for MxEngine WebUI.
+ * Supports:
+ *   1) MxEngine native workflow JSON (schema_version: 1)
+ *   2) ComfyUI UI graph JSON (nodes[] + links[], e.g. official moss-image.json)
+ *   3) ComfyUI API prompt JSON ({ "1": { class_type, inputs } }, e.g. official moss-image-api.json)
+ */
+
+export function importAnyWorkflow(rawJson) {
+    if (!rawJson || typeof rawJson !== 'object') {
+        throw new Error('Invalid JSON: expected an object.');
+    }
+    if (rawJson.schema_version === 1 && Array.isArray(rawJson.nodes)) {
+        return { format: 'mxengine', workflow: rawJson };
+    }
+    if (Array.isArray(rawJson.nodes) && Array.isArray(rawJson.links)) {
+        return { format: 'comfyui_ui', workflow: translateComfyUiGraph(rawJson) };
+    }
+    const vals = Object.values(rawJson);
+    if (vals.length > 0 && vals.every(v => v && typeof v === 'object' && typeof v.class_type === 'string')) {
+        return { format: 'comfyui_api', workflow: translateComfyApiPrompt(rawJson) };
+    }
+    throw new Error('Unrecognized workflow JSON format. Expected MxEngine v1, ComfyUI UI JSON, or ComfyUI API JSON.');
+}
+
+function translateComfyUiGraph(comfy) {
+    // Convert ComfyUI UI format into a normalized API-like node map first, preserving positions!
+    const linkById = new Map();
+    for (const l of comfy.links) {
+        // [link_id, from_node_id, from_slot, to_node_id, to_slot, type]
+        if (Array.isArray(l) && l.length >= 5) {
+            linkById.set(l[0], { fromNode: String(l[1]), fromSlot: l[2], toNode: String(l[3]), toSlot: l[4] });
+        }
+    }
+
+    const apiMap = {};
+    const posMap = new Map();
+    for (const n of comfy.nodes) {
+        const id = String(n.id);
+        posMap.set(id, {
+            x: Array.isArray(n.pos) ? n.pos[0] : 100,
+            y: Array.isArray(n.pos) ? n.pos[1] : 100,
+        });
+        const inputs = {};
+        if (n.widgets_values_named && typeof n.widgets_values_named === 'object') {
+            Object.assign(inputs, n.widgets_values_named);
+        } else if (Array.isArray(n.widgets_values)) {
+            const widgetInputs = (n.inputs || []).filter(i => i.widget && i.widget.name);
+            widgetInputs.forEach((wi, idx) => {
+                if (idx < n.widgets_values.length) inputs[wi.name] = n.widgets_values[idx];
+            });
+            // Fallback for classic ComfyUI nodes where widgets aren't listed in inputs[]
+            if (widgetInputs.length === 0) {
+                mapPositionalWidgets(n.type, n.widgets_values, inputs);
+            }
+        }
+        for (const inp of (n.inputs || [])) {
+            if (inp.link !== null && inp.link !== undefined && linkById.has(inp.link)) {
+                const lk = linkById.get(inp.link);
+                inputs[inp.name] = [lk.fromNode, lk.fromSlot];
+            }
+        }
+        apiMap[id] = { class_type: n.type, inputs };
+    }
+
+    return translateComfyApiPrompt(apiMap, posMap);
+}
+
+function mapPositionalWidgets(type, vals, out) {
+    if (type === 'CLIPTextEncode' && vals.length >= 1) out.text = vals[0];
+    else if (type === 'KSampler' && vals.length >= 7) {
+        out.seed = vals[0]; out.steps = vals[2]; out.cfg = vals[3]; out.denoise = vals[6];
+    } else if ((type === 'EmptyFlux2LatentImage' || type === 'EmptyLatentImage') && vals.length >= 2) {
+        out.width = vals[0]; out.height = vals[1];
+    } else if (type === 'ModelSamplingSD3' && vals.length >= 1) out.shift = vals[0];
+    else if (type === 'SkipLayerGuidanceDiTSimple' && vals.length >= 2) out.single_layers = vals[1];
+    else if (type === 'SaveImage' && vals.length >= 1) out.filename_prefix = vals[0];
+    else if ((type === 'MOSSImageUNETLoader' || type === 'UNETLoader') && vals.length >= 1) out.unet_name = vals[0];
+    else if ((type === 'MOSSImageCLIPLoader' || type === 'CLIPLoader') && vals.length >= 1) out.clip_name = vals[0];
+    else if (type === 'VAELoader' && vals.length >= 1) out.vae_name = vals[0];
+    else if ((type === 'LoraLoader' || type === 'LoraLoaderModelOnly') && vals.length >= 2) {
+        out.lora_name = vals[0]; out.strength_model = vals[1];
+    }
+}
+
+function translateComfyApiPrompt(apiMap, posMap = new Map()) {
+    const nodes = [];
+    const edges = [];
+
+    // Resolve passthrough modifier nodes (ModelSamplingSD3, SkipLayerGuidanceDiTSimple)
+    let inheritedShift = 5.0;
+    let inheritedSkipLayers = '22';
+    const passthroughSource = new Map(); // nodeId -> [srcNodeId, srcSlot]
+
+    for (const [id, spec] of Object.entries(apiMap)) {
+        if (spec.class_type === 'ModelSamplingSD3') {
+            if (typeof spec.inputs?.shift === 'number') inheritedShift = spec.inputs.shift;
+            if (Array.isArray(spec.inputs?.model)) passthroughSource.set(id, spec.inputs.model);
+        } else if (spec.class_type === 'SkipLayerGuidanceDiTSimple') {
+            if (typeof spec.inputs?.single_layers === 'string') inheritedSkipLayers = spec.inputs.single_layers;
+            if (Array.isArray(spec.inputs?.model)) passthroughSource.set(id, spec.inputs.model);
+        }
+    }
+
+    function resolveLink(link) {
+        let cur = link;
+        let guard = 0;
+        while (Array.isArray(cur) && passthroughSource.has(String(cur[0])) && guard++ < 10) {
+            cur = passthroughSource.get(String(cur[0]));
+        }
+        return cur;
+    }
+
+    // Track output mapping: `${origId}:${slot}` -> { nodeId, portName }
+    const outMap = new Map();
+    let autoCol = 0;
+    const getPos = (id, fallbackCol, fallbackRow) => {
+        if (posMap.has(id)) return posMap.get(id);
+        return { x: 40 + fallbackCol * 320, y: 40 + fallbackRow * 240 };
+    };
+
+    // Pass 1: Create MxEngine nodes
+    for (const [id, spec] of Object.entries(apiMap)) {
+        const ct = spec.class_type;
+        const inp = spec.inputs || {};
+        if (ct === 'ModelSamplingSD3' || ct === 'SkipLayerGuidanceDiTSimple') continue;
+
+        if (ct === 'MOSSImageHFLoader') {
+            // Split combined HF loader into 3 modular MxEngine loaders
+            const p = getPos(id, 0, 0);
+            const ditId = `${id}_dit`, teId = `${id}_te`, vaeId = `${id}_vae`;
+            nodes.push({ id: teId, type_id: 'moss_image.text_encoder_loader', x: p.x, y: p.y - 180, widgets: {} });
+            nodes.push({ id: ditId, type_id: 'moss_image.dit_loader', x: p.x, y: p.y, widgets: {} });
+            nodes.push({ id: vaeId, type_id: 'moss_image.vae_loader', x: p.x, y: p.y + 180, widgets: {} });
+            outMap.set(`${id}:0`, { nodeId: ditId, portName: 'model' });
+            outMap.set(`${id}:1`, { nodeId: teId, portName: 'text_encoder' });
+            outMap.set(`${id}:2`, { nodeId: vaeId, portName: 'vae' });
+        } else if (ct === 'MOSSImageUNETLoader' || ct === 'UNETLoader' || ct === 'MOSSImageHFDiTLoader') {
+            const p = getPos(id, 0, 1);
+            const w = {};
+            if (inp.unet_name) w.checkpoint_path = inp.unet_name;
+            nodes.push({ id, type_id: 'moss_image.dit_loader', x: p.x, y: p.y, widgets: w });
+            outMap.set(`${id}:0`, { nodeId: id, portName: 'model' });
+        } else if (ct === 'MOSSImageCLIPLoader' || ct === 'CLIPLoader' || ct === 'MOSSImageHFTextEncoderLoader') {
+            const p = getPos(id, 0, 0);
+            const w = {};
+            if (inp.clip_name) w.text_encoder_path = inp.clip_name;
+            nodes.push({ id, type_id: 'moss_image.text_encoder_loader', x: p.x, y: p.y, widgets: w });
+            outMap.set(`${id}:0`, { nodeId: id, portName: 'text_encoder' });
+        } else if (ct === 'VAELoader' || ct === 'MOSSImageHFVAELoader') {
+            const p = getPos(id, 0, 2);
+            const w = {};
+            if (inp.vae_name) w.vae_path = inp.vae_name;
+            nodes.push({ id, type_id: 'moss_image.vae_loader', x: p.x, y: p.y, widgets: w });
+            outMap.set(`${id}:0`, { nodeId: id, portName: 'vae' });
+        } else if (ct === 'LoraLoader' || ct === 'LoraLoaderModelOnly') {
+            const p = getPos(id, 1, 1);
+            nodes.push({
+                id, type_id: 'core.lora_loader', x: p.x, y: p.y,
+                widgets: {
+                    lora_path: inp.lora_name || 'MOSS-Image-Base-8-steps-dmd.safetensors',
+                    strength: typeof inp.strength_model === 'number' ? inp.strength_model : 1.0,
+                },
+            });
+            outMap.set(`${id}:0`, { nodeId: id, portName: 'model' });
+        } else if (ct === 'CLIPTextEncode') {
+            const p = getPos(id, 1, autoCol++ % 2);
+            nodes.push({ id, type_id: 'core.text_encode', x: p.x, y: p.y, widgets: { text: String(inp.text ?? '') } });
+            outMap.set(`${id}:0`, { nodeId: id, portName: 'conditioning' });
+        } else if (ct === 'EmptyFlux2LatentImage' || ct === 'EmptyLatentImage') {
+            const p = getPos(id, 1, 2);
+            nodes.push({
+                id, type_id: 'core.empty_latent', x: p.x, y: p.y,
+                widgets: { width: Number(inp.width || 1024), height: Number(inp.height || 1024) },
+            });
+            outMap.set(`${id}:0`, { nodeId: id, portName: 'latent' });
+        } else if (ct === 'LoadImage') {
+            const p = getPos(id, 0, 2);
+            nodes.push({ id, type_id: 'core.load_image', x: p.x, y: p.y, widgets: { image_path: String(inp.image || '') } });
+            outMap.set(`${id}:0`, { nodeId: id, portName: 'image' });
+        } else if (ct === 'VAEEncode') {
+            const p = getPos(id, 1, 2);
+            nodes.push({ id, type_id: 'core.vae_encode', x: p.x, y: p.y, widgets: {} });
+            outMap.set(`${id}:0`, { nodeId: id, portName: 'latent' });
+        } else if (ct === 'KSampler') {
+            const p = getPos(id, 2, 0);
+            nodes.push({
+                id, type_id: 'core.ksampler', x: p.x, y: p.y,
+                widgets: {
+                    seed: Number(inp.seed ?? 42),
+                    steps: Number(inp.steps ?? 50),
+                    cfg: Number(inp.cfg ?? 3.0),
+                    shift: inheritedShift,
+                    denoise: Number(inp.denoise ?? 1.0),
+                    skip_layers: inheritedSkipLayers,
+                },
+            });
+            outMap.set(`${id}:0`, { nodeId: id, portName: 'latent' });
+        } else if (ct === 'VAEDecode') {
+            const p = getPos(id, 3, 0);
+            nodes.push({ id, type_id: 'core.vae_decode', x: p.x, y: p.y, widgets: {} });
+            outMap.set(`${id}:0`, { nodeId: id, portName: 'image' });
+        } else if (ct === 'SaveImage' || ct === 'PreviewImage') {
+            const p = getPos(id, 4, 0);
+            const prefix = String(inp.filename_prefix || 'moss_image');
+            nodes.push({ id, type_id: 'core.save_image', x: p.x, y: p.y, widgets: { output_path: `output/${prefix}.png` } });
+        }
+    }
+
+    // Pass 2: Wire edges
+    const portAliases = {
+        clip: 'text_encoder',
+        latent_image: 'latent',
+        samples: 'latent',
+        images: 'image',
+        pixels: 'image',
+    };
+
+    for (const [id, spec] of Object.entries(apiMap)) {
+        if (spec.class_type === 'ModelSamplingSD3' || spec.class_type === 'SkipLayerGuidanceDiTSimple') continue;
+        if (!nodes.some(n => n.id === id)) continue;
+        for (const [inName, val] of Object.entries(spec.inputs || {})) {
+            if (!Array.isArray(val) || val.length < 2) continue;
+            const resolved = resolveLink(val);
+            const srcKey = `${resolved[0]}:${resolved[1]}`;
+            const mapped = outMap.get(srcKey);
+            if (!mapped) continue;
+            const targetPort = portAliases[inName] || inName;
+            edges.push({
+                from_node: mapped.nodeId,
+                from_port: mapped.portName,
+                to_node: id,
+                to_port: targetPort,
+            });
+        }
+    }
+
+    return { schema_version: 1, nodes, edges };
+}

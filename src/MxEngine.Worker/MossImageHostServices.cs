@@ -86,7 +86,8 @@ public sealed class MossImageHostServices : IModelAssetLoader, IDiffusionSampler
         float cfgScale,
         float shift,
         CancellationToken cancellationToken,
-        float denoise = 1.0f)
+        float denoise = 1.0f,
+        string? uncondSkipLayers = "22")
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (model is not MossImageDitModelHandle ditHandle)
@@ -133,7 +134,10 @@ public sealed class MossImageHostServices : IModelAssetLoader, IDiffusionSampler
         MossImageDitPlan? uncondPlan = null;
         if (useCfg)
         {
-            uncondPlan = ditHandle.GetOrCompilePlan(h, w, negative.SequenceLength, skipLayer22: true);
+            bool skip22 = !string.IsNullOrWhiteSpace(uncondSkipLayers) &&
+                          uncondSkipLayers.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                              .Contains("22", StringComparer.Ordinal);
+            uncondPlan = ditHandle.GetOrCompilePlan(h, w, negative.SequenceLength, skipLayer22: skip22);
             float[] ropeNeg = positive.SequenceLength == negative.SequenceLength
                 ? ropePos
                 : MossImageEmbeddings.BuildRope4DTable(h, w, negative.SequenceLength, headDim: 128);

@@ -18,6 +18,8 @@ public static class Program
         string workerExe = FindArg(args, "--worker") ?? "dotnet";
         string workerArgs = FindArg(args, "--worker-args") ?? "MxEngine.Worker.dll --ipc";
         string wwwroot = Path.Combine(AppContext.BaseDirectory, "wwwroot");
+        string workflowsDir = FindArg(args, "--workflows-dir") ?? Path.Combine(Directory.GetCurrentDirectory(), "workflows");
+        Directory.CreateDirectory(workflowsDir);
 
         using var cts = new CancellationTokenSource();
         Console.CancelKeyPress += (_, e) => { e.Cancel = true; cts.Cancel(); };
@@ -26,14 +28,14 @@ public static class Program
         using var listener = new HttpListener();
         listener.Prefixes.Add(listenPrefix);
         listener.Start();
-        Console.WriteLine($"MxEngine.Server + WebUI listening on {listenPrefix} (wwwroot={wwwroot})");
+        Console.WriteLine($"MxEngine.Server + WebUI listening on {listenPrefix} (wwwroot={wwwroot}, workflows={workflowsDir})");
 
         try
         {
             while (!cts.IsCancellationRequested)
             {
                 HttpListenerContext httpCtx = await listener.GetContextAsync().WaitAsync(cts.Token).ConfigureAwait(false);
-                _ = Task.Run(() => HandleRequestAsync(httpCtx, supervisor, wwwroot, cts.Token), cts.Token);
+                _ = Task.Run(() => HandleRequestAsync(httpCtx, supervisor, wwwroot, workflowsDir, cts.Token), cts.Token);
             }
         }
         catch (OperationCanceledException)
@@ -44,12 +46,67 @@ public static class Program
         return 0;
     }
 
-    private static async Task HandleRequestAsync(HttpListenerContext ctx, WorkerSupervisor supervisor, string wwwroot, CancellationToken ct)
+    private static async Task HandleRequestAsync(HttpListenerContext ctx, WorkerSupervisor supervisor, string wwwroot, string workflowsDir, CancellationToken ct)
     {
         try
         {
             string path = ctx.Request.Url?.AbsolutePath ?? "/";
             string method = ctx.Request.HttpMethod;
+
+            if (method == "GET" && path == "/api/v1/workflows")
+            {
+                string[] files = Directory.EnumerateFiles(workflowsDir, "*.json")
+                    .Select(static f => Path.GetFileNameWithoutExtension(f))
+                    .OrderBy(static n => n, StringComparer.OrdinalIgnoreCase)
+                    .ToArray();
+                await WriteJsonAsync(ctx.Response, 200, new { workflows = files }, ct).ConfigureAwait(false);
+                return;
+            }
+
+            if (path.StartsWith("/api/v1/workflows/", StringComparison.Ordinal))
+            {
+                string rawName = Uri.UnescapeDataString(path["/api/v1/workflows/".Length..]);
+                string safeName = SanitizeWorkflowName(rawName);
+                if (string.IsNullOrEmpty(safeName))
+                {
+                    await WriteJsonAsync(ctx.Response, 400, new { error = "Invalid workflow name." }, ct).ConfigureAwait(false);
+                    return;
+                }
+                string wfFile = Path.Combine(workflowsDir, $"{safeName}.json");
+
+                if (method == "GET")
+                {
+                    if (!File.Exists(wfFile))
+                    {
+                        await WriteJsonAsync(ctx.Response, 404, new { error = "Workflow not found." }, ct).ConfigureAwait(false);
+                        return;
+                    }
+                    byte[] bytes = await File.ReadAllBytesAsync(wfFile, ct).ConfigureAwait(false);
+                    ctx.Response.StatusCode = 200;
+                    ctx.Response.ContentType = "application/json; charset=utf-8";
+                    ctx.Response.ContentLength64 = bytes.Length;
+                    await ctx.Response.OutputStream.WriteAsync(bytes, ct).ConfigureAwait(false);
+                    ctx.Response.OutputStream.Close();
+                    return;
+                }
+
+                if (method == "POST" || method == "PUT")
+                {
+                    using var reader = new StreamReader(ctx.Request.InputStream, Encoding.UTF8);
+                    string content = await reader.ReadToEndAsync(ct).ConfigureAwait(false);
+                    using JsonDocument _ = JsonDocument.Parse(content); // validate JSON
+                    await File.WriteAllTextAsync(wfFile, content, Encoding.UTF8, ct).ConfigureAwait(false);
+                    await WriteJsonAsync(ctx.Response, 200, new { saved = true, name = safeName }, ct).ConfigureAwait(false);
+                    return;
+                }
+
+                if (method == "DELETE")
+                {
+                    if (File.Exists(wfFile)) File.Delete(wfFile);
+                    await WriteJsonAsync(ctx.Response, 200, new { deleted = true, name = safeName }, ct).ConfigureAwait(false);
+                    return;
+                }
+            }
 
             if (method == "GET" && path == "/healthz")
             {
@@ -154,6 +211,19 @@ public static class Program
         response.ContentLength64 = bytes.Length;
         await response.OutputStream.WriteAsync(bytes, ct).ConfigureAwait(false);
         response.OutputStream.Close();
+    }
+
+    private static string SanitizeWorkflowName(string name)
+    {
+        var sb = new StringBuilder(name.Length);
+        foreach (char c in name.Trim())
+        {
+            if (char.IsLetterOrDigit(c) || c is '-' or '_' or ' ')
+            {
+                sb.Append(c);
+            }
+        }
+        return sb.ToString().Trim();
     }
 
     private static string? FindArg(string[] args, string flag)

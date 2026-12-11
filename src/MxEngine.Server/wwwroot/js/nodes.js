@@ -142,6 +142,7 @@ export class MxKSamplerNode extends MxNodeBase {
         { name: 'cfg', label: 'CFG Scale', control: 'number', default: 1.0, min: 1.0, max: 15.0, step: 0.5 },
         { name: 'shift', label: 'Flow Shift', control: 'number', default: 5.0, min: 0.5, max: 10.0, step: 0.5 },
         { name: 'denoise', label: 'Denoise', control: 'number', default: 1.0, min: 0.05, max: 1.0, step: 0.05 },
+        { name: 'skip_layers', label: 'Uncond Skip Layers', control: 'text', default: '22' },
     ];
 }
 

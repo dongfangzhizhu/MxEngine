@@ -164,6 +164,7 @@ public sealed class KSamplerNode : NodeBase
         new("cfg", PortTypes.Number),
         new("shift", PortTypes.Number),
         new("denoise", PortTypes.Number, Optional: true),
+        new("skip_layers", PortTypes.Text, Optional: true),
     ];
     /// <inheritdoc />
     public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("latent", PortTypes.Latent)];
@@ -180,9 +181,10 @@ public sealed class KSamplerNode : NodeBase
         float cfg = context.GetInput<float>("cfg");
         float shift = context.GetInput<float>("shift");
         float denoise = context.TryGetInput<float>("denoise", out float d) ? d : 1.0f;
+        string? skipLayers = context.TryGetInput<string>("skip_layers", out string? sl) ? sl : "22";
 
         IDiffusionSamplerService sampler = context.GetRequiredService<IDiffusionSamplerService>();
-        LatentPayload denoised = sampler.Sample(model, pos, neg, latent, seed, steps, cfg, shift, context.CancellationToken, denoise);
+        LatentPayload denoised = sampler.Sample(model, pos, neg, latent, seed, steps, cfg, shift, context.CancellationToken, denoise, skipLayers);
         return new Dictionary<string, object?>(StringComparer.Ordinal) { ["latent"] = denoised };
     }
 }

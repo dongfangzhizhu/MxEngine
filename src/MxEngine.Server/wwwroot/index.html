@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>MxEngine — Visual Node Workflow Studio</title>
+    <title>MxEngine Studio — ComfyUI-Style Workflow Editor</title>
     <link rel="stylesheet" href="/css/style.css">
 </head>
 <body>
@@ -11,18 +11,18 @@
         <div class="brand">
             <span>MxEngine Studio</span>
             <span class="brand-badge">Zero-Python CUDA</span>
+            <span id="active-wf-name" class="wf-pill">MOSS-Image 8-Step DMD</span>
         </div>
         <div class="toolbar-group">
-            <select id="preset-select" class="btn" title="Load preset workflow">
-                <option value="dmd8">Preset: MOSS-Image 8-Step DMD (1024×1024)</option>
-                <option value="img2img">Preset: MOSS-Image Img2Img (VAE Encode + Denoise)</option>
-            </select>
-            <button id="btn-run" class="btn btn-primary">▶ Queue Workflow</button>
-            <button id="btn-import" class="btn">Import JSON</button>
+            <button id="btn-run" class="btn btn-primary">▶ Queue Prompt</button>
+            <button id="btn-save-wf" class="btn" title="Save current workflow to server">💾 Save</button>
+            <button id="btn-import" class="btn" title="Import MxEngine or ComfyUI workflow JSON">📂 Import JSON</button>
             <input id="file-import" type="file" accept=".json" style="display:none">
-            <button id="btn-export" class="btn">Export JSON</button>
-            <button id="btn-reset-view" class="btn">Reset View</button>
-            <button id="btn-restart" class="btn" title="Restart isolated GPU Worker">↻ Restart Worker</button>
+            <button id="btn-export" class="btn">⬇ Export</button>
+            <button id="btn-undo" class="btn" title="Undo (Ctrl+Z)">↶</button>
+            <button id="btn-redo" class="btn" title="Redo (Ctrl+Y)">↷</button>
+            <button id="btn-fit-view" class="btn" title="Fit workflow to screen">⛶ Fit</button>
+            <button id="btn-restart" class="btn" title="Restart isolated GPU Worker">↻ Worker</button>
             <div id="worker-status" class="status-pill">
                 <span class="status-dot"></span>
                 <span class="status-text">Checking...</span>
@@ -32,9 +32,43 @@
 
     <main id="workspace">
         <aside id="sidebar">
-            <input id="node-search" type="search" placeholder="Search nodes (click or drag)...">
-            <div id="palette-list"></div>
+            <div class="sidebar-tabs">
+                <button class="tab-btn active" data-tab="workflows">Workflows</button>
+                <button class="tab-btn" data-tab="nodes">Nodes</button>
+                <button class="tab-btn" data-tab="history">History</button>
+            </div>
+
+            <!-- Tab 1: ComfyUI-style Workflow Manager -->
+            <div id="tab-workflows" class="tab-panel active">
+                <div class="wf-actions">
+                    <button id="btn-new-wf" class="btn btn-sm">+ New</button>
+                    <button id="btn-save-as-wf" class="btn btn-sm">Save As...</button>
+                </div>
+                <div class="palette-cat">Built-in Presets</div>
+                <div id="preset-list" class="wf-list"></div>
+                <div class="palette-cat">Saved Workflows (Server)</div>
+                <div id="saved-wf-list" class="wf-list"></div>
+                <div class="drop-hint">Tip: Drag &amp; drop any ComfyUI (.json) or MxEngine workflow onto the canvas to import.</div>
+            </div>
+
+            <!-- Tab 2: Node Palette (All extend MxNodeBase) -->
+            <div id="tab-nodes" class="tab-panel">
+                <input id="node-search" type="search" placeholder="Search nodes (click or drag)...">
+                <div id="palette-list"></div>
+            </div>
+
+            <!-- Tab 3: Execution Queue & History Gallery -->
+            <div id="tab-history" class="tab-panel">
+                <div class="wf-actions">
+                    <span class="palette-cat" style="margin:0">Recent Runs</span>
+                    <button id="btn-clear-history" class="btn btn-sm">Clear</button>
+                </div>
+                <div id="history-list" class="history-list">
+                    <div class="empty-note">No runs yet. Click ▶ Queue Prompt to generate.</div>
+                </div>
+            </div>
         </aside>
+
         <section id="canvas-viewport">
             <div id="canvas-world">
                 <svg id="wire-layer"></svg>
@@ -42,8 +76,10 @@
         </section>
     </main>
 
+    <div id="context-menu" class="context-menu" style="display:none"></div>
+
     <footer id="logbar">
-        <span id="log-msg">Ready. Drag nodes from left palette or connect ports to build a workflow.</span>
+        <span id="log-msg">Ready. Right-click canvas to add nodes, or drop a ComfyUI/MxEngine .json workflow.</span>
         <span id="log-stats">All nodes inherit MxNodeBase</span>
     </footer>
 
