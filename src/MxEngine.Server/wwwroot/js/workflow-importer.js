@@ -141,12 +141,67 @@ function translateComfyApiPrompt(apiMap, posMap = new Map()) {
             if (inp.unet_name) w.checkpoint_path = inp.unet_name;
             nodes.push({ id, type_id: 'moss_image.dit_loader', x: p.x, y: p.y, widgets: w });
             outMap.set(`${id}:0`, { nodeId: id, portName: 'model' });
-        } else if (ct === 'MOSSImageCLIPLoader' || ct === 'CLIPLoader' || ct === 'MOSSImageHFTextEncoderLoader') {
+        } else if (ct === 'MOSSImageCLIPLoader' || ct === 'CLIPLoader' || ct === 'CLIPLoaderGGUF' || ct === 'MOSSImageHFTextEncoderLoader') {
             const p = getPos(id, 0, 0);
             const w = {};
             if (inp.clip_name) w.text_encoder_path = inp.clip_name;
             nodes.push({ id, type_id: 'moss_image.text_encoder_loader', x: p.x, y: p.y, widgets: w });
             outMap.set(`${id}:0`, { nodeId: id, portName: 'text_encoder' });
+        } else if (ct === 'AudioEncoderLoader') {
+            const p = getPos(id, 0, 3);
+            nodes.push({ id, type_id: 'core.audio_encoder_loader', x: p.x, y: p.y, widgets: { model_path: inp.audio_encoder_name || '' } });
+            outMap.set(`${id}:0`, { nodeId: id, portName: 'audio_encoder' });
+        } else if (ct === 'LoadAudio') {
+            const p = getPos(id, 0, 4);
+            nodes.push({ id, type_id: 'core.load_audio', x: p.x, y: p.y, widgets: { audio_path: inp.audio || '' } });
+            outMap.set(`${id}:0`, { nodeId: id, portName: 'audio' });
+        } else if (ct === 'AudioEncoderEncode') {
+            const p = getPos(id, 1, 3);
+            nodes.push({ id, type_id: 'core.audio_encode', x: p.x, y: p.y, widgets: {} });
+            outMap.set(`${id}:0`, { nodeId: id, portName: 'audio_cond' });
+        } else if (ct === 'LongCatAvatarToVideo') {
+            const p = getPos(id, 2, 1);
+            nodes.push({ id, type_id: 'longcat.avatar_to_video', x: p.x, y: p.y, widgets: { width: inp.width || 768, height: inp.height || 512, length: inp.length || 125 } });
+            outMap.set(`${id}:0`, { nodeId: id, portName: 'positive' });
+            outMap.set(`${id}:1`, { nodeId: id, portName: 'negative' });
+            outMap.set(`${id}:2`, { nodeId: id, portName: 'latent' });
+        } else if (ct === 'LongCatCache') {
+            const p = getPos(id, 1, 2);
+            nodes.push({ id, type_id: 'longcat.cache', x: p.x, y: p.y, widgets: {} });
+            outMap.set(`${id}:0`, { nodeId: id, portName: 'model' });
+        } else if (ct === 'HyperFlowSigmas') {
+            const p = getPos(id, 2, 0);
+            nodes.push({ id, type_id: 'minimax.hyperflow_sigmas', x: p.x, y: p.y, widgets: { steps: inp.steps || 6 } });
+            outMap.set(`${id}:0`, { nodeId: id, portName: 'sigmas' });
+        } else if (ct === 'MiniMaxH3ImageToVideo') {
+            const p = getPos(id, 2, 1);
+            nodes.push({ id, type_id: 'minimax.image_to_video', x: p.x, y: p.y, widgets: { width: inp.width || 1344, height: inp.height || 768, length: inp.length || 124 } });
+            outMap.set(`${id}:0`, { nodeId: id, portName: 'positive' });
+            outMap.set(`${id}:1`, { nodeId: id, portName: 'video_latent' });
+            outMap.set(`${id}:2`, { nodeId: id, portName: 'audio_latent' });
+        } else if (ct === 'MiniMaxH3ReferenceToVideo') {
+            const p = getPos(id, 2, 1);
+            nodes.push({ id, type_id: 'minimax.reference_to_video', x: p.x, y: p.y, widgets: { width: inp.width || 1344, height: inp.height || 768, length: inp.length || 124 } });
+            outMap.set(`${id}:0`, { nodeId: id, portName: 'positive' });
+            outMap.set(`${id}:1`, { nodeId: id, portName: 'video_latent' });
+            outMap.set(`${id}:2`, { nodeId: id, portName: 'audio_latent' });
+        } else if (ct === 'SplitSigmas') {
+            const p = getPos(id, 2, 2);
+            nodes.push({ id, type_id: 'core.split_sigmas', x: p.x, y: p.y, widgets: { step: inp.step || 4 } });
+            outMap.set(`${id}:0`, { nodeId: id, portName: 'high_sigmas' });
+            outMap.set(`${id}:1`, { nodeId: id, portName: 'low_sigmas' });
+        } else if (ct === 'CreateVideo') {
+            const p = getPos(id, 4, 1);
+            nodes.push({ id, type_id: 'core.create_video', x: p.x, y: p.y, widgets: { fps: inp.fps || 25 } });
+            outMap.set(`${id}:0`, { nodeId: id, portName: 'video' });
+        } else if (ct === 'ConcatenateVideo') {
+            const p = getPos(id, 4, 2);
+            nodes.push({ id, type_id: 'core.concatenate_video', x: p.x, y: p.y, widgets: {} });
+            outMap.set(`${id}:0`, { nodeId: id, portName: 'video' });
+        } else if (ct === 'SaveVideo') {
+            const p = getPos(id, 5, 1);
+            nodes.push({ id, type_id: 'core.save_video', x: p.x, y: p.y, widgets: { output_path: inp.filename_prefix || 'output.mp4' } });
+            outMap.set(`${id}:0`, { nodeId: id, portName: 'saved_path' });
         } else if (ct === 'VAELoader' || ct === 'MOSSImageHFVAELoader') {
             const p = getPos(id, 0, 2);
             const w = {};

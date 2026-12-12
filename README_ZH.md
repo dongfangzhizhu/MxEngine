@@ -2,15 +2,15 @@
 
 [English](README.md) | **简体中文**
 
-一个**完全零 Python**、基于 **.NET 8 LTS + 自研 C++/CUDA 原生运行时**的高性能 **MOSS-Image** 推理引擎与类 ComfyUI 可视化节点工作流工作室。面向 **NVIDIA RTX 4090（`sm_89`）**，完整支持 **Windows 与 Linux** 双平台离线部署。
+一个**完全零 Python**、基于 **.NET 8 LTS + 自研 C++/CUDA 原生运行时**的高性能多模态推理引擎与类 ComfyUI 可视化节点工作流工作室，完整支持 **MOSS-Image**、**LongCat-Video-Avatar** 与 **MiniMax-H3-V8**。面向 **NVIDIA RTX 4090（`sm_89`）**，支持 **Windows 与 Linux** 双平台离线部署。
 
 ---
 
 ## 核心特性
 
 - **100% 零 Python 运行时**
-  - 自研 C++/CUDA L0 核心（`mxengine_native`，C ABI v0.8）：手写 PTX FlashAttention-2 BF16 MMA 核函数、W8A8 INT8 Tensor Core ConvRot（4 阶 Regular Hadamard $H_4^{\otimes 4}$）、TF32 Tensor Core `im2col + cuBLASLt` VAE 卷积与分块空间注意力、纯 GPU 零往返 Euler+CFG 采样热路径。
-  - 纯托管 `.NET 8` BPE 分词器（已对齐 Qwen3.5 248,077 词表）、零第三方依赖 8-bit RGB/RGBA PNG 编解码器，支持 `self-contained + ReadyToRun` 离线单目录发布。
+  - 自研 C++/CUDA L0 核心（`mxengine_native`，C ABI v0.9）：手写 PTX FlashAttention-2 BF16 MMA 核函数、无限宽度 W8A8 INT8 Tensor Core ConvRot（$H_4^{\otimes 4}$）、TF32 Tensor Core `im2col + cuBLASLt` VAE 卷积、3D Causal Conv3d、Conv1d、多头交叉注意力、BigVGAN Snake 激活、GGUF `Q4_K_M` GPU 反量化与纯 GPU 采样热路径。
+  - 纯托管 `.NET 8` BPE 分词器、GGUF v2/v3 解析器、128-bin Whisper log-Mel 频谱提取、零第三方依赖 PNG / WAV / RIFF-AVI（可选 `ffmpeg` MP4 转码）编解码器，以及面向 24+ GB 视频大模型的 `StageOnDemand` 分阶段 LRU 显存管理器。
 - **单卡 RTX 4090（24 GiB）全模型常驻，免 Offload**
   - **Qwen3.5-9B W4A8-GPTQ 文本编码器**：`4.59 GiB`（选择性仅加载 `language_model`），32 层混合架构（24 层 Gated DeltaNet + 8 层 Causal GQA）编译为单张 795-op CUDA Graph（`55.90 ms / seq=64`）。
   - **MOSS-Image 42 层 Int8-ConvRot DiT**：`5.04 GiB`，1024-op 单张 CUDA Graph（`1024×1024` / 4128 tokens 单步 `240.5 ms`）。
@@ -32,15 +32,16 @@
 ┌──────────────────────────────────────────────────────────────────────┐
 │ L2  节点与 WebUI 层 (.NET 8)                                         │
 │     Server (+ WebUI) ──IPC──▶ Worker ─ Engine ─ Nodes.Sdk (NodeBase) │
-│     Nodes.Core ─ Nodes.MossImage ─ Plugins ─ Server.ComfyCompat      │
+│     Nodes.Core ─ Nodes.MossImage ─ Nodes.LongCatAvatar               │
+│     Nodes.MiniMaxH3 ─ Plugins ─ Server.ComfyCompat                   │
 ├──────────────────────────────────────────────────────────────────────┤
 │ L1  模型与运行时层 (.NET 8)                                          │
-│     Models.MossImage (Qwen3.5, DiT, VAE 编解码) ─ Sampling           │
-│     Tokenizers (BPE) ─ Formats (SafeTensors) ─ Runtime (WeightPatch) │
+│     Models.MossImage ─ Models.LongCatAvatar ─ Models.MiniMaxH3       │
+│     Tokenizers ─ Formats (SafeTensors/GGUF/WAV/AVI) ─ StageOnDemand  │
 ├──────────────────────────────────────────────────────────────────────┤
 │     MxEngine.Interop（唯一允许 unsafe P/Invoke 的程序集）            │
 ├──────────────────────────────────────────────────────────────────────┤
-│ L0  原生 C++/CUDA 核心 (C ABI v0.8, mxengine_native)                 │
+│ L0  原生 C++/CUDA 核心 (C ABI v0.9, mxengine_native)                 │
 │     三池显存分配器 ─ CUDA Graph Plan ─ cuBLASLt ─ 自定义 CUDA 算子   │
 └──────────────────────────────────────────────────────────────────────┘
 ```
@@ -56,7 +57,15 @@
 | 8 步 DMD LoRA（252 层, rank 128） | `1024×1024`（8 步） | `+567 MiB` | `2.54 s`（8 步含编译） |
 | FLUX.2 Small VAE 解码器（TF32） | `1024×1024` | `0.31 GiB` | `627.7 ms` 冷态 / `~200 ms` 热态 |
 | FLUX.2 Small VAE 编码→解码往返 | `256×256` | `0.31 GiB` | `PSNR = 36.90 dB`, `cos = 0.999608` |
-| **端到端 1024×1024 8 步 DMD 实图** | **`1024×1024` RGB PNG** | **`10.42 GiB`** | **`3.59 s` 冷态 / `~2.5 s` 热态** |
+| **MOSS-Image 端到端 1024×1024 8 步 DMD** | **`1024×1024` RGB PNG** | **`10.42 GiB`** | **`3.59 s` 冷态 / `~2.5 s` 热态** |
+| LongCat-Avatar：Whisper-Large-V3（32L Int8-ConvRot） | `seq = 64` | `0.65 GiB` | `48.4 ms` |
+| LongCat-Avatar：UMT5-XXL（24L Int8-ConvRot） | `seq = 64` | `5.69 GiB` | `14.1 ms` |
+| LongCat-Avatar：DiT（Int8-ConvRot 4 块切片） | `seq = 64` | `StageOnDemand` | `14.8 ms` |
+| LongCat-Avatar：Wan 2.1 3D 因果 VAE 解码 | `4×16×16` | `0.25 GiB` | `18.9 ms` |
+| MiniMax-H3：Qwen3VL-32B GGUF `Q4_K_M` GPU 反量化 | `128 blocks` | `StageOnDemand` | `5.1 ms` |
+| MiniMax-H3：FL2VA DiT（dim=5376, FFN=14336, 4 块） | `seq = 64` | `StageOnDemand` | `51.2 ms` |
+| MiniMax-H3：SolVAE 24 层 Int8-ConvRot 视频解码 | `seq = 64` | `1.99 GiB` | `7.7 ms` |
+| MiniMax-H3：AudioVAE FP32 BigVGAN（Snake + Conv1d） | `L = 64` | `0.61 GiB` | `4.6 ms` |
 
 ---
 

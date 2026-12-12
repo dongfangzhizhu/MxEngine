@@ -2,15 +2,15 @@
 
 **English** | [简体中文](README_ZH.md)
 
-A **zero-Python**, native **.NET 8 LTS + C++/CUDA** inference engine and visual node workflow studio for **MOSS-Image**, engineered for maximum performance, architectural cleanliness, and cross-platform deployment (**Windows & Linux**, targeting **NVIDIA RTX 4090 / `sm_89`**).
+A **zero-Python**, native **.NET 8 LTS + C++/CUDA** inference engine and visual node workflow studio supporting **MOSS-Image**, **LongCat-Video-Avatar**, and **MiniMax-H3-V8**, engineered for maximum performance, architectural cleanliness, and cross-platform deployment (**Windows & Linux**, targeting **NVIDIA RTX 4090 / `sm_89`**).
 
 ---
 
 ## Highlights
 
 - **100% Zero-Python Runtime**
-  - Custom C++/CUDA L0 core (`mxengine_native`, C ABI v0.8) with hand-written PTX FlashAttention-2 MMA BF16 kernels, W8A8 INT8 Tensor Core ConvRot ($H_4^{\otimes 4}$), TF32 Tensor Core `im2col + cuBLASLt` VAE Conv2d & chunked spatial attention, and pure-GPU Euler+CFG hot-path sampling.
-  - Pure-managed `.NET 8` BPE tokenizer (verified on Qwen3.5 248,077-token vocabulary), zero-dependency 8-bit RGB/RGBA PNG encoder/decoder, and offline `self-contained + ReadyToRun` publishing.
+  - Custom C++/CUDA L0 core (`mxengine_native`, C ABI v0.9) with hand-written PTX FlashAttention-2 MMA BF16 kernels, unlimited-width W8A8 INT8 Tensor Core ConvRot ($H_4^{\otimes 4}$), TF32 Tensor Core `im2col + cuBLASLt` VAE Conv2d, 3D Causal Conv3d, Conv1d, Multi-Head Cross-Attention, BigVGAN Snake activation, GGUF `Q4_K_M` GPU dequantization, and pure-GPU Euler+CFG hot-path sampling.
+  - Pure-managed `.NET 8` BPE tokenizer, GGUF v2/v3 reader, 128-bin Whisper log-Mel spectrogram, zero-dependency PNG / WAV / RIFF-AVI (+ optional `ffmpeg` MP4 transcode) codecs, and `StageOnDemand` LRU VRAM residency manager for 24+ GB video pipelines on a single 24 GiB RTX 4090.
 - **All Models Resident on a Single RTX 4090 (24 GiB)**
   - **Qwen3.5-9B W4A8-GPTQ Text Encoder**: `4.59 GiB` (`language_model` selective load), 32 hybrid layers (24 Gated DeltaNet + 8 Causal GQA) in a single 795-op CUDA Graph (`55.90 ms / seq=64`).
   - **MOSS-Image 42-Layer Int8-ConvRot DiT**: `5.04 GiB`, 1024-op single CUDA Graph (`240.5 ms/step` at `1024×1024`, 4128 tokens).
@@ -32,15 +32,16 @@ A **zero-Python**, native **.NET 8 LTS + C++/CUDA** inference engine and visual 
 ┌──────────────────────────────────────────────────────────────────────┐
 │ L2  Node & WebUI Layer (.NET 8)                                      │
 │     Server (+ WebUI) ──IPC──▶ Worker ─ Engine ─ Nodes.Sdk (NodeBase) │
-│     Nodes.Core ─ Nodes.MossImage ─ Plugins ─ Server.ComfyCompat      │
+│     Nodes.Core ─ Nodes.MossImage ─ Nodes.LongCatAvatar               │
+│     Nodes.MiniMaxH3 ─ Plugins ─ Server.ComfyCompat                   │
 ├──────────────────────────────────────────────────────────────────────┤
 │ L1  Model & Runtime Layer (.NET 8)                                   │
-│     Models.MossImage (Qwen3.5, DiT, VAE Enc/Dec) ─ Sampling          │
-│     Tokenizers (BPE) ─ Formats (SafeTensors) ─ Runtime (WeightPatch) │
+│     Models.MossImage ─ Models.LongCatAvatar ─ Models.MiniMaxH3       │
+│     Tokenizers ─ Formats (SafeTensors/GGUF/WAV/AVI) ─ StageOnDemand  │
 ├──────────────────────────────────────────────────────────────────────┤
 │     MxEngine.Interop (only project allowing unsafe P/Invoke)         │
 ├──────────────────────────────────────────────────────────────────────┤
-│ L0  Native C++/CUDA Core (C ABI v0.8, mxengine_native)               │
+│ L0  Native C++/CUDA Core (C ABI v0.9, mxengine_native)               │
 │     3-Pool Allocator ─ CUDA Graph Plan ─ cuBLASLt ─ Custom Kernels   │
 └──────────────────────────────────────────────────────────────────────┘
 ```
@@ -56,7 +57,15 @@ A **zero-Python**, native **.NET 8 LTS + C++/CUDA** inference engine and visual 
 | 8-Step DMD LoRA (252 layers, rank 128) | `1024×1024` (8 steps) | `+567 MiB` | `2.54 s` (8 steps incl. compile) |
 | FLUX.2 Small VAE Decoder (TF32) | `1024×1024` | `0.31 GiB` | `627.7 ms` cold / `~200 ms` warm |
 | FLUX.2 Small VAE Encode→Decode | `256×256` | `0.31 GiB` | `PSNR = 36.90 dB`, `cos = 0.999608` |
-| **Full E2E 1024×1024 8-Step DMD** | **`1024×1024` RGB PNG** | **`10.42 GiB`** | **`3.59 s` cold / `~2.5 s` warm** |
+| **MOSS-Image E2E 1024×1024 8-Step DMD** | **`1024×1024` RGB PNG** | **`10.42 GiB`** | **`3.59 s` cold / `~2.5 s` warm** |
+| LongCat-Avatar: Whisper-Large-V3 (32L, Int8-ConvRot) | `seq = 64` | `0.65 GiB` | `48.4 ms` |
+| LongCat-Avatar: UMT5-XXL (24L, Int8-ConvRot) | `seq = 64` | `5.69 GiB` | `14.1 ms` |
+| LongCat-Avatar: DiT (Int8-ConvRot, 4-block slice) | `seq = 64` | `StageOnDemand` | `14.8 ms` |
+| LongCat-Avatar: Wan 2.1 3D Causal VAE Decode | `4×16×16` | `0.25 GiB` | `18.9 ms` |
+| MiniMax-H3: Qwen3VL-32B GGUF `Q4_K_M` GPU Dequant | `128 blocks` | `StageOnDemand` | `5.1 ms` |
+| MiniMax-H3: FL2VA DiT (dim=5376, FFN=14336, 4-blk) | `seq = 64` | `StageOnDemand` | `51.2 ms` |
+| MiniMax-H3: SolVAE 24L Int8-ConvRot Video Decoder | `seq = 64` | `1.99 GiB` | `7.7 ms` |
+| MiniMax-H3: AudioVAE FP32 BigVGAN (Snake + Conv1d) | `L = 64` | `0.61 GiB` | `4.6 ms` |
 
 ---
 

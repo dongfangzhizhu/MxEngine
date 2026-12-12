@@ -332,6 +332,63 @@ export class MxLongCatCacheNode extends MxNodeBase {
     ];
 }
 
+export class MxHyperFlowSigmasNode extends MxNodeBase {
+    static typeId = 'minimax.hyperflow_sigmas';
+    static title = 'HyperFlow Sigmas';
+    static category = 'MiniMax H3';
+    static headerColor = '#9333ea';
+    static inputPorts = [];
+    static outputPorts = [{ name: 'sigmas', type: 'SIGMAS' }];
+    static widgetSpecs = [{ name: 'steps', label: 'Steps (4/6/8)', control: 'int', default: 6, min: 1, max: 64 }];
+}
+
+export class MxMiniMaxH3ImageToVideoNode extends MxNodeBase {
+    static typeId = 'minimax.image_to_video';
+    static title = 'MiniMax H3 Image To Video (FL2VA)';
+    static category = 'MiniMax H3';
+    static headerColor = '#9333ea';
+    static inputPorts = [
+        { name: 'positive', type: 'CONDITIONING' },
+        { name: 'vae', type: 'VAE' },
+        { name: 'first_frame', type: 'IMAGE' },
+        { name: 'last_frame', type: 'IMAGE', optional: true },
+    ];
+    static outputPorts = [
+        { name: 'positive', type: 'CONDITIONING' },
+        { name: 'video_latent', type: 'LATENT' },
+        { name: 'audio_latent', type: 'LATENT' },
+    ];
+    static widgetSpecs = [
+        { name: 'width', label: 'Width', control: 'int', default: 1344, min: 256, max: 1920, step: 16 },
+        { name: 'height', label: 'Height', control: 'int', default: 768, min: 256, max: 1088, step: 16 },
+        { name: 'length', label: 'Frames (24fps)', control: 'int', default: 124, min: 16, max: 244, step: 4 },
+    ];
+}
+
+export class MxMiniMaxH3ReferenceToVideoNode extends MxNodeBase {
+    static typeId = 'minimax.reference_to_video';
+    static title = 'MiniMax H3 Reference To Video (Ref2VA)';
+    static category = 'MiniMax H3';
+    static headerColor = '#9333ea';
+    static inputPorts = [
+        { name: 'positive', type: 'CONDITIONING' },
+        { name: 'vae', type: 'VAE' },
+        { name: 'ref_image_1', type: 'IMAGE' },
+        { name: 'ref_image_2', type: 'IMAGE', optional: true },
+        { name: 'ref_audio', type: 'AUDIO', optional: true },
+    ];
+    static outputPorts = [
+        { name: 'positive', type: 'CONDITIONING' },
+        { name: 'video_latent', type: 'LATENT' },
+        { name: 'audio_latent', type: 'LATENT' },
+    ];
+    static widgetSpecs = [
+        { name: 'width', label: 'Width', control: 'int', default: 1344, min: 256, max: 1920, step: 16 },
+        { name: 'height', label: 'Height', control: 'int', default: 768, min: 256, max: 1088, step: 16 },
+        { name: 'length', label: 'Frames (24fps)', control: 'int', default: 124, min: 16, max: 244, step: 4 },
+    ];
+}
+
 export function registerBuiltInNodes() {
     [
         MxTextEncoderLoaderNode,
@@ -357,5 +414,8 @@ export function registerBuiltInNodes() {
         MxSaveVideoNode,
         MxLongCatAvatarToVideoNode,
         MxLongCatCacheNode,
+        MxHyperFlowSigmasNode,
+        MxMiniMaxH3ImageToVideoNode,
+        MxMiniMaxH3ReferenceToVideoNode,
     ].forEach(cls => MxNodeRegistry.register(cls));
 }
