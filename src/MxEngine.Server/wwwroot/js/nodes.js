@@ -185,19 +185,135 @@ export class MxSaveImageNode extends MxNodeBase {
     }
 }
 
+export class MxLoadAudioNode extends MxNodeBase {
+    static typeId = 'core.load_audio';
+    static title = 'Load Audio';
+    static category = 'Audio';
+    static headerColor = '#0f766e';
+    static inputPorts = [];
+    static outputPorts = [{ name: 'audio', type: 'AUDIO' }];
+    static widgetSpecs = [{ name: 'audio_path', label: 'Audio Path (.wav)', control: 'text', default: '' }];
+}
+
+export class MxSaveAudioNode extends MxNodeBase {
+    static typeId = 'core.save_audio';
+    static title = 'Save Audio';
+    static category = 'Audio';
+    static headerColor = '#0f766e';
+    static inputPorts = [{ name: 'audio', type: 'AUDIO' }];
+    static outputPorts = [{ name: 'saved_path', type: 'STRING' }];
+    static widgetSpecs = [{ name: 'output_path', label: 'Output Path (.wav)', control: 'text', default: 'output.wav' }];
+}
+
+export class MxGetAudioDurationNode extends MxNodeBase {
+    static typeId = 'core.get_audio_duration';
+    static title = 'Get Audio Duration';
+    static category = 'Audio';
+    static headerColor = '#0f766e';
+    static inputPorts = [{ name: 'audio', type: 'AUDIO' }];
+    static outputPorts = [
+        { name: 'duration_sec', type: 'FLOAT' },
+        { name: 'frame_count', type: 'INT' },
+    ];
+    static widgetSpecs = [{ name: 'fps', label: 'FPS', control: 'number', default: 25.0, min: 1, max: 120, step: 1 }];
+}
+
+export class MxAudioEncoderLoaderNode extends MxNodeBase {
+    static typeId = 'core.audio_encoder_loader';
+    static title = 'Audio Encoder Loader';
+    static category = 'Loaders';
+    static headerColor = '#b45309';
+    static inputPorts = [];
+    static outputPorts = [{ name: 'audio_encoder', type: 'AUDIO_ENCODER' }];
+    static widgetSpecs = [{ name: 'model_path', label: 'Audio Encoder Path', control: 'text', default: '' }];
+}
+
+export class MxAudioEncodeNode extends MxNodeBase {
+    static typeId = 'core.audio_encode';
+    static title = 'Audio Encode';
+    static category = 'Audio';
+    static headerColor = '#c2410c';
+    static inputPorts = [
+        { name: 'audio_encoder', type: 'AUDIO_ENCODER' },
+        { name: 'audio', type: 'AUDIO' },
+    ];
+    static outputPorts = [{ name: 'audio_cond', type: 'AUDIO_COND' }];
+    static widgetSpecs = [];
+}
+
+export class MxCreateVideoNode extends MxNodeBase {
+    static typeId = 'core.create_video';
+    static title = 'Create Video';
+    static category = 'Video';
+    static headerColor = '#7e22ce';
+    static inputPorts = [
+        { name: 'images', type: 'IMAGE' },
+        { name: 'audio', type: 'AUDIO', optional: true },
+    ];
+    static outputPorts = [{ name: 'video', type: 'VIDEO' }];
+    static widgetSpecs = [{ name: 'fps', label: 'FPS', control: 'number', default: 25.0, min: 1, max: 120, step: 1 }];
+}
+
+export class MxConcatenateVideoNode extends MxNodeBase {
+    static typeId = 'core.concatenate_video';
+    static title = 'Concatenate Video';
+    static category = 'Video';
+    static headerColor = '#7e22ce';
+    static inputPorts = [
+        { name: 'video_a', type: 'VIDEO' },
+        { name: 'video_b', type: 'VIDEO' },
+    ];
+    static outputPorts = [{ name: 'video', type: 'VIDEO' }];
+    static widgetSpecs = [];
+}
+
+export class MxSaveVideoNode extends MxNodeBase {
+    static typeId = 'core.save_video';
+    static title = 'Save Video';
+    static category = 'Video';
+    static headerColor = '#6b21a8';
+    static inputPorts = [{ name: 'video', type: 'VIDEO' }];
+    static outputPorts = [{ name: 'saved_path', type: 'STRING' }];
+    static widgetSpecs = [
+        { name: 'output_path', label: 'Output Path (.mp4 / .avi)', control: 'text', default: 'output.mp4' },
+    ];
+}
+
+export class MxSplitSigmasNode extends MxNodeBase {
+    static typeId = 'core.split_sigmas';
+    static title = 'Split Sigmas';
+    static category = 'Sampling';
+    static headerColor = '#be185d';
+    static inputPorts = [{ name: 'sigmas', type: 'SIGMAS' }];
+    static outputPorts = [
+        { name: 'high_sigmas', type: 'SIGMAS' },
+        { name: 'low_sigmas', type: 'SIGMAS' },
+    ];
+    static widgetSpecs = [{ name: 'step', label: 'Split Step', control: 'int', default: 4, min: 1, max: 100 }];
+}
+
 export function registerBuiltInNodes() {
     [
         MxTextEncoderLoaderNode,
         MxDitLoaderNode,
         MxLoraLoaderNode,
         MxVaeLoaderNode,
+        MxAudioEncoderLoaderNode,
         MxLayoutPromptNode,
         MxTextEncodeNode,
         MxEmptyLatentNode,
         MxLoadImageNode,
         MxVaeEncodeNode,
+        MxLoadAudioNode,
+        MxGetAudioDurationNode,
+        MxAudioEncodeNode,
+        MxSplitSigmasNode,
         MxKSamplerNode,
         MxVaeDecodeNode,
         MxSaveImageNode,
+        MxSaveAudioNode,
+        MxCreateVideoNode,
+        MxConcatenateVideoNode,
+        MxSaveVideoNode,
     ].forEach(cls => MxNodeRegistry.register(cls));
 }

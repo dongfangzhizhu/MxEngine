@@ -27,6 +27,16 @@ public static class PortTypes
     public const string Boolean = "BOOL";
     /// <summary>Structured bounding boxes for layout guidance.</summary>
     public const string BBoxes = "BBOXES";
+    /// <summary>Interleaved FP32 PCM audio waveform payload.</summary>
+    public const string Audio = "AUDIO";
+    /// <summary>Audio encoder handle (e.g. Whisper-Large-V3).</summary>
+    public const string AudioEncoder = "AUDIO_ENCODER";
+    /// <summary>Encoded audio conditioning features.</summary>
+    public const string AudioCond = "AUDIO_COND";
+    /// <summary>Multi-frame video (+ optional audio) payload.</summary>
+    public const string Video = "VIDEO";
+    /// <summary>Sigma schedule array for multi-stage sampling.</summary>
+    public const string Sigmas = "SIGMAS";
 }
 
 /// <summary>Centralized extensible port type compatibility registry (AGENTS.md A-48).</summary>
@@ -37,6 +47,7 @@ public sealed class PortTypeRegistry
         PortTypes.Image, PortTypes.Latent, PortTypes.Mask, PortTypes.Conditioning,
         PortTypes.Model, PortTypes.TextEncoder, PortTypes.Vae,
         PortTypes.Text, PortTypes.WholeNumber, PortTypes.Number, PortTypes.Boolean, PortTypes.BBoxes,
+        PortTypes.Audio, PortTypes.AudioEncoder, PortTypes.AudioCond, PortTypes.Video, PortTypes.Sigmas,
     };
 
     /// <summary>Registers a custom plugin port type.</summary>
@@ -84,6 +95,58 @@ public sealed record ConditioningPayload(
     int HiddenDim,
     ushort[] HiddenStatesBf16,
     byte[] AttentionMask);
+
+/// <summary>Immutable interleaved FP32 PCM audio payload in [-1, 1] (A-20).</summary>
+public sealed record AudioPayload(
+    int SampleRate,
+    int Channels,
+    float[] SamplesInterleaved)
+{
+    /// <summary>Gets the audio duration in seconds.</summary>
+    public double DurationSeconds =>
+        SampleRate > 0 && Channels > 0 ? (double)(SamplesInterleaved.Length / Channels) / SampleRate : 0.0;
+}
+
+/// <summary>Immutable encoded audio conditioning features (e.g. Whisper encoder hidden states).</summary>
+public sealed record AudioConditioningPayload(
+    int FrameCount,
+    int HiddenDim,
+    float[] Features);
+
+/// <summary>Immutable multi-frame NHWC [0,1] sRGB video (+ optional audio) payload (A-15, A-20).</summary>
+public sealed record VideoPayload(
+    int FrameCount,
+    int Height,
+    int Width,
+    float Fps,
+    float[] FramesNhwc,
+    AudioPayload? Audio = null);
+
+/// <summary>Immutable sigma schedule payload for multi-stage / custom diffusion sampling.</summary>
+public sealed record SigmasPayload(float[] Values);
+
+/// <summary>Host-provided media codec service for audio/video I/O so <c>Nodes.Core</c> stays decoupled (A-03).</summary>
+public interface IMediaCodecService
+{
+    /// <summary>Reads a WAV (or supported audio) file into an <see cref="AudioPayload"/>.</summary>
+    AudioPayload ReadAudio(string filePath);
+
+    /// <summary>Writes an <see cref="AudioPayload"/> to a PCM16 WAV file.</summary>
+    string WriteWav(AudioPayload audio, string outputPath);
+
+    /// <summary>Writes a <see cref="VideoPayload"/> to AVI or MP4 (via optional ffmpeg transcode) and returns the saved path.</summary>
+    string WriteVideo(VideoPayload video, string outputPath, bool preferMp4 = true);
+}
+
+/// <summary>Opaque handle to a loaded audio encoder (e.g. Whisper-Large-V3) exposed via SDK.</summary>
+public interface IAudioEncoderHandle
+{
+    /// <summary>Gets the model fingerprint of this audio encoder.</summary>
+    string Fingerprint { get; }
+
+    /// <summary>Encodes an audio waveform into frame-aligned conditioning features.</summary>
+    AudioConditioningPayload Encode(AudioPayload audio);
+}
 
 /// <summary>Opaque handle to a loaded text encoder unit exposed to nodes via SDK (A-03, A-40).</summary>
 public interface ITextEncoderHandle
@@ -218,6 +281,10 @@ public interface IModelAssetLoader
     /// <summary>Overlays an immutable LoRA weight patch onto a base model handle without mutating base weights (A-33).</summary>
     IModelHandle ApplyLora(IModelHandle baseModel, string loraPath, float strength) =>
         throw new NotSupportedException("LoRA overlay is not supported by this loader.");
+
+    /// <summary>Loads an audio encoder model by path and returns an opaque handle.</summary>
+    IAudioEncoderHandle LoadAudioEncoder(string filePath) =>
+        throw new NotSupportedException("Audio encoder loading is not supported by this loader.");
 }
 
 /// <summary>Stateless, reusable graph node contract (AGENTS.md A-03, A-20, A-49..A-52).</summary>

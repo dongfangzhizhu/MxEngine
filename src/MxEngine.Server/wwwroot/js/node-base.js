@@ -14,6 +14,11 @@ export const PORT_COLORS = Object.freeze({
     INT:          '#60a5fa',
     FLOAT:        '#818cf8',
     BOOL:         '#94a3b8',
+    AUDIO:        '#2dd4bf',
+    AUDIO_ENCODER:'#f59e0b',
+    AUDIO_COND:   '#f97316',
+    VIDEO:        '#c084fc',
+    SIGMAS:       '#ec4899',
 });
 
 export class MxNodeBase {
