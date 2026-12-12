@@ -338,4 +338,37 @@ mx_status launch_qwen35_causal_gqa(
     void* out,
     int32_t seq_len) noexcept;
 
+mx_status launch_layernorm_bf16(
+    cudaStream_t stream, const void* x, const void* weight, const void* bias,
+    const void* shift, const void* scale, void* y,
+    int32_t rows, int32_t hidden_dim, float eps) noexcept;
+
+mx_status launch_gelu_bf16(cudaStream_t stream, const void* x, void* y, int64_t count) noexcept;
+
+mx_status launch_geglu_pair_bf16(
+    cudaStream_t stream, const void* a, const void* b, void* out, int64_t count) noexcept;
+
+mx_status launch_conv1d(
+    cudaStream_t stream, int32_t dtype,
+    const void* x, const void* w, const void* bias, void* y,
+    int32_t c_in, int32_t c_out, int32_t l_in, int32_t k,
+    int32_t stride, int32_t pad, int32_t dilation, int32_t apply_gelu) noexcept;
+
+mx_status launch_cross_attn_bf16(
+    cudaStream_t stream, const void* q, const void* k, const void* v,
+    const float* attn_bias, void* out,
+    int32_t seq_q, int32_t seq_kv, int32_t num_heads, int32_t head_dim, float scale) noexcept;
+
+mx_status launch_snake_f32(
+    cudaStream_t stream, const float* x, const float* alpha, float* y,
+    int32_t channels, int32_t length) noexcept;
+
+mx_status launch_dequant_q4_k_m_bf16(
+    cudaStream_t stream, const uint8_t* blocks, void* out, int64_t num_blocks) noexcept;
+
+mx_status launch_conv3d_causal_bf16(
+    cudaStream_t stream, const void* x, const void* w, const void* bias, void* y,
+    int32_t c_in, int32_t c_out, int32_t t_len, int32_t h, int32_t w_dim,
+    int32_t kt, int32_t kh, int32_t kw, int32_t pad_h, int32_t pad_w) noexcept;
+
 } // namespace mx::kernels

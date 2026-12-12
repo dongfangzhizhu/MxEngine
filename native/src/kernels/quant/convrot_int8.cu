@@ -192,6 +192,67 @@ __global__ __launch_bounds__(128) void fwht256_quant_i8_rowwise_kernel(
     }
 }
 
+// Unlimited-width (cols > 8192, any multiple of 256) two-pass FWHT-256 + rowwise INT8 quantizer
+// using only 1 KiB of shared memory (supports UMT5 10240, LongCat 11008, MiniMax-H3 14336+).
+template <typename T>
+__global__ __launch_bounds__(128) void fwht256_quant_i8_wide_kernel(
+    const T* __restrict__ x,
+    int8_t* __restrict__ out_i8,
+    float* __restrict__ out_scale,
+    int rows,
+    int cols) {
+    const int row = blockIdx.x;
+    if (row >= rows) return;
+
+    __shared__ float s[256];
+    __shared__ float warp_maxes[4];
+    const int tid = threadIdx.x;
+    const int num_groups = cols >> 8;
+    const T* x_row = x + static_cast<size_t>(row) * cols;
+    int8_t* o_row = out_i8 + static_cast<size_t>(row) * cols;
+
+    float local_max = 0.0f;
+    for (int g = 0; g < num_groups; ++g) {
+        const int g_base = g << 8;
+        s[tid]       = to_f32(x_row[g_base + tid]);
+        s[tid + 128] = to_f32(x_row[g_base + tid + 128]);
+        __syncthreads();
+        convrot_regular_hadamard_256(s, tid);
+        local_max = fmaxf(local_max, fmaxf(fabsf(s[tid]), fabsf(s[tid + 128])));
+        __syncthreads();
+    }
+
+    local_max = warp_max(local_max);
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    if (lane == 0) warp_maxes[wid] = local_max;
+    __syncthreads();
+    if (wid == 0) {
+        float m = (lane < 4) ? warp_maxes[lane] : 0.0f;
+        m = warp_max(m);
+        if (lane == 0) {
+            const float sc = fmaxf(m, 1e-8f) / 127.0f;
+            warp_maxes[0] = sc;
+            out_scale[row] = sc;
+        }
+    }
+    __syncthreads();
+
+    const float inv_scale = 1.0f / warp_maxes[0];
+    for (int g = 0; g < num_groups; ++g) {
+        const int g_base = g << 8;
+        s[tid]       = to_f32(x_row[g_base + tid]);
+        s[tid + 128] = to_f32(x_row[g_base + tid + 128]);
+        __syncthreads();
+        convrot_regular_hadamard_256(s, tid);
+        int q0 = max(-127, min(127, __float2int_rn(s[tid] * inv_scale)));
+        int q1 = max(-127, min(127, __float2int_rn(s[tid + 128] * inv_scale)));
+        o_row[g_base + tid]       = static_cast<int8_t>(q0);
+        o_row[g_base + tid + 128] = static_cast<int8_t>(q1);
+        __syncthreads();
+    }
+}
+
 /*
  * Dequantize INT32 GEMM output using per-row activation scale and per-column weight scale:
  *   out[m, n] = static_cast<T>(static_cast<float>(c_i32[m, n]) * x_scale[m] * w_scale[n])
@@ -223,25 +284,39 @@ mx_status launch_fwht256_quant_i8(
     float* out_scale,
     int32_t rows,
     int32_t cols) noexcept {
-    if (rows <= 0 || cols <= 0 || (cols % 256) != 0 || cols > 8192 || !x || !out_i8 || !out_scale) {
-        mx::detail::set_last_error("invalid arguments to launch_fwht256_quant_i8 (cols must be multiple of 256, <= 8192)");
+    if (rows <= 0 || cols <= 0 || (cols % 256) != 0 || !x || !out_i8 || !out_scale) {
+        mx::detail::set_last_error("invalid arguments to launch_fwht256_quant_i8 (cols must be multiple of 256)");
         return MX_ERR_INVALID_ARGUMENT;
     }
     nvtxRangePushA("quant.fwht256_quant_i8");
-    const size_t smem_bytes = static_cast<size_t>(cols) * sizeof(float);
     const dim3 grid(static_cast<unsigned int>(rows));
     const dim3 block(128);
 
-    if (in_dtype == MX_DTYPE_F32) {
-        fwht256_quant_i8_rowwise_kernel<float><<<grid, block, smem_bytes, stream>>>(
-            static_cast<const float*>(x), out_i8, out_scale, rows, cols);
-    } else if (in_dtype == MX_DTYPE_BF16) {
-        fwht256_quant_i8_rowwise_kernel<__nv_bfloat16><<<grid, block, smem_bytes, stream>>>(
-            static_cast<const __nv_bfloat16*>(x), out_i8, out_scale, rows, cols);
+    if (cols <= 8192) {
+        const size_t smem_bytes = static_cast<size_t>(cols) * sizeof(float);
+        if (in_dtype == MX_DTYPE_F32) {
+            fwht256_quant_i8_rowwise_kernel<float><<<grid, block, smem_bytes, stream>>>(
+                static_cast<const float*>(x), out_i8, out_scale, rows, cols);
+        } else if (in_dtype == MX_DTYPE_BF16) {
+            fwht256_quant_i8_rowwise_kernel<__nv_bfloat16><<<grid, block, smem_bytes, stream>>>(
+                static_cast<const __nv_bfloat16*>(x), out_i8, out_scale, rows, cols);
+        } else {
+            nvtxRangePop();
+            mx::detail::set_last_error("unsupported in_dtype for fwht256_quant_i8");
+            return MX_ERR_UNSUPPORTED;
+        }
     } else {
-        nvtxRangePop();
-        mx::detail::set_last_error("unsupported in_dtype for fwht256_quant_i8");
-        return MX_ERR_UNSUPPORTED;
+        if (in_dtype == MX_DTYPE_F32) {
+            fwht256_quant_i8_wide_kernel<float><<<grid, block, 0, stream>>>(
+                static_cast<const float*>(x), out_i8, out_scale, rows, cols);
+        } else if (in_dtype == MX_DTYPE_BF16) {
+            fwht256_quant_i8_wide_kernel<__nv_bfloat16><<<grid, block, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(x), out_i8, out_scale, rows, cols);
+        } else {
+            nvtxRangePop();
+            mx::detail::set_last_error("unsupported in_dtype for fwht256_quant_i8");
+            return MX_ERR_UNSUPPORTED;
+        }
     }
     cudaError_t err = cudaGetLastError();
     nvtxRangePop();

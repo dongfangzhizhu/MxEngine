@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <NoWarn>$(NoWarn);CS1591</NoWarn>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\MxEngine.Interop\MxEngine.Interop.csproj" />
+    <ProjectReference Include="..\MxEngine.Runtime\MxEngine.Runtime.csproj" />
+    <ProjectReference Include="..\MxEngine.Models.Abstractions\MxEngine.Models.Abstractions.csproj" />
+    <ProjectReference Include="..\MxEngine.Sampling\MxEngine.Sampling.csproj" />
+    <ProjectReference Include="..\MxEngine.Tokenizers\MxEngine.Tokenizers.csproj" />
+    <ProjectReference Include="..\MxEngine.Formats\MxEngine.Formats.csproj" />
+  </ItemGroup>
+</Project>

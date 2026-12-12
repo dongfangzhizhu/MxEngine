@@ -29,7 +29,7 @@ extern "C" {
 #endif
 
 #define MX_ABI_VERSION_MAJOR 0u
-#define MX_ABI_VERSION_MINOR 8u
+#define MX_ABI_VERSION_MINOR 9u
 #define MX_ABI_VERSION ((MX_ABI_VERSION_MAJOR << 16u) | MX_ABI_VERSION_MINOR)
 
 #define MX_MAX_RANK 8
@@ -596,6 +596,120 @@ MX_API mx_status mx_plan_add_qwen35_gqa(mx_plan plan, const mx_qwen35_gqa_desc* 
 MX_API mx_status mx_plan_add_nhwc_to_nchw(mx_plan plan, const mx_nchw_to_nhwc_desc* desc);
 MX_API mx_status mx_plan_add_conv2d_s2(mx_plan plan, const mx_conv2d_desc* desc);
 MX_API mx_status mx_plan_add_vae_patchify(mx_plan plan, const mx_vae_unpatch_desc* desc);
+
+/* ABI v0.9 Video/Audio & GGUF Plan op descriptors (LongCat-Avatar & MiniMax-H3) */
+typedef struct mx_layernorm_desc {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int32_t  dtype;
+    int32_t  rows;
+    int32_t  hidden_dim;
+    int32_t  segment_id;
+    float    eps;
+    uint32_t reserved_u32;
+    mx_buf   x;
+    mx_buf   weight;              /* nullable */
+    mx_buf   bias;                /* nullable */
+    mx_buf   shift;               /* nullable */
+    mx_buf   scale;               /* nullable */
+    mx_buf   y;
+    uint64_t reserved[4];
+} mx_layernorm_desc;
+
+typedef struct mx_conv1d_desc {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int32_t  dtype;               /* BF16 or F32 */
+    int32_t  c_in;
+    int32_t  c_out;
+    int32_t  l_in;
+    int32_t  ksize;
+    int32_t  stride;
+    int32_t  pad;
+    int32_t  dilation;
+    int32_t  apply_gelu;
+    int32_t  segment_id;
+    mx_buf   x;
+    mx_buf   weight;
+    mx_buf   bias;                /* nullable */
+    mx_buf   y;
+    uint64_t reserved[4];
+} mx_conv1d_desc;
+
+typedef struct mx_cross_attn_desc {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int32_t  dtype;
+    int32_t  seq_q;
+    int32_t  seq_kv;
+    int32_t  num_heads;
+    int32_t  head_dim;
+    int32_t  segment_id;
+    float    scale;
+    uint32_t reserved_u32;
+    mx_buf   q;
+    mx_buf   k;
+    mx_buf   v;
+    mx_buf   attn_bias;           /* nullable F32 [num_heads, seq_q, seq_kv] */
+    mx_buf   out;
+    uint64_t reserved[4];
+} mx_cross_attn_desc;
+
+typedef struct mx_snake_desc {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int32_t  channels;
+    int32_t  length;
+    int32_t  segment_id;
+    int32_t  reserved_i32;
+    mx_buf   x;
+    mx_buf   alpha;
+    mx_buf   y;
+    uint64_t reserved[4];
+} mx_snake_desc;
+
+typedef struct mx_dequant_q4_k_m_desc {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int64_t  num_blocks;
+    int32_t  segment_id;
+    int32_t  reserved_i32;
+    mx_buf   blocks;              /* U8 [num_blocks * 144] */
+    mx_buf   out;                 /* BF16 [num_blocks * 256] */
+    uint64_t reserved[4];
+} mx_dequant_q4_k_m_desc;
+
+typedef struct mx_conv3d_causal_desc {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int32_t  c_in;
+    int32_t  c_out;
+    int32_t  t_len;
+    int32_t  h;
+    int32_t  w;
+    int32_t  kt;
+    int32_t  kh;
+    int32_t  kw;
+    int32_t  pad_h;
+    int32_t  pad_w;
+    int32_t  segment_id;
+    int32_t  reserved_i32;
+    mx_buf   x;
+    mx_buf   weight;
+    mx_buf   bias;                /* nullable */
+    mx_buf   y;
+    uint64_t reserved[4];
+} mx_conv3d_causal_desc;
+
+MX_API mx_status mx_plan_add_layernorm(mx_plan plan, const mx_layernorm_desc* desc);
+MX_API mx_status mx_plan_add_gelu(mx_plan plan, const mx_elem_unary_desc* desc);
+MX_API mx_status mx_plan_add_geglu_pair(mx_plan plan, const mx_elem_binary_desc* desc);
+MX_API mx_status mx_plan_add_conv1d(mx_plan plan, const mx_conv1d_desc* desc);
+MX_API mx_status mx_plan_add_cross_attn(mx_plan plan, const mx_cross_attn_desc* desc);
+MX_API mx_status mx_plan_add_snake(mx_plan plan, const mx_snake_desc* desc);
+MX_API mx_status mx_plan_add_dequant_q4_k_m(mx_plan plan, const mx_dequant_q4_k_m_desc* desc);
+MX_API mx_status mx_plan_add_conv3d_causal(mx_plan plan, const mx_conv3d_causal_desc* desc);
+
 MX_API mx_status mx_plan_compile(mx_plan plan, int32_t enable_cuda_graph);
 MX_API mx_status mx_plan_get_info(mx_plan plan, mx_plan_info* out_info);
 MX_API mx_status mx_plan_run(mx_plan plan);

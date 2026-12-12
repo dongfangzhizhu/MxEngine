@@ -33,6 +33,7 @@ add_library(mxengine_native SHARED
   src/kernels/vae/vae_ops.cu
   src/kernels/llm/qwen35_ops.cu
   src/kernels/sampler/sampler_ops.cu
+  src/kernels/media/video_audio_ops.cu
 )
 
 target_include_directories(mxengine_native

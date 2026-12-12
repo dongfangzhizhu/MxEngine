@@ -54,6 +54,14 @@ enum class PlanOpKind : int32_t {
     NhwcToNchw = 29,
     Conv2dS2 = 30,
     VaePatchify = 31,
+    LayerNorm = 32,
+    Gelu = 33,
+    GegluPair = 34,
+    Conv1d = 35,
+    CrossAttn = 36,
+    Snake = 37,
+    DequantQ4KM = 38,
+    Conv3dCausal = 39,
 };
 
 struct CompiledPlanOp {
@@ -86,6 +94,12 @@ struct CompiledPlanOp {
     mx_embed_i8_desc embed_i8{};
     mx_deltanet_desc deltanet{};
     mx_qwen35_gqa_desc qwen35_gqa{};
+    mx_layernorm_desc layernorm{};
+    mx_conv1d_desc conv1d{};
+    mx_cross_attn_desc cross_attn{};
+    mx_snake_desc snake{};
+    mx_dequant_q4_k_m_desc dequant_q4km{};
+    mx_conv3d_causal_desc conv3d_causal{};
 
     cublasLtMatmulDesc_t op_desc = nullptr;
     cublasLtMatrixLayout_t layout_a = nullptr;
@@ -567,6 +581,82 @@ mx_status execute_ops_eager(mx_plan_t* plan) noexcept {
                 nvtxRangePop();
                 break;
             }
+            case PlanOpKind::LayerNorm:
+                nvtxRangePushA("media.layernorm");
+                st = mx::kernels::launch_layernorm_bf16(
+                    stream, op.layernorm.x->ptr,
+                    op.layernorm.weight ? op.layernorm.weight->ptr : nullptr,
+                    op.layernorm.bias ? op.layernorm.bias->ptr : nullptr,
+                    op.layernorm.shift ? op.layernorm.shift->ptr : nullptr,
+                    op.layernorm.scale ? op.layernorm.scale->ptr : nullptr,
+                    op.layernorm.y->ptr,
+                    op.layernorm.rows, op.layernorm.hidden_dim, op.layernorm.eps);
+                nvtxRangePop();
+                break;
+            case PlanOpKind::Gelu:
+                nvtxRangePushA("media.gelu");
+                st = mx::kernels::launch_gelu_bf16(
+                    stream, op.unary.x->ptr, op.unary.out->ptr, op.unary.count);
+                nvtxRangePop();
+                break;
+            case PlanOpKind::GegluPair:
+                nvtxRangePushA("media.geglu_pair");
+                st = mx::kernels::launch_geglu_pair_bf16(
+                    stream, op.binary.a->ptr, op.binary.b->ptr, op.binary.out->ptr, op.binary.count);
+                nvtxRangePop();
+                break;
+            case PlanOpKind::Conv1d:
+                nvtxRangePushA("media.conv1d");
+                st = mx::kernels::launch_conv1d(
+                    stream, op.conv1d.dtype,
+                    op.conv1d.x->ptr, op.conv1d.weight->ptr,
+                    op.conv1d.bias ? op.conv1d.bias->ptr : nullptr,
+                    op.conv1d.y->ptr,
+                    op.conv1d.c_in, op.conv1d.c_out, op.conv1d.l_in, op.conv1d.ksize,
+                    op.conv1d.stride, op.conv1d.pad, op.conv1d.dilation, op.conv1d.apply_gelu);
+                nvtxRangePop();
+                break;
+            case PlanOpKind::CrossAttn:
+                nvtxRangePushA("media.cross_attn");
+                st = mx::kernels::launch_cross_attn_bf16(
+                    stream, op.cross_attn.q->ptr, op.cross_attn.k->ptr, op.cross_attn.v->ptr,
+                    op.cross_attn.attn_bias ? static_cast<const float*>(op.cross_attn.attn_bias->ptr) : nullptr,
+                    op.cross_attn.out->ptr,
+                    op.cross_attn.seq_q, op.cross_attn.seq_kv,
+                    op.cross_attn.num_heads, op.cross_attn.head_dim, op.cross_attn.scale);
+                nvtxRangePop();
+                break;
+            case PlanOpKind::Snake:
+                nvtxRangePushA("audio.snake");
+                st = mx::kernels::launch_snake_f32(
+                    stream,
+                    static_cast<const float*>(op.snake.x->ptr),
+                    static_cast<const float*>(op.snake.alpha->ptr),
+                    static_cast<float*>(op.snake.y->ptr),
+                    op.snake.channels, op.snake.length);
+                nvtxRangePop();
+                break;
+            case PlanOpKind::DequantQ4KM:
+                nvtxRangePushA("quant.dequant_q4_k_m");
+                st = mx::kernels::launch_dequant_q4_k_m_bf16(
+                    stream,
+                    static_cast<const uint8_t*>(op.dequant_q4km.blocks->ptr),
+                    op.dequant_q4km.out->ptr,
+                    op.dequant_q4km.num_blocks);
+                nvtxRangePop();
+                break;
+            case PlanOpKind::Conv3dCausal:
+                nvtxRangePushA("video.conv3d_causal");
+                st = mx::kernels::launch_conv3d_causal_bf16(
+                    stream, op.conv3d_causal.x->ptr, op.conv3d_causal.weight->ptr,
+                    op.conv3d_causal.bias ? op.conv3d_causal.bias->ptr : nullptr,
+                    op.conv3d_causal.y->ptr,
+                    op.conv3d_causal.c_in, op.conv3d_causal.c_out,
+                    op.conv3d_causal.t_len, op.conv3d_causal.h, op.conv3d_causal.w,
+                    op.conv3d_causal.kt, op.conv3d_causal.kh, op.conv3d_causal.kw,
+                    op.conv3d_causal.pad_h, op.conv3d_causal.pad_w);
+                nvtxRangePop();
+                break;
         }
         if (st != MX_STATUS_OK) {
             nvtxRangePop();
@@ -1080,6 +1170,107 @@ MX_API mx_status mx_sampler_euler_step(
         v_cond_bf16->ptr,
         v_uncond_bf16 ? v_uncond_bf16->ptr : nullptr,
         cfg_scale, dt, count);
+}
+
+MX_API mx_status mx_plan_add_layernorm(mx_plan plan, const mx_layernorm_desc* desc) {
+    mx_status st = validate_plan_add(plan, desc, "mx_layernorm_desc abi mismatch");
+    if (st != MX_STATUS_OK) return st;
+    if (!desc->x || !desc->y || desc->rows <= 0 || desc->hidden_dim <= 0) return MX_ERR_INVALID_ARGUMENT;
+    CompiledPlanOp op{};
+    op.kind = PlanOpKind::LayerNorm;
+    op.segment_id = desc->segment_id;
+    op.layernorm = *desc;
+    plan->ops.push_back(op);
+    return MX_STATUS_OK;
+}
+
+MX_API mx_status mx_plan_add_gelu(mx_plan plan, const mx_elem_unary_desc* desc) {
+    mx_status st = validate_plan_add(plan, desc, "mx_elem_unary_desc abi mismatch");
+    if (st != MX_STATUS_OK) return st;
+    if (!desc->x || !desc->out || desc->count <= 0) return MX_ERR_INVALID_ARGUMENT;
+    CompiledPlanOp op{};
+    op.kind = PlanOpKind::Gelu;
+    op.segment_id = desc->segment_id;
+    op.unary = *desc;
+    plan->ops.push_back(op);
+    return MX_STATUS_OK;
+}
+
+MX_API mx_status mx_plan_add_geglu_pair(mx_plan plan, const mx_elem_binary_desc* desc) {
+    mx_status st = validate_plan_add(plan, desc, "mx_elem_binary_desc abi mismatch");
+    if (st != MX_STATUS_OK) return st;
+    if (!desc->a || !desc->b || !desc->out || desc->count <= 0) return MX_ERR_INVALID_ARGUMENT;
+    CompiledPlanOp op{};
+    op.kind = PlanOpKind::GegluPair;
+    op.segment_id = desc->segment_id;
+    op.binary = *desc;
+    plan->ops.push_back(op);
+    return MX_STATUS_OK;
+}
+
+MX_API mx_status mx_plan_add_conv1d(mx_plan plan, const mx_conv1d_desc* desc) {
+    mx_status st = validate_plan_add(plan, desc, "mx_conv1d_desc abi mismatch");
+    if (st != MX_STATUS_OK) return st;
+    if (!desc->x || !desc->weight || !desc->y || desc->c_in <= 0 || desc->c_out <= 0 || desc->l_in <= 0 || desc->ksize <= 0 || desc->stride <= 0 || desc->dilation <= 0)
+        return MX_ERR_INVALID_ARGUMENT;
+    CompiledPlanOp op{};
+    op.kind = PlanOpKind::Conv1d;
+    op.segment_id = desc->segment_id;
+    op.conv1d = *desc;
+    plan->ops.push_back(op);
+    return MX_STATUS_OK;
+}
+
+MX_API mx_status mx_plan_add_cross_attn(mx_plan plan, const mx_cross_attn_desc* desc) {
+    mx_status st = validate_plan_add(plan, desc, "mx_cross_attn_desc abi mismatch");
+    if (st != MX_STATUS_OK) return st;
+    if (!desc->q || !desc->k || !desc->v || !desc->out || desc->seq_q <= 0 || desc->seq_kv <= 0 || desc->num_heads <= 0 || desc->head_dim <= 0)
+        return MX_ERR_INVALID_ARGUMENT;
+    CompiledPlanOp op{};
+    op.kind = PlanOpKind::CrossAttn;
+    op.segment_id = desc->segment_id;
+    op.cross_attn = *desc;
+    plan->ops.push_back(op);
+    return MX_STATUS_OK;
+}
+
+MX_API mx_status mx_plan_add_snake(mx_plan plan, const mx_snake_desc* desc) {
+    mx_status st = validate_plan_add(plan, desc, "mx_snake_desc abi mismatch");
+    if (st != MX_STATUS_OK) return st;
+    if (!desc->x || !desc->alpha || !desc->y || desc->channels <= 0 || desc->length <= 0)
+        return MX_ERR_INVALID_ARGUMENT;
+    CompiledPlanOp op{};
+    op.kind = PlanOpKind::Snake;
+    op.segment_id = desc->segment_id;
+    op.snake = *desc;
+    plan->ops.push_back(op);
+    return MX_STATUS_OK;
+}
+
+MX_API mx_status mx_plan_add_dequant_q4_k_m(mx_plan plan, const mx_dequant_q4_k_m_desc* desc) {
+    mx_status st = validate_plan_add(plan, desc, "mx_dequant_q4_k_m_desc abi mismatch");
+    if (st != MX_STATUS_OK) return st;
+    if (!desc->blocks || !desc->out || desc->num_blocks <= 0)
+        return MX_ERR_INVALID_ARGUMENT;
+    CompiledPlanOp op{};
+    op.kind = PlanOpKind::DequantQ4KM;
+    op.segment_id = desc->segment_id;
+    op.dequant_q4km = *desc;
+    plan->ops.push_back(op);
+    return MX_STATUS_OK;
+}
+
+MX_API mx_status mx_plan_add_conv3d_causal(mx_plan plan, const mx_conv3d_causal_desc* desc) {
+    mx_status st = validate_plan_add(plan, desc, "mx_conv3d_causal_desc abi mismatch");
+    if (st != MX_STATUS_OK) return st;
+    if (!desc->x || !desc->weight || !desc->y || desc->c_in <= 0 || desc->c_out <= 0 || desc->t_len <= 0 || desc->h <= 0 || desc->w <= 0)
+        return MX_ERR_INVALID_ARGUMENT;
+    CompiledPlanOp op{};
+    op.kind = PlanOpKind::Conv3dCausal;
+    op.segment_id = desc->segment_id;
+    op.conv3d_causal = *desc;
+    plan->ops.push_back(op);
+    return MX_STATUS_OK;
 }
 
 MX_API mx_status mx_plan_compile(mx_plan plan, int32_t enable_cuda_graph) {

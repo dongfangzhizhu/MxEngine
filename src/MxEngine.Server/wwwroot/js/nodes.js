@@ -292,6 +292,46 @@ export class MxSplitSigmasNode extends MxNodeBase {
     static widgetSpecs = [{ name: 'step', label: 'Split Step', control: 'int', default: 4, min: 1, max: 100 }];
 }
 
+export class MxLongCatAvatarToVideoNode extends MxNodeBase {
+    static typeId = 'longcat.avatar_to_video';
+    static title = 'LongCat Avatar To Video';
+    static category = 'LongCat Avatar';
+    static headerColor = '#0369a1';
+    static inputPorts = [
+        { name: 'positive', type: 'CONDITIONING' },
+        { name: 'negative', type: 'CONDITIONING' },
+        { name: 'vae', type: 'VAE' },
+        { name: 'ref_image', type: 'IMAGE' },
+        { name: 'audio_cond', type: 'AUDIO_COND' },
+        { name: 'audio_cond_2', type: 'AUDIO_COND', optional: true },
+    ];
+    static outputPorts = [
+        { name: 'positive', type: 'CONDITIONING' },
+        { name: 'negative', type: 'CONDITIONING' },
+        { name: 'latent', type: 'LATENT' },
+    ];
+    static widgetSpecs = [
+        { name: 'width', label: 'Width', control: 'int', default: 768, min: 256, max: 1280, step: 16 },
+        { name: 'height', label: 'Height', control: 'int', default: 512, min: 256, max: 1280, step: 16 },
+        { name: 'length', label: 'Frames', control: 'int', default: 125, min: 17, max: 257, step: 4 },
+        { name: 'mode', label: 'Mode', control: 'text', default: 'single_speaker' },
+        { name: 'overlap_frames', label: 'Overlap', control: 'int', default: 17, min: 1, max: 65, step: 4 },
+    ];
+}
+
+export class MxLongCatCacheNode extends MxNodeBase {
+    static typeId = 'longcat.cache';
+    static title = 'LongCat Cache';
+    static category = 'LongCat Avatar';
+    static headerColor = '#0369a1';
+    static inputPorts = [{ name: 'model', type: 'MODEL' }];
+    static outputPorts = [{ name: 'model', type: 'MODEL' }];
+    static widgetSpecs = [
+        { name: 'offload_device', label: 'Offload', control: 'text', default: 'cpu' },
+        { name: 'cache_dtype', label: 'Cache DType', control: 'text', default: 'int8' },
+    ];
+}
+
 export function registerBuiltInNodes() {
     [
         MxTextEncoderLoaderNode,
@@ -315,5 +355,7 @@ export function registerBuiltInNodes() {
         MxCreateVideoNode,
         MxConcatenateVideoNode,
         MxSaveVideoNode,
+        MxLongCatAvatarToVideoNode,
+        MxLongCatCacheNode,
     ].forEach(cls => MxNodeRegistry.register(cls));
 }

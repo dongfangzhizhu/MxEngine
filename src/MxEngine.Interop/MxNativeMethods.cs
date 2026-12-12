@@ -313,8 +313,8 @@ public sealed class MxPlanHandle : SafeHandle
 /// </summary>
 public static partial class MxNativeMethods
 {
-    /// <summary>Expected L0 ABI version (0.8).</summary>
-    public const uint ExpectedAbiVersion = (0u << 16) | 8u;
+    /// <summary>Expected L0 ABI version (0.9).</summary>
+    public const uint ExpectedAbiVersion = (0u << 16) | 9u;
 
     private const string LibraryName = "mxengine_native";
 
@@ -501,6 +501,38 @@ public static partial class MxNativeMethods
     [LibraryImport(LibraryName, EntryPoint = "mx_plan_add_vae_patchify")]
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
     private static partial MxStatus NativePlanAddVaePatchify(MxPlanHandle plan, in MxVaeUnpatchDesc desc);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_plan_add_layernorm")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativePlanAddLayerNorm(MxPlanHandle plan, in MxLayerNormDesc desc);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_plan_add_gelu")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativePlanAddGelu(MxPlanHandle plan, in MxElemUnaryDesc desc);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_plan_add_geglu_pair")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativePlanAddGegluPair(MxPlanHandle plan, in MxElemBinaryDesc desc);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_plan_add_conv1d")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativePlanAddConv1d(MxPlanHandle plan, in MxConv1dDesc desc);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_plan_add_cross_attn")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativePlanAddCrossAttn(MxPlanHandle plan, in MxCrossAttnDesc desc);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_plan_add_snake")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativePlanAddSnake(MxPlanHandle plan, in MxSnakeDesc desc);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_plan_add_dequant_q4_k_m")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativePlanAddDequantQ4KM(MxPlanHandle plan, in MxDequantQ4KMDesc desc);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_plan_add_conv3d_causal")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativePlanAddConv3dCausal(MxPlanHandle plan, in MxConv3dCausalDesc desc);
 
     [LibraryImport(LibraryName, EntryPoint = "mx_sampler_f32_to_bf16")]
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
@@ -690,6 +722,30 @@ public static partial class MxNativeMethods
 
     /// <summary>Appends a FLUX.2 VAE 2x2 patchify + BN-norm op for VAE encoder.</summary>
     public static MxStatus PlanAddVaePatchify(MxPlanHandle plan, in MxVaeUnpatchDesc desc) => NativePlanAddVaePatchify(plan, in desc);
+
+    /// <summary>Appends a LayerNorm (+ optional AdaLN shift/scale) op (ABI v0.9).</summary>
+    public static MxStatus PlanAddLayerNorm(MxPlanHandle plan, in MxLayerNormDesc desc) => NativePlanAddLayerNorm(plan, in desc);
+
+    /// <summary>Appends a GELU activation op (ABI v0.9).</summary>
+    public static MxStatus PlanAddGelu(MxPlanHandle plan, in MxElemUnaryDesc desc) => NativePlanAddGelu(plan, in desc);
+
+    /// <summary>Appends a GeGLU(a, b) op (ABI v0.9).</summary>
+    public static MxStatus PlanAddGegluPair(MxPlanHandle plan, in MxElemBinaryDesc desc) => NativePlanAddGegluPair(plan, in desc);
+
+    /// <summary>Appends a general 1D convolution op (ABI v0.9).</summary>
+    public static MxStatus PlanAddConv1d(MxPlanHandle plan, in MxConv1dDesc desc) => NativePlanAddConv1d(plan, in desc);
+
+    /// <summary>Appends a multi-head cross-attention op (ABI v0.9).</summary>
+    public static MxStatus PlanAddCrossAttn(MxPlanHandle plan, in MxCrossAttnDesc desc) => NativePlanAddCrossAttn(plan, in desc);
+
+    /// <summary>Appends a BigVGAN Snake activation op (ABI v0.9).</summary>
+    public static MxStatus PlanAddSnake(MxPlanHandle plan, in MxSnakeDesc desc) => NativePlanAddSnake(plan, in desc);
+
+    /// <summary>Appends a GGUF Q4_K_M dequantization op (ABI v0.9).</summary>
+    public static MxStatus PlanAddDequantQ4KM(MxPlanHandle plan, in MxDequantQ4KMDesc desc) => NativePlanAddDequantQ4KM(plan, in desc);
+
+    /// <summary>Appends a Causal 3D convolution op (ABI v0.9).</summary>
+    public static MxStatus PlanAddConv3dCausal(MxPlanHandle plan, in MxConv3dCausalDesc desc) => NativePlanAddConv3dCausal(plan, in desc);
 
     /// <summary>Converts an FP32 device buffer to BF16 on the compute stream (zero host round-trip).</summary>
     public static MxStatus SamplerF32ToBf16(MxContextHandle context, IntPtr srcF32, IntPtr dstBf16, long count) =>

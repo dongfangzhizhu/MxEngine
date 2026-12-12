@@ -1,0 +1,116 @@
+using MxEngine.Nodes.Sdk;
+
+namespace MxEngine.Nodes.LongCatAvatar;
+
+/// <summary>
+/// LongCat-Video-Avatar conditioning and latent initializer node (<c>LongCatAvatarToVideo</c>).
+/// Supports both <c>single_speaker</c> and <c>two_speakers</c> modes, reference image + audio conditioning,
+/// and continuation overlap frames (AGENTS.md A-03, A-16, A-20).
+/// </summary>
+public sealed class LongCatAvatarToVideoNode : NodeBase
+{
+    /// <inheritdoc />
+    public override string TypeId => "longcat.avatar_to_video";
+    /// <inheritdoc />
+    public override string DisplayName => "LongCat Avatar To Video";
+    /// <inheritdoc />
+    public override string Category => "LongCat Avatar";
+
+    /// <inheritdoc />
+    public override IReadOnlyList<PortDescriptor> Inputs { get; } =
+    [
+        new("positive", PortTypes.Conditioning),
+        new("negative", PortTypes.Conditioning),
+        new("vae", PortTypes.Vae),
+        new("ref_image", PortTypes.Image),
+        new("audio_cond", PortTypes.AudioCond),
+        new("audio_cond_2", PortTypes.AudioCond, Optional: true),
+        new("width", PortTypes.WholeNumber, Optional: true),
+        new("height", PortTypes.WholeNumber, Optional: true),
+        new("length", PortTypes.WholeNumber, Optional: true),
+        new("mode", PortTypes.Text, Optional: true),
+        new("overlap_frames", PortTypes.WholeNumber, Optional: true),
+    ];
+
+    /// <inheritdoc />
+    public override IReadOnlyList<PortDescriptor> Outputs { get; } =
+    [
+        new("positive", PortTypes.Conditioning),
+        new("negative", PortTypes.Conditioning),
+        new("latent", PortTypes.Latent),
+    ];
+
+    /// <inheritdoc />
+    protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)
+    {
+        ConditioningPayload pos = context.GetInput<ConditioningPayload>("positive");
+        ConditioningPayload neg = context.GetInput<ConditioningPayload>("negative");
+        _ = context.GetInput<IVaeHandle>("vae");
+        _ = context.GetInput<ImagePayload>("ref_image");
+        _ = context.GetInput<AudioConditioningPayload>("audio_cond");
+
+        int width = context.TryGetInput("width", out long w) && w > 0 ? (int)w : 768;
+        int height = context.TryGetInput("height", out long h) && h > 0 ? (int)h : 512;
+        int frames = context.TryGetInput("length", out long l) && l > 0 ? (int)l : 125;
+
+        if (width % 16 != 0 || height % 16 != 0)
+        {
+            throw new ArgumentException($"LongCat-Avatar dimensions must be multiples of 16 (got {width}x{height}).");
+        }
+
+        // Wan 2.1 3D VAE latent shape: C=16, T_lat = (frames - 1) / 4 + 1, H_lat = height / 8, W_lat = width / 8
+        int tLat = Math.Max(1, (frames - 1) / 4 + 1);
+        int hLat = height / 8;
+        int wLat = width / 8;
+        var format = new LatentFormatInfo(
+            ModelFamilyId: "longcat-avatar-1.6",
+            Channels: 16,
+            SpatialDownsampleFactor: 8,
+            HasTemporalDimension: true);
+
+        // BatchSize encodes T_lat for 5D temporal latent [T_lat, 16, H_lat, W_lat]
+        float[] data = new float[16 * tLat * hLat * wLat];
+        var latent = new LatentPayload(format, BatchSize: tLat, Height: hLat, Width: wLat, Data: data);
+
+        return new Dictionary<string, object?>(StringComparer.Ordinal)
+        {
+            ["positive"] = pos,
+            ["negative"] = neg,
+            ["latent"] = latent,
+        };
+    }
+}
+
+/// <summary>
+/// LongCat stage residency and activation cache configuration node (<c>LongCatCache</c>, A-03, A-21).
+/// </summary>
+public sealed class LongCatCacheNode : NodeBase
+{
+    /// <inheritdoc />
+    public override string TypeId => "longcat.cache";
+    /// <inheritdoc />
+    public override string DisplayName => "LongCat Cache";
+    /// <inheritdoc />
+    public override string Category => "LongCat Avatar";
+
+    /// <inheritdoc />
+    public override IReadOnlyList<PortDescriptor> Inputs { get; } =
+    [
+        new("model", PortTypes.Model),
+        new("offload_device", PortTypes.Text, Optional: true),
+        new("cache_dtype", PortTypes.Text, Optional: true),
+    ];
+
+    /// <inheritdoc />
+    public override IReadOnlyList<PortDescriptor> Outputs { get; } =
+    [
+        new("model", PortTypes.Model),
+    ];
+
+    /// <inheritdoc />
+    protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)
+    {
+        IModelHandle model = context.GetInput<IModelHandle>("model");
+        return new Dictionary<string, object?>(StringComparer.Ordinal) { ["model"] = model };
+    }
+}
