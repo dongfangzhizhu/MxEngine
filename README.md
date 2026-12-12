@@ -2,7 +2,7 @@
 
 **English** | [简体中文](README_ZH.md)
 
-A **zero-Python**, native **.NET 8 LTS + C++/CUDA** inference engine and visual node workflow studio supporting **MOSS-Image**, **LongCat-Video-Avatar**, and **MiniMax-H3-V8**, engineered for maximum performance, architectural cleanliness, and cross-platform deployment (**Windows & Linux**, targeting **NVIDIA RTX 4090 / `sm_89`**).
+A **zero-Python**, native **.NET 8 LTS + C++/CUDA** inference engine and visual node workflow studio supporting **MOSS-Image**, **LongCat-Video-Avatar**, **MiniMax-H3-V8**, **Z-Image (V6 / ControlNet / Nunchaku)**, **Qwen-Image (2.1 / 2.1-V4)**, and **YuE2**, engineered for maximum performance, architectural cleanliness, and cross-platform deployment (**Windows & Linux**, targeting **NVIDIA RTX 4090 / `sm_89`**).
 
 ---
 
@@ -33,11 +33,12 @@ A **zero-Python**, native **.NET 8 LTS + C++/CUDA** inference engine and visual 
 │ L2  Node & WebUI Layer (.NET 8)                                      │
 │     Server (+ WebUI) ──IPC──▶ Worker ─ Engine ─ Nodes.Sdk (NodeBase) │
 │     Nodes.Core ─ Nodes.MossImage ─ Nodes.LongCatAvatar               │
-│     Nodes.MiniMaxH3 ─ Plugins ─ Server.ComfyCompat                   │
+│     Nodes.MiniMaxH3 ─ Nodes.ZImage ─ Nodes.QwenImage ─ Nodes.YuE2    │
+│     Plugins ─ Server.ComfyCompat                                     │
 ├──────────────────────────────────────────────────────────────────────┤
 │ L1  Model & Runtime Layer (.NET 8)                                   │
-│     Models.MossImage ─ Models.LongCatAvatar ─ Models.MiniMaxH3       │
-│     Tokenizers ─ Formats (SafeTensors/GGUF/WAV/AVI) ─ StageOnDemand  │
+│     Models.{MossImage, LongCatAvatar, MiniMaxH3, ZImage, QwenImage,  │
+│             YuE2} ─ Formats (SafeTensors/GGUF/WAV/AVI) ─ StageOnDemand│
 ├──────────────────────────────────────────────────────────────────────┤
 │     MxEngine.Interop (only project allowing unsafe P/Invoke)         │
 ├──────────────────────────────────────────────────────────────────────┤
@@ -66,6 +67,11 @@ A **zero-Python**, native **.NET 8 LTS + C++/CUDA** inference engine and visual 
 | MiniMax-H3: FL2VA DiT (dim=5376, FFN=14336, 4-blk) | `seq = 64` | `StageOnDemand` | `51.2 ms` |
 | MiniMax-H3: SolVAE 24L Int8-ConvRot Video Decoder | `seq = 64` | `1.99 GiB` | `7.7 ms` |
 | MiniMax-H3: AudioVAE FP32 BigVGAN (Snake + Conv1d) | `L = 64` | `0.61 GiB` | `4.6 ms` |
+| Z-Image: NitroFusion2 DiT (ALL 30L Int8-ConvRot + CN) | `seq = 64` | `5.75 GiB` | `206.1 ms` |
+| Z-Image: `nf2-Q4_K_M` GGUF GPU Dequant (453 tensors) | `64 blocks` | `4.72 GiB` | `2.9 ms` |
+| Qwen-Image 2.1: Int8-ConvRot DiT (ALL 32L, FFN=12288) | `seq = 64` | `6.76 GiB` | `75.7 ms` |
+| YuE2: 3B Int8-ConvRot Music DiT (ALL 28L) | `seq = 64` | `3.69 GiB` | `7.4 ms` |
+| YuE2: SheetSage2 BF16 Audio-to-ABC | `seq = 64` | `1.29 GiB` | `1.0 ms` |
 
 ---
 

@@ -1,0 +1,6 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <!-- A-03: Built-in nodes may ONLY reference public MxEngine.Nodes.Sdk -->
+    <ProjectReference Include="..\MxEngine.Nodes.Sdk\MxEngine.Nodes.Sdk.csproj" />
+  </ItemGroup>
+</Project>

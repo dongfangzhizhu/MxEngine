@@ -389,6 +389,148 @@ export class MxMiniMaxH3ReferenceToVideoNode extends MxNodeBase {
     ];
 }
 
+export class MxModelSamplingAuraFlowNode extends MxNodeBase {
+    static typeId = 'zimage.sampling_auraflow';
+    static title = 'Model Sampling AuraFlow';
+    static category = 'Z-Image';
+    static headerColor = '#0284c7';
+    static inputPorts = [{ name: 'model', type: 'MODEL' }];
+    static outputPorts = [{ name: 'model', type: 'MODEL' }];
+    static widgetSpecs = [{ name: 'shift', label: 'Shift', control: 'number', default: 3.0, min: 0.1, max: 20, step: 0.1 }];
+}
+
+export class MxConditioningZeroOutNode extends MxNodeBase {
+    static typeId = 'zimage.conditioning_zero_out';
+    static title = 'Conditioning Zero Out';
+    static category = 'Z-Image';
+    static headerColor = '#0284c7';
+    static inputPorts = [{ name: 'conditioning', type: 'CONDITIONING' }];
+    static outputPorts = [{ name: 'conditioning', type: 'CONDITIONING' }];
+    static widgetSpecs = [];
+}
+
+export class MxZImageControlNetApplyNode extends MxNodeBase {
+    static typeId = 'zimage.controlnet_apply';
+    static title = 'Z-Image ControlNet Apply';
+    static category = 'Z-Image';
+    static headerColor = '#0284c7';
+    static inputPorts = [
+        { name: 'model', type: 'MODEL' },
+        { name: 'vae', type: 'VAE' },
+        { name: 'control_image', type: 'IMAGE' },
+    ];
+    static outputPorts = [{ name: 'model', type: 'MODEL' }];
+    static widgetSpecs = [
+        { name: 'strength', label: 'Strength', control: 'number', default: 0.85, min: 0, max: 2, step: 0.05 },
+        { name: 'control_type', label: 'Type', control: 'text', default: 'depth' },
+    ];
+}
+
+export class MxNunchakuZImageDiTLoaderNode extends MxNodeBase {
+    static typeId = 'zimage.nunchaku_dit_loader';
+    static title = 'Nunchaku Z-Image DiT Loader';
+    static category = 'Z-Image';
+    static headerColor = '#0284c7';
+    static inputPorts = [];
+    static outputPorts = [{ name: 'model', type: 'MODEL' }];
+    static widgetSpecs = [
+        { name: 'model_path', label: 'SVDQ Model Path', control: 'text', default: '' },
+        { name: 'cache_threshold', label: 'Cache Threshold', control: 'number', default: 0.0, min: 0, max: 1, step: 0.01 },
+    ];
+}
+
+export class MxNunchakuZImageLoraLoaderNode extends MxNodeBase {
+    static typeId = 'zimage.nunchaku_lora_loader';
+    static title = 'Nunchaku Z-Image LoRA Loader';
+    static category = 'Z-Image';
+    static headerColor = '#0284c7';
+    static inputPorts = [{ name: 'model', type: 'MODEL' }];
+    static outputPorts = [{ name: 'model', type: 'MODEL' }];
+    static widgetSpecs = [
+        { name: 'lora_path', label: 'LoRA Path', control: 'text', default: '' },
+        { name: 'strength', label: 'Strength', control: 'number', default: 1.0, min: -2, max: 2, step: 0.05 },
+    ];
+}
+
+export class MxTextEncodeQwenImage21Node extends MxNodeBase {
+    static typeId = 'qwen_image.text_encode_21';
+    static title = 'Text Encode Qwen-Image 2.1';
+    static category = 'Qwen-Image';
+    static headerColor = '#d97706';
+    static inputPorts = [
+        { name: 'text_encoder', type: 'TEXT_ENCODER' },
+        { name: 'ref_image', type: 'IMAGE', optional: true },
+        { name: 'vae', type: 'VAE', optional: true },
+    ];
+    static outputPorts = [{ name: 'conditioning', type: 'CONDITIONING' }];
+    static widgetSpecs = [{ name: 'prompt', label: 'Prompt', control: 'textarea', default: '' }];
+}
+
+export class MxQwenImage21CacheNode extends MxNodeBase {
+    static typeId = 'qwen_image.cache_21';
+    static title = 'Qwen-Image 2.1 Cache';
+    static category = 'Qwen-Image';
+    static headerColor = '#d97706';
+    static inputPorts = [{ name: 'model', type: 'MODEL' }];
+    static outputPorts = [{ name: 'model', type: 'MODEL' }];
+    static widgetSpecs = [{ name: 'threshold', label: 'Threshold', control: 'number', default: 0.1, min: 0, max: 1, step: 0.01 }];
+}
+
+export class MxEmptyYuE2LatentAudioNode extends MxNodeBase {
+    static typeId = 'yue2.empty_latent_audio';
+    static title = 'Empty YuE2 Latent Audio';
+    static category = 'YuE2 Music';
+    static headerColor = '#059669';
+    static inputPorts = [];
+    static outputPorts = [{ name: 'latent', type: 'LATENT' }];
+    static widgetSpecs = [{ name: 'duration_sec', label: 'Duration (s)', control: 'number', default: 30.0, min: 5, max: 300, step: 5 }];
+}
+
+export class MxSheetSage2AudioToAbcNode extends MxNodeBase {
+    static typeId = 'yue2.sheetsage2_audio_to_abc';
+    static title = 'SheetSage2 Audio To ABC';
+    static category = 'YuE2 Music';
+    static headerColor = '#059669';
+    static inputPorts = [
+        { name: 'audio_encoder', type: 'AUDIO_ENCODER' },
+        { name: 'audio', type: 'AUDIO' },
+    ];
+    static outputPorts = [{ name: 'abc_notation', type: 'STRING' }];
+    static widgetSpecs = [];
+}
+
+export class MxYuE2GenerateAbcNode extends MxNodeBase {
+    static typeId = 'yue2.generate_abc';
+    static title = 'YuE2 Generate ABC';
+    static category = 'YuE2 Music';
+    static headerColor = '#059669';
+    static inputPorts = [{ name: 'model', type: 'MODEL' }];
+    static outputPorts = [{ name: 'abc_notation', type: 'STRING' }];
+    static widgetSpecs = [
+        { name: 'tags', label: 'Genre Tags', control: 'text', default: 'pop, energetic, female vocal' },
+        { name: 'lyrics', label: 'Lyrics', control: 'textarea', default: '' },
+    ];
+}
+
+export class MxYuE2GenerateMusicNode extends MxNodeBase {
+    static typeId = 'yue2.generate_music';
+    static title = 'YuE2 Generate Music';
+    static category = 'YuE2 Music';
+    static headerColor = '#059669';
+    static inputPorts = [
+        { name: 'model', type: 'MODEL' },
+        { name: 'abc_notation', type: 'STRING', optional: true },
+    ];
+    static outputPorts = [
+        { name: 'positive', type: 'CONDITIONING' },
+        { name: 'negative', type: 'CONDITIONING' },
+    ];
+    static widgetSpecs = [
+        { name: 'tags', label: 'Genre Tags', control: 'text', default: 'pop, energetic, female vocal' },
+        { name: 'lyrics', label: 'Lyrics', control: 'textarea', default: '' },
+    ];
+}
+
 export function registerBuiltInNodes() {
     [
         MxTextEncoderLoaderNode,
@@ -417,5 +559,16 @@ export function registerBuiltInNodes() {
         MxHyperFlowSigmasNode,
         MxMiniMaxH3ImageToVideoNode,
         MxMiniMaxH3ReferenceToVideoNode,
+        MxModelSamplingAuraFlowNode,
+        MxConditioningZeroOutNode,
+        MxZImageControlNetApplyNode,
+        MxNunchakuZImageDiTLoaderNode,
+        MxNunchakuZImageLoraLoaderNode,
+        MxTextEncodeQwenImage21Node,
+        MxQwenImage21CacheNode,
+        MxEmptyYuE2LatentAudioNode,
+        MxSheetSage2AudioToAbcNode,
+        MxYuE2GenerateAbcNode,
+        MxYuE2GenerateMusicNode,
     ].forEach(cls => MxNodeRegistry.register(cls));
 }

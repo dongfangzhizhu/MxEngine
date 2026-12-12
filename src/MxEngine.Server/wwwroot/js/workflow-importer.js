@@ -202,6 +202,55 @@ function translateComfyApiPrompt(apiMap, posMap = new Map()) {
             const p = getPos(id, 5, 1);
             nodes.push({ id, type_id: 'core.save_video', x: p.x, y: p.y, widgets: { output_path: inp.filename_prefix || 'output.mp4' } });
             outMap.set(`${id}:0`, { nodeId: id, portName: 'saved_path' });
+        } else if (ct === 'ModelSamplingAuraFlow') {
+            const p = getPos(id, 1, 1);
+            nodes.push({ id, type_id: 'zimage.sampling_auraflow', x: p.x, y: p.y, widgets: { shift: inp.shift || 3.0 } });
+            outMap.set(`${id}:0`, { nodeId: id, portName: 'model' });
+        } else if (ct === 'ConditioningZeroOut') {
+            const p = getPos(id, 2, 2);
+            nodes.push({ id, type_id: 'zimage.conditioning_zero_out', x: p.x, y: p.y, widgets: {} });
+            outMap.set(`${id}:0`, { nodeId: id, portName: 'conditioning' });
+        } else if (ct === 'QwenImageDiffsynthControlnet') {
+            const p = getPos(id, 2, 1);
+            nodes.push({ id, type_id: 'zimage.controlnet_apply', x: p.x, y: p.y, widgets: { strength: inp.strength || 0.85 } });
+            outMap.set(`${id}:0`, { nodeId: id, portName: 'model' });
+        } else if (ct === 'NunchakuZImageDiTLoader' || ct === 'NunchakuQwenImageDiTLoader') {
+            const p = getPos(id, 0, 1);
+            nodes.push({ id, type_id: 'zimage.nunchaku_dit_loader', x: p.x, y: p.y, widgets: { model_path: inp.model_path || '' } });
+            outMap.set(`${id}:0`, { nodeId: id, portName: 'model' });
+        } else if (ct === 'NunchakuZImageLoraLoader') {
+            const p = getPos(id, 1, 1);
+            nodes.push({ id, type_id: 'zimage.nunchaku_lora_loader', x: p.x, y: p.y, widgets: { lora_path: inp.lora_name || '', strength: inp.lora_strength || 1.0 } });
+            outMap.set(`${id}:0`, { nodeId: id, portName: 'model' });
+        } else if (ct === 'TextEncodeQwenImage21') {
+            const p = getPos(id, 1, 0);
+            nodes.push({ id, type_id: 'qwen_image.text_encode_21', x: p.x, y: p.y, widgets: { prompt: inp.prompt || '' } });
+            outMap.set(`${id}:0`, { nodeId: id, portName: 'conditioning' });
+        } else if (ct === 'QwenImage21Cache') {
+            const p = getPos(id, 1, 2);
+            nodes.push({ id, type_id: 'qwen_image.cache_21', x: p.x, y: p.y, widgets: {} });
+            outMap.set(`${id}:0`, { nodeId: id, portName: 'model' });
+        } else if (ct === 'EmptyYuE2LatentAudio') {
+            const p = getPos(id, 2, 2);
+            nodes.push({ id, type_id: 'yue2.empty_latent_audio', x: p.x, y: p.y, widgets: { duration_sec: inp.seconds || 30 } });
+            outMap.set(`${id}:0`, { nodeId: id, portName: 'latent' });
+        } else if (ct === 'SheetSage2AudioToABC') {
+            const p = getPos(id, 1, 3);
+            nodes.push({ id, type_id: 'yue2.sheetsage2_audio_to_abc', x: p.x, y: p.y, widgets: {} });
+            outMap.set(`${id}:0`, { nodeId: id, portName: 'abc_notation' });
+        } else if (ct === 'YuE2GenerateABC') {
+            const p = getPos(id, 1, 1);
+            nodes.push({ id, type_id: 'yue2.generate_abc', x: p.x, y: p.y, widgets: { tags: inp.tags || '', lyrics: inp.lyrics || '' } });
+            outMap.set(`${id}:0`, { nodeId: id, portName: 'abc_notation' });
+        } else if (ct === 'YuE2GenerateMusic') {
+            const p = getPos(id, 2, 1);
+            nodes.push({ id, type_id: 'yue2.generate_music', x: p.x, y: p.y, widgets: { tags: inp.tags || '', lyrics: inp.lyrics || '' } });
+            outMap.set(`${id}:0`, { nodeId: id, portName: 'positive' });
+            outMap.set(`${id}:1`, { nodeId: id, portName: 'negative' });
+        } else if (ct === 'SaveAudioAdvanced') {
+            const p = getPos(id, 5, 1);
+            nodes.push({ id, type_id: 'core.save_audio', x: p.x, y: p.y, widgets: { output_path: inp.filename_prefix || 'output.wav' } });
+            outMap.set(`${id}:0`, { nodeId: id, portName: 'saved_path' });
         } else if (ct === 'VAELoader' || ct === 'MOSSImageHFVAELoader') {
             const p = getPos(id, 0, 2);
             const w = {};

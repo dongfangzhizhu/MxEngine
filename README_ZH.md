@@ -2,7 +2,7 @@
 
 [English](README.md) | **简体中文**
 
-一个**完全零 Python**、基于 **.NET 8 LTS + 自研 C++/CUDA 原生运行时**的高性能多模态推理引擎与类 ComfyUI 可视化节点工作流工作室，完整支持 **MOSS-Image**、**LongCat-Video-Avatar** 与 **MiniMax-H3-V8**。面向 **NVIDIA RTX 4090（`sm_89`）**，支持 **Windows 与 Linux** 双平台离线部署。
+一个**完全零 Python**、基于 **.NET 8 LTS + 自研 C++/CUDA 原生运行时**的高性能多模态推理引擎与类 ComfyUI 可视化节点工作流工作室，完整支持 **MOSS-Image**、**LongCat-Video-Avatar**、**MiniMax-H3-V8**、**Z-Image（V6 / ControlNet / Nunchaku）**、**Qwen-Image（2.1 / 2.1-V4）** 与 **YuE2**。面向 **NVIDIA RTX 4090（`sm_89`）**，支持 **Windows 与 Linux** 双平台离线部署。
 
 ---
 
@@ -33,11 +33,12 @@
 │ L2  节点与 WebUI 层 (.NET 8)                                         │
 │     Server (+ WebUI) ──IPC──▶ Worker ─ Engine ─ Nodes.Sdk (NodeBase) │
 │     Nodes.Core ─ Nodes.MossImage ─ Nodes.LongCatAvatar               │
-│     Nodes.MiniMaxH3 ─ Plugins ─ Server.ComfyCompat                   │
+│     Nodes.MiniMaxH3 ─ Nodes.ZImage ─ Nodes.QwenImage ─ Nodes.YuE2    │
+│     Plugins ─ Server.ComfyCompat                                     │
 ├──────────────────────────────────────────────────────────────────────┤
 │ L1  模型与运行时层 (.NET 8)                                          │
-│     Models.MossImage ─ Models.LongCatAvatar ─ Models.MiniMaxH3       │
-│     Tokenizers ─ Formats (SafeTensors/GGUF/WAV/AVI) ─ StageOnDemand  │
+│     Models.{MossImage, LongCatAvatar, MiniMaxH3, ZImage, QwenImage,  │
+│             YuE2} ─ Formats (SafeTensors/GGUF/WAV/AVI) ─ StageOnDemand│
 ├──────────────────────────────────────────────────────────────────────┤
 │     MxEngine.Interop（唯一允许 unsafe P/Invoke 的程序集）            │
 ├──────────────────────────────────────────────────────────────────────┤
@@ -66,6 +67,11 @@
 | MiniMax-H3：FL2VA DiT（dim=5376, FFN=14336, 4 块） | `seq = 64` | `StageOnDemand` | `51.2 ms` |
 | MiniMax-H3：SolVAE 24 层 Int8-ConvRot 视频解码 | `seq = 64` | `1.99 GiB` | `7.7 ms` |
 | MiniMax-H3：AudioVAE FP32 BigVGAN（Snake + Conv1d） | `L = 64` | `0.61 GiB` | `4.6 ms` |
+| Z-Image：NitroFusion2 DiT（全 30 层 Int8-ConvRot + CN） | `seq = 64` | `5.75 GiB` | `206.1 ms` |
+| Z-Image：`nf2-Q4_K_M` GGUF GPU 反量化（453 tensors） | `64 blocks` | `4.72 GiB` | `2.9 ms` |
+| Qwen-Image 2.1：Int8-ConvRot DiT（全 32 层, FFN=12288） | `seq = 64` | `6.76 GiB` | `75.7 ms` |
+| YuE2：3B Int8-ConvRot 音乐 DiT（全 28 层） | `seq = 64` | `3.69 GiB` | `7.4 ms` |
+| YuE2：SheetSage2 BF16 音频转 ABC 乐谱 | `seq = 64` | `1.29 GiB` | `1.0 ms` |
 
 ---
 
