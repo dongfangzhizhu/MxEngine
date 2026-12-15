@@ -1,25 +1,39 @@
 using System.Text;
 
-#pragma warning disable CS1591
 namespace MxEngine.Formats;
 
 /// <summary>GGML tensor quantization type IDs in GGUF v2/v3 files.</summary>
 public enum GgmlType : uint
 {
+    /// <summary>32-bit IEEE floating point.</summary>
     F32 = 0,
+    /// <summary>16-bit IEEE floating point.</summary>
     F16 = 1,
+    /// <summary>4-bit legacy quantization (type 0).</summary>
     Q40 = 2,
+    /// <summary>4-bit legacy quantization with min (type 1).</summary>
     Q41 = 3,
+    /// <summary>5-bit legacy quantization (type 0).</summary>
     Q50 = 6,
+    /// <summary>5-bit legacy quantization with min (type 1).</summary>
     Q51 = 7,
+    /// <summary>8-bit legacy quantization (type 0).</summary>
     Q80 = 8,
+    /// <summary>8-bit legacy quantization with sum (type 1).</summary>
     Q81 = 9,
+    /// <summary>2-bit K-quant super-block.</summary>
     Q2K = 10,
+    /// <summary>3-bit K-quant super-block.</summary>
     Q3K = 11,
+    /// <summary>4-bit K-quant super-block (256 elements, 144 bytes).</summary>
     Q4K = 12,
+    /// <summary>5-bit K-quant super-block (256 elements, 176 bytes).</summary>
     Q5K = 13,
+    /// <summary>6-bit K-quant super-block (256 elements, 210 bytes).</summary>
     Q6K = 14,
+    /// <summary>8-bit K-quant super-block.</summary>
     Q8K = 15,
+    /// <summary>16-bit brain floating point.</summary>
     BF16 = 30,
 }
 

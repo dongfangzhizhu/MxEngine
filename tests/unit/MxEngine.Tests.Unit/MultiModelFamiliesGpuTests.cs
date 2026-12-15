@@ -22,8 +22,14 @@ public sealed class MultiModelFamiliesGpuTests
 
     public MultiModelFamiliesGpuTests(ITestOutputHelper output) => _output = output;
 
-    private static string ResolveBackupRoot() =>
-        OperatingSystem.IsWindows() ? @"E:\baskup" : "/mnt/e/baskup";
+    private static string? ResolveModelsRoot()
+    {
+        // Audit P2-06: configurable via MXENGINE_MODELS_ROOT instead of hardcoding a local drive path
+        string? env = Environment.GetEnvironmentVariable("MXENGINE_MODELS_ROOT");
+        if (!string.IsNullOrWhiteSpace(env) && Directory.Exists(env)) return env;
+        string fallback = OperatingSystem.IsWindows() ? @"E:\baskup" : "/mnt/e/baskup";
+        return Directory.Exists(fallback) ? fallback : null;
+    }
 
     private static string ResolveNativeLib()
     {
@@ -104,9 +110,14 @@ public sealed class MultiModelFamiliesGpuTests
     }
 
     [Fact]
-    public void ZImage_QwenImage21_YuE2_RealWeights_GpuVerified()
+    public void ZImage_QwenImage21_YuE2_RealWeights_KernelSmoke_GpuVerified()
     {
-        string backup = ResolveBackupRoot();
+        string? backup = ResolveModelsRoot();
+        if (backup is null)
+        {
+            _output.WriteLine("Skipping real-weight GPU kernel smoke test: set MXENGINE_MODELS_ROOT to model directory.");
+            return;
+        }
         string zImgDit = Path.Combine(backup, "ComfyUI_Z-Image-V6", "ComfyUI", "models", "diffusion_models", "nitrofusion2_int8_convrot_gptq.safetensors");
         string zImgGguf = Path.Combine(backup, "ComfyUI_Z-Image-V6", "ComfyUI", "models", "unet", "nf2-Q4_K_M.gguf");
         string qwen21Dit = Path.Combine(backup, "ComfyUI_Qwen-Image-2.1", "ComfyUI", "models", "diffusion_models", "qwen_image_2.1_int8_convrot.safetensors");

@@ -111,11 +111,39 @@ public sealed class ArchitectureRulesTests
         string repoRoot = FindRepoRoot();
         Dictionary<string, IReadOnlyList<string>> refs = LoadProjectReferences(repoRoot);
 
-        string[] builtInNodeProjects = ["MxEngine.Nodes.Core", "MxEngine.Nodes.MossImage"];
+        // Audit P2-01: dynamically discover ALL MxEngine.Nodes.* projects (never hardcode allowlist)
+        List<string> builtInNodeProjects = refs.Keys
+            .Where(k => k.StartsWith("MxEngine.Nodes.", StringComparison.Ordinal) &&
+                        !string.Equals(k, "MxEngine.Nodes.Sdk", StringComparison.Ordinal) &&
+                        !k.EndsWith(".Generators", StringComparison.Ordinal))
+            .OrderBy(static k => k, StringComparer.Ordinal)
+            .ToList();
+
+        Assert.True(builtInNodeProjects.Count >= 7, $"Expected at least 7 built-in node projects, found {builtInNodeProjects.Count}.");
         foreach (string proj in builtInNodeProjects)
         {
             Assert.True(refs.TryGetValue(proj, out IReadOnlyList<string>? deps), $"Missing project {proj}");
             Assert.Equal(["MxEngine.Nodes.Sdk"], deps);
+        }
+    }
+
+    [Fact]
+    public void Rule_A38_EveryModelProjectImplementsIModelFamily()
+    {
+        string repoRoot = FindRepoRoot();
+        string srcDir = Path.Combine(repoRoot, "src");
+        List<string> modelDirs = Directory.EnumerateDirectories(srcDir, "MxEngine.Models.*")
+            .Where(d => !Path.GetFileName(d).Equals("MxEngine.Models.Abstractions", StringComparison.Ordinal))
+            .ToList();
+
+        Assert.True(modelDirs.Count >= 6, $"Expected at least 6 model family projects, found {modelDirs.Count}.");
+        foreach (string dir in modelDirs)
+        {
+            bool implementsFamily = Directory.EnumerateFiles(dir, "*.cs", SearchOption.AllDirectories)
+                .Where(f => !f.Contains($"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}", StringComparison.Ordinal) &&
+                            !f.Contains($"{Path.DirectorySeparatorChar}bin{Path.DirectorySeparatorChar}", StringComparison.Ordinal))
+                .Any(f => File.ReadAllText(f).Contains(": IModelFamily", StringComparison.Ordinal));
+            Assert.True(implementsFamily, $"Model project '{Path.GetFileName(dir)}' must implement IModelFamily (AGENTS.md A-38, Audit P2-01).");
         }
     }
 
@@ -169,11 +197,13 @@ public sealed class ArchitectureRulesTests
     public void Rule_AllBuiltInNodesInheritFromNodeBase()
     {
         string repoRoot = FindRepoRoot();
-        string[] nodeDirs =
-        [
-            Path.Combine(repoRoot, "src", "MxEngine.Nodes.Core"),
-            Path.Combine(repoRoot, "src", "MxEngine.Nodes.MossImage"),
-        ];
+        // Audit P2-01: dynamically discover ALL MxEngine.Nodes.* directories so no new node project is ever skipped
+        List<string> nodeDirs = Directory.EnumerateDirectories(Path.Combine(repoRoot, "src"), "MxEngine.Nodes.*")
+            .Where(d => !Path.GetFileName(d).Equals("MxEngine.Nodes.Sdk", StringComparison.Ordinal) &&
+                        !Path.GetFileName(d).EndsWith(".Generators", StringComparison.Ordinal))
+            .ToList();
+
+        Assert.True(nodeDirs.Count >= 7, $"Expected at least 7 built-in node directories, found {nodeDirs.Count}.");
 
         int checkedClasses = 0;
         foreach (string dir in nodeDirs)

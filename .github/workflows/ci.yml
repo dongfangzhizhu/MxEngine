@@ -1,0 +1,33 @@
+name: MxEngine CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  dotnet-build-and-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ ubuntu-22.04, windows-2022 ]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup .NET 8 LTS
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Restore & Build Solution
+        run: dotnet build MxEngine.sln -c Release
+
+      - name: Run Architecture Rules Guard (AGENTS.md A-01..A-05, A-38, C-10, C-23)
+        run: dotnet test tests/arch/MxEngine.Tests.Arch/MxEngine.Tests.Arch.csproj -c Release --no-build -v minimal
+
+      - name: Run CPU Unit & Security Regression Tests
+        run: >
+          dotnet test tests/unit/MxEngine.Tests.Unit/MxEngine.Tests.Unit.csproj -c Release --no-build -v minimal
+          --filter "FullyQualifiedName~SecurityHardeningTests|FullyQualifiedName~StabilityAndLruTests|FullyQualifiedName~P1RuntimeAndPluginTests|FullyQualifiedName~MediaAndStageTests"
