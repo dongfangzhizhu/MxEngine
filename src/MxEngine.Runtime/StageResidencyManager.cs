@@ -29,6 +29,7 @@ public sealed record StageRegistration(
 public sealed class StageResidencyManager : IDisposable
 {
     private readonly long _vramBudgetBytes;
+    private readonly object _gate = new();
     private readonly LinkedList<StageRegistration> _lru = new();
     private readonly Dictionary<string, LinkedListNode<StageRegistration>> _byKey = new(StringComparer.Ordinal);
     private readonly List<string> _evictionLog = [];
@@ -50,71 +51,87 @@ public sealed class StageResidencyManager : IDisposable
     public long VramBudgetBytes => _vramBudgetBytes;
 
     /// <summary>Gets the currently resident tracked VRAM bytes.</summary>
-    public long ResidentBytes => _residentBytes;
+    public long ResidentBytes { get { lock (_gate) return _residentBytes; } }
 
     /// <summary>Gets the number of currently resident stages.</summary>
-    public int ResidentCount => _byKey.Count;
+    public int ResidentCount { get { lock (_gate) return _byKey.Count; } }
 
-    /// <summary>Gets the structured eviction history for C-18 observability.</summary>
-    public IReadOnlyList<string> EvictionLog => _evictionLog;
+    /// <summary>Gets a snapshot of the structured eviction history for C-18 observability.</summary>
+    public IReadOnlyList<string> EvictionLog { get { lock (_gate) return _evictionLog.ToArray(); } }
 
     /// <summary>
     /// Ensures <paramref name="stageKey"/> is resident in VRAM, loading it via <paramref name="factory"/>
     /// if absent and evicting older stages first whenever required by <see cref="Policy"/> or budget.
+    /// Rejects any single stage whose <paramref name="estimatedVramBytes"/> exceeds <see cref="VramBudgetBytes"/> (Audit P1-02).
     /// </summary>
     public T AcquireStage<T>(string stageKey, long estimatedVramBytes, Func<T> factory)
         where T : class, IDisposable
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentException.ThrowIfNullOrWhiteSpace(stageKey);
         ArgumentNullException.ThrowIfNull(factory);
         ArgumentOutOfRangeException.ThrowIfNegative(estimatedVramBytes);
 
-        if (_byKey.TryGetValue(stageKey, out LinkedListNode<StageRegistration>? existing))
+        lock (_gate)
         {
-            _lru.Remove(existing);
-            _lru.AddFirst(existing);
-            return (T)existing.Value.Resource;
-        }
+            ObjectDisposedException.ThrowIf(_disposed, this);
 
-        // Evict LRU stages until estimatedVramBytes fits within budget (or all prior stages in strict StageOnDemand
-        // when budget would be exceeded).
-        while (_lru.Last is not null &&
-               (_residentBytes + estimatedVramBytes > _vramBudgetBytes ||
-                (Policy == ResidencyPolicy.StageOnDemand && _residentBytes + estimatedVramBytes > (long)(_vramBudgetBytes * 0.90))))
-        {
-            EvictNode(_lru.Last, reason: "budget_stage_evict");
-        }
+            if (estimatedVramBytes > _vramBudgetBytes)
+            {
+                throw new InvalidOperationException(
+                    $"Stage '{stageKey}' requires {estimatedVramBytes} bytes, exceeding total VRAM budget {_vramBudgetBytes} bytes (Audit P1-02).");
+            }
 
-        T resource = factory();
-        var reg = new StageRegistration(stageKey, estimatedVramBytes, resource);
-        LinkedListNode<StageRegistration> node = _lru.AddFirst(reg);
-        _byKey[stageKey] = node;
-        _residentBytes += estimatedVramBytes;
-        return resource;
+            if (_byKey.TryGetValue(stageKey, out LinkedListNode<StageRegistration>? existing))
+            {
+                _lru.Remove(existing);
+                _lru.AddFirst(existing);
+                return (T)existing.Value.Resource;
+            }
+
+            // Evict LRU stages until estimatedVramBytes fits within budget
+            while (_lru.Last is not null &&
+                   (_residentBytes + estimatedVramBytes > _vramBudgetBytes ||
+                    (Policy == ResidencyPolicy.StageOnDemand && _residentBytes + estimatedVramBytes > (long)(_vramBudgetBytes * 0.90))))
+            {
+                EvictNodeUnlocked(_lru.Last, reason: "budget_stage_evict");
+            }
+
+            T resource = factory();
+            var reg = new StageRegistration(stageKey, estimatedVramBytes, resource);
+            LinkedListNode<StageRegistration> node = _lru.AddFirst(reg);
+            _byKey[stageKey] = node;
+            _residentBytes += estimatedVramBytes;
+            return resource;
+        }
     }
 
     /// <summary>Explicitly evicts a single stage by key if resident.</summary>
     public bool EvictStage(string stageKey, string reason = "explicit_evict")
     {
-        if (_byKey.TryGetValue(stageKey, out LinkedListNode<StageRegistration>? node))
+        lock (_gate)
         {
-            EvictNode(node, reason);
-            return true;
+            if (_byKey.TryGetValue(stageKey, out LinkedListNode<StageRegistration>? node))
+            {
+                EvictNodeUnlocked(node, reason);
+                return true;
+            }
+            return false;
         }
-        return false;
     }
 
     /// <summary>Evicts all currently resident stages, freeing all tracked GPU memory.</summary>
     public void EvictAll(string reason = "evict_all")
     {
-        while (_lru.Last is not null)
+        lock (_gate)
         {
-            EvictNode(_lru.Last, reason);
+            while (_lru.Last is not null)
+            {
+                EvictNodeUnlocked(_lru.Last, reason);
+            }
         }
     }
 
-    private void EvictNode(LinkedListNode<StageRegistration> node, string reason)
+    private void EvictNodeUnlocked(LinkedListNode<StageRegistration> node, string reason)
     {
         StageRegistration reg = node.Value;
         _lru.Remove(node);
@@ -127,8 +144,14 @@ public sealed class StageResidencyManager : IDisposable
     /// <inheritdoc />
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
-        EvictAll("manager_dispose");
+        lock (_gate)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            while (_lru.Last is not null)
+            {
+                EvictNodeUnlocked(_lru.Last, "manager_dispose");
+            }
+        }
     }
 }

@@ -11,6 +11,7 @@ namespace MxEngine.Server;
 /// </summary>
 public static class Program
 {
+    private static readonly string[] SupportedFamilies = ["moss_image", "longcat_avatar", "minimax_h3", "z_image", "qwen_image_21", "yue2"];
     /// <summary>Server entry point.</summary>
     public static async Task<int> Main(string[] args)
     {
@@ -190,6 +191,41 @@ public static class Program
                 WorkerIpcResponse resp = await supervisor.SendAsync(
                     new WorkerIpcRequest(WorkerIpcProtocol.CurrentVersion, Guid.NewGuid().ToString("N"), "t2i", job), ct).ConfigureAwait(false);
                 await WriteJsonAsync(ctx.Response, resp.Success ? 200 : 500, resp, ct).ConfigureAwait(false);
+                return;
+            }
+
+            // Audit P1-06: ComfyUI-compatible HTTP endpoints (/object_info, /prompt, /history)
+            if (method == "GET" && path == "/object_info")
+            {
+                await WriteJsonAsync(ctx.Response, 200, new
+                {
+                    engine = "MxEngine",
+                    protocol_version = WorkerIpcProtocol.CurrentVersion,
+                    supported_families = SupportedFamilies,
+                }, ct).ConfigureAwait(false);
+                return;
+            }
+
+            if (method == "GET" && (path == "/history" || path.StartsWith("/history/", StringComparison.Ordinal)))
+            {
+                await WriteJsonAsync(ctx.Response, 200, new Dictionary<string, object>(), ct).ConfigureAwait(false);
+                return;
+            }
+
+            if (method == "POST" && path == "/prompt")
+            {
+                using var reader = new StreamReader(ctx.Request.InputStream, Encoding.UTF8);
+                string promptJson = await reader.ReadToEndAsync(ct).ConfigureAwait(false);
+                string promptId = Guid.NewGuid().ToString("N");
+                WorkerIpcResponse resp = await supervisor.SendAsync(
+                    new WorkerIpcRequest(WorkerIpcProtocol.CurrentVersion, promptId, "workflow", WorkflowJson: promptJson), ct).ConfigureAwait(false);
+                await WriteJsonAsync(ctx.Response, resp.Success ? 200 : 400, new
+                {
+                    prompt_id = promptId,
+                    success = resp.Success,
+                    error = resp.ErrorMessage,
+                    output_path = resp.OutputPath,
+                }, ct).ConfigureAwait(false);
                 return;
             }
 

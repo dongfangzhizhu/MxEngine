@@ -53,12 +53,14 @@ public static class Program
                     return SelfCheckFailedExitCode;
                 }
 
+                // Audit P1-05: dynamic VRAM budget from DeviceQuery (88% of total) with --vram-budget-gb override
+                ulong vramBudgetBytes = ComputeVramBudgetBytes(args, deviceIndex: 0);
                 MxCtxOptions opts = new()
                 {
                     StructSize = (uint)Marshal.SizeOf<MxCtxOptions>(),
                     AbiVersion = MxNativeMethods.ExpectedAbiVersion,
                     DeviceIndex = 0,
-                    VramBudgetBytes = 20UL * 1024UL * 1024UL * 1024UL,
+                    VramBudgetBytes = vramBudgetBytes,
                 };
                 MxStatus st = MxNativeMethods.ContextCreate(in opts, out ctx);
                 if (st != MxStatus.Ok)
@@ -83,9 +85,11 @@ public static class Program
                 if (string.IsNullOrWhiteSpace(line)) continue;
 
                 WorkerIpcResponse resp;
+                string currentRequestId = "error";
                 try
                 {
                     WorkerIpcRequest req = WorkerIpcProtocol.DeserializeRequest(line);
+                    currentRequestId = string.IsNullOrWhiteSpace(req.RequestId) ? "error" : req.RequestId;
                     if (req.Command == "shutdown")
                     {
                         Console.Out.WriteLine(WorkerIpcProtocol.Serialize(new WorkerIpcResponse(
@@ -147,8 +151,9 @@ public static class Program
                 }
                 catch (Exception ex)
                 {
+                    // Audit P1-01: preserve original RequestId so caller correlates error responses accurately
                     resp = new WorkerIpcResponse(
-                        WorkerIpcProtocol.CurrentVersion, RequestId: "error", Success: false,
+                        WorkerIpcProtocol.CurrentVersion, RequestId: currentRequestId, Success: false,
                         ErrorCode: ex.GetType().Name, ErrorMessage: ex.Message,
                         WorkerPid: Environment.ProcessId);
                 }
@@ -405,6 +410,29 @@ public static class Program
             if (jv.TryGetValue(out bool b)) return b;
         }
         return val.ToJsonString();
+    }
+
+    private static ulong ComputeVramBudgetBytes(string[] args, int deviceIndex)
+    {
+        string? overrideGb = FindArgValue(args, "--vram-budget-gb");
+        if (!string.IsNullOrWhiteSpace(overrideGb) &&
+            double.TryParse(overrideGb, System.Globalization.CultureInfo.InvariantCulture, out double gb) && gb > 0.5)
+        {
+            return (ulong)(gb * 1024.0 * 1024.0 * 1024.0);
+        }
+
+        var info = new MxDeviceInfo
+        {
+            StructSize = (uint)Marshal.SizeOf<MxDeviceInfo>(),
+            AbiVersion = MxNativeMethods.ExpectedAbiVersion,
+        };
+        if (MxNativeMethods.DeviceQuery(deviceIndex, ref info) == MxStatus.Ok && info.TotalVramBytes > 0)
+        {
+            // Reserve 12% safety margin for CUDA driver, WDDM display compositor, and cuBLASLt workspaces
+            return (ulong)(info.TotalVramBytes * 0.88);
+        }
+
+        return 20UL * 1024UL * 1024UL * 1024UL;
     }
 
     private static string? FindArgValue(string[] args, string flag)

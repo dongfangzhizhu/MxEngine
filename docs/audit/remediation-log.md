@@ -11,15 +11,15 @@
 |---|---|---|---|---|---|
 | **P0-04** | P0 | `/api/v1/image` arbitrary host `.png` read vulnerability | **FIXED** | `SecurityHardeningTests.ImageRouteGuard_BlocksArbitraryHostPngRead_AllowsOutputsWhitelist` | `4d50c84` |
 | **P0-05** | P0 | Static file sibling-directory traversal & WebUI `app.js` XSS | **FIXED** | `SecurityHardeningTests.StaticFileGuard_BlocksSiblingPrefixBypassAndParentTraversal`, `WebUiAppJs_ContainsNoUnsafeInnerHtmlInterpolationForHistoryOrPalette` | `4d50c84` |
-| **P0-01** | P0 | Unbounded PlanCache (no bucketing / no LRU eviction → OOM) | **FIXED** | `StabilityAndLruTests.TokenLengthBucketer_MapsVariedPromptsToFixedBuckets`, `BoundedLruCache_EvictsAndDisposesBeforeAllocatingNewEntry_PreventsOom` | *(Batch 2)* |
-| **P0-02** | P0 | LoRA re-upload 567 MiB VRAM leak on strength tweak | **FIXED** | `StabilityAndLruTests.BoundedLruCache_EvictsAndDisposesBeforeAllocatingNewEntry_PreventsOom` (`_loraCache` capacity=1) | *(Batch 2)* |
-| **P0-03** | P0 | `WorkerSupervisor` unread `stderr` OS pipe deadlock | **FIXED** | `WorkerSupervisor.DrainStderrAsync` continuous background drain | *(Batch 2)* |
-| **P1-01** | P1 | IPC cancel desync, dropped `RequestId`, unobserved `Task.Run` | Pending | — | — |
-| **P1-02** | P1 | `StageResidencyManager` unwired, not thread-safe, over-budget bug | Pending | — | — |
+| **P0-01** | P0 | Unbounded PlanCache (no bucketing / no LRU eviction → OOM) | **FIXED** | `StabilityAndLruTests.TokenLengthBucketer_MapsVariedPromptsToFixedBuckets`, `BoundedLruCache_EvictsAndDisposesBeforeAllocatingNewEntry_PreventsOom` | `1479e91` |
+| **P0-02** | P0 | LoRA re-upload 567 MiB VRAM leak on strength tweak | **FIXED** | `StabilityAndLruTests.BoundedLruCache_EvictsAndDisposesBeforeAllocatingNewEntry_PreventsOom` (`_loraCache` capacity=1) | `1479e91` |
+| **P0-03** | P0 | `WorkerSupervisor` unread `stderr` OS pipe deadlock | **FIXED** | `WorkerSupervisor.DrainStderrAsync` continuous background drain | `1479e91` |
+| **P1-01** | P1 | IPC cancel desync, dropped `RequestId`, unobserved `Task.Run` | **FIXED** | `WorkerSupervisor` cancel-kill + `Worker/Program.cs` `currentRequestId` + `HandleRequestSafeAsync` | *(Batch 3)* |
+| **P1-02** | P1 | `StageResidencyManager` unwired, not thread-safe, over-budget bug | **FIXED** | `P1RuntimeAndPluginTests.StageResidencyManager_RejectsSingleStageExceedingBudget_AndIsThreadSafe` | *(Batch 3)* |
 | **P1-03** | P1 | Scalar `cross_attn_bf16` used for Self-Attn & scalar `conv3d` | Pending | — | — |
-| **P1-04** | P1 | `GraphExecutor` unbounded cache & `ToString()` signature collisions | Pending | — | — |
-| **P1-05** | P1 | `skip_layers` hardcoded `.Contains("22")` & hardcoded 20 GiB budget | Pending | — | — |
-| **P1-06** | P1 | Empty `MxEngine.Plugins` & unwired `ComfyCompat` routes | Pending | — | — |
+| **P1-04** | P1 | `GraphExecutor` unbounded cache & `ToString()` signature collisions | **FIXED** | `P1RuntimeAndPluginTests.GraphExecutor_BoundedCacheAndStructuralArraySignature_PreventsCollisionsAndOom` | *(Batch 3)* |
+| **P1-05** | P1 | `skip_layers` hardcoded `.Contains("22")` & hardcoded 20 GiB budget | **FIXED** | `StabilityAndLruTests.ParseSkipLayers_ParsesFullArbitraryLayerList_NotJust22` + `ComputeVramBudgetBytes` | *(Batch 3)* |
+| **P1-06** | P1 | Empty `MxEngine.Plugins` & unwired `ComfyCompat` routes | **FIXED** | `P1RuntimeAndPluginTests.PluginLoader_ValidatesManifestVersionAndBlocksPathEscape` + `/object_info`, `/prompt`, `/history` | *(Batch 3)* |
 | **P2-01** | P2 | `ArchitectureRulesTests` skipped 5 new node projects & missing `IModelFamily` | Pending | — | — |
 | **P2-02** | P2 | `#pragma warning disable CS1591` in `GgufReader.cs` | Pending | — | — |
 | **P2-03** | P2 | 5× copy-pasted `ConvRot` Plan boilerplate across model projects | Pending | — | — |
@@ -47,3 +47,9 @@
 - Replaced unbounded dictionaries in `MossImageHostServices.cs` (`Qwen35TextEncoderHandle`, `MossImageDitModelHandle`, `Flux2VaeModelHandle`, and `_loraCache`) so continuous varied-length prompts and LoRA strength tweaks never leak VRAM.
 - Added continuous background `DrainStderrAsync` and cancellation-safe worker kill/respawn in `WorkerSupervisor.cs` (`P0-03`, `P1-01`).
 - Replaced hardcoded `.Contains("22")` in `MossImageHostServices.Sample` with full `ParseSkipLayers(string?)` (`P1-05`).
+
+### Batch 3 — P1-01, P1-02, P1-04, P1-05, P1-06 (IPC Correlation, Thread-Safe Budget, Bounded Graph Cache, Dynamic VRAM, Plugins & ComfyCompat Routes)
+- Preserved `currentRequestId` in `MxEngine.Worker/Program.cs` exception responses (`P1-01`) and replaced hardcoded 20 GiB budget with dynamic `MxNativeMethods.DeviceQuery` (88% of GPU VRAM) + `--vram-budget-gb` CLI override (`P1-05`).
+- Added lock-based thread safety and strict `estimatedVramBytes > _vramBudgetBytes` rejection to `StageResidencyManager` (`P1-02`).
+- Replaced unbounded `GraphExecutor._cache` with bounded LRU eviction (`maxCacheEntries = 64`) and structural `IncrementalHash` array/value hashing to eliminate `ToString()` collisions (`P1-04`).
+- Implemented collectible `AssemblyLoadContext` `PluginLoader` (`src/MxEngine.Plugins/PluginLoader.cs`) with versioned `plugin.json` validation & path-escape guard, and wired `/object_info`, `/prompt`, `/history` routes into `MxEngine.Server/Program.cs` (`P1-06`).
