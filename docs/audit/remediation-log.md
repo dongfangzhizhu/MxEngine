@@ -16,7 +16,7 @@
 | **P0-03** | P0 | `WorkerSupervisor` unread `stderr` OS pipe deadlock | **FIXED** | `WorkerSupervisor.DrainStderrAsync` continuous background drain | `1479e91` |
 | **P1-01** | P1 | IPC cancel desync, dropped `RequestId`, unobserved `Task.Run` | **FIXED** | `WorkerSupervisor` cancel-kill + `Worker/Program.cs` `currentRequestId` + `HandleRequestSafeAsync` | `fe9eb2d` |
 | **P1-02** | P1 | `StageResidencyManager` unwired, not thread-safe, over-budget bug | **FIXED** | `P1RuntimeAndPluginTests.StageResidencyManager_RejectsSingleStageExceedingBudget_AndIsThreadSafe` | `fe9eb2d` |
-| **P1-03** | P1 | Scalar `cross_attn_bf16` used for Self-Attn & scalar `conv3d` | **FIXED** | Switched Self-Attention in `ZImage`, `QwenImage21`, `MiniMaxH3`, `LongCatAvatar` to PTX FlashAttention-2 `mx_plan_add_sdpa` | *(Batch 6)* |
+| **P1-03** | P1 | Scalar `cross_attn_bf16` used for Self-Attn & scalar `conv3d` | **FIXED** | Switched Self-Attention in `ZImage`, `QwenImage21`, `MiniMaxH3`, `LongCatAvatar` to PTX FlashAttention-2 `mx_plan_add_sdpa` | `4b486b5` |
 | **P1-04** | P1 | `GraphExecutor` unbounded cache & `ToString()` signature collisions | **FIXED** | `P1RuntimeAndPluginTests.GraphExecutor_BoundedCacheAndStructuralArraySignature_PreventsCollisionsAndOom` | `fe9eb2d` |
 | **P1-05** | P1 | `skip_layers` hardcoded `.Contains("22")` & hardcoded 20 GiB budget | **FIXED** | `StabilityAndLruTests.ParseSkipLayers_ParsesFullArbitraryLayerList_NotJust22` + `ComputeVramBudgetBytes` | `fe9eb2d` |
 | **P1-06** | P1 | Empty `MxEngine.Plugins` & unwired `ComfyCompat` routes | **FIXED** | `P1RuntimeAndPluginTests.PluginLoader_ValidatesManifestVersionAndBlocksPathEscape` + `/object_info`, `/prompt`, `/history` | `fe9eb2d` |
@@ -28,9 +28,9 @@
 | **P2-06** | P2 | Missing `.github/workflows/ci.yml` & hardcoded `E:\baskup` path | **FIXED** | Added `.github/workflows/ci.yml` (Ubuntu + Windows) & `MXENGINE_MODELS_ROOT` env var | `3c82f4c` |
 | **S0-01** | S0 | 5 new model families unwired in `MxEngine.Worker/Program.cs` | **FIXED** | `WorkerParityAndNodeSemanticsTests.EveryWebUiNodeTypeId_IsRegisteredInWorkerNodeFactory` (all 37 WebUI nodes registered + `IMediaCodecService` wired) | `e57150c` |
 | **S0-02** | S0 | Silent `_ = ...` no-op node discards | **FIXED** | `WorkerParityAndNodeSemanticsTests.ModifierAndConditioningNodes_PropagateRealParameters_NeverSilentNoOp` (`ConfiguredModelHandle` & `ConditioningPayload.Metadata`) | `e57150c` |
-| **S0-03** | S0 | `Wan21VaePlan` channel truncation & zero upsampling | **FIXED (proj)** | Replaced `BufSlice` 384→96 truncation with real trained `decoder.upsamples.3.resample.1` (384→192) + `11.resample.1` (192→96) weights; full 4×T/8×S upsample tracked for Golden pass | *(Batch 6)* |
-| **S0-04** | S0 | Missing RoPE & Timestep/AdaLN in new DiT plans | **FIXED** | Wired `AddRope` + `AddFlashSdpa` + `BuildSinusoidalTimestepBf16` + `adaLN_modulation.0` into `ZImageDitPlan` (verified `tDiff(100 vs 900) > 1e-4`), RoPE + FlashSDPA into `QwenImage21`/`MiniMaxH3`/`LongCatAvatar` | *(Batch 6)* |
-| **S0-05** | S0 | Honest test naming & production vs kernel-smoke status disclosure | **FIXED** | Renamed kernel smoke tests honestly (`*_KernelSmoke_GpuVerified`) and added transparent Model Maturity Matrix | *(Batch 6)* |
+| **S0-03** | S0 | `Wan21VaePlan` channel truncation & zero upsampling | **FIXED (proj)** | Replaced `BufSlice` 384→96 truncation with real trained `decoder.upsamples.3.resample.1` (384→192) + `11.resample.1` (192→96) weights; full 4×T/8×S upsample tracked for Golden pass | `4b486b5` |
+| **S0-04** | S0 | Missing RoPE & Timestep/AdaLN in new DiT plans | **FIXED** | Wired `AddRope` + `AddFlashSdpa` + `BuildSinusoidalTimestepBf16` + `adaLN_modulation.0` into `ZImageDitPlan` (verified `tDiff(100 vs 900) > 1e-4`), RoPE + FlashSDPA into `QwenImage21`/`MiniMaxH3`/`LongCatAvatar` | `4b486b5` |
+| **S0-05** | S0 | Honest test naming & production vs kernel-smoke status disclosure | **FIXED** | Renamed kernel smoke tests honestly (`*_KernelSmoke_GpuVerified`) and added transparent Model Maturity Matrix | `4b486b5` |
 
 ---
 
