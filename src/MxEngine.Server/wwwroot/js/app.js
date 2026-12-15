@@ -63,7 +63,12 @@ function renderPalette(filter = '') {
             const item = document.createElement('div');
             item.className = 'palette-item';
             item.draggable = true;
-            item.innerHTML = `<span class="palette-swatch" style="background:${cls.headerColor}"></span><span>${cls.title}</span>`;
+            const swatch = document.createElement('span');
+            swatch.className = 'palette-swatch';
+            swatch.style.background = cls.headerColor;
+            const titleSpan = document.createElement('span');
+            titleSpan.textContent = cls.title;
+            item.append(swatch, titleSpan);
             item.addEventListener('click', () => {
                 canvas.pushHistory();
                 const center = canvas.screenToWorld(window.innerWidth / 2, window.innerHeight / 2);
@@ -237,7 +242,10 @@ function renderPresets() {
     for (const p of PRESETS) {
         const row = document.createElement('div');
         row.className = 'wf-row';
-        row.innerHTML = `<span class="wf-row-name">⚡ ${p.title}</span>`;
+        const nameSpan = document.createElement('span');
+        nameSpan.className = 'wf-row-name';
+        nameSpan.textContent = `⚡ ${p.title}`;
+        row.appendChild(nameSpan);
         row.addEventListener('click', () => {
             canvas.loadWorkflow(p.wf);
             setActiveWorkflowName(p.id);
@@ -323,8 +331,18 @@ function renderHistory() {
     for (const item of runHistory) {
         const card = document.createElement('div');
         card.className = 'history-card';
-        card.innerHTML = `<img src="${item.url}" alt="${item.path}"><div class="history-meta"><span>${item.time}</span><span>${item.elapsed}</span></div>`;
-        card.querySelector('img').addEventListener('click', () => window.open(item.url, '_blank'));
+        const img = document.createElement('img');
+        img.src = item.url;
+        img.alt = item.path;
+        img.addEventListener('click', () => window.open(item.url, '_blank', 'noopener,noreferrer'));
+        const meta = document.createElement('div');
+        meta.className = 'history-meta';
+        const timeSpan = document.createElement('span');
+        timeSpan.textContent = item.time;
+        const elapsedSpan = document.createElement('span');
+        elapsedSpan.textContent = item.elapsed;
+        meta.append(timeSpan, elapsedSpan);
+        card.append(img, meta);
         el.appendChild(card);
     }
 }

@@ -19,7 +19,9 @@ public static class Program
         string workerArgs = FindArg(args, "--worker-args") ?? "MxEngine.Worker.dll --ipc";
         string wwwroot = Path.Combine(AppContext.BaseDirectory, "wwwroot");
         string workflowsDir = FindArg(args, "--workflows-dir") ?? Path.Combine(Directory.GetCurrentDirectory(), "workflows");
+        string outputsDir = FindArg(args, "--outputs-dir") ?? Path.Combine(Directory.GetCurrentDirectory(), "outputs");
         Directory.CreateDirectory(workflowsDir);
+        Directory.CreateDirectory(outputsDir);
 
         using var cts = new CancellationTokenSource();
         Console.CancelKeyPress += (_, e) => { e.Cancel = true; cts.Cancel(); };
@@ -28,14 +30,14 @@ public static class Program
         using var listener = new HttpListener();
         listener.Prefixes.Add(listenPrefix);
         listener.Start();
-        Console.WriteLine($"MxEngine.Server + WebUI listening on {listenPrefix} (wwwroot={wwwroot}, workflows={workflowsDir})");
+        Console.WriteLine($"MxEngine.Server + WebUI listening on {listenPrefix} (wwwroot={wwwroot}, workflows={workflowsDir}, outputs={outputsDir})");
 
         try
         {
             while (!cts.IsCancellationRequested)
             {
                 HttpListenerContext httpCtx = await listener.GetContextAsync().WaitAsync(cts.Token).ConfigureAwait(false);
-                _ = Task.Run(() => HandleRequestAsync(httpCtx, supervisor, wwwroot, workflowsDir, cts.Token), cts.Token);
+                _ = HandleRequestSafeAsync(httpCtx, supervisor, wwwroot, workflowsDir, outputsDir, cts.Token);
             }
         }
         catch (OperationCanceledException)
@@ -46,7 +48,21 @@ public static class Program
         return 0;
     }
 
-    private static async Task HandleRequestAsync(HttpListenerContext ctx, WorkerSupervisor supervisor, string wwwroot, string workflowsDir, CancellationToken ct)
+    private static async Task HandleRequestSafeAsync(
+        HttpListenerContext ctx, WorkerSupervisor supervisor, string wwwroot, string workflowsDir, string outputsDir, CancellationToken ct)
+    {
+        try
+        {
+            await HandleRequestAsync(ctx, supervisor, wwwroot, workflowsDir, outputsDir, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"[MxEngine.Server] Unhandled request error: {ex.Message}");
+        }
+    }
+
+    private static async Task HandleRequestAsync(
+        HttpListenerContext ctx, WorkerSupervisor supervisor, string wwwroot, string workflowsDir, string outputsDir, CancellationToken ct)
     {
         try
         {
@@ -136,17 +152,26 @@ public static class Program
             if (method == "GET" && path == "/api/v1/image")
             {
                 string? imgPath = ctx.Request.QueryString["path"];
-                if (string.IsNullOrWhiteSpace(imgPath) || !File.Exists(imgPath) ||
-                    !imgPath.EndsWith(".png", StringComparison.OrdinalIgnoreCase))
+                if (!ServerPathGuard.TryResolveAllowedImagePath(outputsDir, imgPath, out string safeImgPath))
+                {
+                    await WriteJsonAsync(ctx.Response, 403, new { error = "Access denied: image path outside allowed outputs directory." }, ct).ConfigureAwait(false);
+                    return;
+                }
+                if (!File.Exists(safeImgPath))
                 {
                     await WriteJsonAsync(ctx.Response, 404, new { error = "Image not found." }, ct).ConfigureAwait(false);
                     return;
                 }
-                byte[] png = await File.ReadAllBytesAsync(imgPath, ct).ConfigureAwait(false);
+                byte[] imgBytes = await File.ReadAllBytesAsync(safeImgPath, ct).ConfigureAwait(false);
                 ctx.Response.StatusCode = 200;
-                ctx.Response.ContentType = "image/png";
-                ctx.Response.ContentLength64 = png.Length;
-                await ctx.Response.OutputStream.WriteAsync(png, ct).ConfigureAwait(false);
+                ctx.Response.ContentType = Path.GetExtension(safeImgPath).ToLowerInvariant() switch
+                {
+                    ".jpg" or ".jpeg" => "image/jpeg",
+                    ".webp" => "image/webp",
+                    _ => "image/png",
+                };
+                ctx.Response.ContentLength64 = imgBytes.Length;
+                await ctx.Response.OutputStream.WriteAsync(imgBytes, ct).ConfigureAwait(false);
                 ctx.Response.OutputStream.Close();
                 return;
             }
@@ -168,38 +193,39 @@ public static class Program
                 return;
             }
 
-            // Static WebUI files from wwwroot/ (safe path traversal guard)
-            if (method == "GET")
+            // Static WebUI files from wwwroot/ (canonical trailing-separator traversal guard, Audit P0-05)
+            if (method == "GET" && ServerPathGuard.TryResolveSafeStaticFile(wwwroot, path, out string full) && File.Exists(full))
             {
-                string rel = path == "/" ? "index.html" : path.TrimStart('/');
-                string full = Path.GetFullPath(Path.Combine(wwwroot, rel));
-                string rootFull = Path.GetFullPath(wwwroot);
-                if (full.StartsWith(rootFull, StringComparison.OrdinalIgnoreCase) && File.Exists(full))
+                byte[] bytes = await File.ReadAllBytesAsync(full, ct).ConfigureAwait(false);
+                ctx.Response.StatusCode = 200;
+                ctx.Response.ContentType = Path.GetExtension(full).ToLowerInvariant() switch
                 {
-                    byte[] bytes = await File.ReadAllBytesAsync(full, ct).ConfigureAwait(false);
-                    ctx.Response.StatusCode = 200;
-                    ctx.Response.ContentType = Path.GetExtension(full).ToLowerInvariant() switch
-                    {
-                        ".html" => "text/html; charset=utf-8",
-                        ".css" => "text/css; charset=utf-8",
-                        ".js" => "application/javascript; charset=utf-8",
-                        ".json" => "application/json; charset=utf-8",
-                        ".png" => "image/png",
-                        ".svg" => "image/svg+xml",
-                        _ => "application/octet-stream",
-                    };
-                    ctx.Response.ContentLength64 = bytes.Length;
-                    await ctx.Response.OutputStream.WriteAsync(bytes, ct).ConfigureAwait(false);
-                    ctx.Response.OutputStream.Close();
-                    return;
-                }
+                    ".html" => "text/html; charset=utf-8",
+                    ".css" => "text/css; charset=utf-8",
+                    ".js" => "application/javascript; charset=utf-8",
+                    ".json" => "application/json; charset=utf-8",
+                    ".png" => "image/png",
+                    ".svg" => "image/svg+xml",
+                    _ => "application/octet-stream",
+                };
+                ctx.Response.ContentLength64 = bytes.Length;
+                await ctx.Response.OutputStream.WriteAsync(bytes, ct).ConfigureAwait(false);
+                ctx.Response.OutputStream.Close();
+                return;
             }
 
             await WriteJsonAsync(ctx.Response, 404, new { error = "Not Found" }, ct).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
-            await WriteJsonAsync(ctx.Response, 500, new { error = ex.Message }, ct).ConfigureAwait(false);
+            try
+            {
+                await WriteJsonAsync(ctx.Response, 500, new { error = ex.Message }, ct).ConfigureAwait(false);
+            }
+            catch
+            {
+                // client disconnected or headers already sent
+            }
         }
     }
 
