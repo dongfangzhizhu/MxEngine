@@ -83,21 +83,21 @@ public sealed class MultiModelFamiliesGpuTests
         // Z-Image family nodes (V6 + ControlNet + Nunchaku)
         var aura = new ModelSamplingAuraFlowNode();
         Assert.IsAssignableFrom<NodeBase>(aura);
-        Assert.Same(m, aura.Execute(new NodeExecutionContext(new Dictionary<string, object?> { ["model"] = m }))["model"]);
+        Assert.IsType<ConfiguredModelHandle>(aura.Execute(new NodeExecutionContext(new Dictionary<string, object?> { ["model"] = m }))["model"]);
 
         var zero = new ConditioningZeroOutNode();
         var zc = Assert.IsType<ConditioningPayload>(zero.Execute(new NodeExecutionContext(new Dictionary<string, object?> { ["conditioning"] = cond }))["conditioning"]);
         Assert.All(zc.HiddenStatesBf16, v => Assert.Equal((ushort)0, v));
 
         var cn = new ZImageControlNetApplyNode();
-        Assert.Same(m, cn.Execute(new NodeExecutionContext(new Dictionary<string, object?> { ["model"] = m, ["vae"] = vae, ["control_image"] = img }))["model"]);
+        Assert.IsType<ConfiguredModelHandle>(cn.Execute(new NodeExecutionContext(new Dictionary<string, object?> { ["model"] = m, ["vae"] = vae, ["control_image"] = img }))["model"]);
 
         // Qwen-Image 2.1 nodes
         var qTe = new TextEncodeQwenImage21Node();
         Assert.IsAssignableFrom<NodeBase>(qTe);
         Assert.IsType<ConditioningPayload>(qTe.Execute(new NodeExecutionContext(new Dictionary<string, object?> { ["text_encoder"] = te, ["prompt"] = "studio portrait" }))["conditioning"]);
         var qCache = new QwenImage21CacheNode();
-        Assert.Same(m, qCache.Execute(new NodeExecutionContext(new Dictionary<string, object?> { ["model"] = m }))["model"]);
+        Assert.IsType<ConfiguredModelHandle>(qCache.Execute(new NodeExecutionContext(new Dictionary<string, object?> { ["model"] = m }))["model"]);
 
         // YuE2 nodes
         var yLat = Assert.IsType<LatentPayload>(new EmptyYuE2LatentAudioNode().Execute(new NodeExecutionContext(new Dictionary<string, object?> { ["duration_sec"] = 10.0f }))["latent"]);

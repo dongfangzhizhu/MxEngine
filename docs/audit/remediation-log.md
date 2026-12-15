@@ -20,14 +20,14 @@
 | **P1-04** | P1 | `GraphExecutor` unbounded cache & `ToString()` signature collisions | **FIXED** | `P1RuntimeAndPluginTests.GraphExecutor_BoundedCacheAndStructuralArraySignature_PreventsCollisionsAndOom` | `fe9eb2d` |
 | **P1-05** | P1 | `skip_layers` hardcoded `.Contains("22")` & hardcoded 20 GiB budget | **FIXED** | `StabilityAndLruTests.ParseSkipLayers_ParsesFullArbitraryLayerList_NotJust22` + `ComputeVramBudgetBytes` | `fe9eb2d` |
 | **P1-06** | P1 | Empty `MxEngine.Plugins` & unwired `ComfyCompat` routes | **FIXED** | `P1RuntimeAndPluginTests.PluginLoader_ValidatesManifestVersionAndBlocksPathEscape` + `/object_info`, `/prompt`, `/history` | `fe9eb2d` |
-| **P2-01** | P2 | `ArchitectureRulesTests` skipped 5 new node projects & missing `IModelFamily` | **FIXED** | `ArchitectureRulesTests` (9/9: dynamic `MxEngine.Nodes.*` discovery + `Rule_A38_EveryModelProjectImplementsIModelFamily`) | *(Batch 4)* |
-| **P2-02** | P2 | `#pragma warning disable CS1591` in `GgufReader.cs` | **FIXED** | Removed `#pragma`, full XML docs on `GgmlType`, zero-warning build | *(Batch 4)* |
-| **P2-03** | P2 | 5× copy-pasted `ConvRot` Plan boilerplate across model projects | **FIXED** | Consolidated into shared `src/MxEngine.Runtime/ConvRotPlanOps.cs` | *(Batch 4)* |
+| **P2-01** | P2 | `ArchitectureRulesTests` skipped 5 new node projects & missing `IModelFamily` | **FIXED** | `ArchitectureRulesTests` (9/9: dynamic `MxEngine.Nodes.*` discovery + `Rule_A38_EveryModelProjectImplementsIModelFamily`) | `3c82f4c` |
+| **P2-02** | P2 | `#pragma warning disable CS1591` in `GgufReader.cs` | **FIXED** | Removed `#pragma`, full XML docs on `GgmlType`, zero-warning build | `3c82f4c` |
+| **P2-03** | P2 | 5× copy-pasted `ConvRot` Plan boilerplate across model projects | **FIXED** | Consolidated into shared `src/MxEngine.Runtime/ConvRotPlanOps.cs` | `3c82f4c` |
 | **P2-04** | P2 | `mx_plan.cpp` monolith size | Tracked | Deferred to post-ABI v1.0 native modular split | — |
 | **P2-05** | P2 | Uncompressed AVI size / browser playback | Documented | Pure-.NET AVI is zero-dep fallback; `preferMp4=true` uses `ffmpeg` H.264+AAC when installed | — |
-| **P2-06** | P2 | Missing `.github/workflows/ci.yml` & hardcoded `E:\baskup` path | **FIXED** | Added `.github/workflows/ci.yml` (Ubuntu + Windows) & `MXENGINE_MODELS_ROOT` env var | *(Batch 4)* |
-| **S0-01** | S0 | 5 new model families unwired in `MxEngine.Worker/Program.cs` | Pending | — | — |
-| **S0-02** | S0 | Silent `_ = ...` no-op node discards | Pending | — | — |
+| **P2-06** | P2 | Missing `.github/workflows/ci.yml` & hardcoded `E:\baskup` path | **FIXED** | Added `.github/workflows/ci.yml` (Ubuntu + Windows) & `MXENGINE_MODELS_ROOT` env var | `3c82f4c` |
+| **S0-01** | S0 | 5 new model families unwired in `MxEngine.Worker/Program.cs` | **FIXED** | `WorkerParityAndNodeSemanticsTests.EveryWebUiNodeTypeId_IsRegisteredInWorkerNodeFactory` (all 37 WebUI nodes registered + `IMediaCodecService` wired) | *(Batch 5)* |
+| **S0-02** | S0 | Silent `_ = ...` no-op node discards | **FIXED** | `WorkerParityAndNodeSemanticsTests.ModifierAndConditioningNodes_PropagateRealParameters_NeverSilentNoOp` (`ConfiguredModelHandle` & `ConditioningPayload.Metadata`) | *(Batch 5)* |
 | **S0-03** | S0 | `Wan21VaePlan` channel truncation & zero upsampling | Pending | — | — |
 | **S0-04** | S0 | Missing RoPE & Timestep/AdaLN in new DiT plans | Pending | — | — |
 | **S0-05** | S0 | Honest test naming & production vs kernel-smoke status disclosure | Pending | — | — |
@@ -60,3 +60,8 @@
 - Removed `#pragma warning disable CS1591` from `GgufReader.cs` and added full XML documentation on `GgmlType`.
 - Consolidated shared ConvRot/Norm/GEMM Plan helpers into `src/MxEngine.Runtime/ConvRotPlanOps.cs`.
 - Added `.github/workflows/ci.yml` (Ubuntu + Windows CI) and replaced hardcoded `E:\baskup` with `MXENGINE_MODELS_ROOT`.
+
+### Batch 5 — S0-01 & S0-02 (Full Worker Node Registration & Elimination of Silent No-Op Nodes)
+- Referenced all 5 new node assemblies in `MxEngine.Worker.csproj`, registered all 37 built-in node `type_id`s in `MxEngine.Worker/Program.cs` (`s_nodeFactory`), and wired `DefaultMediaCodecService` into `GraphExecutor` services.
+- Added `ConfiguredModelHandle` and `ConditioningPayload.Metadata` in `MxEngine.Nodes.Sdk/NodeContracts.cs`, eliminating silent `_ = ...` discards in `LongCatAvatarNodes`, `MiniMaxH3Nodes`, `ZImageNodes`, `QwenImageNodes`, and `YuE2Nodes`.
+- Added automated parity guard `EveryWebUiNodeTypeId_IsRegisteredInWorkerNodeFactory` so every WebUI node is guaranteed to resolve in `MxEngine.Worker`.

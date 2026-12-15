@@ -45,13 +45,16 @@ public sealed class LongCatAvatarToVideoNode : NodeBase
     {
         ConditioningPayload pos = context.GetInput<ConditioningPayload>("positive");
         ConditioningPayload neg = context.GetInput<ConditioningPayload>("negative");
-        _ = context.GetInput<IVaeHandle>("vae");
-        _ = context.GetInput<ImagePayload>("ref_image");
-        _ = context.GetInput<AudioConditioningPayload>("audio_cond");
+        IVaeHandle vae = context.GetInput<IVaeHandle>("vae");
+        ImagePayload refImage = context.GetInput<ImagePayload>("ref_image");
+        AudioConditioningPayload audioCond = context.GetInput<AudioConditioningPayload>("audio_cond");
+        AudioConditioningPayload? audioCond2 = context.TryGetInput("audio_cond_2", out AudioConditioningPayload ac2) ? ac2 : null;
 
         int width = context.TryGetInput("width", out long w) && w > 0 ? (int)w : 768;
         int height = context.TryGetInput("height", out long h) && h > 0 ? (int)h : 512;
         int frames = context.TryGetInput("length", out long l) && l > 0 ? (int)l : 125;
+        string mode = context.TryGetInput("mode", out string m) && !string.IsNullOrWhiteSpace(m) ? m : "single_speaker";
+        int overlap = context.TryGetInput("overlap_frames", out long ov) && ov > 0 ? (int)ov : 17;
 
         if (width % 16 != 0 || height % 16 != 0)
         {
@@ -68,14 +71,27 @@ public sealed class LongCatAvatarToVideoNode : NodeBase
             SpatialDownsampleFactor: 8,
             HasTemporalDimension: true);
 
-        // BatchSize encodes T_lat for 5D temporal latent [T_lat, 16, H_lat, W_lat]
+        LatentPayload? refLatent = null;
+        try { refLatent = vae.Encode(refImage); } catch (NotSupportedException) { /* decode-only VAE */ }
+
+        var meta = new Dictionary<string, object?>(StringComparer.Ordinal)
+        {
+            ["ref_image"] = refImage,
+            ["ref_latent"] = refLatent,
+            ["audio_cond"] = audioCond,
+            ["audio_cond_2"] = audioCond2,
+            ["mode"] = mode,
+            ["overlap_frames"] = overlap,
+            ["vae_fingerprint"] = vae.Fingerprint,
+        };
+
         float[] data = new float[16 * tLat * hLat * wLat];
         var latent = new LatentPayload(format, BatchSize: tLat, Height: hLat, Width: wLat, Data: data);
 
         return new Dictionary<string, object?>(StringComparer.Ordinal)
         {
-            ["positive"] = pos,
-            ["negative"] = neg,
+            ["positive"] = pos with { Metadata = meta },
+            ["negative"] = neg with { Metadata = meta },
             ["latent"] = latent,
         };
     }
@@ -111,6 +127,13 @@ public sealed class LongCatCacheNode : NodeBase
     protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)
     {
         IModelHandle model = context.GetInput<IModelHandle>("model");
-        return new Dictionary<string, object?>(StringComparer.Ordinal) { ["model"] = model };
+        string offload = context.TryGetInput("offload_device", out string o) && !string.IsNullOrWhiteSpace(o) ? o : "cpu";
+        string dtype = context.TryGetInput("cache_dtype", out string d) && !string.IsNullOrWhiteSpace(d) ? d : "int8";
+        var configured = new ConfiguredModelHandle(model, $"longcat_cache:{offload}:{dtype}", new Dictionary<string, object?>(StringComparer.Ordinal)
+        {
+            ["offload_device"] = offload,
+            ["cache_dtype"] = dtype,
+        });
+        return new Dictionary<string, object?>(StringComparer.Ordinal) { ["model"] = configured };
     }
 }

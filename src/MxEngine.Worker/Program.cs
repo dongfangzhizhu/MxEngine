@@ -5,8 +5,13 @@ using System.Text.Json.Nodes;
 using MxEngine.Engine;
 using MxEngine.Interop;
 using MxEngine.Nodes.Core;
+using MxEngine.Nodes.LongCatAvatar;
+using MxEngine.Nodes.MiniMaxH3;
 using MxEngine.Nodes.MossImage;
+using MxEngine.Nodes.QwenImage;
 using MxEngine.Nodes.Sdk;
+using MxEngine.Nodes.YuE2;
+using MxEngine.Nodes.ZImage;
 using MxEngine.Platform;
 using MxEngine.Runtime;
 using MxEngine.Tokenizers;
@@ -239,6 +244,7 @@ public static class Program
         {
             [typeof(IModelAssetLoader)] = host,
             [typeof(IDiffusionSamplerService)] = host,
+            [typeof(IMediaCodecService)] = new DefaultMediaCodecService(),
         };
 
         _ = executor.Execute(new WorkflowGraph(FormatVersion: 1, nodes, edges), services);
@@ -262,8 +268,12 @@ public static class Program
             WorkerPid: Environment.ProcessId);
     }
 
+    /// <summary>Exposes the complete Worker node factory table for WebUI-to-Worker parity verification (Audit S0-01).</summary>
+    public static IReadOnlyDictionary<string, Func<NodeBase>> RegisteredNodeFactories => s_nodeFactory;
+
     private static readonly Dictionary<string, Func<NodeBase>> s_nodeFactory = new(StringComparer.Ordinal)
     {
+        // MOSS-Image & Core Image
         ["moss_image.text_encoder_loader"] = static () => new MossImageTextEncoderLoaderNode(),
         ["moss_image.dit_loader"] = static () => new MossImageDitLoaderNode(),
         ["moss_image.vae_loader"] = static () => new MossImageVaeLoaderNode(),
@@ -276,6 +286,37 @@ public static class Program
         ["core.ksampler"] = static () => new KSamplerNode(),
         ["core.vae_decode"] = static () => new VaeDecodeNode(),
         ["core.save_image"] = static () => new SaveImageNode(),
+        // Shared Video / Audio / Schedule Core Nodes
+        ["core.load_audio"] = static () => new LoadAudioNode(),
+        ["core.save_audio"] = static () => new SaveAudioNode(),
+        ["core.get_audio_duration"] = static () => new GetAudioDurationNode(),
+        ["core.audio_encoder_loader"] = static () => new AudioEncoderLoaderNode(),
+        ["core.audio_encode"] = static () => new AudioEncodeNode(),
+        ["core.create_video"] = static () => new CreateVideoNode(),
+        ["core.concatenate_video"] = static () => new ConcatenateVideoNode(),
+        ["core.save_video"] = static () => new SaveVideoNode(),
+        ["core.split_sigmas"] = static () => new SplitSigmasNode(),
+        // LongCat-Video-Avatar
+        ["longcat.avatar_to_video"] = static () => new LongCatAvatarToVideoNode(),
+        ["longcat.cache"] = static () => new LongCatCacheNode(),
+        // MiniMax-H3-V8
+        ["minimax.hyperflow_sigmas"] = static () => new HyperFlowSigmasNode(),
+        ["minimax.image_to_video"] = static () => new MiniMaxH3ImageToVideoNode(),
+        ["minimax.reference_to_video"] = static () => new MiniMaxH3ReferenceToVideoNode(),
+        // Z-Image (V6 / ControlNet / Nunchaku)
+        ["zimage.sampling_auraflow"] = static () => new ModelSamplingAuraFlowNode(),
+        ["zimage.conditioning_zero_out"] = static () => new ConditioningZeroOutNode(),
+        ["zimage.controlnet_apply"] = static () => new ZImageControlNetApplyNode(),
+        ["zimage.nunchaku_dit_loader"] = static () => new NunchakuZImageDiTLoaderNode(),
+        ["zimage.nunchaku_lora_loader"] = static () => new NunchakuZImageLoraLoaderNode(),
+        // Qwen-Image 2.1 / 2.1-V4
+        ["qwen_image.text_encode_21"] = static () => new TextEncodeQwenImage21Node(),
+        ["qwen_image.cache_21"] = static () => new QwenImage21CacheNode(),
+        // YuE2 Music
+        ["yue2.empty_latent_audio"] = static () => new EmptyYuE2LatentAudioNode(),
+        ["yue2.sheetsage2_audio_to_abc"] = static () => new SheetSage2AudioToAbcNode(),
+        ["yue2.generate_abc"] = static () => new YuE2GenerateAbcNode(),
+        ["yue2.generate_music"] = static () => new YuE2GenerateMusicNode(),
     };
 
     private static WorkerIpcResponse ExecuteDynamicWorkflow(
@@ -347,6 +388,7 @@ public static class Program
         {
             [typeof(IModelAssetLoader)] = host,
             [typeof(IDiffusionSamplerService)] = host,
+            [typeof(IMediaCodecService)] = new DefaultMediaCodecService(),
         };
 
         GraphExecutionResult result = executor.Execute(new WorkflowGraph(FormatVersion: 1, nodes, edges), services);

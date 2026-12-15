@@ -94,7 +94,8 @@ public sealed record ConditioningPayload(
     int SequenceLength,
     int HiddenDim,
     ushort[] HiddenStatesBf16,
-    byte[] AttentionMask);
+    byte[] AttentionMask,
+    IReadOnlyDictionary<string, object?>? Metadata = null);
 
 /// <summary>Immutable interleaved FP32 PCM audio payload in [-1, 1] (A-20).</summary>
 public sealed record AudioPayload(
@@ -198,6 +199,37 @@ public interface IModelHandle
 
     /// <summary>Gets the model fingerprint.</summary>
     string Fingerprint { get; }
+}
+
+/// <summary>
+/// Immutable decorator wrapping an <see cref="IModelHandle"/> with structured runtime configuration
+/// (e.g. ControlNet conditioning, AuraFlow shift, cache policy) so modifier nodes never silently discard inputs (Audit S0-02).
+/// </summary>
+public sealed class ConfiguredModelHandle : IModelHandle
+{
+    /// <summary>Creates a new configured model wrapper.</summary>
+    public ConfiguredModelHandle(IModelHandle inner, string modifierTag, IReadOnlyDictionary<string, object?> parameters)
+    {
+        Inner = inner ?? throw new ArgumentNullException(nameof(inner));
+        ArgumentException.ThrowIfNullOrWhiteSpace(modifierTag);
+        ModifierTag = modifierTag;
+        Parameters = parameters ?? throw new ArgumentNullException(nameof(parameters));
+    }
+
+    /// <summary>Gets the wrapped base model handle.</summary>
+    public IModelHandle Inner { get; }
+
+    /// <summary>Gets the modifier identifier (e.g. <c>auraflow</c>, <c>controlnet</c>, <c>longcat_cache</c>).</summary>
+    public string ModifierTag { get; }
+
+    /// <summary>Gets the immutable modifier parameters.</summary>
+    public IReadOnlyDictionary<string, object?> Parameters { get; }
+
+    /// <inheritdoc />
+    public string ArchitectureId => Inner.ArchitectureId;
+
+    /// <inheritdoc />
+    public string Fingerprint => $"{Inner.Fingerprint}+{ModifierTag}";
 }
 
 /// <summary>Port schema declaration for a node input or output (AGENTS.md A-47).</summary>

@@ -21,8 +21,16 @@ public sealed class ModelSamplingAuraFlowNode : NodeBase
     public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("model", PortTypes.Model)];
 
     /// <inheritdoc />
-    protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context) =>
-        new Dictionary<string, object?>(StringComparer.Ordinal) { ["model"] = context.GetInput<IModelHandle>("model") };
+    protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)
+    {
+        IModelHandle model = context.GetInput<IModelHandle>("model");
+        float shift = context.TryGetInput("shift", out float s) && s > 0f ? s : 3.0f;
+        var configured = new ConfiguredModelHandle(model, $"auraflow:{shift:F2}", new Dictionary<string, object?>(StringComparer.Ordinal)
+        {
+            ["sampling_shift"] = shift,
+        });
+        return new Dictionary<string, object?>(StringComparer.Ordinal) { ["model"] = configured };
+    }
 }
 
 /// <summary>Zeroes out negative conditioning tensor for 1-step/turbo guidance-free Z-Image (<c>ConditioningZeroOut</c>).</summary>
@@ -73,9 +81,18 @@ public sealed class ZImageControlNetApplyNode : NodeBase
     protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)
     {
         IModelHandle model = context.GetInput<IModelHandle>("model");
-        _ = context.GetInput<IVaeHandle>("vae");
-        _ = context.GetInput<ImagePayload>("control_image");
-        return new Dictionary<string, object?>(StringComparer.Ordinal) { ["model"] = model };
+        IVaeHandle vae = context.GetInput<IVaeHandle>("vae");
+        ImagePayload controlImage = context.GetInput<ImagePayload>("control_image");
+        float strength = context.TryGetInput("strength", out float s) ? s : 0.85f;
+        string controlType = context.TryGetInput("control_type", out string t) && !string.IsNullOrWhiteSpace(t) ? t : "depth";
+        var configured = new ConfiguredModelHandle(model, $"controlnet:{controlType}:{strength:F2}", new Dictionary<string, object?>(StringComparer.Ordinal)
+        {
+            ["control_image"] = controlImage,
+            ["control_vae"] = vae,
+            ["control_strength"] = strength,
+            ["control_type"] = controlType,
+        });
+        return new Dictionary<string, object?>(StringComparer.Ordinal) { ["model"] = configured };
     }
 }
 

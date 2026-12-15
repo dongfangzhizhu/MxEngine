@@ -56,6 +56,14 @@ public sealed class QwenImage21CacheNode : NodeBase
     public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("model", PortTypes.Model)];
 
     /// <inheritdoc />
-    protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context) =>
-        new Dictionary<string, object?>(StringComparer.Ordinal) { ["model"] = context.GetInput<IModelHandle>("model") };
+    protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)
+    {
+        IModelHandle model = context.GetInput<IModelHandle>("model");
+        float threshold = context.TryGetInput("threshold", out float t) ? t : 0.1f;
+        var configured = new ConfiguredModelHandle(model, $"qwen21_cache:{threshold:F3}", new Dictionary<string, object?>(StringComparer.Ordinal)
+        {
+            ["cache_threshold"] = threshold,
+        });
+        return new Dictionary<string, object?>(StringComparer.Ordinal) { ["model"] = configured };
+    }
 }

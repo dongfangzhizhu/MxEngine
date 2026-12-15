@@ -6,7 +6,12 @@
     <ProjectReference Include="..\MxEngine.Engine\MxEngine.Engine.csproj" />
     <ProjectReference Include="..\MxEngine.Models.MossImage\MxEngine.Models.MossImage.csproj" />
     <ProjectReference Include="..\MxEngine.Nodes.Core\MxEngine.Nodes.Core.csproj" />
+    <ProjectReference Include="..\MxEngine.Nodes.LongCatAvatar\MxEngine.Nodes.LongCatAvatar.csproj" />
+    <ProjectReference Include="..\MxEngine.Nodes.MiniMaxH3\MxEngine.Nodes.MiniMaxH3.csproj" />
     <ProjectReference Include="..\MxEngine.Nodes.MossImage\MxEngine.Nodes.MossImage.csproj" />
+    <ProjectReference Include="..\MxEngine.Nodes.QwenImage\MxEngine.Nodes.QwenImage.csproj" />
+    <ProjectReference Include="..\MxEngine.Nodes.YuE2\MxEngine.Nodes.YuE2.csproj" />
+    <ProjectReference Include="..\MxEngine.Nodes.ZImage\MxEngine.Nodes.ZImage.csproj" />
     <ProjectReference Include="..\MxEngine.Plugins\MxEngine.Plugins.csproj" />
     <ProjectReference Include="..\MxEngine.Sampling\MxEngine.Sampling.csproj" />
     <ProjectReference Include="..\MxEngine.Tokenizers\MxEngine.Tokenizers.csproj" />

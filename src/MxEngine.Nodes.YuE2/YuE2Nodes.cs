@@ -123,11 +123,19 @@ public sealed class YuE2GenerateMusicNode : NodeBase
     /// <inheritdoc />
     protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)
     {
-        _ = context.GetInput<IModelHandle>("model");
-        _ = context.GetInput<string>("tags");
-        _ = context.GetInput<string>("lyrics");
-        var pos = new ConditioningPayload(64, 2048, new ushort[64 * 2048], new byte[64]);
-        var neg = new ConditioningPayload(64, 2048, new ushort[64 * 2048], new byte[64]);
+        IModelHandle model = context.GetInput<IModelHandle>("model");
+        string tags = context.GetInput<string>("tags");
+        string lyrics = context.GetInput<string>("lyrics");
+        string? abc = context.TryGetInput("abc_notation", out string a) ? a : null;
+        var meta = new Dictionary<string, object?>(StringComparer.Ordinal)
+        {
+            ["model_fingerprint"] = model.Fingerprint,
+            ["tags"] = tags,
+            ["lyrics"] = lyrics,
+            ["abc_notation"] = abc,
+        };
+        var pos = new ConditioningPayload(64, 2048, new ushort[64 * 2048], new byte[64], meta);
+        var neg = new ConditioningPayload(64, 2048, new ushort[64 * 2048], new byte[64], meta);
         return new Dictionary<string, object?>(StringComparer.Ordinal)
         {
             ["positive"] = pos,

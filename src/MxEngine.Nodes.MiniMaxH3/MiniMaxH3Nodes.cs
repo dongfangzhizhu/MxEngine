@@ -72,8 +72,9 @@ public sealed class MiniMaxH3ImageToVideoNode : NodeBase
     protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)
     {
         ConditioningPayload pos = context.GetInput<ConditioningPayload>("positive");
-        _ = context.GetInput<IVaeHandle>("vae");
-        _ = context.GetInput<ImagePayload>("first_frame");
+        IVaeHandle vae = context.GetInput<IVaeHandle>("vae");
+        ImagePayload firstFrame = context.GetInput<ImagePayload>("first_frame");
+        ImagePayload? lastFrame = context.TryGetInput("last_frame", out ImagePayload lf) ? lf : null;
 
         int width = context.TryGetInput("width", out long w) && w > 0 ? (int)w : 1344;
         int height = context.TryGetInput("height", out long h) && h > 0 ? (int)h : 768;
@@ -86,9 +87,17 @@ public sealed class MiniMaxH3ImageToVideoNode : NodeBase
         var videoFmt = new LatentFormatInfo("minimax-h3-solvae", Channels: 24, SpatialDownsampleFactor: 16, HasTemporalDimension: true);
         var audioFmt = new LatentFormatInfo("minimax-h3-audiovae", Channels: 32, SpatialDownsampleFactor: 1, HasTemporalDimension: true);
 
+        var meta = new Dictionary<string, object?>(StringComparer.Ordinal)
+        {
+            ["first_frame"] = firstFrame,
+            ["last_frame"] = lastFrame,
+            ["vae_fingerprint"] = vae.Fingerprint,
+            ["mode"] = "fl2va",
+        };
+
         return new Dictionary<string, object?>(StringComparer.Ordinal)
         {
-            ["positive"] = pos,
+            ["positive"] = pos with { Metadata = meta },
             ["video_latent"] = new LatentPayload(videoFmt, tLat, hLat, wLat, new float[24 * tLat * hLat * wLat]),
             ["audio_latent"] = new LatentPayload(audioFmt, tLat, 1, 1, new float[32 * tLat]),
         };
@@ -130,8 +139,10 @@ public sealed class MiniMaxH3ReferenceToVideoNode : NodeBase
     protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)
     {
         ConditioningPayload pos = context.GetInput<ConditioningPayload>("positive");
-        _ = context.GetInput<IVaeHandle>("vae");
-        _ = context.GetInput<ImagePayload>("ref_image_1");
+        IVaeHandle vae = context.GetInput<IVaeHandle>("vae");
+        ImagePayload refImage1 = context.GetInput<ImagePayload>("ref_image_1");
+        ImagePayload? refImage2 = context.TryGetInput("ref_image_2", out ImagePayload r2) ? r2 : null;
+        AudioPayload? refAudio = context.TryGetInput("ref_audio", out AudioPayload ra) ? ra : null;
 
         int width = context.TryGetInput("width", out long w) && w > 0 ? (int)w : 1344;
         int height = context.TryGetInput("height", out long h) && h > 0 ? (int)h : 768;
@@ -144,9 +155,18 @@ public sealed class MiniMaxH3ReferenceToVideoNode : NodeBase
         var videoFmt = new LatentFormatInfo("minimax-h3-solvae", Channels: 24, SpatialDownsampleFactor: 16, HasTemporalDimension: true);
         var audioFmt = new LatentFormatInfo("minimax-h3-audiovae", Channels: 32, SpatialDownsampleFactor: 1, HasTemporalDimension: true);
 
+        var meta = new Dictionary<string, object?>(StringComparer.Ordinal)
+        {
+            ["ref_image_1"] = refImage1,
+            ["ref_image_2"] = refImage2,
+            ["ref_audio"] = refAudio,
+            ["vae_fingerprint"] = vae.Fingerprint,
+            ["mode"] = "ref2va",
+        };
+
         return new Dictionary<string, object?>(StringComparer.Ordinal)
         {
-            ["positive"] = pos,
+            ["positive"] = pos with { Metadata = meta },
             ["video_latent"] = new LatentPayload(videoFmt, tLat, hLat, wLat, new float[24 * tLat * hLat * wLat]),
             ["audio_latent"] = new LatentPayload(audioFmt, tLat, 1, 1, new float[32 * tLat]),
         };
