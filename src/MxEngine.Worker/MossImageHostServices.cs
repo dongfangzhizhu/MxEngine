@@ -17,7 +17,20 @@ public sealed class MossImageHostServices : IModelAssetLoader, IDiffusionSampler
     private readonly MxContextHandle _ctx;
     private readonly BpeTokenizer? _tokenizer;
     private readonly List<IDisposable> _ownedResources = new();
+    // Audit P0-02: bounded LRU cache for LoRA overlays so tweaking strength evicts & disposes prior 567 MiB weights
+    private readonly BoundedLruCache<string, LoraOverlayEntry> _loraCache = new(capacity: 1, StringComparer.Ordinal);
     private bool _disposed;
+
+    private sealed class LoraOverlayEntry(WeightPatch patch, MossImageDitModelHandle handle) : IDisposable
+    {
+        public WeightPatch Patch { get; } = patch;
+        public MossImageDitModelHandle Handle { get; } = handle;
+        public void Dispose()
+        {
+            Handle.Dispose();
+            Patch.Dispose();
+        }
+    }
 
     /// <summary>Initializes MOSS-Image host services bound to an active CUDA context.</summary>
     public MossImageHostServices(MxContextHandle ctx, BpeTokenizer? tokenizer = null)
@@ -68,11 +81,14 @@ public sealed class MossImageHostServices : IModelAssetLoader, IDiffusionSampler
             throw new InvalidOperationException($"Unsupported base model handle type for LoRA: {baseModel.GetType().Name}");
         }
 
-        WeightPatch patch = WeightPatch.LoadFromSafeTensors(_ctx, loraPath, strength);
-        _ownedResources.Add(patch);
-        var patched = ditHandle.WithLoraPatch(patch);
-        _ownedResources.Add(patched);
-        return patched;
+        string cacheKey = $"{ditHandle.Fingerprint}|{Path.GetFullPath(loraPath)}|{strength:F4}";
+        LoraOverlayEntry entry = _loraCache.GetOrAdd(cacheKey, _ =>
+        {
+            WeightPatch patch = WeightPatch.LoadFromSafeTensors(_ctx, loraPath, strength);
+            MossImageDitModelHandle patched = ditHandle.WithLoraPatch(patch);
+            return new LoraOverlayEntry(patch, patched);
+        });
+        return entry.Handle;
     }
 
     /// <inheritdoc />
@@ -127,17 +143,15 @@ public sealed class MossImageHostServices : IModelAssetLoader, IDiffusionSampler
         long elemCount = startLatent.Length;
         bool useCfg = MathF.Abs(cfgScale - 1.0f) >= 1e-6f;
 
-        MossImageDitPlan condPlan = ditHandle.GetOrCompilePlan(h, w, positive.SequenceLength, skipLayer22: false);
+        MossImageDitPlan condPlan = ditHandle.GetOrCompilePlan(h, w, positive.SequenceLength, skipLayers: null);
         float[] ropePos = MossImageEmbeddings.BuildRope4DTable(h, w, positive.SequenceLength, headDim: 128);
         condPlan.SetStaticInputs(positive.HiddenStatesBf16, ropePos);
 
         MossImageDitPlan? uncondPlan = null;
         if (useCfg)
         {
-            bool skip22 = !string.IsNullOrWhiteSpace(uncondSkipLayers) &&
-                          uncondSkipLayers.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-                              .Contains("22", StringComparer.Ordinal);
-            uncondPlan = ditHandle.GetOrCompilePlan(h, w, negative.SequenceLength, skipLayer22: skip22);
+            HashSet<int>? skipSet = ParseSkipLayers(uncondSkipLayers);
+            uncondPlan = ditHandle.GetOrCompilePlan(h, w, negative.SequenceLength, skipLayers: skipSet);
             float[] ropeNeg = positive.SequenceLength == negative.SequenceLength
                 ? ropePos
                 : MossImageEmbeddings.BuildRope4DTable(h, w, negative.SequenceLength, headDim: 128);
@@ -216,11 +230,28 @@ public sealed class MossImageHostServices : IModelAssetLoader, IDiffusionSampler
         return result;
     }
 
+    /// <summary>Parses a comma-separated layer index list (e.g. <c>"20,21,22"</c>) into a set (Audit P1-05).</summary>
+    public static HashSet<int>? ParseSkipLayers(string? spec)
+    {
+        if (string.IsNullOrWhiteSpace(spec)) return null;
+        HashSet<int>? set = null;
+        foreach (string part in spec.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            if (int.TryParse(part, out int idx) && idx >= 0)
+            {
+                set ??= new HashSet<int>();
+                set.Add(idx);
+            }
+        }
+        return set;
+    }
+
     /// <inheritdoc />
     public void Dispose()
     {
         if (_disposed) return;
         _disposed = true;
+        _loraCache.Dispose();
         for (int i = _ownedResources.Count - 1; i >= 0; i--)
         {
             _ownedResources[i].Dispose();
@@ -234,7 +265,8 @@ public sealed class MossImageHostServices : IModelAssetLoader, IDiffusionSampler
         private readonly ResidentWeightStore _weights;
         private readonly bool _ownsWeights;
         private readonly WeightPatch? _loraPatch;
-        private readonly Dictionary<(int H, int W, int TextLen, bool Skip22), MossImageDitPlan> _planCache = new();
+        // Audit P0-01: bounded LRU PlanCache (capacity=2: cond + uncond) with Dispose() eviction to prevent OOM
+        private readonly BoundedLruCache<(int H, int W, int TextLen, string SkipKey), MossImageDitPlan> _planCache = new(capacity: 2);
 
         public string ArchitectureId => "moss_image_dit_42l";
         public string Fingerprint => _loraPatch is null
@@ -252,29 +284,26 @@ public sealed class MossImageHostServices : IModelAssetLoader, IDiffusionSampler
         public MossImageDitModelHandle WithLoraPatch(WeightPatch patch) =>
             new(_ctx, _weights, patch, ownsWeights: false);
 
-        public MossImageDitPlan GetOrCompilePlan(int h, int w, int textLen, bool skipLayer22)
+        public MossImageDitPlan GetOrCompilePlan(int h, int w, int textLen, HashSet<int>? skipLayers)
         {
-            var key = (h, w, textLen, skipLayer22);
-            if (!_planCache.TryGetValue(key, out MossImageDitPlan? plan))
-            {
-                plan = MossImageDitPlan.Compile(
-                    _ctx,
-                    _weights,
-                    latentHeight: h,
-                    latentWidth: w,
-                    textLength: textLen,
-                    skipLayers: skipLayer22 ? new HashSet<int> { 22 } : null,
-                    enableCudaGraph: true,
-                    loraPatch: _loraPatch);
-                _planCache[key] = plan;
-            }
-            return plan;
+            string skipKey = skipLayers is { Count: > 0 }
+                ? string.Join(',', skipLayers.OrderBy(static x => x))
+                : string.Empty;
+            var key = (h, w, textLen, skipKey);
+            return _planCache.GetOrAdd(key, _ => MossImageDitPlan.Compile(
+                _ctx,
+                _weights,
+                latentHeight: h,
+                latentWidth: w,
+                textLength: textLen,
+                skipLayers: skipLayers,
+                enableCudaGraph: true,
+                loraPatch: _loraPatch));
         }
 
         public void Dispose()
         {
-            foreach (MossImageDitPlan p in _planCache.Values) p.Dispose();
-            _planCache.Clear();
+            _planCache.Dispose();
             if (_ownsWeights)
             {
                 _weights.Dispose();
@@ -286,8 +315,8 @@ public sealed class MossImageHostServices : IModelAssetLoader, IDiffusionSampler
     {
         private readonly MxContextHandle _ctx;
         private readonly ResidentWeightStore _weights;
-        private readonly Dictionary<(int H, int W), Flux2VaeDecoderPlan> _decCache = new();
-        private readonly Dictionary<(int H, int W), Flux2VaeEncoderPlan> _encCache = new();
+        private readonly BoundedLruCache<(int H, int W), Flux2VaeDecoderPlan> _decCache = new(capacity: 2);
+        private readonly BoundedLruCache<(int H, int W), Flux2VaeEncoderPlan> _encCache = new(capacity: 2);
 
         public string Fingerprint => _weights.ModelFingerprint;
 
@@ -300,11 +329,8 @@ public sealed class MossImageHostServices : IModelAssetLoader, IDiffusionSampler
         public ImagePayload Decode(LatentPayload latent)
         {
             var key = (latent.Height, latent.Width);
-            if (!_decCache.TryGetValue(key, out Flux2VaeDecoderPlan? plan))
-            {
-                plan = Flux2VaeDecoderPlan.Compile(_ctx, _weights, latent.Height, latent.Width, enableCudaGraph: true);
-                _decCache[key] = plan;
-            }
+            Flux2VaeDecoderPlan plan = _decCache.GetOrAdd(key, k =>
+                Flux2VaeDecoderPlan.Compile(_ctx, _weights, k.H, k.W, enableCudaGraph: true));
 
             float[] imgNhwc = plan.Decode(latent.Data);
             return new ImagePayload(latent.BatchSize, plan.ImageHeight, plan.ImageWidth, imgNhwc);
@@ -313,11 +339,8 @@ public sealed class MossImageHostServices : IModelAssetLoader, IDiffusionSampler
         public LatentPayload Encode(ImagePayload image)
         {
             var key = (image.Height, image.Width);
-            if (!_encCache.TryGetValue(key, out Flux2VaeEncoderPlan? plan))
-            {
-                plan = Flux2VaeEncoderPlan.Compile(_ctx, _weights, image.Height, image.Width, enableCudaGraph: true);
-                _encCache[key] = plan;
-            }
+            Flux2VaeEncoderPlan plan = _encCache.GetOrAdd(key, k =>
+                Flux2VaeEncoderPlan.Compile(_ctx, _weights, k.H, k.W, enableCudaGraph: true));
 
             float[] latent = plan.Encode(image.DataNhwc);
             var format = new LatentFormatInfo("moss_image_r4", 128, 16, HasTemporalDimension: false);
@@ -326,10 +349,8 @@ public sealed class MossImageHostServices : IModelAssetLoader, IDiffusionSampler
 
         public void Dispose()
         {
-            foreach (Flux2VaeDecoderPlan p in _decCache.Values) p.Dispose();
-            _decCache.Clear();
-            foreach (Flux2VaeEncoderPlan p in _encCache.Values) p.Dispose();
-            _encCache.Clear();
+            _decCache.Dispose();
+            _encCache.Dispose();
             _weights.Dispose();
         }
     }
@@ -339,7 +360,8 @@ public sealed class MossImageHostServices : IModelAssetLoader, IDiffusionSampler
         private readonly MxContextHandle _ctx;
         private readonly ResidentWeightStore _weights;
         private readonly BpeTokenizer? _tokenizer;
-        private readonly Dictionary<int, Qwen35TextEncoderPlan> _planCache = new();
+        // Audit P0-01: bucketed token length + bounded LRU cache prevents OOM on repeated varied prompts
+        private readonly BoundedLruCache<int, Qwen35TextEncoderPlan> _planCache = new(capacity: 2);
 
         public string Fingerprint => _weights.ModelFingerprint;
 
@@ -353,39 +375,39 @@ public sealed class MossImageHostServices : IModelAssetLoader, IDiffusionSampler
         public ConditioningPayload Encode(string prompt)
         {
             string formatted = MossImagePromptFormatter.FormatPrompt(prompt);
-            int[] tokenIds;
+            int[] rawIds;
             if (_tokenizer is not null)
             {
-                tokenIds = _tokenizer.Encode(formatted, maxLength: MossImagePromptFormatter.MaxTokenLength);
+                rawIds = _tokenizer.Encode(formatted, maxLength: MossImagePromptFormatter.MaxTokenLength);
             }
             else
             {
                 // Deterministic UTF-8 byte fallback when no external tokenizer.json is supplied
                 byte[] utf8 = System.Text.Encoding.UTF8.GetBytes(formatted);
                 int len = Math.Clamp(utf8.Length, 1, MossImagePromptFormatter.MaxTokenLength);
-                tokenIds = new int[len];
-                for (int i = 0; i < len; i++) tokenIds[i] = utf8[i] + 100;
+                rawIds = new int[len];
+                for (int i = 0; i < len; i++) rawIds[i] = utf8[i] + 100;
             }
 
-            int seqLen = tokenIds.Length;
-            if (!_planCache.TryGetValue(seqLen, out Qwen35TextEncoderPlan? plan))
-            {
-                plan = Qwen35TextEncoderPlan.Compile(_ctx, _weights, seqLen, enableCudaGraph: true);
-                _planCache[seqLen] = plan;
-            }
+            int actualLen = rawIds.Length;
+            int bucketLen = TokenLengthBucketer.Bucketize(actualLen);
+            int[] paddedIds = new int[bucketLen];
+            Array.Copy(rawIds, paddedIds, actualLen);
 
-            ushort[] hiddenBf16 = new ushort[seqLen * Qwen35TextEncoderPlan.HiddenDim];
-            plan.Encode(tokenIds, hiddenBf16);
-            byte[] mask = new byte[seqLen];
-            Array.Fill(mask, (byte)1);
+            Qwen35TextEncoderPlan plan = _planCache.GetOrAdd(bucketLen, len =>
+                Qwen35TextEncoderPlan.Compile(_ctx, _weights, len, enableCudaGraph: true));
 
-            return new ConditioningPayload(seqLen, Qwen35TextEncoderPlan.HiddenDim, hiddenBf16, mask);
+            ushort[] hiddenBf16 = new ushort[bucketLen * Qwen35TextEncoderPlan.HiddenDim];
+            plan.Encode(paddedIds, hiddenBf16);
+            byte[] mask = new byte[bucketLen];
+            for (int i = 0; i < actualLen; i++) mask[i] = 1;
+
+            return new ConditioningPayload(bucketLen, Qwen35TextEncoderPlan.HiddenDim, hiddenBf16, mask);
         }
 
         public void Dispose()
         {
-            foreach (Qwen35TextEncoderPlan p in _planCache.Values) p.Dispose();
-            _planCache.Clear();
+            _planCache.Dispose();
             _weights.Dispose();
         }
     }

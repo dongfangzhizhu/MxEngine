@@ -12,7 +12,10 @@ public sealed class WorkerSupervisor : IDisposable
     private readonly string _workerExecutable;
     private readonly string _workerArguments;
     private readonly SemaphoreSlim _ipcLock = new(1, 1);
+    private readonly object _stderrLock = new();
+    private readonly Queue<string> _recentStderr = new();
     private Process? _process;
+    private Task? _stderrDrainTask;
     private bool _disposed;
 
     /// <summary>Gets the PID of the currently running Worker process, or 0 if not started.</summary>
@@ -20,6 +23,12 @@ public sealed class WorkerSupervisor : IDisposable
 
     /// <summary>Gets the number of times a Worker process has been spawned.</summary>
     public int SpawnCount { get; private set; }
+
+    /// <summary>Gets a snapshot of recent stderr lines drained from the Worker process (Audit P0-03).</summary>
+    public IReadOnlyList<string> GetRecentStderrLines()
+    {
+        lock (_stderrLock) return _recentStderr.ToArray();
+    }
 
     /// <summary>Initializes a supervisor targeting the specified Worker executable and arguments.</summary>
     public WorkerSupervisor(string workerExecutable, string workerArguments = "--ipc")
@@ -60,7 +69,18 @@ public sealed class WorkerSupervisor : IDisposable
             await proc.StandardInput.WriteLineAsync(payload.AsMemory(), cancellationToken).ConfigureAwait(false);
             await proc.StandardInput.FlushAsync(cancellationToken).ConfigureAwait(false);
 
-            string? respLine = await proc.StandardOutput.ReadLineAsync(cancellationToken).ConfigureAwait(false);
+            string? respLine;
+            try
+            {
+                respLine = await proc.StandardOutput.ReadLineAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                // Audit P1-01: kill abandoned in-flight worker so stale stdout lines cannot desync the next request!
+                KillUnlocked();
+                throw;
+            }
+
             if (respLine is null)
             {
                 KillUnlocked();
@@ -114,10 +134,14 @@ public sealed class WorkerSupervisor : IDisposable
         Process proc = Process.Start(psi)
             ?? throw new InvalidOperationException($"Failed to start worker process '{_workerExecutable}'.");
 
+        // Audit P0-03: immediately drain StandardError in the background to prevent OS pipe buffer deadlock!
+        Task drainTask = DrainStderrAsync(proc.StandardError);
+
         string? readyLine = await proc.StandardOutput.ReadLineAsync(cancellationToken).ConfigureAwait(false);
         if (readyLine is null)
         {
-            string stderr = await proc.StandardError.ReadToEndAsync(cancellationToken).ConfigureAwait(false);
+            await Task.WhenAny(drainTask, Task.Delay(500, CancellationToken.None)).ConfigureAwait(false);
+            string stderr = string.Join(Environment.NewLine, GetRecentStderrLines());
             proc.Dispose();
             throw new InvalidOperationException($"Worker process exited before ready handshake. stderr: {stderr}");
         }
@@ -131,7 +155,30 @@ public sealed class WorkerSupervisor : IDisposable
         }
 
         _process = proc;
+        _stderrDrainTask = drainTask;
         SpawnCount++;
+    }
+
+    private Task DrainStderrAsync(StreamReader stderrReader)
+    {
+        return Task.Run(async () =>
+        {
+            try
+            {
+                while (await stderrReader.ReadLineAsync().ConfigureAwait(false) is { } line)
+                {
+                    lock (_stderrLock)
+                    {
+                        _recentStderr.Enqueue(line);
+                        while (_recentStderr.Count > 128) _recentStderr.Dequeue();
+                    }
+                }
+            }
+            catch
+            {
+                // stream closed on process exit
+            }
+        });
     }
 
     private void KillUnlocked()
