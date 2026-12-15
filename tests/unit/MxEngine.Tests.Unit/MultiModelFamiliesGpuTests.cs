@@ -147,14 +147,19 @@ public sealed class MultiModelFamiliesGpuTests
             const long GiB = 1024L * 1024 * 1024;
             var sw = Stopwatch.StartNew();
 
-            // 1. Z-Image (V6 + ControlNet + GGUF)
+            // 1. Z-Image (V6 + ControlNet + GGUF + RoPE + Timestep AdaLN + FlashAttention-2 SDPA!)
             var zDit = stageMgr.AcquireStage("zimage_dit", 6 * GiB, () => ZImageDitPlan.Create(ctx, zImgDit, seqLen: 64, maxLayers: 30, enableControlNetResidual: true, enableCudaGraph: false));
             ushort[] zIn = new ushort[64 * ZImageDitPlan.HiddenDim];
             Array.Fill(zIn, (ushort)0x3C00);
             sw.Restart();
-            float[] zOut = zDit.Forward(zIn);
-            _output.WriteLine($"[Z-Image] NitroFusion2 Int8-ConvRot (ALL 30 layers + ControlNet, seq=64): {sw.Elapsed.TotalMilliseconds:F1} ms, finite={zOut.All(float.IsFinite)}");
-            Assert.All(zOut, v => Assert.True(float.IsFinite(v)));
+            float[] zOut100 = zDit.Forward(zIn, timestep: 100.0f);
+            double zMs = sw.Elapsed.TotalMilliseconds;
+            float[] zOut900 = zDit.Forward(zIn, timestep: 900.0f);
+            float tDiff = 0f;
+            for (int i = 0; i < zOut100.Length; i++) tDiff = MathF.Max(tDiff, MathF.Abs(zOut100[i] - zOut900[i]));
+            _output.WriteLine($"[Z-Image] NitroFusion2 Int8-ConvRot (ALL 30L + RoPE + AdaLN + FlashSDPA, seq=64): {zMs:F1} ms, tDiff(100 vs 900)={tDiff:F4}, finite={zOut100.All(float.IsFinite)}");
+            Assert.All(zOut100, v => Assert.True(float.IsFinite(v)));
+            Assert.True(tDiff > 1e-4f, "ZImageDitPlan must respond to diffusion timestep conditioning (Audit S0-04)!");
             stageMgr.EvictStage("zimage_dit", "done");
 
             if (File.Exists(zImgGguf))

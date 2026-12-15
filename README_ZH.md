@@ -49,29 +49,44 @@
 
 ---
 
+## 模型成熟度矩阵
+
+> MxEngine 严格区分**端到端数值对齐生产级（Golden-Aligned Production）**与**真实权重 GPU Kernel 冒烟验证级（GPU Kernel-Verified）**（详见 [`docs/audit/remediation-log.md`](docs/audit/remediation-log.md)）。
+
+| 模型家族 | 当前成熟度 | Worker 与 WebUI 节点状态 | 数值与功能验证范围 |
+|---|---|---|---|
+| **MOSS-Image (V3)** | **生产级端到端（Golden 对齐）** | 已全量接入（TextEncoder + 42L DiT + 8 步 DMD LoRA + FLUX.2 VAE + Prompt 增强 + Depth/Edit/Layout） | 通过 PyTorch Golden 数值对齐（`VAE cos=0.999608`），RTX 4090 端到端 `1024×1024` 实图生成验证通过 |
+| **Z-Image（V6 / CN / Nunchaku）** | **GPU Kernel 已验证 + Worker 已接入** | 已在 `MxEngine.Worker` 与 WebUI 注册；已实现 `IModelFamily` | 全 30 层 Int8-ConvRot DiT 已接入 PTX FlashSDPA + RoPE + 正弦时间步 AdaLN（`tDiff(100 vs 900) = 1820.0`）与 GGUF `Q4_K_M` GPU 反量化；端到端 PyTorch Golden 像素对齐待补齐 |
+| **Qwen-Image（2.1 / 2.1-V4）** | **GPU Kernel 已验证 + Worker 已接入** | 已在 `MxEngine.Worker` 与 WebUI 注册；已实现 `IModelFamily` | 全 32 层 Int8-ConvRot DiT 已接入 RoPE + PTX FlashSDPA 真实权重验证；双流文本-图像完整 Golden 对齐待补齐 |
+| **LongCat-Video-Avatar** | **GPU Kernel 已验证 + Worker 已接入** | 已在 `MxEngine.Worker` 与 WebUI 注册；已实现 `IModelFamily` | Whisper-Large-V3、UMT5-XXL、DiT（PTX FlashSDPA）、Wan 2.1 3D 因果 VAE（已接入真实训练通道投影权重）真实权重验证通过；完整多步视频 Golden 对齐待补齐 |
+| **MiniMax-H3-V8** | **GPU Kernel 已验证 + Worker 已接入** | 已在 `MxEngine.Worker` 与 WebUI 注册；已实现 `IModelFamily` | Qwen3VL-32B GGUF `Q4_K_M`、FL2VA DiT（PTX FlashSDPA）、SolVAE 24L、BigVGAN AudioVAE 真实权重验证通过；完整音视频 Golden 对齐待补齐 |
+| **YuE2** | **GPU Kernel 已验证 + Worker 已接入** | 已在 `MxEngine.Worker` 与 WebUI 注册；已实现 `IModelFamily` | 3B 28 层 Int8-ConvRot 音乐 DiT 与 SheetSage2 BF16 真实权重验证通过；完整全曲 Codec Golden 对齐待补齐 |
+
+---
+
 ## 实测性能基线（NVIDIA RTX 4090, `sm_89`）
 
-| 测试项 | 分辨率 / 序列长度 | 常驻权重显存 | 实测耗时 / 指标 |
-|---|---|---|---|
-| Qwen3.5-9B W4A8 文本编码器 | `seq = 64` | `4.59 GiB` | `55.90 ms`（热态） |
-| MOSS-Image 42 层 DiT (Int8-ConvRot) | `1024×1024`（4128 tok） | `5.04 GiB` | `240.52 ms / step`（热态） |
-| 8 步 DMD LoRA（252 层, rank 128） | `1024×1024`（8 步） | `+567 MiB` | `2.54 s`（8 步含编译） |
-| FLUX.2 Small VAE 解码器（TF32） | `1024×1024` | `0.31 GiB` | `627.7 ms` 冷态 / `~200 ms` 热态 |
-| FLUX.2 Small VAE 编码→解码往返 | `256×256` | `0.31 GiB` | `PSNR = 36.90 dB`, `cos = 0.999608` |
-| **MOSS-Image 端到端 1024×1024 8 步 DMD** | **`1024×1024` RGB PNG** | **`10.42 GiB`** | **`3.59 s` 冷态 / `~2.5 s` 热态** |
-| LongCat-Avatar：Whisper-Large-V3（32L Int8-ConvRot） | `seq = 64` | `0.65 GiB` | `48.4 ms` |
-| LongCat-Avatar：UMT5-XXL（24L Int8-ConvRot） | `seq = 64` | `5.69 GiB` | `14.1 ms` |
-| LongCat-Avatar：DiT（Int8-ConvRot 4 块切片） | `seq = 64` | `StageOnDemand` | `14.8 ms` |
-| LongCat-Avatar：Wan 2.1 3D 因果 VAE 解码 | `4×16×16` | `0.25 GiB` | `18.9 ms` |
-| MiniMax-H3：Qwen3VL-32B GGUF `Q4_K_M` GPU 反量化 | `128 blocks` | `StageOnDemand` | `5.1 ms` |
-| MiniMax-H3：FL2VA DiT（dim=5376, FFN=14336, 4 块） | `seq = 64` | `StageOnDemand` | `51.2 ms` |
-| MiniMax-H3：SolVAE 24 层 Int8-ConvRot 视频解码 | `seq = 64` | `1.99 GiB` | `7.7 ms` |
-| MiniMax-H3：AudioVAE FP32 BigVGAN（Snake + Conv1d） | `L = 64` | `0.61 GiB` | `4.6 ms` |
-| Z-Image：NitroFusion2 DiT（全 30 层 Int8-ConvRot + CN） | `seq = 64` | `5.75 GiB` | `206.1 ms` |
-| Z-Image：`nf2-Q4_K_M` GGUF GPU 反量化（453 tensors） | `64 blocks` | `4.72 GiB` | `2.9 ms` |
-| Qwen-Image 2.1：Int8-ConvRot DiT（全 32 层, FFN=12288） | `seq = 64` | `6.76 GiB` | `75.7 ms` |
-| YuE2：3B Int8-ConvRot 音乐 DiT（全 28 层） | `seq = 64` | `3.69 GiB` | `7.4 ms` |
-| YuE2：SheetSage2 BF16 音频转 ABC 乐谱 | `seq = 64` | `1.29 GiB` | `1.0 ms` |
+| 测试项 | 验证层级 | 分辨率 / 序列长度 | 常驻权重显存 | 实测耗时 / 指标 |
+|---|---|---|---|---|
+| Qwen3.5-9B W4A8 文本编码器 | Golden 对齐 | `seq = 64` | `4.59 GiB` | `55.90 ms`（热态） |
+| MOSS-Image 42 层 DiT (Int8-ConvRot) | Golden 对齐 | `1024×1024`（4128 tok） | `5.04 GiB` | `240.52 ms / step`（热态） |
+| 8 步 DMD LoRA（252 层, rank 128） | Golden 对齐 | `1024×1024`（8 步） | `+567 MiB` | `2.54 s`（8 步含编译） |
+| FLUX.2 Small VAE 解码器（TF32） | Golden 对齐 | `1024×1024` | `0.31 GiB` | `627.7 ms` 冷态 / `~200 ms` 热态 |
+| FLUX.2 Small VAE 编码→解码往返 | Golden 对齐 | `256×256` | `0.31 GiB` | `PSNR = 36.90 dB`, `cos = 0.999608` |
+| **MOSS-Image 端到端 1024×1024 8 步 DMD** | **生产级端到端** | **`1024×1024` RGB PNG** | **`10.42 GiB`** | **`3.59 s` 冷态 / `~2.5 s` 热态** |
+| LongCat-Avatar：Whisper-Large-V3（32L） | Kernel 冒烟 | `seq = 64` | `0.65 GiB` | `48.4 ms` |
+| LongCat-Avatar：UMT5-XXL（24L） | Kernel 冒烟 | `seq = 64` | `5.69 GiB` | `14.1 ms` |
+| LongCat-Avatar：DiT（4 块, FlashSDPA） | Kernel 冒烟 | `seq = 64` | `StageOnDemand` | `14.8 ms` |
+| LongCat-Avatar：Wan 2.1 3D 因果 VAE | Kernel 冒烟 | `4×16×16` | `0.25 GiB` | `18.9 ms` |
+| MiniMax-H3：Qwen3VL-32B GGUF `Q4_K_M` | Kernel 冒烟 | `128 blocks` | `StageOnDemand` | `5.1 ms` |
+| MiniMax-H3：FL2VA DiT（4 块, FlashSDPA） | Kernel 冒烟 | `seq = 64` | `StageOnDemand` | `51.2 ms` |
+| MiniMax-H3：SolVAE 24 层 Int8-ConvRot | Kernel 冒烟 | `seq = 64` | `1.99 GiB` | `7.7 ms` |
+| MiniMax-H3：AudioVAE FP32 BigVGAN | Kernel 冒烟 | `L = 64` | `0.61 GiB` | `4.6 ms` |
+| Z-Image：NitroFusion2 DiT（30L + RoPE + AdaLN + FlashSDPA） | Kernel 冒烟 | `seq = 64` | `5.75 GiB` | `22.4 ms` |
+| Z-Image：`nf2-Q4_K_M` GGUF GPU 反量化 | Kernel 冒烟 | `64 blocks` | `4.72 GiB` | `3.4 ms` |
+| Qwen-Image 2.1：DiT（32L + RoPE + FlashSDPA） | Kernel 冒烟 | `seq = 64` | `6.76 GiB` | `219.4 ms` |
+| YuE2：3B Int8-ConvRot 音乐 DiT（28L） | Kernel 冒烟 | `seq = 64` | `3.69 GiB` | `31.4 ms` |
+| YuE2：SheetSage2 BF16 音频转 ABC 乐谱 | Kernel 冒烟 | `seq = 64` | `1.29 GiB` | `1.7 ms` |
 
 ---
 

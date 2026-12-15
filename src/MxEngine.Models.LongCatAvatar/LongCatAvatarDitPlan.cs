@@ -132,24 +132,8 @@ public sealed class LongCatAvatarDitPlan : IDisposable
             ConvRotPlanHelper.AddConvRotLinear(plan, weights, $"{pfx}.self_attn.k", normBuf, kBuf, actI8, actScale, gemmI32, videoSeqLen, HiddenDim, HiddenDim, seg);
             ConvRotPlanHelper.AddConvRotLinear(plan, weights, $"{pfx}.self_attn.v", normBuf, vBuf, actI8, actScale, gemmI32, videoSeqLen, HiddenDim, HiddenDim, seg);
 
-            var selfAttn = new MxCrossAttnDesc
-            {
-                StructSize = (uint)Marshal.SizeOf<MxCrossAttnDesc>(),
-                AbiVersion = MxNativeMethods.ExpectedAbiVersion,
-                DType = MxDType.BF16,
-                SeqQ = videoSeqLen,
-                SeqKv = videoSeqLen,
-                NumHeads = NumHeads,
-                HeadDim = HeadDim,
-                SegmentId = seg,
-                Scale = attnScale,
-                Q = qBuf,
-                K = kBuf,
-                V = vBuf,
-                AttnBias = IntPtr.Zero,
-                Out = attnOut,
-            };
-            ConvRotPlanHelper.Check(MxNativeMethods.PlanAddCrossAttn(plan, in selfAttn), $"{pfx}.self_attn");
+            // Audit P1-03: Use PTX FlashAttention-2 SDPA for self-attention instead of scalar CrossAttn!
+            ConvRotPlanOps.AddFlashSdpa(plan, qBuf, kBuf, vBuf, attnOut, videoSeqLen, NumHeads, HeadDim, seg);
             ConvRotPlanHelper.AddConvRotLinear(plan, weights, $"{pfx}.self_attn.o", attnOut, projOut, actI8, actScale, gemmI32, videoSeqLen, HiddenDim, HiddenDim, seg);
             ConvRotPlanHelper.AddResidual(plan, hidden, projOut, hidden, (long)videoSeqLen * HiddenDim, seg);
 

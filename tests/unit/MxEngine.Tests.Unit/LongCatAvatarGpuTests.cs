@@ -83,7 +83,7 @@ public sealed class LongCatAvatarGpuTests
     }
 
     [Fact]
-    public void LongCatAvatar_StageOnDemand_RealWeights_EndToEnd_GpuVerified()
+    public void LongCatAvatar_StageOnDemand_RealWeights_KernelSmoke_GpuVerified()
     {
         string root = ResolveModelsRoot();
         string whisperPath = Path.Combine(root, "audio_encoders", "whisper_large_v3_encoder_int8_convrot.safetensors");

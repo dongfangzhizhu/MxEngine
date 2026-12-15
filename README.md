@@ -49,29 +49,44 @@ A **zero-Python**, native **.NET 8 LTS + C++/CUDA** inference engine and visual 
 
 ---
 
+## Model Maturity Matrix
+
+> MxEngine strictly distinguishes between **Golden-Aligned End-to-End Production** pipelines and **Real-Weight GPU Kernel-Verified** model families (see [`docs/audit/remediation-log.md`](docs/audit/remediation-log.md)).
+
+| Model Family | Maturity Level | Worker & WebUI Nodes | Numerical / Functional Verification |
+|---|---|---|---|
+| **MOSS-Image (V3)** | **Production E2E (Golden-Aligned)** | Fully wired (TextEncoder + 42L DiT + 8-step DMD LoRA + FLUX.2 VAE + Prompt Enhancer + Depth/Edit/Layout) | Bitwise/numerical PyTorch golden alignment (`VAE cos=0.999608`), E2E `1024×1024` RGB PNG verified on RTX 4090 |
+| **Z-Image (V6 / CN / Nunchaku)** | **GPU Kernel-Verified + Worker-Wired** | Registered in `MxEngine.Worker` & WebUI; `IModelFamily` implemented | All 30L Int8-ConvRot DiT with PTX FlashSDPA + RoPE + sinusoidal AdaLN (`tDiff(100 vs 900) = 1820.0`) + GGUF `Q4_K_M` GPU dequant verified on real weights; full PyTorch golden image parity pending |
+| **Qwen-Image (2.1 / 2.1-V4)** | **GPU Kernel-Verified + Worker-Wired** | Registered in `MxEngine.Worker` & WebUI; `IModelFamily` implemented | All 32L Int8-ConvRot DiT with RoPE + PTX FlashSDPA verified on real weights; full dual-stream text-image golden parity pending |
+| **LongCat-Video-Avatar** | **GPU Kernel-Verified + Worker-Wired** | Registered in `MxEngine.Worker` & WebUI; `IModelFamily` implemented | Whisper-Large-V3, UMT5-XXL, DiT (PTX FlashSDPA), Wan 2.1 3D Causal VAE (trained channel projections) verified on real weights; full multi-step video golden parity pending |
+| **MiniMax-H3-V8** | **GPU Kernel-Verified + Worker-Wired** | Registered in `MxEngine.Worker` & WebUI; `IModelFamily` implemented | Qwen3VL-32B GGUF `Q4_K_M`, FL2VA DiT (PTX FlashSDPA), SolVAE 24L, BigVGAN AudioVAE verified on real weights; full audiovisual golden parity pending |
+| **YuE2** | **GPU Kernel-Verified + Worker-Wired** | Registered in `MxEngine.Worker` & WebUI; `IModelFamily` implemented | 3B 28L Int8-ConvRot Music DiT & SheetSage2 BF16 verified on real weights; full song codec golden parity pending |
+
+---
+
 ## Benchmarks (NVIDIA RTX 4090, `sm_89`)
 
-| Workload | Resolution / Seq | Resident Weights | Measured Latency |
-|---|---|---|---|
-| Qwen3.5-9B W4A8 Text Encoder | `seq = 64` | `4.59 GiB` | `55.90 ms` (warm) |
-| MOSS-Image 42L DiT (Int8-ConvRot) | `1024×1024` (4128 tok) | `5.04 GiB` | `240.52 ms / step` (warm) |
-| 8-Step DMD LoRA (252 layers, rank 128) | `1024×1024` (8 steps) | `+567 MiB` | `2.54 s` (8 steps incl. compile) |
-| FLUX.2 Small VAE Decoder (TF32) | `1024×1024` | `0.31 GiB` | `627.7 ms` cold / `~200 ms` warm |
-| FLUX.2 Small VAE Encode→Decode | `256×256` | `0.31 GiB` | `PSNR = 36.90 dB`, `cos = 0.999608` |
-| **MOSS-Image E2E 1024×1024 8-Step DMD** | **`1024×1024` RGB PNG** | **`10.42 GiB`** | **`3.59 s` cold / `~2.5 s` warm** |
-| LongCat-Avatar: Whisper-Large-V3 (32L, Int8-ConvRot) | `seq = 64` | `0.65 GiB` | `48.4 ms` |
-| LongCat-Avatar: UMT5-XXL (24L, Int8-ConvRot) | `seq = 64` | `5.69 GiB` | `14.1 ms` |
-| LongCat-Avatar: DiT (Int8-ConvRot, 4-block slice) | `seq = 64` | `StageOnDemand` | `14.8 ms` |
-| LongCat-Avatar: Wan 2.1 3D Causal VAE Decode | `4×16×16` | `0.25 GiB` | `18.9 ms` |
-| MiniMax-H3: Qwen3VL-32B GGUF `Q4_K_M` GPU Dequant | `128 blocks` | `StageOnDemand` | `5.1 ms` |
-| MiniMax-H3: FL2VA DiT (dim=5376, FFN=14336, 4-blk) | `seq = 64` | `StageOnDemand` | `51.2 ms` |
-| MiniMax-H3: SolVAE 24L Int8-ConvRot Video Decoder | `seq = 64` | `1.99 GiB` | `7.7 ms` |
-| MiniMax-H3: AudioVAE FP32 BigVGAN (Snake + Conv1d) | `L = 64` | `0.61 GiB` | `4.6 ms` |
-| Z-Image: NitroFusion2 DiT (ALL 30L Int8-ConvRot + CN) | `seq = 64` | `5.75 GiB` | `206.1 ms` |
-| Z-Image: `nf2-Q4_K_M` GGUF GPU Dequant (453 tensors) | `64 blocks` | `4.72 GiB` | `2.9 ms` |
-| Qwen-Image 2.1: Int8-ConvRot DiT (ALL 32L, FFN=12288) | `seq = 64` | `6.76 GiB` | `75.7 ms` |
-| YuE2: 3B Int8-ConvRot Music DiT (ALL 28L) | `seq = 64` | `3.69 GiB` | `7.4 ms` |
-| YuE2: SheetSage2 BF16 Audio-to-ABC | `seq = 64` | `1.29 GiB` | `1.0 ms` |
+| Workload | Scope | Resolution / Seq | Resident Weights | Measured Latency |
+|---|---|---|---|---|
+| Qwen3.5-9B W4A8 Text Encoder | Golden-Aligned | `seq = 64` | `4.59 GiB` | `55.90 ms` (warm) |
+| MOSS-Image 42L DiT (Int8-ConvRot) | Golden-Aligned | `1024×1024` (4128 tok) | `5.04 GiB` | `240.52 ms / step` (warm) |
+| 8-Step DMD LoRA (252 layers, rank 128) | Golden-Aligned | `1024×1024` (8 steps) | `+567 MiB` | `2.54 s` (8 steps incl. compile) |
+| FLUX.2 Small VAE Decoder (TF32) | Golden-Aligned | `1024×1024` | `0.31 GiB` | `627.7 ms` cold / `~200 ms` warm |
+| FLUX.2 Small VAE Encode→Decode | Golden-Aligned | `256×256` | `0.31 GiB` | `PSNR = 36.90 dB`, `cos = 0.999608` |
+| **MOSS-Image E2E 1024×1024 8-Step DMD** | **Production E2E** | **`1024×1024` RGB PNG** | **`10.42 GiB`** | **`3.59 s` cold / `~2.5 s` warm** |
+| LongCat-Avatar: Whisper-Large-V3 (32L) | Kernel Smoke | `seq = 64` | `0.65 GiB` | `48.4 ms` |
+| LongCat-Avatar: UMT5-XXL (24L) | Kernel Smoke | `seq = 64` | `5.69 GiB` | `14.1 ms` |
+| LongCat-Avatar: DiT (4-blk, FlashSDPA) | Kernel Smoke | `seq = 64` | `StageOnDemand` | `14.8 ms` |
+| LongCat-Avatar: Wan 2.1 3D Causal VAE | Kernel Smoke | `4×16×16` | `0.25 GiB` | `18.9 ms` |
+| MiniMax-H3: Qwen3VL-32B GGUF `Q4_K_M` | Kernel Smoke | `128 blocks` | `StageOnDemand` | `5.1 ms` |
+| MiniMax-H3: FL2VA DiT (4-blk, FlashSDPA) | Kernel Smoke | `seq = 64` | `StageOnDemand` | `51.2 ms` |
+| MiniMax-H3: SolVAE 24L Int8-ConvRot | Kernel Smoke | `seq = 64` | `1.99 GiB` | `7.7 ms` |
+| MiniMax-H3: AudioVAE FP32 BigVGAN | Kernel Smoke | `L = 64` | `0.61 GiB` | `4.6 ms` |
+| Z-Image: NitroFusion2 DiT (30L + RoPE + AdaLN + FlashSDPA) | Kernel Smoke | `seq = 64` | `5.75 GiB` | `22.4 ms` |
+| Z-Image: `nf2-Q4_K_M` GGUF GPU Dequant | Kernel Smoke | `64 blocks` | `4.72 GiB` | `3.4 ms` |
+| Qwen-Image 2.1: DiT (32L + RoPE + FlashSDPA) | Kernel Smoke | `seq = 64` | `6.76 GiB` | `219.4 ms` |
+| YuE2: 3B Int8-ConvRot Music DiT (28L) | Kernel Smoke | `seq = 64` | `3.69 GiB` | `31.4 ms` |
+| YuE2: SheetSage2 BF16 Audio-to-ABC | Kernel Smoke | `seq = 64` | `1.29 GiB` | `1.7 ms` |
 
 ---
 

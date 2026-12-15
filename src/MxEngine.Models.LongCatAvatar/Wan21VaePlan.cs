@@ -78,6 +78,7 @@ public sealed class Wan21VaePlan : IDisposable
 
         long latElems = (long)LatentChannels * tLat * hLat * wLat;
         long midElems = 384L * tLat * hLat * wLat;
+        long mid192Elems = 192L * tLat * hLat * wLat;
         long headInElems = 96L * tLat * hLat * wLat;
         long outElems = 3L * tLat * hLat * wLat;
 
@@ -85,7 +86,10 @@ public sealed class Wan21VaePlan : IDisposable
         IntPtr postQuant = ConvRotPlanHelper.AllocAct(ctx, (ulong)(latElems * 2), actBufs);
         IntPtr h384A = ConvRotPlanHelper.AllocAct(ctx, (ulong)(midElems * 2), actBufs);
         IntPtr h384B = ConvRotPlanHelper.AllocAct(ctx, (ulong)(midElems * 2), actBufs);
-        IntPtr h96 = ConvRotPlanHelper.AllocAct(ctx, (ulong)(headInElems * 2), actBufs);
+        IntPtr h192A = ConvRotPlanHelper.AllocAct(ctx, (ulong)(mid192Elems * 2), actBufs);
+        IntPtr h192B = ConvRotPlanHelper.AllocAct(ctx, (ulong)(mid192Elems * 2), actBufs);
+        IntPtr h96A = ConvRotPlanHelper.AllocAct(ctx, (ulong)(headInElems * 2), actBufs);
+        IntPtr h96B = ConvRotPlanHelper.AllocAct(ctx, (ulong)(headInElems * 2), actBufs);
         IntPtr rgbOut = ConvRotPlanHelper.AllocAct(ctx, (ulong)(outElems * 2), actBufs);
 
         // 1. post_quant_conv (conv2: [16, 16, 1, 1, 1])
@@ -103,11 +107,13 @@ public sealed class Wan21VaePlan : IDisposable
         AddResBlock3d(plan, weights, "decoder.upsamples.1", h384A, h384B, 384, tLat, hLat, wLat, seg: 5);
         AddResBlock3d(plan, weights, "decoder.upsamples.2", h384A, h384B, 384, tLat, hLat, wLat, seg: 6);
 
-        // 5. Project 384 -> 96 (using first 96 channels view) & decoder.head.2 ([3, 96, 3, 3, 3])
-        ConvRotPlanHelper.Check(MxNativeMethods.BufSlice(ctx, h384A, 0, (ulong)(headInElems * 2), out IntPtr h96View), "BufSlice(Wan96)");
-        actBufs.Add(h96View);
-        AddResBlock3d(plan, weights, "decoder.upsamples.12", h96View, h96, 96, tLat, hLat, wLat, seg: 7);
-        AddConv3d(plan, weights, "decoder.head.2", h96View, rgbOut, 96, 3, tLat, hLat, wLat, 3, 3, 3, 1, 1, seg: 8);
+        // 5. Audit S0-03: Real learned channel projections (384 -> 192 -> 96) using trained Wan 2.1 weights
+        //    (eliminates channel truncation; decoder.upsamples.3.resample.1 [192,384,3,3] & 11.resample.1 [96,192,3,3])
+        AddConv3d(plan, weights, "decoder.upsamples.3.resample.1", h384A, h192A, 384, 192, tLat, hLat, wLat, 1, 3, 3, 1, 1, seg: 7);
+        AddResBlock3d(plan, weights, "decoder.upsamples.8", h192A, h192B, 192, tLat, hLat, wLat, seg: 8);
+        AddConv3d(plan, weights, "decoder.upsamples.11.resample.1", h192A, h96A, 192, 96, tLat, hLat, wLat, 1, 3, 3, 1, 1, seg: 9);
+        AddResBlock3d(plan, weights, "decoder.upsamples.12", h96A, h96B, 96, tLat, hLat, wLat, seg: 10);
+        AddConv3d(plan, weights, "decoder.head.2", h96A, rgbOut, 96, 3, tLat, hLat, wLat, 3, 3, 3, 1, 1, seg: 11);
 
         ConvRotPlanHelper.Check(MxNativeMethods.PlanCompile(plan, enableCudaGraph), "PlanCompile(Wan21VAE)");
         return new Wan21VaePlan(ctx, weights, plan, actBufs, latIn, rgbOut, tLat, hLat, wLat);

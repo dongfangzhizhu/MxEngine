@@ -206,6 +206,83 @@ public static class ConvRotPlanOps
         }
     }
 
+    /// <summary>Appends a 4D/1D RoPE rotation op to Q or K (Audit S0-04).</summary>
+    public static void AddRope(
+        MxPlanHandle plan, IntPtr x, IntPtr ropeSinCosF32, IntPtr outBuf,
+        int seqLen, int numHeads, int headDim, int segmentId)
+    {
+        var desc = new MxRopeDesc
+        {
+            StructSize = (uint)Marshal.SizeOf<MxRopeDesc>(),
+            AbiVersion = MxNativeMethods.ExpectedAbiVersion,
+            DType = MxDType.BF16,
+            SeqLen = seqLen,
+            NumHeads = numHeads,
+            HeadDim = headDim,
+            SegmentId = segmentId,
+            X = x,
+            RopeSinCos = ropeSinCosF32,
+            Out = outBuf,
+        };
+        Check(MxNativeMethods.PlanAddRope(plan, in desc), "rope");
+    }
+
+    /// <summary>Appends PTX FlashAttention-2 SDPA for self-attention instead of scalar CrossAttn (Audit P1-03).</summary>
+    public static void AddFlashSdpa(
+        MxPlanHandle plan, IntPtr q, IntPtr k, IntPtr v, IntPtr outBuf,
+        int seqLen, int numHeads, int headDim, int segmentId)
+    {
+        var desc = new MxSdpaDesc
+        {
+            StructSize = (uint)Marshal.SizeOf<MxSdpaDesc>(),
+            AbiVersion = MxNativeMethods.ExpectedAbiVersion,
+            DType = MxDType.BF16,
+            SeqLen = seqLen,
+            NumHeads = numHeads,
+            HeadDim = headDim,
+            SegmentId = segmentId,
+            Q = q,
+            K = k,
+            V = v,
+            Out = outBuf,
+        };
+        Check(MxNativeMethods.PlanAddSdpa(plan, in desc), "flash_sdpa");
+    }
+
+    /// <summary>Builds a deterministic RoPE [seqLen, headDim] cos/sin table in FP32 for <see cref="AddRope"/>.</summary>
+    public static float[] BuildRopeSinCosTable(int seqLen, int headDim = 128, float theta = 10000.0f)
+    {
+        int half = headDim / 2;
+        float[] table = new float[seqLen * headDim];
+        for (int pos = 0; pos < seqLen; pos++)
+        {
+            int row = pos * headDim;
+            for (int i = 0; i < half; i++)
+            {
+                float freq = 1.0f / MathF.Pow(theta, (2.0f * i) / headDim);
+                float angle = pos * freq;
+                table[row + 2 * i] = MathF.Cos(angle);
+                table[row + 2 * i + 1] = MathF.Sin(angle);
+            }
+        }
+        return table;
+    }
+
+    /// <summary>Builds a standard 256-dim sinusoidal diffusion timestep embedding in BF16 (Audit S0-04).</summary>
+    public static ushort[] BuildSinusoidalTimestepBf16(float timestep, int dim = 256, float maxPeriod = 10000.0f)
+    {
+        int half = dim / 2;
+        ushort[] emb = new ushort[dim];
+        for (int i = 0; i < half; i++)
+        {
+            float freq = MathF.Exp(-MathF.Log(maxPeriod) * i / half);
+            float arg = timestep * freq;
+            emb[i] = FloatToBf16(MathF.Cos(arg));
+            emb[i + half] = FloatToBf16(MathF.Sin(arg));
+        }
+        return emb;
+    }
+
     /// <summary>Converts FP32 to IEEE BF16 with round-to-nearest-even.</summary>
     public static ushort FloatToBf16(float value)
     {

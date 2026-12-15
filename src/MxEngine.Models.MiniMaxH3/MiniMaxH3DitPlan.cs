@@ -130,24 +130,8 @@ public sealed class MiniMaxH3DitPlan : IDisposable
                 AddLinearAuto(plan, weights, $"{pfx}.attn.v_proj", normBuf, vBuf, actI8, actScale, gemmI32, rankTmp, seqLen, HiddenDim, AttnDim, seg);
             }
 
-            var attn = new MxCrossAttnDesc
-            {
-                StructSize = (uint)Marshal.SizeOf<MxCrossAttnDesc>(),
-                AbiVersion = MxNativeMethods.ExpectedAbiVersion,
-                DType = MxDType.BF16,
-                SeqQ = seqLen,
-                SeqKv = seqLen,
-                NumHeads = NumHeads,
-                HeadDim = HeadDim,
-                SegmentId = seg,
-                Scale = attnScale,
-                Q = qBuf,
-                K = kBuf,
-                V = vBuf,
-                AttnBias = IntPtr.Zero,
-                Out = attnOut,
-            };
-            Check(MxNativeMethods.PlanAddCrossAttn(plan, in attn), $"{pfx}.attn");
+            // Audit P1-03: Use PTX FlashAttention-2 SDPA for self-attention instead of scalar CrossAttn!
+            ConvRotPlanOps.AddFlashSdpa(plan, qBuf, kBuf, vBuf, attnOut, seqLen, NumHeads, HeadDim, seg);
 
             // out_proj [7168 -> 5376] + residual (auto Int8-ConvRot or BF16 factorized)
             AddLinearAuto(plan, weights, $"{pfx}.attn.out_proj", attnOut, projOut, actI8, actScale, gemmI32, rankTmp, seqLen, AttnDim, HiddenDim, seg);

@@ -89,7 +89,7 @@ public sealed class MiniMaxH3GpuTests
     }
 
     [Fact]
-    public void MiniMaxH3_StageOnDemand_RealWeights_EndToEnd_GpuVerified()
+    public void MiniMaxH3_StageOnDemand_RealWeights_KernelSmoke_GpuVerified()
     {
         string root = ResolveModelsRoot();
         string ggufPath = Path.Combine(root, "text_encoders", "qwen3vl-32B-MiniMax-H3-Q4_K_M.gguf");

@@ -24,6 +24,8 @@ public sealed class ZImageDitPlan : IDisposable
     private readonly MxPlanHandle _plan;
     private readonly List<IntPtr> _actBuffers = [];
     private readonly IntPtr _tokensInBuf;
+    private readonly IntPtr _timestepEmbBuf;
+    private readonly IntPtr _ropeBuf;
     private readonly IntPtr _controlResBuf;
     private readonly IntPtr _tokensOutBuf;
     private readonly int _seqLen;
@@ -38,6 +40,8 @@ public sealed class ZImageDitPlan : IDisposable
         MxPlanHandle plan,
         List<IntPtr> actBuffers,
         IntPtr tokensInBuf,
+        IntPtr timestepEmbBuf,
+        IntPtr ropeBuf,
         IntPtr controlResBuf,
         IntPtr tokensOutBuf,
         int seqLen)
@@ -47,6 +51,8 @@ public sealed class ZImageDitPlan : IDisposable
         _plan = plan;
         _actBuffers = actBuffers;
         _tokensInBuf = tokensInBuf;
+        _timestepEmbBuf = timestepEmbBuf;
+        _ropeBuf = ropeBuf;
         _controlResBuf = controlResBuf;
         _tokensOutBuf = tokensOutBuf;
         _seqLen = seqLen;
@@ -80,32 +86,52 @@ public sealed class ZImageDitPlan : IDisposable
 
         Check(MxNativeMethods.PlanCreate(ctx, out MxPlanHandle plan), "PlanCreate(ZImageDiT)");
 
-        IntPtr hidden = AllocAct(ctx, (ulong)(seqLen * HiddenDim * 2), actBufs);
-        IntPtr controlRes = AllocAct(ctx, (ulong)(seqLen * HiddenDim * 2), actBufs);
-        IntPtr normBuf = AllocAct(ctx, (ulong)(seqLen * HiddenDim * 2), actBufs);
-        IntPtr qkvBuf = AllocAct(ctx, (ulong)(seqLen * QkvDim * 2), actBufs);
-        IntPtr qBuf = AllocAct(ctx, (ulong)(seqLen * HiddenDim * 2), actBufs);
-        IntPtr kBuf = AllocAct(ctx, (ulong)(seqLen * HiddenDim * 2), actBufs);
-        IntPtr vBuf = AllocAct(ctx, (ulong)(seqLen * HiddenDim * 2), actBufs);
-        IntPtr attnOut = AllocAct(ctx, (ulong)(seqLen * HiddenDim * 2), actBufs);
-        IntPtr projOut = AllocAct(ctx, (ulong)(seqLen * HiddenDim * 2), actBufs);
-        IntPtr w1Buf = AllocAct(ctx, (ulong)(seqLen * FfnDim * 2), actBufs);
-        IntPtr w3Buf = AllocAct(ctx, (ulong)(seqLen * FfnDim * 2), actBufs);
+        IntPtr hidden = ConvRotPlanOps.AllocAct(ctx, (ulong)(seqLen * HiddenDim * 2), actBufs);
+        IntPtr timestepEmb = ConvRotPlanOps.AllocAct(ctx, (ulong)(256 * 2), actBufs);
+        IntPtr adaLnOut = ConvRotPlanOps.AllocAct(ctx, (ulong)(15360 * 2), actBufs);
+        IntPtr ropeBuf = ConvRotPlanOps.AllocAct(ctx, (ulong)(seqLen * HeadDim * sizeof(float)), actBufs);
+        IntPtr controlRes = ConvRotPlanOps.AllocAct(ctx, (ulong)(seqLen * HiddenDim * 2), actBufs);
+        IntPtr normBuf = ConvRotPlanOps.AllocAct(ctx, (ulong)(seqLen * HiddenDim * 2), actBufs);
+        IntPtr qkvBuf = ConvRotPlanOps.AllocAct(ctx, (ulong)(seqLen * QkvDim * 2), actBufs);
+        IntPtr qBuf = ConvRotPlanOps.AllocAct(ctx, (ulong)(seqLen * HiddenDim * 2), actBufs);
+        IntPtr kBuf = ConvRotPlanOps.AllocAct(ctx, (ulong)(seqLen * HiddenDim * 2), actBufs);
+        IntPtr vBuf = ConvRotPlanOps.AllocAct(ctx, (ulong)(seqLen * HiddenDim * 2), actBufs);
+        IntPtr attnOut = ConvRotPlanOps.AllocAct(ctx, (ulong)(seqLen * HiddenDim * 2), actBufs);
+        IntPtr projOut = ConvRotPlanOps.AllocAct(ctx, (ulong)(seqLen * HiddenDim * 2), actBufs);
+        IntPtr w1Buf = ConvRotPlanOps.AllocAct(ctx, (ulong)(seqLen * FfnDim * 2), actBufs);
+        IntPtr w3Buf = ConvRotPlanOps.AllocAct(ctx, (ulong)(seqLen * FfnDim * 2), actBufs);
 
-        IntPtr actI8 = AllocAct(ctx, (ulong)(seqLen * FfnDim), actBufs);
-        IntPtr actScale = AllocAct(ctx, (ulong)(seqLen * sizeof(float)), actBufs);
-        IntPtr gemmI32 = AllocAct(ctx, (ulong)(seqLen * QkvDim * sizeof(int)), actBufs);
+        IntPtr actI8 = ConvRotPlanOps.AllocAct(ctx, (ulong)(seqLen * FfnDim), actBufs);
+        IntPtr actScale = ConvRotPlanOps.AllocAct(ctx, (ulong)(seqLen * sizeof(float)), actBufs);
+        IntPtr gemmI32 = ConvRotPlanOps.AllocAct(ctx, (ulong)(Math.Max(seqLen * QkvDim, 15360) * sizeof(int)), actBufs);
 
-        float attnScale = 1.0f / MathF.Sqrt(HeadDim);
+        // Slice AdaLN (scale_msa, gate_msa, scale_mlp, gate_mlp) from adaLN_modulation.0 output [15360 = 4 * 3840]
+        IntPtr zeroShift = ConvRotPlanOps.AllocAct(ctx, (ulong)(HiddenDim * 2), actBufs);
+        Check(MxNativeMethods.CopySpanH2DAsync<ushort>(ctx, zeroShift, new ushort[HiddenDim]), "H2D(ZeroShift)");
+        Check(MxNativeMethods.BufSlice(ctx, adaLnOut, 0, (ulong)(HiddenDim * 2), out IntPtr scaleMsa), "BufSlice(AdaLnMsa)");
+        Check(MxNativeMethods.BufSlice(ctx, adaLnOut, (ulong)(HiddenDim * 2), (ulong)(HiddenDim * 2), out IntPtr gateMsa), "BufSlice(AdaLnGateMsa)");
+        Check(MxNativeMethods.BufSlice(ctx, adaLnOut, (ulong)(HiddenDim * 4), (ulong)(HiddenDim * 2), out IntPtr scaleMlp), "BufSlice(AdaLnMlp)");
+        Check(MxNativeMethods.BufSlice(ctx, adaLnOut, (ulong)(HiddenDim * 6), (ulong)(HiddenDim * 2), out IntPtr gateMlp), "BufSlice(AdaLnGateMlp)");
+        actBufs.Add(scaleMsa);
+        actBufs.Add(gateMsa);
+        actBufs.Add(scaleMlp);
+        actBufs.Add(gateMlp);
+
+        // Upload static RoPE table once
+        float[] ropeTable = ConvRotPlanOps.BuildRopeSinCosTable(seqLen, HeadDim);
+        Check(MxNativeMethods.CopySpanH2DAsync<float>(ctx, ropeBuf, ropeTable), "H2D(ZImageRope)");
 
         for (int blk = 0; blk < numLayers; blk++)
         {
             string pfx = $"layers.{blk}";
             int seg = blk;
 
-            // 1. Pre-RMSNorm + W8A8 Int8-ConvRot QKV [3840 -> 11520]
-            AddRmsNorm(plan, hidden, weights.GetRequiredWeight($"{pfx}.attention_norm1.weight"), normBuf, seqLen, HiddenDim, seg);
-            AddConvRotLinear(plan, weights, $"{pfx}.attention.qkv", normBuf, qkvBuf, actI8, actScale, gemmI32, seqLen, HiddenDim, QkvDim, seg);
+            // Audit S0-04: Real Timestep AdaLN modulation (256 -> 15360 Int8-ConvRot + bias)
+            ConvRotPlanOps.AddConvRotLinear(plan, weights, $"{pfx}.adaLN_modulation.0", timestepEmb, adaLnOut, actI8, actScale, gemmI32, rows: 1, inDim: 256, outDim: 15360, seg, hasBias: true);
+
+            // 1. Pre-RMSNorm (with AdaLN scale_msa) + W8A8 Int8-ConvRot QKV [3840 -> 11520]
+            ConvRotPlanOps.AddRmsNorm(plan, hidden, weights.GetRequiredWeight($"{pfx}.attention_norm1.weight"), normBuf, seqLen, HiddenDim, seg, shift: zeroShift, scale: scaleMsa);
+            ConvRotPlanOps.AddConvRotLinear(plan, weights, $"{pfx}.attention.qkv", normBuf, qkvBuf, actI8, actScale, gemmI32, seqLen, HiddenDim, QkvDim, seg);
 
             var split = new MxSplitQkvDesc
             {
@@ -122,32 +148,34 @@ public sealed class ZImageDitPlan : IDisposable
             };
             Check(MxNativeMethods.PlanAddSplitQkv(plan, in split), $"{pfx}.split_qkv");
 
-            var attn = new MxCrossAttnDesc
+            // Audit S0-04: Apply RoPE to Q & K
+            ConvRotPlanOps.AddRope(plan, qBuf, ropeBuf, qBuf, seqLen, NumHeads, HeadDim, seg);
+            ConvRotPlanOps.AddRope(plan, kBuf, ropeBuf, kBuf, seqLen, NumHeads, HeadDim, seg);
+
+            // Audit P1-03: Use PTX FlashAttention-2 SDPA instead of scalar CrossAttn!
+            ConvRotPlanOps.AddFlashSdpa(plan, qBuf, kBuf, vBuf, attnOut, seqLen, NumHeads, HeadDim, seg);
+
+            ConvRotPlanOps.AddConvRotLinear(plan, weights, $"{pfx}.attention.out", attnOut, projOut, actI8, actScale, gemmI32, seqLen, HiddenDim, HiddenDim, seg);
+            ConvRotPlanOps.AddRmsNorm(plan, projOut, weights.GetRequiredWeight($"{pfx}.attention_norm2.weight"), projOut, seqLen, HiddenDim, seg);
+            var resGateMsa = new MxResidualGateDesc
             {
-                StructSize = (uint)Marshal.SizeOf<MxCrossAttnDesc>(),
+                StructSize = (uint)Marshal.SizeOf<MxResidualGateDesc>(),
                 AbiVersion = MxNativeMethods.ExpectedAbiVersion,
                 DType = MxDType.BF16,
-                SeqQ = seqLen,
-                SeqKv = seqLen,
-                NumHeads = NumHeads,
-                HeadDim = HeadDim,
+                Rows = seqLen,
+                HiddenDim = HiddenDim,
                 SegmentId = seg,
-                Scale = attnScale,
-                Q = qBuf,
-                K = kBuf,
-                V = vBuf,
-                Out = attnOut,
+                X = hidden,
+                Residual = projOut,
+                Gate = gateMsa,
+                Out = hidden,
             };
-            Check(MxNativeMethods.PlanAddCrossAttn(plan, in attn), $"{pfx}.attn");
-
-            AddConvRotLinear(plan, weights, $"{pfx}.attention.out", attnOut, projOut, actI8, actScale, gemmI32, seqLen, HiddenDim, HiddenDim, seg);
-            AddRmsNorm(plan, projOut, weights.GetRequiredWeight($"{pfx}.attention_norm2.weight"), projOut, seqLen, HiddenDim, seg);
-            AddResidual(plan, hidden, projOut, hidden, (long)seqLen * HiddenDim, seg);
+            Check(MxNativeMethods.PlanAddResidualGate(plan, in resGateMsa), $"{pfx}.res_gate_msa");
 
             // 2. SwiGLU FFN (w1, w3 -> swiglu -> w2 via wide FWHT-256 for K=10240)
-            AddRmsNorm(plan, hidden, weights.GetRequiredWeight($"{pfx}.ffn_norm1.weight"), normBuf, seqLen, HiddenDim, seg);
-            AddConvRotLinear(plan, weights, $"{pfx}.feed_forward.w1", normBuf, w1Buf, actI8, actScale, gemmI32, seqLen, HiddenDim, FfnDim, seg);
-            AddConvRotLinear(plan, weights, $"{pfx}.feed_forward.w3", normBuf, w3Buf, actI8, actScale, gemmI32, seqLen, HiddenDim, FfnDim, seg);
+            ConvRotPlanOps.AddRmsNorm(plan, hidden, weights.GetRequiredWeight($"{pfx}.ffn_norm1.weight"), normBuf, seqLen, HiddenDim, seg, shift: zeroShift, scale: scaleMlp);
+            ConvRotPlanOps.AddConvRotLinear(plan, weights, $"{pfx}.feed_forward.w1", normBuf, w1Buf, actI8, actScale, gemmI32, seqLen, HiddenDim, FfnDim, seg);
+            ConvRotPlanOps.AddConvRotLinear(plan, weights, $"{pfx}.feed_forward.w3", normBuf, w3Buf, actI8, actScale, gemmI32, seqLen, HiddenDim, FfnDim, seg);
 
             var swiglu = new MxElemBinaryDesc
             {
@@ -161,24 +189,39 @@ public sealed class ZImageDitPlan : IDisposable
                 Out = w1Buf,
             };
             Check(MxNativeMethods.PlanAddSwigluPair(plan, in swiglu), $"{pfx}.swiglu");
-            AddConvRotLinear(plan, weights, $"{pfx}.feed_forward.w2", w1Buf, projOut, actI8, actScale, gemmI32, seqLen, FfnDim, HiddenDim, seg);
-            AddRmsNorm(plan, projOut, weights.GetRequiredWeight($"{pfx}.ffn_norm2.weight"), projOut, seqLen, HiddenDim, seg);
-            AddResidual(plan, hidden, projOut, hidden, (long)seqLen * HiddenDim, seg);
+            ConvRotPlanOps.AddConvRotLinear(plan, weights, $"{pfx}.feed_forward.w2", w1Buf, projOut, actI8, actScale, gemmI32, seqLen, FfnDim, HiddenDim, seg);
+            ConvRotPlanOps.AddRmsNorm(plan, projOut, weights.GetRequiredWeight($"{pfx}.ffn_norm2.weight"), projOut, seqLen, HiddenDim, seg);
+            var resGateMlp = new MxResidualGateDesc
+            {
+                StructSize = (uint)Marshal.SizeOf<MxResidualGateDesc>(),
+                AbiVersion = MxNativeMethods.ExpectedAbiVersion,
+                DType = MxDType.BF16,
+                Rows = seqLen,
+                HiddenDim = HiddenDim,
+                SegmentId = seg,
+                X = hidden,
+                Residual = projOut,
+                Gate = gateMlp,
+                Out = hidden,
+            };
+            Check(MxNativeMethods.PlanAddResidualGate(plan, in resGateMlp), $"{pfx}.res_gate_mlp");
 
             // Optional ControlNet residual injection on block 0
             if (enableControlNetResidual && blk == 0)
             {
-                AddResidual(plan, hidden, controlRes, hidden, (long)seqLen * HiddenDim, seg);
+                ConvRotPlanOps.AddResidual(plan, hidden, controlRes, hidden, (long)seqLen * HiddenDim, seg);
             }
         }
 
         Check(MxNativeMethods.PlanCompile(plan, enableCudaGraph), "PlanCompile(ZImageDiT)");
-        return new ZImageDitPlan(ctx, weights, plan, actBufs, hidden, controlRes, hidden, seqLen);
+        return new ZImageDitPlan(ctx, weights, plan, actBufs, hidden, timestepEmb, ropeBuf, controlRes, hidden, seqLen);
     }
 
-    public float[] Forward(ReadOnlySpan<ushort> tokensBf16, ReadOnlySpan<ushort> controlResidualBf16 = default)
+    public float[] Forward(ReadOnlySpan<ushort> tokensBf16, float timestep = 500.0f, ReadOnlySpan<ushort> controlResidualBf16 = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+        ushort[] tEmb = ConvRotPlanOps.BuildSinusoidalTimestepBf16(timestep, dim: 256);
+        Check(MxNativeMethods.CopySpanH2DAsync<ushort>(_ctx, _timestepEmbBuf, tEmb), "H2D(ZImageTimestep)");
         Check(MxNativeMethods.CopySpanH2DAsync<ushort>(_ctx, _tokensInBuf, tokensBf16), "H2D(ZImageTokens)");
         if (!controlResidualBf16.IsEmpty)
         {
