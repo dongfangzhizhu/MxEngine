@@ -97,3 +97,16 @@
   3. 对应功能的 Golden / 端到端真实权重测试通过（`MXENGINE_REQUIRE_GPU_WEIGHTS=1`）
   4. Windows + WSL2 Debian 12 双平台验证通过（C-22）
 - 每个完整模型家族迁移完成后同步更新 `README.md`、`README_ZH.md` 成熟度矩阵并推送至 `origin/main`。
+
+---
+
+## 5. 完成记录（全部 5 项插件化迁移已验收通过并推送至 `origin/main`）
+
+| 任务 | 独立插件目录 | 关键提交 | 实测结果（RTX 4090 Windows + WSL2 Debian 12） |
+|---|---|---|---|
+| **ACE-Music-V1-Flash 验收** | `plugins/ace-music/` | `56dd992` | Win Arch 9/9 + ACE 43/43 PASS；WSL2 Arch 9/9 + ACE 11/11 PASS |
+| **1. `ComfyUI_Z-Image-V6`** | `plugins/z-image/` (5 节点) | `b7b4a97`、`2dbd22e`、`196972c` | Qwen3-4B Golden (`cos > 0.999`, 6s)、FLUX.1 AE Golden (`cos > 0.9995, PSNR > 40 dB`, 389ms)、34-block 512×512 端到端 PASS；Win/WSL2 9/9 + 21/21 PASS |
+| **2. `ComfyUI_Qwen-Image-2.1`** | `plugins/qwen-image/` (5 节点) | `c2906b6` | 256×256 端到端（Qwen3-VL-8B Int8-ConvRot → 32L DiT → 64ch 16× TF32 VAE）33s PASS；Win 13/13 + WSL2 9/9 & 17/17 PASS |
+| **3. `ComfyUI_YuE2`** | `plugins/yue2/` (3 节点) | `2903c1b` | 1.0s 48 kHz 立体声 WAV 端到端（28L Int8-ConvRot Music DiT → Oobleck 1D Snake Audio VAE → WAV 往返 + SheetSage2 BF16）2s PASS；WSL2 Arch 9/9 + 插件 PASS |
+| **4. `ComfyUI_Z-Image-Controlnet`** | `plugins/z-image-controlnet/` (3 节点) | `bf62056` | 自动下载 2.88 GB `Z-Image-Turbo-Fun-Controlnet-Union.safetensors`；8-block BF16 ControlNet Union CUDA Graph (`2.46s, hintAbsMax=1.6172`) + 零 Python Canny 预处理器 PASS；Win + WSL2 Arch 9/9 PASS |
+| **5. `ComfyUI_Z-Image-Nunchaku`** | `plugins/z-image-nunchaku/` (2 节点) | `78a1597` | 自动下载 3.36 GB `svdq-int4_r32-z-image-turbo.safetensors`；新增 L0 CUDA 算子 `mx_plan_add_svdq_int4_dequant_bf16`（Win/Linux 双平台编译）；34-block 512×512 SVDQ INT4 r32 CUDA Graph（`load=2.61s`, `compile+step1=0.61s`, **`cachedStep2=203.9ms`**）PASS；Win + WSL2 Arch 9/9 PASS |

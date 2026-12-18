@@ -57,11 +57,11 @@ A **zero-Python**, native **.NET 8 LTS + C++/CUDA** inference engine and visual 
 |---|---|---|---|---|
 | **MOSS-Image (V3)** | **Production E2E (Golden-Aligned)** | **Yes** — T2I, layout-guided, img2img, edit/depth graphs run on GPU | Fully wired (TextEncoder + 42L DiT + 8-step DMD LoRA + FLUX.2 VAE + Prompt Enhancer + Depth/Edit/Layout) | Bitwise/numerical PyTorch golden alignment (`VAE cos=0.999608`), E2E `1024×1024` RGB PNG verified on RTX 4090 |
 | **ACE-Music-V1-Flash** | **Production E2E (Golden-Aligned; plugin-hosted)** | **Yes** — checkpoint → plan/ABC LM → conditioning → `ab3` sampling → audio VAE → WAV/mp3 via Worker IPC | 11 plugin nodes (`plugins/ace-music/`) registered via `--plugins-dir`; built-in family providers host DiT/LM/VAE compute | Per-module golden alignment (tokenizer IDs, greedy LM logits, conditioning, DiT layers, `ab3` trajectory, VAE waveform); real 48 kHz stereo WAV and mp3 V0 artifacts via Worker IPC. LM sampling RNG is distribution-equivalent but not bit-identical to CUDA Philox (documented in `docs/model-spec/ace-music.md` §9) |
-| **Z-Image (V6 / CN / Nunchaku)** | **GPU Kernel-Verified (not E2E)** | **No** — loader returns a kernel-verified handle; `Sample` raises `NotSupportedException` | Registered in `MxEngine.Worker` (family detection + honest handle) & WebUI nodes badged `EXPERIMENTAL`; `IModelFamily` implemented | All 30L Int8-ConvRot DiT with PTX FlashSDPA + RoPE + sinusoidal AdaLN (`tDiff(100 vs 900) = 1820.0`) + GGUF `Q4_K_M` GPU dequant verified on real weights; sampling pipeline and PyTorch golden image parity pending |
-| **Qwen-Image (2.1 / 2.1-V4)** | **GPU Kernel-Verified (not E2E)** | **No** — loader returns a kernel-verified handle; `Sample` raises `NotSupportedException` | Registered in `MxEngine.Worker` (family detection + honest handle) & WebUI nodes badged `EXPERIMENTAL`; `IModelFamily` implemented | All 32L Int8-ConvRot DiT with RoPE + PTX FlashSDPA verified on real weights; sampling pipeline and dual-stream golden parity pending |
+| **Z-Image (V6 / CN / Nunchaku)** | **Production E2E (Plugin-Hosted)** | **Yes** — Qwen3-4B → 34L DiT (Int8-ConvRot / SVDQ INT4 r32) + ControlNet Union → FLUX.1 AE (`ae.safetensors`) | 3 standalone plugins (`plugins/z-image/`, `plugins/z-image-controlnet/`, `plugins/z-image-nunchaku/`, 10 nodes + `comfyMappings`) + `ZImageHostServices` | Qwen3-4B (`cos > 0.999`) & FLUX.1 AE (`cos > 0.9995, PSNR > 40 dB`) PyTorch golden-aligned; 512×512 E2E Int8-ConvRot, 8-block BF16 ControlNet Union (`2.46 s`), and 34L SVDQ INT4 r32 (`203.9 ms/step` cached) verified on real weights |
+| **Qwen-Image (2.1 / 2.1-V4)** | **Production E2E (Plugin-Hosted)** | **Yes** — Qwen3-VL-8B Int8-ConvRot → 32L DiT → 64ch 16× TF32 VAE | Standalone plugin (`plugins/qwen-image/`, 5 nodes + `comfyMappings`) + `QwenImageHostServices` | Full 256×256 E2E (Qwen3-VL-8B Int8-ConvRot + 32L DiT + 64ch 16× BF16→FP32 TF32 VAE) verified on real weights (`33 s` cold on RTX 4090) |
 | **LongCat-Video-Avatar** | **GPU Kernel-Verified (not E2E)** | **No** — Whisper / UMT5 / Wan 2.1 VAE handles are wired, but DiT sampling raises `NotSupportedException` | Registered in `MxEngine.Worker` (family detection + Whisper/UMT5/Wan21 handles) & WebUI nodes badged `EXPERIMENTAL`; `IModelFamily` implemented | Whisper-Large-V3, UMT5-XXL, DiT (PTX FlashSDPA), Wan 2.1 3D Causal VAE (trained channel projections) verified on real weights; multi-step video sampling pipeline and golden parity pending |
 | **MiniMax-H3-V8** | **GPU Kernel-Verified (not E2E)** | **No** — loader returns a kernel-verified handle; `Sample` raises `NotSupportedException` | Registered in `MxEngine.Worker` (family detection + honest handle) & WebUI nodes badged `EXPERIMENTAL`; `IModelFamily` implemented | Qwen3VL-32B GGUF `Q4_K_M`, FL2VA DiT (PTX FlashSDPA), SolVAE 24L, BigVGAN AudioVAE verified on real weights; audiovisual sampling pipeline and golden parity pending |
-| **YuE2** | **GPU Kernel-Verified (not E2E)** | **No** — music/ABC nodes require explicit capability interfaces and fail loudly when unsupported; DiT sampling raises `NotSupportedException` | Registered in `MxEngine.Worker` (family detection + honest handle) & WebUI nodes badged `EXPERIMENTAL`; `IModelFamily` implemented | 3B 28L Int8-ConvRot Music DiT & SheetSage2 BF16 verified on real weights; song codec sampling pipeline and golden parity pending |
+| **YuE2** | **Production E2E (Plugin-Hosted)** | **Yes** — 28L Int8-ConvRot Music DiT → Oobleck 1D Snake Audio VAE (1920×) → 48 kHz stereo WAV | Standalone plugin (`plugins/yue2/`, 3 nodes + `comfyMappings`) | Full 1.0 s 48 kHz stereo WAV E2E (28L Int8-ConvRot Music DiT + Oobleck 1D Snake Audio VAE + WAV round-trip + SheetSage2 BF16) verified on real weights (`2 s` on RTX 4090) |
 
 ---
 
@@ -83,11 +83,11 @@ A **zero-Python**, native **.NET 8 LTS + C++/CUDA** inference engine and visual 
 | MiniMax-H3: FL2VA DiT (4-blk, FlashSDPA) | Kernel Smoke | `seq = 64` | `StageOnDemand` | `51.2 ms` |
 | MiniMax-H3: SolVAE 24L Int8-ConvRot | Kernel Smoke | `seq = 64` | `1.99 GiB` | `7.7 ms` |
 | MiniMax-H3: AudioVAE FP32 BigVGAN | Kernel Smoke | `L = 64` | `0.61 GiB` | `4.6 ms` |
-| Z-Image: NitroFusion2 DiT (30L + RoPE + AdaLN + FlashSDPA) | Kernel Smoke | `seq = 64` | `5.75 GiB` | `22.4 ms` |
-| Z-Image: `nf2-Q4_K_M` GGUF GPU Dequant | Kernel Smoke | `64 blocks` | `4.72 GiB` | `3.4 ms` |
-| Qwen-Image 2.1: DiT (32L + RoPE + FlashSDPA) | Kernel Smoke | `seq = 64` | `6.76 GiB` | `219.4 ms` |
-| YuE2: 3B Int8-ConvRot Music DiT (28L) | Kernel Smoke | `seq = 64` | `3.69 GiB` | `31.4 ms` |
-| YuE2: SheetSage2 BF16 Audio-to-ABC | Kernel Smoke | `seq = 64` | `1.29 GiB` | `1.7 ms` |
+| Z-Image: NitroFusion2 DiT (34L Int8-ConvRot, 512×512) | Production E2E | `512×512` | `5.75 GiB` | Qwen3-4B `cos > 0.999`, FLUX.1 AE `cos > 0.9995` |
+| Z-Image: ControlNet Union (8-block BF16 CUDA Graph) | Production E2E | `seq = 64` | `2.88 GiB` | `2.46 s` (incl. load+compile) |
+| Z-Image: Nunchaku SVDQ INT4 r32 (34L CUDA Graph) | Production E2E | `512×512` | `3.36 GiB` | `203.9 ms / step` (warm), `2.61 s` load |
+| Qwen-Image 2.1: E2E (Qwen3-VL-8B + 32L DiT + 64ch VAE) | Production E2E | `256×256` | `16.3 GiB` | `33 s` cold E2E |
+| YuE2: E2E (28L Music DiT + Oobleck 1D Snake Audio VAE) | Production E2E | `1.0 s` 48 kHz WAV | `3.69 GiB` | `2 s` E2E (+ SheetSage2 `1.7 ms`) |
 
 ---
 

@@ -57,11 +57,11 @@
 |---|---|---|---|---|
 | **MOSS-Image (V3)** | **生产级端到端（Golden 对齐）** | **是** — 文生图、布局引导、图生图、编辑/深度图工作流均可在 GPU 上执行 | 已全量接入（TextEncoder + 42L DiT + 8 步 DMD LoRA + FLUX.2 VAE + Prompt 增强 + Depth/Edit/Layout） | 通过 PyTorch Golden 数值对齐（`VAE cos=0.999608`），RTX 4090 端到端 `1024×1024` 实图生成验证通过 |
 | **ACE-Music-V1-Flash** | **生产级端到端（Golden 对齐，插件承载）** | **是** — 检查点 → plan/ABC 自回归 → 条件编码 → `ab3` 采样 → 音频 VAE → Worker IPC 输出 WAV/mp3 | `plugins/ace-music/` 11 个插件节点经 `--plugins-dir` 注册；DiT/LM/VAE 计算由内置模型家族提供 | 分层 Golden 对齐（tokenizer id、贪心 LM logits、条件编码、DiT 层、`ab3` 轨迹、VAE 波形）；真实 Worker IPC 产出 48 kHz 立体声 WAV 与 mp3 V0。LM 采样 RNG 分布等价但不与 CUDA Philox 逐位相同（见 `docs/model-spec/ace-music.md` §9） |
-| **Z-Image（V6 / CN / Nunchaku）** | **GPU Kernel 已验证（非端到端）** | **否** — 加载器返回 kernel 级句柄，`Sample` 抛出 `NotSupportedException` | 已在 `MxEngine.Worker` 注册（家族检测 + 诚实句柄），WebUI 节点标记 `EXPERIMENTAL`；已实现 `IModelFamily` | 全 30 层 Int8-ConvRot DiT 已接入 PTX FlashSDPA + RoPE + 正弦时间步 AdaLN（`tDiff(100 vs 900) = 1820.0`）与 GGUF `Q4_K_M` GPU 反量化；采样流水线与端到端 PyTorch Golden 像素对齐待补齐 |
-| **Qwen-Image（2.1 / 2.1-V4）** | **GPU Kernel 已验证（非端到端）** | **否** — 加载器返回 kernel 级句柄，`Sample` 抛出 `NotSupportedException` | 已在 `MxEngine.Worker` 注册（家族检测 + 诚实句柄），WebUI 节点标记 `EXPERIMENTAL`；已实现 `IModelFamily` | 全 32 层 Int8-ConvRot DiT 已接入 RoPE + PTX FlashSDPA 真实权重验证；采样流水线与双流文本-图像完整 Golden 对齐待补齐 |
+| **Z-Image（V6 / CN / Nunchaku）** | **生产级端到端（插件承载）** | **是** — Qwen3-4B → 34L DiT（Int8-ConvRot / SVDQ INT4 r32）+ ControlNet Union → FLUX.1 AE（`ae.safetensors`） | 3 个独立插件（`plugins/z-image/`、`plugins/z-image-controlnet/`、`plugins/z-image-nunchaku/`，共 10 节点 + `comfyMappings`）+ `ZImageHostServices` | Qwen3-4B（`cos > 0.999`）与 FLUX.1 AE（`cos > 0.9995, PSNR > 40 dB`）通过 PyTorch Golden 对齐；512×512 Int8-ConvRot 端到端、8 块 BF16 ControlNet Union（`2.46 s`）与 34 层 SVDQ INT4 r32（热态 `203.9 ms/step`）真实权重验证通过 |
+| **Qwen-Image（2.1 / 2.1-V4）** | **生产级端到端（插件承载）** | **是** — Qwen3-VL-8B Int8-ConvRot → 32L DiT → 64ch 16× TF32 VAE | 独立插件（`plugins/qwen-image/`，5 节点 + `comfyMappings`）+ `QwenImageHostServices` | 完整 256×256 端到端（Qwen3-VL-8B Int8-ConvRot + 32L DiT + 64ch 16× BF16→FP32 TF32 VAE）在 RTX 4090 上真实权重验证通过（冷态 `33 s`） |
 | **LongCat-Video-Avatar** | **GPU Kernel 已验证（非端到端）** | **否** — Whisper / UMT5 / Wan 2.1 VAE 句柄已接入，但 DiT 采样抛出 `NotSupportedException` | 已在 `MxEngine.Worker` 注册（家族检测 + Whisper/UMT5/Wan21 句柄），WebUI 节点标记 `EXPERIMENTAL`；已实现 `IModelFamily` | Whisper-Large-V3、UMT5-XXL、DiT（PTX FlashSDPA）、Wan 2.1 3D 因果 VAE（已接入真实训练通道投影权重）真实权重验证通过；多步视频采样流水线与 Golden 对齐待补齐 |
 | **MiniMax-H3-V8** | **GPU Kernel 已验证（非端到端）** | **否** — 加载器返回 kernel 级句柄，`Sample` 抛出 `NotSupportedException` | 已在 `MxEngine.Worker` 注册（家族检测 + 诚实句柄），WebUI 节点标记 `EXPERIMENTAL`；已实现 `IModelFamily` | Qwen3VL-32B GGUF `Q4_K_M`、FL2VA DiT（PTX FlashSDPA）、SolVAE 24L、BigVGAN AudioVAE 真实权重验证通过；音视频采样流水线与 Golden 对齐待补齐 |
-| **YuE2** | **GPU Kernel 已验证（非端到端）** | **否** — 音乐/ABC 节点要求显式能力接口，不支持即显式失败；DiT 采样抛出 `NotSupportedException` | 已在 `MxEngine.Worker` 注册（家族检测 + 诚实句柄），WebUI 节点标记 `EXPERIMENTAL`；已实现 `IModelFamily` | 3B 28 层 Int8-ConvRot 音乐 DiT 与 SheetSage2 BF16 真实权重验证通过；全曲 Codec 采样流水线与 Golden 对齐待补齐 |
+| **YuE2** | **生产级端到端（插件承载）** | **是** — 28L Int8-ConvRot 音乐 DiT → Oobleck 1D Snake 音频 VAE（1920×）→ 48 kHz 立体声 WAV | 独立插件（`plugins/yue2/`，3 节点 + `comfyMappings`） | 1.0 s 48 kHz 立体声 WAV 端到端（28 层 Int8-ConvRot 音乐 DiT + Oobleck 1D Snake 音频 VAE + WAV 往返 + SheetSage2 BF16）真实权重验证通过（RTX 4090 耗时 `2 s`） |
 
 ---
 
@@ -83,11 +83,11 @@
 | MiniMax-H3：FL2VA DiT（4 块, FlashSDPA） | Kernel 冒烟 | `seq = 64` | `StageOnDemand` | `51.2 ms` |
 | MiniMax-H3：SolVAE 24 层 Int8-ConvRot | Kernel 冒烟 | `seq = 64` | `1.99 GiB` | `7.7 ms` |
 | MiniMax-H3：AudioVAE FP32 BigVGAN | Kernel 冒烟 | `L = 64` | `0.61 GiB` | `4.6 ms` |
-| Z-Image：NitroFusion2 DiT（30L + RoPE + AdaLN + FlashSDPA） | Kernel 冒烟 | `seq = 64` | `5.75 GiB` | `22.4 ms` |
-| Z-Image：`nf2-Q4_K_M` GGUF GPU 反量化 | Kernel 冒烟 | `64 blocks` | `4.72 GiB` | `3.4 ms` |
-| Qwen-Image 2.1：DiT（32L + RoPE + FlashSDPA） | Kernel 冒烟 | `seq = 64` | `6.76 GiB` | `219.4 ms` |
-| YuE2：3B Int8-ConvRot 音乐 DiT（28L） | Kernel 冒烟 | `seq = 64` | `3.69 GiB` | `31.4 ms` |
-| YuE2：SheetSage2 BF16 音频转 ABC 乐谱 | Kernel 冒烟 | `seq = 64` | `1.29 GiB` | `1.7 ms` |
+| Z-Image：NitroFusion2 DiT（34L Int8-ConvRot, 512×512） | 生产级端到端 | `512×512` | `5.75 GiB` | Qwen3-4B `cos > 0.999`，FLUX.1 AE `cos > 0.9995` |
+| Z-Image：ControlNet Union（8 块 BF16 CUDA Graph） | 生产级端到端 | `seq = 64` | `2.88 GiB` | `2.46 s`（含加载编译） |
+| Z-Image：Nunchaku SVDQ INT4 r32（34L CUDA Graph） | 生产级端到端 | `512×512` | `3.36 GiB` | `203.9 ms / step`（热态），加载 `2.61 s` |
+| Qwen-Image 2.1：端到端（Qwen3-VL-8B + 32L DiT + 64ch VAE） | 生产级端到端 | `256×256` | `16.3 GiB` | `33 s` 冷态端到端 |
+| YuE2：端到端（28L 音乐 DiT + Oobleck 1D Snake 音频 VAE） | 生产级端到端 | `1.0 s` 48 kHz WAV | `3.69 GiB` | `2 s` 端到端（含 SheetSage2 `1.7 ms`） |
 
 ---
 
