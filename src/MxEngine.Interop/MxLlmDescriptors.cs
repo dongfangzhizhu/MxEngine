@@ -751,3 +751,37 @@ public struct MxGqaSdpaDesc
     /// <summary>Reserved padding.</summary>
     public ulong Reserved3;
 }
+
+/// <summary>SVDQuant INT4 to BF16 dequantization descriptor matching <c>mx_svdq_int4_dequant_desc</c>.</summary>
+[StructLayout(LayoutKind.Sequential)]
+public struct MxSvdqInt4DequantDesc
+{
+    /// <summary>Size of this struct in bytes.</summary>
+    public uint StructSize;
+    /// <summary>Expected ABI version.</summary>
+    public uint AbiVersion;
+    /// <summary>Output features (N).</summary>
+    public int Rows;
+    /// <summary>Input features (K, multiple of GroupSize).</summary>
+    public int Cols;
+    /// <summary>Quantization group size (typically 64).</summary>
+    public int GroupSize;
+    /// <summary>Plan segment index.</summary>
+    public int SegmentId;
+    /// <summary>Packed signed INT4 weights I8 [Rows, Cols/2].</summary>
+    public IntPtr QWeight;
+    /// <summary>Per-group scales BF16 [Cols/GroupSize, Rows].</summary>
+    public IntPtr WScales;
+    /// <summary>Optional per-input-channel smooth_factor BF16 [Cols].</summary>
+    public IntPtr SmoothFactor;
+    /// <summary>Output BF16 [Rows, Cols].</summary>
+    public IntPtr Out;
+    /// <summary>Reserved padding.</summary>
+    public ulong Reserved0;
+    /// <summary>Reserved padding.</summary>
+    public ulong Reserved1;
+    /// <summary>Reserved padding.</summary>
+    public ulong Reserved2;
+    /// <summary>Reserved padding.</summary>
+    public ulong Reserved3;
+}

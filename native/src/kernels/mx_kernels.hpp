@@ -579,4 +579,14 @@ mx_status launch_gqa_sdpa(
     int32_t head_dim,
     int32_t is_causal) noexcept;
 
+mx_status launch_svdq_int4_dequant_bf16(
+    cudaStream_t stream,
+    const int8_t* qweight,
+    const void* wscales_bf16,
+    const void* smooth_factor_bf16,
+    void* out_bf16,
+    int32_t rows,
+    int32_t cols,
+    int32_t group_size) noexcept;
+
 } // namespace mx::kernels

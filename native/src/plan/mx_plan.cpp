@@ -82,6 +82,7 @@ enum class PlanOpKind : int32_t {
     Tanh = 56,
     RopeInterleaved = 57,
     GqaSdpa = 58,
+    SvdqInt4DequantBf16 = 59,
 };
 
 struct CompiledPlanOp {
@@ -122,6 +123,7 @@ struct CompiledPlanOp {
     mx_snake_desc snake{};
     mx_dequant_q4_k_m_desc dequant_q4km{};
     mx_gqa_sdpa_desc gqa_sdpa{};
+    mx_svdq_int4_dequant_desc svdq_int4{};
     mx_conv3d_causal_desc conv3d_causal{};
     mx_embed_bf16_desc embed_bf16{};
     mx_state_inject_desc state_inject{};
@@ -806,6 +808,19 @@ mx_status execute_ops_eager(mx_plan_t* plan) noexcept {
                     op.gqa_sdpa.q->ptr, op.gqa_sdpa.k->ptr, op.gqa_sdpa.v->ptr, op.gqa_sdpa.out->ptr,
                     op.gqa_sdpa.seq_len, op.gqa_sdpa.num_q_heads, op.gqa_sdpa.num_kv_heads,
                     op.gqa_sdpa.head_dim, op.gqa_sdpa.is_causal);
+                nvtxRangePop();
+                break;
+            case PlanOpKind::SvdqInt4DequantBf16:
+                nvtxRangePushA("quant.svdq_int4_dequant_bf16");
+                st = mx::kernels::launch_svdq_int4_dequant_bf16(
+                    stream,
+                    static_cast<const int8_t*>(op.svdq_int4.qweight->ptr),
+                    op.svdq_int4.wscales->ptr,
+                    op.svdq_int4.smooth_factor ? op.svdq_int4.smooth_factor->ptr : nullptr,
+                    op.svdq_int4.out->ptr,
+                    op.svdq_int4.rows,
+                    op.svdq_int4.cols,
+                    op.svdq_int4.group_size);
                 nvtxRangePop();
                 break;
             case PlanOpKind::GegluPair:
@@ -1765,6 +1780,21 @@ MX_API mx_status mx_plan_add_gqa_sdpa(mx_plan plan, const mx_gqa_sdpa_desc* desc
     op.kind = PlanOpKind::GqaSdpa;
     op.segment_id = desc->segment_id;
     op.gqa_sdpa = *desc;
+    plan->ops.push_back(op);
+    return MX_STATUS_OK;
+}
+
+MX_API mx_status mx_plan_add_svdq_int4_dequant_bf16(mx_plan plan, const mx_svdq_int4_dequant_desc* desc) {
+    mx_status st = validate_plan_add(plan, desc, "mx_svdq_int4_dequant_desc ABI mismatch");
+    if (st != MX_STATUS_OK) return st;
+    if (desc->rows <= 0 || desc->cols <= 0 || (desc->cols & 1) != 0 ||
+        desc->group_size <= 0 || (desc->cols % desc->group_size) != 0 || (desc->group_size & 1) != 0 ||
+        !desc->qweight || !desc->wscales || !desc->out)
+        return MX_ERR_INVALID_ARGUMENT;
+    CompiledPlanOp op{};
+    op.kind = PlanOpKind::SvdqInt4DequantBf16;
+    op.segment_id = desc->segment_id;
+    op.svdq_int4 = *desc;
     plan->ops.push_back(op);
     return MX_STATUS_OK;
 }

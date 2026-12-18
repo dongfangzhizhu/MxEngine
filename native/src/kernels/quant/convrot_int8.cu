@@ -623,4 +623,73 @@ mx_status launch_dequant_i8_rowwise(
     return mx::detail::map_cuda_error(err, "dequant_i8_rowwise_kernel");
 }
 
+namespace {
+
+__global__ void svdq_int4_dequant_bf16_kernel(
+    const int8_t* __restrict__ qweight,
+    const __nv_bfloat16* __restrict__ wscales,
+    const __nv_bfloat16* __restrict__ smooth_factor,
+    __nv_bfloat162* __restrict__ out_vec,
+    int32_t rows,
+    int32_t cols,
+    int32_t group_size) {
+    const int32_t half_cols = cols >> 1;
+    const size_t total_pairs = static_cast<size_t>(rows) * static_cast<size_t>(half_cols);
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total_pairs) return;
+
+    const int32_t n = static_cast<int32_t>(idx / static_cast<size_t>(half_cols));
+    const int32_t k0 = static_cast<int32_t>((idx % static_cast<size_t>(half_cols)) << 1);
+    const int32_t g = k0 / group_size;
+
+    const int8_t packed = qweight[idx];
+    const int32_t lo = static_cast<int32_t>(static_cast<int8_t>(packed << 4)) >> 4;
+    const int32_t hi = static_cast<int32_t>(packed) >> 4;
+    const float scale = __bfloat162float(wscales[static_cast<size_t>(g) * static_cast<size_t>(rows) + static_cast<size_t>(n)]);
+
+    float v0 = static_cast<float>(lo) * scale;
+    float v1 = static_cast<float>(hi) * scale;
+    if (smooth_factor != nullptr) {
+        const float sf0 = __bfloat162float(smooth_factor[k0]);
+        const float sf1 = __bfloat162float(smooth_factor[k0 + 1]);
+        v0 = (sf0 != 0.0f) ? (v0 / sf0) : 0.0f;
+        v1 = (sf1 != 0.0f) ? (v1 / sf1) : 0.0f;
+    }
+    out_vec[idx] = __floats2bfloat162_rn(v0, v1);
+}
+
+} // namespace
+
+mx_status launch_svdq_int4_dequant_bf16(
+    cudaStream_t stream,
+    const int8_t* qweight,
+    const void* wscales_bf16,
+    const void* smooth_factor_bf16,
+    void* out_bf16,
+    int32_t rows,
+    int32_t cols,
+    int32_t group_size) noexcept {
+    if (rows <= 0 || cols <= 0 || (cols & 1) != 0 || group_size <= 0 || (cols % group_size) != 0 ||
+        (group_size & 1) != 0 || !qweight || !wscales_bf16 || !out_bf16) {
+        mx::detail::set_last_error("invalid arguments to launch_svdq_int4_dequant_bf16");
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    nvtxRangePushA("quant.svdq_int4_dequant_bf16");
+    const size_t total_pairs = static_cast<size_t>(rows) * static_cast<size_t>(cols >> 1);
+    constexpr int kThreads = 256;
+    const dim3 grid(static_cast<unsigned int>((total_pairs + kThreads - 1) / kThreads));
+    const dim3 block(kThreads);
+    svdq_int4_dequant_bf16_kernel<<<grid, block, 0, stream>>>(
+        qweight,
+        static_cast<const __nv_bfloat16*>(wscales_bf16),
+        static_cast<const __nv_bfloat16*>(smooth_factor_bf16),
+        static_cast<__nv_bfloat162*>(out_bf16),
+        rows,
+        cols,
+        group_size);
+    cudaError_t err = cudaGetLastError();
+    nvtxRangePop();
+    return mx::detail::map_cuda_error(err, "svdq_int4_dequant_bf16_kernel");
+}
+
 } // namespace mx::kernels

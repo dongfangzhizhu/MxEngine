@@ -998,9 +998,24 @@ typedef struct mx_gqa_sdpa_desc {
     uint64_t reserved[4];
 } mx_gqa_sdpa_desc;
 
+typedef struct mx_svdq_int4_dequant_desc {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int32_t  rows;                /* N (out_features) */
+    int32_t  cols;                /* K (in_features, even and multiple of group_size) */
+    int32_t  group_size;          /* typically 64 */
+    int32_t  segment_id;
+    mx_buf   qweight;             /* I8 [rows, cols/2] packed signed 4-bit nibbles */
+    mx_buf   wscales;             /* BF16 [cols/group_size, rows] */
+    mx_buf   smooth_factor;       /* nullable BF16 [cols] (divides dequantized weight) */
+    mx_buf   out;                 /* BF16 [rows, cols] */
+    uint64_t reserved[4];
+} mx_svdq_int4_dequant_desc;
+
 MX_API mx_status mx_plan_add_tanh(mx_plan plan, const mx_elem_unary_desc* desc);
 MX_API mx_status mx_plan_add_rope_interleaved(mx_plan plan, const mx_rope_desc* desc);
 MX_API mx_status mx_plan_add_gqa_sdpa(mx_plan plan, const mx_gqa_sdpa_desc* desc);
+MX_API mx_status mx_plan_add_svdq_int4_dequant_bf16(mx_plan plan, const mx_svdq_int4_dequant_desc* desc);
 
 MX_API mx_status mx_plan_compile(mx_plan plan, int32_t enable_cuda_graph);
 MX_API mx_status mx_plan_get_info(mx_plan plan, mx_plan_info* out_info);

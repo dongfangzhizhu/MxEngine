@@ -272,6 +272,18 @@
           "MxEngine.Nodes.Sdk": "[0.1.0-dev, )"
         }
       },
+      "mxengine.plugins.zimagecontrolnet": {
+        "type": "Project",
+        "dependencies": {
+          "MxEngine.Nodes.Sdk": "[0.1.0-dev, )"
+        }
+      },
+      "mxengine.plugins.zimagenunchaku": {
+        "type": "Project",
+        "dependencies": {
+          "MxEngine.Nodes.Sdk": "[0.1.0-dev, )"
+        }
+      },
       "mxengine.runtime": {
         "type": "Project",
         "dependencies": {

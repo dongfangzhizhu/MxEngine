@@ -426,6 +426,10 @@ public static partial class MxNativeMethods
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
     private static partial MxStatus NativePlanAddGqaSdpa(MxPlanHandle plan, in MxGqaSdpaDesc desc);
 
+    [LibraryImport(LibraryName, EntryPoint = "mx_plan_add_svdq_int4_dequant_bf16")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativePlanAddSvdqInt4DequantBf16(MxPlanHandle plan, in MxSvdqInt4DequantDesc desc);
+
     [LibraryImport(LibraryName, EntryPoint = "mx_plan_add_add_bias")]
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
     private static partial MxStatus NativePlanAddAddBias(MxPlanHandle plan, in MxAddBiasDesc desc);
@@ -879,6 +883,9 @@ public static partial class MxNativeMethods
 
     /// <summary>Appends a general (causal or bidirectional) GQA SDPA op (Qwen3 / Qwen3-VL / YuE2).</summary>
     public static MxStatus PlanAddGqaSdpa(MxPlanHandle plan, in MxGqaSdpaDesc desc) => NativePlanAddGqaSdpa(plan, in desc);
+
+    /// <summary>Appends an SVDQuant INT4 + group-scale + smooth-factor to BF16 dequantization op.</summary>
+    public static MxStatus PlanAddSvdqInt4DequantBf16(MxPlanHandle plan, in MxSvdqInt4DequantDesc desc) => NativePlanAddSvdqInt4DequantBf16(plan, in desc);
 
     /// <summary>Converts an FP32 device buffer to BF16 on the compute stream (zero host round-trip).</summary>
     public static MxStatus SamplerF32ToBf16(MxContextHandle context, IntPtr srcF32, IntPtr dstBf16, long count) =>

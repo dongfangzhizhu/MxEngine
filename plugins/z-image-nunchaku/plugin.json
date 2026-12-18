@@ -1,0 +1,27 @@
+{
+  "manifestVersion": 1,
+  "pluginId": "com.mxengine.z-image-nunchaku",
+  "version": "0.1.0",
+  "entryAssembly": "bin/Release/net8.0/MxEngine.Plugins.ZImageNunchaku.dll",
+  "description": "Z-Image-Turbo Nunchaku SVDQuant INT4 plugin (reuses Qwen3-4B TE + FLUX.1 AE + Z-Image Sampler).",
+  "format_version": 1,
+  "id": "com.mxengine.z-image-nunchaku",
+  "sdkVersionRange": ">=0.1.0 <1.0.0",
+  "hostVersionRange": ">=0.1.0 <1.0.0",
+  "nodes": [
+    "z_image_nunchaku.dit_loader",
+    "z_image_nunchaku.lora_loader"
+  ],
+  "requiredCapabilities": [
+    "cuda.sm_89"
+  ],
+  "license": "Apache-2.0",
+  "comfyMappings": {
+    "NunchakuZImageDiTLoader": {
+      "type_id": "z_image_nunchaku.dit_loader"
+    },
+    "NunchakuZImageLoraLoader": {
+      "type_id": "z_image_nunchaku.lora_loader"
+    }
+  }
+}
