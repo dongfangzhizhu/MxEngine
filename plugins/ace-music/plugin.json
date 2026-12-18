@@ -1,0 +1,55 @@
+{
+  "manifestVersion": 1,
+  "pluginId": "com.mxengine.ace-music",
+  "version": "0.1.0",
+  "entryAssembly": "bin/Release/net8.0/MxEngine.Plugins.AceMusic.dll",
+  "description": "Probe plugin: ACE-Music-V1-Flash migration feasibility study (plugin-only, zero core edits).",
+  "format_version": 1,
+  "id": "com.mxengine.ace-music",
+  "sdkVersionRange": ">=0.1.0 <1.0.0",
+  "hostVersionRange": ">=0.1.0 <1.0.0",
+  "nodes": [
+    "ace_music.checkpoint_loader",
+    "ace_music.string",
+    "ace_music.float",
+    "ace_music.seed",
+    "ace_music.generate_abc",
+    "ace_music.text_encode",
+    "ace_music.empty_latent_audio",
+    "ace_music.conditioning_zero_out",
+    "ace_music.ksampler",
+    "ace_music.vae_decode_audio",
+    "ace_music.save_audio"
+  ],
+  "requiredCapabilities": [
+    "cuda.sm_89",
+    "quant.int8_convrot"
+  ],
+  "license": "Apache-2.0",
+  "comfyMappings": {
+    "CheckpointLoaderSimple": {
+      "type_id": "ace_music.checkpoint_loader",
+      "when": { "ckpt_name": "*ace_music*" }
+    },
+    "AceMusicFlashGenerateABC": {
+      "type_id": "ace_music.generate_abc"
+    },
+    "TextEncodeAceMusicFlash": {
+      "type_id": "ace_music.text_encode"
+    },
+    "EmptyAceMusicFlashLatentAudio": {
+      "type_id": "ace_music.empty_latent_audio"
+    },
+    "KSampler": {
+      "type_id": "ace_music.ksampler",
+      "when": { "sampler_name": "ab3" }
+    },
+    "VAEDecodeAudio": {
+      "type_id": "ace_music.vae_decode_audio"
+    },
+    "SaveAudioAdvanced": {
+      "type_id": "ace_music.save_audio",
+      "when": { "format": ["mp3", "flac", "opus"] }
+    }
+  }
+}

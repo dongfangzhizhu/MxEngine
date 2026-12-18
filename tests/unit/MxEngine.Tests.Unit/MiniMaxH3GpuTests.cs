@@ -18,27 +18,6 @@ public sealed class MiniMaxH3GpuTests
 
     public MiniMaxH3GpuTests(ITestOutputHelper output) => _output = output;
 
-    private static string ResolveModelsRoot()
-    {
-        if (OperatingSystem.IsWindows())
-            return @"D:\AI\convert\ComfyUINative\ComfyUI_MiniMax-H3-V8\ComfyUI\models";
-        return "/mnt/d/AI/convert/ComfyUINative/ComfyUI_MiniMax-H3-V8/ComfyUI/models";
-    }
-
-    private static string ResolveNativeLib()
-    {
-        string dir = AppContext.BaseDirectory;
-        for (int i = 0; i < 8; i++)
-        {
-            string candidate = OperatingSystem.IsWindows()
-                ? Path.Combine(dir, "native", "build", "win-release", "mxengine_native.dll")
-                : Path.Combine(dir, "native", "build", "linux-release", "libmxengine_native.so");
-            if (File.Exists(candidate)) return candidate;
-            dir = Directory.GetParent(dir)?.FullName ?? dir;
-        }
-        throw new FileNotFoundException("mxengine_native library not found.");
-    }
-
     private sealed class DummyVae : IVaeHandle
     {
         public string Fingerprint => "dummy-solvae";
@@ -88,22 +67,27 @@ public sealed class MiniMaxH3GpuTests
         Assert.IsType<LatentPayload>(resRef["video_latent"]);
     }
 
-    [Fact]
+    [GpuWeightsFact(Required =
+        "ComfyUI_MiniMax-H3-V8/ComfyUI/models|" +
+        "text_encoders/qwen3vl-32B-MiniMax-H3-Q4_K_M.gguf;" +
+        "diffusion_models/minimax_h3_fl2va_hyperflow_flash_int8_convrot.safetensors;" +
+        "vae/minimax_h3_sol_vae_int8_convrot.safetensors;" +
+        "vae/minimax_h3_audio_vae_fp32.safetensors")]
     public void MiniMaxH3_StageOnDemand_RealWeights_KernelSmoke_GpuVerified()
     {
-        string root = ResolveModelsRoot();
+        string root = GpuTestSupport.ResolveModelsDir(
+            "ComfyUI_MiniMax-H3-V8/ComfyUI/models",
+            "text_encoders/qwen3vl-32B-MiniMax-H3-Q4_K_M.gguf",
+            "diffusion_models/minimax_h3_fl2va_hyperflow_flash_int8_convrot.safetensors",
+            "vae/minimax_h3_sol_vae_int8_convrot.safetensors",
+            "vae/minimax_h3_audio_vae_fp32.safetensors")
+            ?? throw new FileNotFoundException("MiniMax-H3 weights not found.");
         string ggufPath = Path.Combine(root, "text_encoders", "qwen3vl-32B-MiniMax-H3-Q4_K_M.gguf");
         string ditPath = Path.Combine(root, "diffusion_models", "minimax_h3_fl2va_hyperflow_flash_int8_convrot.safetensors");
         string solVaePath = Path.Combine(root, "vae", "minimax_h3_sol_vae_int8_convrot.safetensors");
         string audioVaePath = Path.Combine(root, "vae", "minimax_h3_audio_vae_fp32.safetensors");
 
-        if (!File.Exists(ggufPath) || !File.Exists(ditPath) || !File.Exists(solVaePath) || !File.Exists(audioVaePath))
-        {
-            _output.WriteLine("Skipping MiniMax-H3 real-weight GPU test: weights not found.");
-            return;
-        }
-
-        MxNativeMethods.SetNativeLibrarySearchPath(ResolveNativeLib());
+        MxNativeMethods.SetNativeLibrarySearchPath(GpuTestSupport.ResolveNativeLib());
         Assert.Equal(MxNativeMethods.ExpectedAbiVersion, MxNativeMethods.GetAbiVersion());
 
         var opts = new MxCtxOptions

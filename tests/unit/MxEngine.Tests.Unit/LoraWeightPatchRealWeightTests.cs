@@ -19,30 +19,20 @@ public sealed class LoraWeightPatchRealWeightTests
         _output = output;
     }
 
-    [Fact]
+    [GpuWeightsFact(Required =
+        "ComfyUI_MOSS-Image-V3/ComfyUI/models|diffusion_models/1111_hina_MOSSImage_R4_int8-convrot.safetensors;" +
+        "loras/MOSS-Image-Base-8-steps-dmd.safetensors")]
     public void Real8StepDmdLora_OverlaysImmutablyInCudaGraphWithoutMutatingBaseWeights()
     {
-        DirectoryInfo? dir = new(AppContext.BaseDirectory);
-        string? repoRoot = null;
-        while (dir is not null)
-        {
-            if (File.Exists(Path.Combine(dir.FullName, "AGENTS.md"))) { repoRoot = dir.FullName; break; }
-            dir = dir.Parent;
-        }
-        Assert.NotNull(repoRoot);
-
-        string modelsRoot = Path.GetFullPath(Path.Combine(repoRoot!, "..", "ComfyUI_MOSS-Image-V3", "ComfyUI", "models"));
+        string modelsRoot = GpuTestSupport.ResolveModelsDir(
+            "ComfyUI_MOSS-Image-V3/ComfyUI/models",
+            "diffusion_models/1111_hina_MOSSImage_R4_int8-convrot.safetensors",
+            "loras/MOSS-Image-Base-8-steps-dmd.safetensors")
+            ?? throw new FileNotFoundException("Real MOSS-Image DiT + LoRA checkpoints not found. Set MXENGINE_MODELS_ROOT.");
         string ditPath = Path.Combine(modelsRoot, "diffusion_models", "1111_hina_MOSSImage_R4_int8-convrot.safetensors");
         string loraPath = Path.Combine(modelsRoot, "loras", "MOSS-Image-Base-8-steps-dmd.safetensors");
-        if (!File.Exists(ditPath) || !File.Exists(loraPath))
-        {
-            _output.WriteLine("Skipping real-weight 8-step DMD LoRA test: checkpoints not present.");
-            return;
-        }
 
-        string preset = PlatformServices.IsWindows ? "win-release" : "linux-release";
-        string libPath = Path.Combine(repoRoot!, "native", "build", preset, PlatformServices.GetNativeLibraryFileName("mxengine_native"));
-        MxNativeMethods.SetNativeLibrarySearchPath(libPath);
+        MxNativeMethods.SetNativeLibrarySearchPath(GpuTestSupport.ResolveNativeLib());
 
         MxCtxOptions opts = new()
         {

@@ -21,6 +21,18 @@ export const PORT_COLORS = Object.freeze({
     SIGMAS:       '#ec4899',
 });
 
+const CUSTOM_PORT_COLORS = new Map();
+
+/** Registers a color for a plugin/custom port type (E-12 dynamic node catalog). */
+export function registerPortColor(portType, color) {
+    if (portType && color) CUSTOM_PORT_COLORS.set(portType, color);
+}
+
+/** Resolves a port color, falling back to registered custom colors or a neutral default. */
+export function getPortColor(portType) {
+    return PORT_COLORS[portType] || CUSTOM_PORT_COLORS.get(portType) || '#cbd5e1';
+}
+
 export class MxNodeBase {
     // Subclasses MUST override these static metadata properties
     static typeId = '';
@@ -30,6 +42,8 @@ export class MxNodeBase {
     static inputPorts = [];   // [{ name, type, optional? }]
     static outputPorts = [];  // [{ name, type }]
     static widgetSpecs = [];  // [{ name, label, control: 'text'|'textarea'|'int'|'number', default, min?, max?, step? }]
+    static experimental = false; // true for kernel-verified-only families whose end-to-end sampling pipeline is not wired
+    static experimentalNote = '';
 
     constructor(id, x = 100, y = 100, initialWidgets = {}) {
         if (new.target === MxNodeBase) {
@@ -189,7 +203,16 @@ export class MxNodeBase {
             callbacks.onLayoutChanged();
         });
 
-        header.append(titleSpan, badge, collapseBtn);
+        if (this.constructor.experimental) {
+            const expBadge = document.createElement('span');
+            expBadge.className = 'mx-node-badge-exp';
+            expBadge.textContent = 'EXPERIMENTAL';
+            expBadge.title = this.constructor.experimentalNote || 'Kernel-verified only: end-to-end workflow not executable yet.';
+            expBadge.style.cssText = 'font-size:9px;padding:1px 4px;border-radius:4px;background:#7c2d12;color:#fed7aa;margin-left:4px;white-space:nowrap;';
+            header.append(titleSpan, expBadge, badge, collapseBtn);
+        } else {
+            header.append(titleSpan, badge, collapseBtn);
+        }
         header.addEventListener('pointerdown', (e) => callbacks.onNodeDragStart(this, e));
         el.appendChild(header);
 
@@ -208,7 +231,7 @@ export class MxNodeBase {
             row.className = 'mx-port-row';
             const dot = document.createElement('div');
             dot.className = 'mx-port-dot';
-            dot.style.backgroundColor = PORT_COLORS[p.type] || '#cbd5e1';
+            dot.style.backgroundColor = getPortColor(p.type);
             dot.dataset.portDir = 'in';
             dot.dataset.portName = p.name;
             dot.dataset.portType = p.type;
@@ -236,7 +259,7 @@ export class MxNodeBase {
 
             const dot = document.createElement('div');
             dot.className = 'mx-port-dot';
-            dot.style.backgroundColor = PORT_COLORS[p.type] || '#cbd5e1';
+            dot.style.backgroundColor = getPortColor(p.type);
             dot.dataset.portDir = 'out';
             dot.dataset.portName = p.name;
             dot.dataset.portType = p.type;
@@ -270,6 +293,11 @@ export class MxNodeBase {
                     input.rows = 3;
                     input.value = String(this.widgets[spec.name] ?? '');
                     input.addEventListener('input', () => { this.widgets[spec.name] = input.value; });
+                } else if (spec.control === 'bool') {
+                    input = document.createElement('input');
+                    input.type = 'checkbox';
+                    input.checked = Boolean(this.widgets[spec.name]);
+                    input.addEventListener('change', () => { this.widgets[spec.name] = input.checked; });
                 } else {
                     input = document.createElement('input');
                     input.type = (spec.control === 'int' || spec.control === 'number') ? 'number' : 'text';
@@ -336,6 +364,10 @@ export class MxNodeRegistry {
             throw new Error(`Unknown WebUI node type '${typeId}'.`);
         }
         return new Ctor(id, x, y, widgets);
+    }
+
+    static has(typeId) {
+        return this._classes.has(typeId);
     }
 
     static listAll() {

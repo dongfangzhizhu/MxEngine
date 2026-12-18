@@ -18,7 +18,7 @@ public sealed class TextEncodeQwenImage21Node : NodeBase
     public override IReadOnlyList<PortDescriptor> Inputs { get; } =
     [
         new("text_encoder", PortTypes.TextEncoder),
-        new("prompt", PortTypes.Text),
+        new("prompt", PortTypes.Text, DefaultValue: ""),
         new("ref_image", PortTypes.Image, Optional: true),
         new("vae", PortTypes.Vae, Optional: true),
     ];
@@ -31,6 +31,28 @@ public sealed class TextEncodeQwenImage21Node : NodeBase
         ITextEncoderHandle encoder = context.GetInput<ITextEncoderHandle>("text_encoder");
         string prompt = context.GetInput<string>("prompt");
         ConditioningPayload cond = encoder.Encode(prompt);
+
+        // Align with ComfyUI TextEncodeQwenImage21 image-edit mode: never silently drop ref_image/vae inputs.
+        ImagePayload? refImage = context.TryGetInput("ref_image", out ImagePayload ri) ? ri : null;
+        IVaeHandle? vae = context.TryGetInput("vae", out IVaeHandle v) ? v : null;
+        if (refImage is not null || vae is not null)
+        {
+            LatentPayload? refLatent = null;
+            if (refImage is not null && vae is not null)
+            {
+                try { refLatent = vae.Encode(refImage); }
+                catch (NotSupportedException) { /* decode-only VAE: keep raw reference image in metadata */ }
+            }
+            var meta = new Dictionary<string, object?>(StringComparer.Ordinal)
+            {
+                ["ref_image"] = refImage,
+                ["ref_latent"] = refLatent,
+                ["vae_fingerprint"] = vae?.Fingerprint,
+                ["mode"] = refImage is not null ? "image_edit" : "text_to_image",
+            };
+            cond = cond with { Metadata = meta };
+        }
+
         return new Dictionary<string, object?>(StringComparer.Ordinal) { ["conditioning"] = cond };
     }
 }
@@ -50,7 +72,7 @@ public sealed class QwenImage21CacheNode : NodeBase
     public override IReadOnlyList<PortDescriptor> Inputs { get; } =
     [
         new("model", PortTypes.Model),
-        new("threshold", PortTypes.Number, Optional: true),
+        new("threshold", PortTypes.Number, Optional: true, DefaultValue: 0.1f),
     ];
     /// <inheritdoc />
     public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("model", PortTypes.Model)];

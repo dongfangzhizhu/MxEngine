@@ -72,15 +72,23 @@ public sealed record LatentFormatInfo(
     string ModelFamilyId,
     int Channels,
     int SpatialDownsampleFactor,
-    bool HasTemporalDimension);
+    bool HasTemporalDimension,
+    float ScaleFactor = 1.0f,
+    float ShiftFactor = 0.0f);
 
-/// <summary>Immutable latent payload passed between nodes (AGENTS.md A-16, A-20).</summary>
+/// <summary>
+/// Immutable latent payload passed between nodes (AGENTS.md A-16, A-20).
+/// Spatial latents use <see cref="Height"/>/<see cref="Width"/>; audio latents carry the frame count in
+/// <see cref="Width"/> with <see cref="Height"/> = 1 and <see cref="LatentFormatInfo.HasTemporalDimension"/> = true.
+/// Optional <see cref="Metadata"/> carries family-specific extras (e.g. frame rate, duration in seconds).
+/// </summary>
 public sealed record LatentPayload(
     LatentFormatInfo Format,
     int BatchSize,
     int Height,
     int Width,
-    float[] Data);
+    float[] Data,
+    IReadOnlyDictionary<string, object?>? Metadata = null);
 
 /// <summary>Immutable NHWC [0,1] sRGB image payload passed between nodes (AGENTS.md A-15, A-20).</summary>
 public sealed record ImagePayload(
@@ -95,7 +103,8 @@ public sealed record ConditioningPayload(
     int HiddenDim,
     ushort[] HiddenStatesBf16,
     byte[] AttentionMask,
-    IReadOnlyDictionary<string, object?>? Metadata = null);
+    IReadOnlyDictionary<string, object?>? Metadata = null,
+    IReadOnlyDictionary<string, TensorPayload>? ExtraTensors = null);
 
 /// <summary>Immutable interleaved FP32 PCM audio payload in [-1, 1] (A-20).</summary>
 public sealed record AudioPayload(
@@ -126,6 +135,28 @@ public sealed record VideoPayload(
 /// <summary>Immutable sigma schedule payload for multi-stage / custom diffusion sampling.</summary>
 public sealed record SigmasPayload(float[] Values);
 
+/// <summary>Canonical container/codec identifiers for <see cref="IMediaCodecService.WriteAudio"/> (E-11).</summary>
+public static class AudioFormats
+{
+    /// <summary>Uncompressed PCM WAV (always available in pure managed code).</summary>
+    public const string Wav = "wav";
+    /// <summary>MP3 (requires a host lossy encoder such as system ffmpeg).</summary>
+    public const string Mp3 = "mp3";
+    /// <summary>FLAC lossless compressed audio.</summary>
+    public const string Flac = "flac";
+    /// <summary>Opus in Ogg container.</summary>
+    public const string Opus = "opus";
+}
+
+/// <summary>Encoding options for <see cref="IMediaCodecService.WriteAudio"/> (E-11).</summary>
+/// <param name="Format">Target format identifier (see <see cref="AudioFormats"/>); derived from the output extension when null.</param>
+/// <param name="Quality">Encoder quality token (e.g. <c>V0</c> for MP3 VBR V0); optional.</param>
+/// <param name="BitrateKbps">Target bitrate in kbit/s for lossy codecs; optional.</param>
+public sealed record AudioWriteOptions(
+    string? Format = null,
+    string? Quality = null,
+    int? BitrateKbps = null);
+
 /// <summary>Host-provided media codec service for audio/video I/O so <c>Nodes.Core</c> stays decoupled (A-03).</summary>
 public interface IMediaCodecService
 {
@@ -134,6 +165,27 @@ public interface IMediaCodecService
 
     /// <summary>Writes an <see cref="AudioPayload"/> to a PCM16 WAV file.</summary>
     string WriteWav(AudioPayload audio, string outputPath);
+
+    /// <summary>
+    /// Writes an <see cref="AudioPayload"/> in the requested container/codec (E-11).
+    /// Hosts that cannot produce the requested format must throw <see cref="NotSupportedException"/> explicitly
+    /// instead of silently switching containers (AGENTS.md C-18).
+    /// </summary>
+    string WriteAudio(AudioPayload audio, string outputPath, AudioWriteOptions? options = null)
+    {
+        ArgumentNullException.ThrowIfNull(audio);
+        ArgumentException.ThrowIfNullOrWhiteSpace(outputPath);
+        string? format = options?.Format;
+        if (string.IsNullOrWhiteSpace(format))
+        {
+            format = Path.GetExtension(outputPath).TrimStart('.').ToLowerInvariant();
+        }
+        if (string.IsNullOrEmpty(format) || string.Equals(format, AudioFormats.Wav, StringComparison.OrdinalIgnoreCase))
+        {
+            return WriteWav(audio, outputPath);
+        }
+        throw new NotSupportedException($"Audio format '{format}' is not supported by this host media codec.");
+    }
 
     /// <summary>Writes a <see cref="VideoPayload"/> to AVI or MP4 (via optional ffmpeg transcode) and returns the saved path.</summary>
     string WriteVideo(VideoPayload video, string outputPath, bool preferMp4 = true);
@@ -149,6 +201,39 @@ public interface IAudioEncoderHandle
     AudioConditioningPayload Encode(AudioPayload audio);
 }
 
+/// <summary>
+/// Optional capability interface for audio encoders that can transcribe audio directly into ABC musical notation
+/// (e.g. SheetSage2). Nodes must check for this capability and never fabricate placeholder notation (Audit P0-02).
+/// </summary>
+public interface IMusicNotationEncoder
+{
+    /// <summary>Transcribes an audio waveform into ABC musical notation.</summary>
+    string AudioToAbc(AudioPayload audio);
+}
+
+/// <summary>
+/// Optional capability interface for music models that can generate ABC notation from genre tags and lyrics
+/// (e.g. YuE2). Nodes must check for this capability instead of returning hardcoded scores (Audit P0-02).
+/// </summary>
+public interface IAbcNotationGenerator
+{
+    /// <summary>Generates ABC musical notation from genre tags and lyrics.</summary>
+    string GenerateAbc(string tags, string lyrics);
+}
+
+/// <summary>
+/// Optional capability interface for music models that encode tags/lyrics/ABC into real conditioning tensors
+/// (e.g. YuE2). Nodes must check for this capability instead of emitting zero-filled conditioning (Audit P0-02).
+/// </summary>
+public interface IMusicConditioningEncoder
+{
+    /// <summary>Encodes music generation prompt fields into positive and negative conditioning tensors.</summary>
+    (ConditioningPayload Positive, ConditioningPayload Negative) EncodeMusicConditioning(
+        string tags,
+        string lyrics,
+        string? abcNotation);
+}
+
 /// <summary>Opaque handle to a loaded text encoder unit exposed to nodes via SDK (A-03, A-40).</summary>
 public interface ITextEncoderHandle
 {
@@ -157,6 +242,106 @@ public interface ITextEncoderHandle
 
     /// <summary>Tokenizes and encodes a prompt string into conditioning hidden states.</summary>
     ConditioningPayload Encode(string prompt);
+}
+
+/// <summary>
+/// Optional capability interface for VAEs that decode/encode temporal audio latents into PCM waveforms (E-08).
+/// Nodes must check for this capability instead of assuming an <see cref="IVaeHandle"/> can produce audio.
+/// </summary>
+public interface IAudioVaeHandle
+{
+    /// <summary>Gets the model fingerprint of this VAE.</summary>
+    string Fingerprint { get; }
+
+    /// <summary>Decodes an audio latent payload (see <see cref="LatentPayload"/> temporal convention) into a waveform.</summary>
+    AudioPayload DecodeAudio(LatentPayload latent);
+
+    /// <summary>Encodes a PCM waveform into an audio latent payload; unsupported VAEs throw explicitly (C-18).</summary>
+    LatentPayload EncodeAudio(AudioPayload audio) =>
+        throw new NotSupportedException("Audio VAE encoding is not supported by this handle.");
+}
+
+/// <summary>
+/// Host-provided tokenizer service contract (E-10). Implementations may load vocabularies from external files
+/// or from bytes embedded inside a checkpoint (e.g. a tokenizer JSON stored as a uint8 tensor).
+/// </summary>
+public interface ITokenizerService
+{
+    /// <summary>Gets a stable identifier for the tokenizer (e.g. model family + vocabulary hash).</summary>
+    string Id { get; }
+
+    /// <summary>Gets the vocabulary size.</summary>
+    int VocabularySize { get; }
+
+    /// <summary>Tokenizes <paramref name="text"/>; <paramref name="maxLength"/> &lt;= 0 means no explicit limit.</summary>
+    IReadOnlyList<int> Encode(string text, int maxLength = -1, bool addSpecialTokens = true);
+
+    /// <summary>Detokenizes token ids back to text.</summary>
+    string Decode(IReadOnlyList<int> tokenIds);
+}
+
+/// <summary>Sampling options for autoregressive text generation (E-10).</summary>
+/// <param name="Temperature">Softmax temperature; 0 selects greedy decoding.</param>
+/// <param name="TopK">Top-k truncation (0 disables).</param>
+/// <param name="TopP">Nucleus sampling threshold (1.0 disables).</param>
+/// <param name="MaxNewTokens">Maximum number of generated tokens.</param>
+/// <param name="StopSequences">Strings that terminate generation when matched.</param>
+/// <param name="Seed">Deterministic sampling seed.</param>
+/// <param name="SystemPrompt">Optional system prompt / instruction prefix.</param>
+/// <param name="Extra">Provider-specific extra options.</param>
+public sealed record TextGenerationOptions(
+    float Temperature = 1.0f,
+    int TopK = 0,
+    float TopP = 1.0f,
+    int MaxNewTokens = 256,
+    IReadOnlyList<string>? StopSequences = null,
+    long Seed = 0,
+    string? SystemPrompt = null,
+    IReadOnlyDictionary<string, object?>? Extra = null);
+
+/// <summary>
+/// Optional capability interface for text encoders that can generate text autoregressively (E-10),
+/// e.g. music-structure (ABC / plan) generation from a lyrics prompt.
+/// </summary>
+public interface ITextGenerationHandle
+{
+    /// <summary>Gets the model fingerprint of this generator.</summary>
+    string Fingerprint { get; }
+
+    /// <summary>Generates text from <paramref name="prompt"/> using the supplied sampling options.</summary>
+    string Generate(string prompt, TextGenerationOptions options, CancellationToken cancellationToken = default);
+}
+
+/// <summary>Canonical sampler identifiers understood by host <see cref="IDiffusionSamplerService"/> implementations.</summary>
+public static class SamplerNames
+{
+    /// <summary>Plain Euler integration over the flow-matching trajectory.</summary>
+    public const string Euler = "euler";
+}
+
+/// <summary>Canonical scheduler identifiers understood by host <see cref="IDiffusionSamplerService"/> implementations.</summary>
+public static class SchedulerNames
+{
+    /// <summary>Uniform-in-time flow-matching sigma schedule with optional shift.</summary>
+    public const string Simple = "simple";
+}
+
+/// <summary>
+/// Extended sampling options carrying sampler/scheduler selection and family-specific extras (E-09).
+/// Replaces the fixed-signature overload for nodes that must forward user-selected sampler names.
+/// </summary>
+public sealed record SamplerOptions(
+    string SamplerName = SamplerNames.Euler,
+    string Scheduler = SchedulerNames.Simple,
+    float Shift = 3.0f,
+    float Denoise = 1.0f,
+    string? UncondSkipLayers = null,
+    IReadOnlyDictionary<string, object?>? Extra = null)
+{
+    /// <summary>Gets whether this request uses the built-in Euler sampler with the simple schedule.</summary>
+    public bool IsDefaultEulerSimple =>
+        string.Equals(SamplerName, SamplerNames.Euler, StringComparison.OrdinalIgnoreCase) &&
+        string.Equals(Scheduler, SchedulerNames.Simple, StringComparison.OrdinalIgnoreCase);
 }
 
 /// <summary>Host-provided sampling service so <c>KSamplerNode</c> remains decoupled from L0/L1 (A-03, A-44).</summary>
@@ -175,6 +360,37 @@ public interface IDiffusionSamplerService
         CancellationToken cancellationToken,
         float denoise = 1.0f,
         string? uncondSkipLayers = "22");
+
+    /// <summary>
+    /// Runs a denoising sampling loop with explicit sampler/scheduler options (E-09).
+    /// The default implementation supports only <see cref="SamplerNames.Euler"/> + <see cref="SchedulerNames.Simple"/>
+    /// and rejects any other selection explicitly (AGENTS.md C-18: no silent fallback).
+    /// </summary>
+    LatentPayload Sample(
+        IModelHandle model,
+        ConditioningPayload positive,
+        ConditioningPayload? negative,
+        LatentPayload initialLatent,
+        long seed,
+        int steps,
+        float cfgScale,
+        SamplerOptions options,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        if (!options.IsDefaultEulerSimple)
+        {
+            throw new NotSupportedException(
+                $"Sampler '{options.SamplerName}' with scheduler '{options.Scheduler}' is not supported by this host.");
+        }
+        if (negative is null)
+        {
+            throw new ArgumentNullException(nameof(negative), "Negative conditioning is required by the legacy sampler signature.");
+        }
+        return Sample(
+            model, positive, negative, initialLatent, seed, steps, cfgScale,
+            options.Shift, cancellationToken, options.Denoise, options.UncondSkipLayers);
+    }
 }
 
 /// <summary>Opaque handle to a loaded VAE unit exposed to nodes via SDK (A-03, A-40).</summary>
@@ -232,8 +448,66 @@ public sealed class ConfiguredModelHandle : IModelHandle
     public string Fingerprint => $"{Inner.Fingerprint}+{ModifierTag}";
 }
 
-/// <summary>Port schema declaration for a node input or output (AGENTS.md A-47).</summary>
-public sealed record PortDescriptor(string Name, string PortType, bool Optional = false);
+/// <summary>Canonical literal value kinds used to drive server-side widget coercion without key-name hardcoding (A-47).</summary>
+public static class PortValueKinds
+{
+    /// <summary>UTF-8 text literal.</summary>
+    public const string Text = "string";
+    /// <summary>32-bit signed integer literal.</summary>
+    public const string Whole = "int";
+    /// <summary>64-bit signed integer literal (e.g. seeds, step counts read as <see cref="long"/>).</summary>
+    public const string WideInteger = "int64";
+    /// <summary>32-bit floating-point literal.</summary>
+    public const string RealNumber = "float";
+    /// <summary>Boolean literal.</summary>
+    public const string Bool = "bool";
+    /// <summary>Path literal resolved relative to a model asset root.</summary>
+    public const string Path = "path";
+}
+
+/// <summary>
+/// Port schema declaration for a node input or output (AGENTS.md A-47).
+/// Literal widget inputs may carry a server-side <see cref="DefaultValue"/> so direct API submissions behave identically
+/// to WebUI submissions (Audit P1-02). Optional <see cref="ValueKind"/> and <see cref="AssetRoot"/> let Worker
+/// coercion be fully descriptor-driven (no hardcoded key/typeId tables).
+/// </summary>
+public sealed record PortDescriptor(
+    string Name,
+    string PortType,
+    bool Optional = false,
+    object? DefaultValue = null,
+    string? ValueKind = null,
+    string? AssetRoot = null)
+{
+    /// <summary>
+    /// Resolves the literal value kind for this port: explicit <see cref="ValueKind"/> first, otherwise inferred
+    /// from <see cref="PortType"/> and <see cref="DefaultValue"/> runtime type.
+    /// </summary>
+    public string ResolveValueKind()
+    {
+        if (!string.IsNullOrWhiteSpace(ValueKind))
+        {
+            return ValueKind;
+        }
+        if (PortType == PortTypes.WholeNumber)
+        {
+            return DefaultValue is long or ulong or short or byte ? PortValueKinds.WideInteger : PortValueKinds.Whole;
+        }
+        if (PortType == PortTypes.Number)
+        {
+            return PortValueKinds.RealNumber;
+        }
+        if (PortType == PortTypes.Boolean)
+        {
+            return PortValueKinds.Bool;
+        }
+        if (PortType == PortTypes.Text)
+        {
+            return !string.IsNullOrWhiteSpace(AssetRoot) ? PortValueKinds.Path : PortValueKinds.Text;
+        }
+        return PortValueKinds.Text;
+    }
+}
 
 /// <summary>Node metadata including cache versioning and determinism flags (AGENTS.md A-51, A-52).</summary>
 public sealed record NodeDescriptor(
@@ -317,6 +591,13 @@ public interface IModelAssetLoader
     /// <summary>Loads an audio encoder model by path and returns an opaque handle.</summary>
     IAudioEncoderHandle LoadAudioEncoder(string filePath) =>
         throw new NotSupportedException("Audio encoder loading is not supported by this loader.");
+
+    /// <summary>
+    /// Loads a composite checkpoint (single file carrying multiple units) as an <see cref="IModelBundle"/> (E-07).
+    /// Hosts that only support independent per-unit files throw explicitly (C-18).
+    /// </summary>
+    IModelBundle LoadBundle(string filePath) =>
+        throw new NotSupportedException("Composite checkpoint loading is not supported by this loader.");
 }
 
 /// <summary>Stateless, reusable graph node contract (AGENTS.md A-03, A-20, A-49..A-52).</summary>

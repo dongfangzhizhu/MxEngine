@@ -3,6 +3,7 @@
 
 #include <nvtx3/nvToolsExt.h>
 
+#include <cstdio>
 #include <new>
 #include <cmath>
 #include <set>
@@ -62,6 +63,22 @@ enum class PlanOpKind : int32_t {
     Snake = 37,
     DequantQ4KM = 38,
     Conv3dCausal = 39,
+    EmbedBf16 = 40,
+    StateInject = 41,
+    Conv1dK4State = 42,
+    DeltaNetState = 43,
+    GqaAttnCache = 44,
+    LogitsGemvBf16 = 45,
+    Fwht256QuantI8RmsNorm = 46,
+    Fwht256QuantI8Swiglu = 47,
+    ConcatCols = 48,
+    SeqFlip = 49,
+    FoldedSnake = 50,
+    ConvTranspose2d = 51,
+    UpsampleNearest = 52,
+    CopySubmatrix = 53,
+    SplitTranspose = 54,
+    PhaseScatter = 55,
 };
 
 struct CompiledPlanOp {
@@ -88,6 +105,8 @@ struct CompiledPlanOp {
     mx_vae_attn_desc vae_attn{};
     mx_nchw_to_nhwc_desc nchw_to_nhwc{};
     mx_fwht256_quant_i8_desc fwht_qi8{};
+    mx_fwht256_quant_i8_rmsnorm_desc fwht_qi8_rmsnorm{};
+    mx_fwht256_quant_i8_swiglu_desc fwht_qi8_swiglu{};
     mx_dequant_i32_desc dequant_i32{};
     mx_dequant_w4a8_desc dequant_w4a8{};
     mx_conv1d_k4_desc conv1d_k4{};
@@ -100,6 +119,20 @@ struct CompiledPlanOp {
     mx_snake_desc snake{};
     mx_dequant_q4_k_m_desc dequant_q4km{};
     mx_conv3d_causal_desc conv3d_causal{};
+    mx_embed_bf16_desc embed_bf16{};
+    mx_state_inject_desc state_inject{};
+    mx_conv1d_k4_state_desc conv1d_k4_state{};
+    mx_deltanet_state_desc deltanet_state{};
+    mx_gqa_attn_cache_desc gqa_attn_cache{};
+    mx_logits_gemv_bf16_desc logits_gemv{};
+    mx_concat_cols_desc concat_cols{};
+    mx_seq_flip_desc seq_flip{};
+    mx_folded_snake_desc folded_snake{};
+    mx_conv_transpose2d_desc conv_transpose2d{};
+    mx_upsample_nearest_desc upsample_nearest{};
+    mx_copy_submatrix_desc copy_submatrix{};
+    mx_split_transpose_desc split_transpose{};
+    mx_phase_scatter_desc phase_scatter{};
 
     cublasLtMatmulDesc_t op_desc = nullptr;
     cublasLtMatrixLayout_t layout_a = nullptr;
@@ -349,9 +382,10 @@ mx_status execute_ops_eager(mx_plan_t* plan) noexcept {
                     nvtxRangePushA(op.conv2d.ksize == 3 ? "vae.conv2d_k3_tf32" : "vae.conv2d_k1_tf32");
                     for (int32_t h_start = 0; h_start < h; h_start += strip_h) {
                         const void* col_src = nullptr;
-                        if (op.conv2d.ksize == 3) {
-                            st = mx::kernels::launch_im2col_nchw_k3p1_strip(
-                                stream, x_ptr, col_ptr, op.conv2d.c_in, h, w, h_start, strip_h);
+                        if (op.conv2d.ksize > 1 || op.conv2d.pad > 0) {
+                            st = mx::kernels::launch_im2col_nchw_strip(
+                                stream, x_ptr, col_ptr, op.conv2d.c_in, h, w, h_start, strip_h,
+                                op.conv2d.ksize, op.conv2d.pad);
                             if (st != MX_STATUS_OK) break;
                             col_src = col_ptr;
                         } else {
@@ -467,6 +501,26 @@ mx_status execute_ops_eager(mx_plan_t* plan) noexcept {
                     static_cast<float*>(op.fwht_qi8.out_scale->ptr),
                     op.fwht_qi8.rows, op.fwht_qi8.cols);
                 break;
+            case PlanOpKind::Fwht256QuantI8RmsNorm:
+                st = mx::kernels::launch_fwht256_quant_i8_rmsnorm(
+                    stream,
+                    MX_DTYPE_BF16,
+                    op.fwht_qi8_rmsnorm.x->ptr,
+                    op.fwht_qi8_rmsnorm.norm_weight->ptr,
+                    static_cast<int8_t*>(op.fwht_qi8_rmsnorm.out_i8->ptr),
+                    static_cast<float*>(op.fwht_qi8_rmsnorm.out_scale->ptr),
+                    op.fwht_qi8_rmsnorm.rows, op.fwht_qi8_rmsnorm.cols, op.fwht_qi8_rmsnorm.eps);
+                break;
+            case PlanOpKind::Fwht256QuantI8Swiglu:
+                st = mx::kernels::launch_fwht256_quant_i8_swiglu(
+                    stream,
+                    MX_DTYPE_BF16,
+                    op.fwht_qi8_swiglu.gate->ptr,
+                    op.fwht_qi8_swiglu.up->ptr,
+                    static_cast<int8_t*>(op.fwht_qi8_swiglu.out_i8->ptr),
+                    static_cast<float*>(op.fwht_qi8_swiglu.out_scale->ptr),
+                    op.fwht_qi8_swiglu.rows, op.fwht_qi8_swiglu.cols);
+                break;
             case PlanOpKind::DequantI32:
                 st = mx::kernels::launch_dequant_i32_to_out(
                     stream,
@@ -527,6 +581,134 @@ mx_status execute_ops_eager(mx_plan_t* plan) noexcept {
                     op.qwen35_gqa.q_and_gate->ptr, op.qwen35_gqa.k_all->ptr, op.qwen35_gqa.v_all->ptr,
                     op.qwen35_gqa.q_norm_w->ptr, op.qwen35_gqa.k_norm_w->ptr,
                     op.qwen35_gqa.out->ptr, op.qwen35_gqa.seq_len);
+                break;
+            case PlanOpKind::EmbedBf16:
+                st = mx::kernels::launch_embed_bf16(
+                    stream,
+                    op.embed_bf16.ids ? static_cast<const int32_t*>(op.embed_bf16.ids->ptr) : nullptr,
+                    op.embed_bf16.table->ptr,
+                    op.embed_bf16.out->ptr,
+                    op.embed_bf16.seq_len, op.embed_bf16.dim, op.embed_bf16.vocab_size, op.embed_bf16.base);
+                break;
+            case PlanOpKind::StateInject:
+                st = mx::kernels::launch_state_inject(
+                    stream,
+                    op.state_inject.x->ptr,
+                    op.state_inject.initial ? op.state_inject.initial->ptr : nullptr,
+                    op.state_inject.write_raw->ptr,
+                    op.state_inject.scale->ptr,
+                    op.state_inject.decay->ptr,
+                    op.state_inject.out->ptr,
+                    op.state_inject.rows, op.state_inject.hidden_dim, op.state_inject.first, op.state_inject.eps);
+                break;
+            case PlanOpKind::Conv1dK4State:
+                st = mx::kernels::launch_conv1d_k4_silu_state(
+                    stream,
+                    op.conv1d_k4_state.x->ptr, op.conv1d_k4_state.weight->ptr,
+                    op.conv1d_k4_state.state->ptr, op.conv1d_k4_state.out->ptr,
+                    op.conv1d_k4_state.seq_len, op.conv1d_k4_state.channels);
+                break;
+            case PlanOpKind::DeltaNetState:
+                st = mx::kernels::launch_deltanet_state(
+                    stream,
+                    op.deltanet_state.qkv_conv->ptr, op.deltanet_state.z_gate->ptr,
+                    op.deltanet_state.a_in->ptr, op.deltanet_state.b_in->ptr,
+                    op.deltanet_state.a_log->ptr, op.deltanet_state.dt_bias->ptr,
+                    op.deltanet_state.norm_w->ptr,
+                    static_cast<float*>(op.deltanet_state.state->ptr),
+                    op.deltanet_state.out->ptr, op.deltanet_state.seq_len);
+                break;
+            case PlanOpKind::GqaAttnCache:
+                st = mx::kernels::launch_gqa_attn_cache(
+                    stream,
+                    op.gqa_attn_cache.q_and_gate->ptr, op.gqa_attn_cache.k_in->ptr, op.gqa_attn_cache.v_in->ptr,
+                    op.gqa_attn_cache.q_norm_w->ptr, op.gqa_attn_cache.k_norm_w->ptr,
+                    op.gqa_attn_cache.k_cache->ptr, op.gqa_attn_cache.v_cache->ptr,
+                    op.gqa_attn_cache.out->ptr,
+                    op.gqa_attn_cache.q_rot_out ? op.gqa_attn_cache.q_rot_out->ptr : nullptr,
+                    op.gqa_attn_cache.seq_len, op.gqa_attn_cache.start_pos,
+                    op.gqa_attn_cache.capacity, op.gqa_attn_cache.causal,
+                    op.gqa_attn_cache.pos_buf ? static_cast<const int32_t*>(op.gqa_attn_cache.pos_buf->ptr)
+                                              : nullptr);
+                break;
+            case PlanOpKind::LogitsGemvBf16:
+                st = mx::kernels::launch_logits_gemv_bf16(
+                    stream,
+                    op.logits_gemv.x->ptr,
+                    op.logits_gemv.table->ptr,
+                    op.logits_gemv.out->ptr,
+                    op.logits_gemv.rows,
+                    op.logits_gemv.k);
+                break;
+            case PlanOpKind::ConcatCols: {
+                const void* srcs[4] = {
+                    op.concat_cols.src0 ? op.concat_cols.src0->ptr : nullptr,
+                    op.concat_cols.src1 ? op.concat_cols.src1->ptr : nullptr,
+                    op.concat_cols.src2 ? op.concat_cols.src2->ptr : nullptr,
+                    op.concat_cols.src3 ? op.concat_cols.src3->ptr : nullptr,
+                };
+                st = mx::kernels::launch_concat_cols_bf16(
+                    stream, srcs, op.concat_cols.src_cols, op.concat_cols.num_src,
+                    op.concat_cols.out->ptr, op.concat_cols.rows, op.concat_cols.total_cols);
+                break;
+            }
+            case PlanOpKind::SeqFlip:
+                st = mx::kernels::launch_seq_flip_bf16(
+                    stream, op.seq_flip.x->ptr, op.seq_flip.out->ptr,
+                    op.seq_flip.seq_len, op.seq_flip.width);
+                break;
+            case PlanOpKind::FoldedSnake:
+                st = mx::kernels::launch_folded_snake_f32(
+                    stream,
+                    static_cast<const float*>(op.folded_snake.x->ptr),
+                    static_cast<const float*>(op.folded_snake.alpha->ptr),
+                    static_cast<const float*>(op.folded_snake.inverse_beta->ptr),
+                    static_cast<float*>(op.folded_snake.out->ptr),
+                    op.folded_snake.channels, op.folded_snake.height, op.folded_snake.width,
+                    op.folded_snake.mode);
+                break;
+            case PlanOpKind::ConvTranspose2d:
+                st = mx::kernels::launch_conv_transpose2d_f32(
+                    stream,
+                    static_cast<const float*>(op.conv_transpose2d.x->ptr),
+                    static_cast<const float*>(op.conv_transpose2d.weight->ptr),
+                    op.conv_transpose2d.bias ? static_cast<const float*>(op.conv_transpose2d.bias->ptr) : nullptr,
+                    static_cast<float*>(op.conv_transpose2d.out->ptr),
+                    op.conv_transpose2d.c_in, op.conv_transpose2d.c_out,
+                    op.conv_transpose2d.h_in, op.conv_transpose2d.w_in,
+                    op.conv_transpose2d.k_h, op.conv_transpose2d.k_w,
+                    op.conv_transpose2d.stride_h, op.conv_transpose2d.stride_w,
+                    op.conv_transpose2d.pad_h, op.conv_transpose2d.pad_w);
+                break;
+            case PlanOpKind::UpsampleNearest:
+                st = mx::kernels::launch_upsample_nearest_f32(
+                    stream,
+                    static_cast<const float*>(op.upsample_nearest.x->ptr),
+                    static_cast<float*>(op.upsample_nearest.out->ptr),
+                    op.upsample_nearest.channels, op.upsample_nearest.h_in, op.upsample_nearest.w_in,
+                    op.upsample_nearest.scale_h, op.upsample_nearest.scale_w);
+                break;
+            case PlanOpKind::CopySubmatrix:
+                st = mx::kernels::launch_copy_submatrix_bf16(
+                    stream, op.copy_submatrix.src->ptr, op.copy_submatrix.out->ptr,
+                    op.copy_submatrix.rows, op.copy_submatrix.cols, op.copy_submatrix.src_stride_cols,
+                    op.copy_submatrix.src_row_offset, op.copy_submatrix.src_col_offset);
+                break;
+            case PlanOpKind::SplitTranspose:
+                st = mx::kernels::launch_split_transpose_f32(
+                    stream,
+                    static_cast<const float*>(op.split_transpose.x->ptr),
+                    static_cast<float*>(op.split_transpose.out->ptr),
+                    op.split_transpose.outer, op.split_transpose.inner, op.split_transpose.frames);
+                break;
+            case PlanOpKind::PhaseScatter:
+                st = mx::kernels::launch_phase_scatter_f32(
+                    stream,
+                    static_cast<const float*>(op.phase_scatter.src->ptr),
+                    static_cast<float*>(op.phase_scatter.out->ptr),
+                    op.phase_scatter.c_out, op.phase_scatter.h_in, op.phase_scatter.w_in,
+                    op.phase_scatter.stride_h, op.phase_scatter.stride_w,
+                    op.phase_scatter.phase_h, op.phase_scatter.phase_w);
                 break;
             case PlanOpKind::NhwcToNchw:
                 st = mx::kernels::launch_nhwc_rgb01_to_nchw_neg11(
@@ -659,6 +841,17 @@ mx_status execute_ops_eager(mx_plan_t* plan) noexcept {
                 break;
         }
         if (st != MX_STATUS_OK) {
+            const int idx = static_cast<int>(&op - plan->ops.data());
+            const int k1 = idx >= 1 ? static_cast<int>(plan->ops[idx - 1].kind) : -1;
+            const int k2 = idx >= 2 ? static_cast<int>(plan->ops[idx - 2].kind) : -1;
+            const int k3 = idx >= 3 ? static_cast<int>(plan->ops[idx - 3].kind) : -1;
+            char msg[256];
+            std::snprintf(msg, sizeof(msg), "plan op %d (kind=%d) failed with status %d rows=%d hidden=%d prev=%d,%d,%d",
+                idx, static_cast<int>(op.kind), static_cast<int>(st),
+                static_cast<int>(op.kind == PlanOpKind::RmsNormUnitOffset ? op.rmsnorm.rows : -1),
+                static_cast<int>(op.kind == PlanOpKind::RmsNormUnitOffset ? op.rmsnorm.hidden_dim : -1),
+                k1, k2, k3);
+            mx::detail::set_last_error(msg);
             nvtxRangePop();
             return st;
         }
@@ -1003,6 +1196,36 @@ MX_API mx_status mx_plan_add_fwht256_quant_i8(mx_plan plan, const mx_fwht256_qua
     return MX_STATUS_OK;
 }
 
+MX_API mx_status mx_plan_add_fwht256_quant_i8_rmsnorm(mx_plan plan, const mx_fwht256_quant_i8_rmsnorm_desc* desc) {
+    mx_status st = validate_plan_add(plan, desc, "mx_fwht256_quant_i8_rmsnorm_desc ABI mismatch");
+    if (st != MX_STATUS_OK) return st;
+    if (desc->rows <= 0 || desc->cols <= 0 || (desc->cols % 256) != 0 || desc->cols > 8192 ||
+        !desc->x || !desc->norm_weight || !desc->out_i8 || !desc->out_scale) {
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    CompiledPlanOp op{};
+    op.kind = PlanOpKind::Fwht256QuantI8RmsNorm;
+    op.segment_id = desc->segment_id;
+    op.fwht_qi8_rmsnorm = *desc;
+    plan->ops.push_back(op);
+    return MX_STATUS_OK;
+}
+
+MX_API mx_status mx_plan_add_fwht256_quant_i8_swiglu(mx_plan plan, const mx_fwht256_quant_i8_swiglu_desc* desc) {
+    mx_status st = validate_plan_add(plan, desc, "mx_fwht256_quant_i8_swiglu_desc ABI mismatch");
+    if (st != MX_STATUS_OK) return st;
+    if (desc->rows <= 0 || desc->cols <= 0 || (desc->cols % 256) != 0 || desc->cols > 8192 ||
+        !desc->gate || !desc->up || !desc->out_i8 || !desc->out_scale) {
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    CompiledPlanOp op{};
+    op.kind = PlanOpKind::Fwht256QuantI8Swiglu;
+    op.segment_id = desc->segment_id;
+    op.fwht_qi8_swiglu = *desc;
+    plan->ops.push_back(op);
+    return MX_STATUS_OK;
+}
+
 MX_API mx_status mx_plan_add_dequant_i32(mx_plan plan, const mx_dequant_i32_desc* desc) {
     mx_status st = validate_plan_add(plan, desc, "mx_dequant_i32_desc ABI mismatch");
     if (st != MX_STATUS_OK) return st;
@@ -1109,6 +1332,224 @@ MX_API mx_status mx_plan_add_qwen35_gqa(mx_plan plan, const mx_qwen35_gqa_desc* 
     op.kind = PlanOpKind::Qwen35Gqa;
     op.segment_id = desc->segment_id;
     op.qwen35_gqa = *desc;
+    plan->ops.push_back(op);
+    return MX_STATUS_OK;
+}
+
+MX_API mx_status mx_plan_add_embed_bf16(mx_plan plan, const mx_embed_bf16_desc* desc) {
+    mx_status st = validate_plan_add(plan, desc, "mx_embed_bf16_desc ABI mismatch");
+    if (st != MX_STATUS_OK) return st;
+    if (desc->seq_len <= 0 || desc->dim <= 0 || desc->vocab_size <= 0 || !desc->table || !desc->out) {
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    CompiledPlanOp op{};
+    op.kind = PlanOpKind::EmbedBf16;
+    op.segment_id = desc->segment_id;
+    op.embed_bf16 = *desc;
+    plan->ops.push_back(op);
+    return MX_STATUS_OK;
+}
+
+MX_API mx_status mx_plan_add_state_inject(mx_plan plan, const mx_state_inject_desc* desc) {
+    mx_status st = validate_plan_add(plan, desc, "mx_state_inject_desc ABI mismatch");
+    if (st != MX_STATUS_OK) return st;
+    if (desc->rows <= 0 || desc->hidden_dim <= 0 || !desc->x || !desc->write_raw || !desc->scale ||
+        !desc->decay || !desc->out || (desc->first && !desc->initial)) {
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    CompiledPlanOp op{};
+    op.kind = PlanOpKind::StateInject;
+    op.segment_id = desc->segment_id;
+    op.state_inject = *desc;
+    plan->ops.push_back(op);
+    return MX_STATUS_OK;
+}
+
+MX_API mx_status mx_plan_add_conv1d_k4_state(mx_plan plan, const mx_conv1d_k4_state_desc* desc) {
+    mx_status st = validate_plan_add(plan, desc, "mx_conv1d_k4_state_desc ABI mismatch");
+    if (st != MX_STATUS_OK) return st;
+    if (desc->seq_len <= 0 || desc->channels <= 0 || !desc->x || !desc->weight || !desc->state || !desc->out) {
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    CompiledPlanOp op{};
+    op.kind = PlanOpKind::Conv1dK4State;
+    op.segment_id = desc->segment_id;
+    op.conv1d_k4_state = *desc;
+    plan->ops.push_back(op);
+    return MX_STATUS_OK;
+}
+
+MX_API mx_status mx_plan_add_deltanet_state(mx_plan plan, const mx_deltanet_state_desc* desc) {
+    mx_status st = validate_plan_add(plan, desc, "mx_deltanet_state_desc ABI mismatch");
+    if (st != MX_STATUS_OK) return st;
+    if (desc->seq_len <= 0 || !desc->qkv_conv || !desc->z_gate || !desc->a_in || !desc->b_in ||
+        !desc->a_log || !desc->dt_bias || !desc->norm_w || !desc->state || !desc->out) {
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    CompiledPlanOp op{};
+    op.kind = PlanOpKind::DeltaNetState;
+    op.segment_id = desc->segment_id;
+    op.deltanet_state = *desc;
+    plan->ops.push_back(op);
+    return MX_STATUS_OK;
+}
+
+MX_API mx_status mx_plan_add_gqa_attn_cache(mx_plan plan, const mx_gqa_attn_cache_desc* desc) {
+    mx_status st = validate_plan_add(plan, desc, "mx_gqa_attn_cache_desc ABI mismatch");
+    if (st != MX_STATUS_OK) return st;
+    if (desc->seq_len <= 0 || desc->start_pos < 0 || desc->capacity <= 0 ||
+        (!desc->pos_buf && desc->start_pos + desc->seq_len > desc->capacity) ||
+        !desc->q_and_gate || !desc->k_in || !desc->v_in || !desc->q_norm_w || !desc->k_norm_w ||
+        !desc->k_cache || !desc->v_cache || !desc->out) {
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    CompiledPlanOp op{};
+    op.kind = PlanOpKind::GqaAttnCache;
+    op.segment_id = desc->segment_id;
+    op.gqa_attn_cache = *desc;
+    plan->ops.push_back(op);
+    return MX_STATUS_OK;
+}
+
+MX_API mx_status mx_plan_add_logits_gemv_bf16(mx_plan plan, const mx_logits_gemv_bf16_desc* desc) {
+    mx_status st = validate_plan_add(plan, desc, "mx_logits_gemv_bf16_desc ABI mismatch");
+    if (st != MX_STATUS_OK) return st;
+    if (desc->rows <= 0 || desc->k <= 0 || !desc->x || !desc->table || !desc->out) {
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    CompiledPlanOp op{};
+    op.kind = PlanOpKind::LogitsGemvBf16;
+    op.segment_id = desc->segment_id;
+    op.logits_gemv = *desc;
+    plan->ops.push_back(op);
+    return MX_STATUS_OK;
+}
+
+MX_API mx_status mx_plan_add_concat_cols(mx_plan plan, const mx_concat_cols_desc* desc) {
+    mx_status st = validate_plan_add(plan, desc, "mx_concat_cols_desc ABI mismatch");
+    if (st != MX_STATUS_OK) return st;
+    if (desc->rows <= 0 || desc->total_cols <= 0 || desc->num_src <= 0 || desc->num_src > 4 || !desc->out) {
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    int32_t sum = 0;
+    for (int32_t i = 0; i < desc->num_src; ++i) {
+        if (desc->src_cols[i] <= 0) return MX_ERR_INVALID_ARGUMENT;
+        sum += desc->src_cols[i];
+    }
+    if (sum != desc->total_cols) return MX_ERR_INVALID_ARGUMENT;
+    if ((desc->num_src > 0 && !desc->src0) || (desc->num_src > 1 && !desc->src1) ||
+        (desc->num_src > 2 && !desc->src2) || (desc->num_src > 3 && !desc->src3)) {
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    CompiledPlanOp op{};
+    op.kind = PlanOpKind::ConcatCols;
+    op.segment_id = desc->segment_id;
+    op.concat_cols = *desc;
+    plan->ops.push_back(op);
+    return MX_STATUS_OK;
+}
+
+MX_API mx_status mx_plan_add_seq_flip(mx_plan plan, const mx_seq_flip_desc* desc) {
+    mx_status st = validate_plan_add(plan, desc, "mx_seq_flip_desc ABI mismatch");
+    if (st != MX_STATUS_OK) return st;
+    if (desc->seq_len <= 0 || desc->width <= 0 || !desc->x || !desc->out) return MX_ERR_INVALID_ARGUMENT;
+    CompiledPlanOp op{};
+    op.kind = PlanOpKind::SeqFlip;
+    op.segment_id = desc->segment_id;
+    op.seq_flip = *desc;
+    plan->ops.push_back(op);
+    return MX_STATUS_OK;
+}
+
+MX_API mx_status mx_plan_add_folded_snake(mx_plan plan, const mx_folded_snake_desc* desc) {
+    mx_status st = validate_plan_add(plan, desc, "mx_folded_snake_desc ABI mismatch");
+    if (st != MX_STATUS_OK) return st;
+    if (desc->channels <= 0 || desc->height <= 0 || desc->width <= 0 || (desc->mode != 0 && desc->mode != 1) ||
+        !desc->x || !desc->alpha || !desc->inverse_beta || !desc->out) {
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    CompiledPlanOp op{};
+    op.kind = PlanOpKind::FoldedSnake;
+    op.segment_id = desc->segment_id;
+    op.folded_snake = *desc;
+    plan->ops.push_back(op);
+    return MX_STATUS_OK;
+}
+
+MX_API mx_status mx_plan_add_conv_transpose2d(mx_plan plan, const mx_conv_transpose2d_desc* desc) {
+    mx_status st = validate_plan_add(plan, desc, "mx_conv_transpose2d_desc ABI mismatch");
+    if (st != MX_STATUS_OK) return st;
+    if (desc->c_in <= 0 || desc->c_out <= 0 || desc->h_in <= 0 || desc->w_in <= 0 ||
+        desc->k_h <= 0 || desc->k_w <= 0 || desc->stride_h <= 0 || desc->stride_w <= 0 ||
+        desc->pad_h < 0 || desc->pad_w < 0 || !desc->x || !desc->weight || !desc->out) {
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    CompiledPlanOp op{};
+    op.kind = PlanOpKind::ConvTranspose2d;
+    op.segment_id = desc->segment_id;
+    op.conv_transpose2d = *desc;
+    plan->ops.push_back(op);
+    return MX_STATUS_OK;
+}
+
+MX_API mx_status mx_plan_add_upsample_nearest(mx_plan plan, const mx_upsample_nearest_desc* desc) {
+    mx_status st = validate_plan_add(plan, desc, "mx_upsample_nearest_desc ABI mismatch");
+    if (st != MX_STATUS_OK) return st;
+    if (desc->channels <= 0 || desc->h_in <= 0 || desc->w_in <= 0 ||
+        desc->scale_h <= 0 || desc->scale_w <= 0 || !desc->x || !desc->out) {
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    CompiledPlanOp op{};
+    op.kind = PlanOpKind::UpsampleNearest;
+    op.segment_id = desc->segment_id;
+    op.upsample_nearest = *desc;
+    plan->ops.push_back(op);
+    return MX_STATUS_OK;
+}
+
+MX_API mx_status mx_plan_add_copy_submatrix(mx_plan plan, const mx_copy_submatrix_desc* desc) {
+    mx_status st = validate_plan_add(plan, desc, "mx_copy_submatrix_desc ABI mismatch");
+    if (st != MX_STATUS_OK) return st;
+    if (desc->rows <= 0 || desc->cols <= 0 || desc->src_stride_cols < desc->cols ||
+        desc->src_row_offset < 0 || desc->src_col_offset < 0 || !desc->src || !desc->out) {
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    CompiledPlanOp op{};
+    op.kind = PlanOpKind::CopySubmatrix;
+    op.segment_id = desc->segment_id;
+    op.copy_submatrix = *desc;
+    plan->ops.push_back(op);
+    return MX_STATUS_OK;
+}
+
+MX_API mx_status mx_plan_add_split_transpose_f32(mx_plan plan, const mx_split_transpose_desc* desc) {
+    mx_status st = validate_plan_add(plan, desc, "mx_split_transpose_desc ABI mismatch");
+    if (st != MX_STATUS_OK) return st;
+    if (desc->outer <= 0 || desc->inner <= 0 || desc->frames <= 0 || !desc->x || !desc->out) {
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    CompiledPlanOp op{};
+    op.kind = PlanOpKind::SplitTranspose;
+    op.segment_id = desc->segment_id;
+    op.split_transpose = *desc;
+    plan->ops.push_back(op);
+    return MX_STATUS_OK;
+}
+
+MX_API mx_status mx_plan_add_phase_scatter_f32(mx_plan plan, const mx_phase_scatter_desc* desc) {
+    mx_status st = validate_plan_add(plan, desc, "mx_phase_scatter_desc ABI mismatch");
+    if (st != MX_STATUS_OK) return st;
+    if (desc->c_out <= 0 || desc->h_in <= 0 || desc->w_in <= 0 ||
+        desc->stride_h <= 0 || desc->stride_w <= 0 ||
+        desc->phase_h < 0 || desc->phase_h >= desc->stride_h ||
+        desc->phase_w < 0 || desc->phase_w >= desc->stride_w ||
+        !desc->src || !desc->out) {
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    CompiledPlanOp op{};
+    op.kind = PlanOpKind::PhaseScatter;
+    op.segment_id = desc->segment_id;
+    op.phase_scatter = *desc;
     plan->ops.push_back(op);
     return MX_STATUS_OK;
 }
@@ -1293,24 +1734,22 @@ MX_API mx_status mx_plan_compile(mx_plan plan, int32_t enable_cuda_graph) {
     for (auto& op : plan->ops) {
         if (op.kind == PlanOpKind::Gemm) {
             has_gemm = true;
-        } else if (op.kind == PlanOpKind::Conv2d &&
-                   ((op.conv2d.ksize == 1 && op.conv2d.pad == 0) || (op.conv2d.ksize == 3 && op.conv2d.pad == 1))) {
+        } else if (op.kind == PlanOpKind::Conv2d && op.conv2d.ksize > 0 && op.conv2d.pad >= 0) {
             has_gemm = true;
-            if (op.conv2d.ksize == 1) {
+            if (op.conv2d.ksize == 1 && op.conv2d.pad == 0) {
                 op.conv_strip_h = op.conv2d.h;
                 op.conv_use_gemm = true;
             } else {
-                const uint64_t row_bytes = static_cast<uint64_t>(op.conv2d.c_in) * 9ULL *
+                const uint64_t kk = static_cast<uint64_t>(op.conv2d.ksize) * static_cast<uint64_t>(op.conv2d.ksize);
+                const uint64_t row_bytes = static_cast<uint64_t>(op.conv2d.c_in) * kk *
                                            static_cast<uint64_t>(op.conv2d.w) * sizeof(float);
                 int32_t strip_h = op.conv2d.h;
-                while (strip_h > 1 && static_cast<uint64_t>(strip_h) * row_bytes > kMaxIm2ColBudget) {
-                    if ((strip_h & 1) == 0) {
-                        strip_h >>= 1;
-                    } else {
-                        break;
-                    }
+                while (strip_h > 1 &&
+                       ((static_cast<uint64_t>(strip_h) * row_bytes > kMaxIm2ColBudget) ||
+                        (op.conv2d.h % strip_h) != 0)) {
+                    --strip_h;
                 }
-                if (op.conv2d.h % strip_h == 0 && static_cast<uint64_t>(strip_h) * row_bytes <= kMaxIm2ColBudget) {
+                if ((op.conv2d.h % strip_h) == 0 && static_cast<uint64_t>(strip_h) * row_bytes <= kMaxIm2ColBudget) {
                     op.conv_strip_h = strip_h;
                     op.conv_use_gemm = true;
                     const uint64_t needed = static_cast<uint64_t>(strip_h) * row_bytes;
@@ -1556,28 +1995,29 @@ MX_API mx_status mx_plan_compile(mx_plan plan, int32_t enable_cuda_graph) {
 
     if (enable_cuda_graph != 0 && !plan->ops.empty()) {
         st = execute_ops_eager(plan);
-        if (st == MX_STATUS_OK) {
-            st = mx::detail::map_cuda_error(cudaStreamSynchronize(plan->ctx->compute_stream), "pre-capture sync");
+        if (st != MX_STATUS_OK) return st;
+        st = mx::detail::map_cuda_error(cudaStreamSynchronize(plan->ctx->compute_stream), "pre-capture sync");
+        if (st != MX_STATUS_OK) return st;
+        cudaError_t cap_err = cudaStreamBeginCapture(plan->ctx->compute_stream, cudaStreamCaptureModeThreadLocal);
+        if (cap_err != cudaSuccess) {
+            return mx::detail::map_cuda_error(cap_err, "cudaStreamBeginCapture");
         }
-        if (st == MX_STATUS_OK) {
-            cudaError_t cap_err = cudaStreamBeginCapture(plan->ctx->compute_stream, cudaStreamCaptureModeThreadLocal);
-            if (cap_err == cudaSuccess) {
-                mx_status exec_st = execute_ops_eager(plan);
-                cudaError_t end_err = cudaStreamEndCapture(plan->ctx->compute_stream, &plan->graph);
-                if (exec_st == MX_STATUS_OK && end_err == cudaSuccess && plan->graph != nullptr) {
-                    cudaError_t inst_err = cudaGraphInstantiate(&plan->graph_exec, plan->graph, 0);
-                    if (inst_err == cudaSuccess && plan->graph_exec != nullptr) {
-                        plan->using_cuda_graph = true;
-                    } else {
-                        cudaGraphDestroy(plan->graph);
-                        plan->graph = nullptr;
-                    }
-                } else if (plan->graph != nullptr) {
-                    cudaGraphDestroy(plan->graph);
-                    plan->graph = nullptr;
-                }
-            }
+        mx_status exec_st = execute_ops_eager(plan);
+        cudaError_t end_err = cudaStreamEndCapture(plan->ctx->compute_stream, &plan->graph);
+        if (exec_st != MX_STATUS_OK) return exec_st;
+        if (end_err != cudaSuccess) return mx::detail::map_cuda_error(end_err, "cudaStreamEndCapture");
+        if (plan->graph == nullptr) {
+            mx::detail::set_last_error("cudaStreamEndCapture produced a null graph");
+            return MX_ERR_INTERNAL_BUG;
         }
+        cudaError_t inst_err = cudaGraphInstantiate(&plan->graph_exec, plan->graph, 0);
+        if (inst_err != cudaSuccess || plan->graph_exec == nullptr) {
+            cudaGraphDestroy(plan->graph);
+            plan->graph = nullptr;
+            return mx::detail::map_cuda_error(inst_err != cudaSuccess ? inst_err : cudaErrorInvalidValue,
+                "cudaGraphInstantiate");
+        }
+        plan->using_cuda_graph = true;
     }
 
     plan->compiled = true;

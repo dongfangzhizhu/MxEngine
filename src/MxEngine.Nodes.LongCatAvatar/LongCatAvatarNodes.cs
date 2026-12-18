@@ -3,16 +3,17 @@ using MxEngine.Nodes.Sdk;
 namespace MxEngine.Nodes.LongCatAvatar;
 
 /// <summary>
-/// LongCat-Video-Avatar conditioning and latent initializer node (<c>LongCatAvatarToVideo</c>).
-/// Supports both <c>single_speaker</c> and <c>two_speakers</c> modes, reference image + audio conditioning,
-/// and continuation overlap frames (AGENTS.md A-03, A-16, A-20).
+/// LongCat-Video-Avatar conditioning and empty-latent initializer node (<c>LongCatAvatarToVideo</c>).
+/// Produces a zero-initialized empty latent (the standard flow-matching starting point) plus conditioning metadata
+/// carrying reference image, audio conditioning, and overlap settings. It does <b>not</b> run diffusion sampling itself.
+/// Supports both <c>single_speaker</c> and <c>two_speakers</c> modes (AGENTS.md A-03, A-16, A-20).
 /// </summary>
 public sealed class LongCatAvatarToVideoNode : NodeBase
 {
     /// <inheritdoc />
     public override string TypeId => "longcat.avatar_to_video";
     /// <inheritdoc />
-    public override string DisplayName => "LongCat Avatar To Video";
+    public override string DisplayName => "LongCat Avatar Conditioning + Empty Latent";
     /// <inheritdoc />
     public override string Category => "LongCat Avatar";
 
@@ -25,11 +26,11 @@ public sealed class LongCatAvatarToVideoNode : NodeBase
         new("ref_image", PortTypes.Image),
         new("audio_cond", PortTypes.AudioCond),
         new("audio_cond_2", PortTypes.AudioCond, Optional: true),
-        new("width", PortTypes.WholeNumber, Optional: true),
-        new("height", PortTypes.WholeNumber, Optional: true),
-        new("length", PortTypes.WholeNumber, Optional: true),
-        new("mode", PortTypes.Text, Optional: true),
-        new("overlap_frames", PortTypes.WholeNumber, Optional: true),
+        new("width", PortTypes.WholeNumber, Optional: true, DefaultValue: 768, ValueKind: PortValueKinds.WideInteger),
+        new("height", PortTypes.WholeNumber, Optional: true, DefaultValue: 512, ValueKind: PortValueKinds.WideInteger),
+        new("length", PortTypes.WholeNumber, Optional: true, DefaultValue: 125, ValueKind: PortValueKinds.WideInteger),
+        new("mode", PortTypes.Text, Optional: true, DefaultValue: "single_speaker"),
+        new("overlap_frames", PortTypes.WholeNumber, Optional: true, DefaultValue: 17, ValueKind: PortValueKinds.WideInteger),
     ];
 
     /// <inheritdoc />
@@ -113,8 +114,8 @@ public sealed class LongCatCacheNode : NodeBase
     public override IReadOnlyList<PortDescriptor> Inputs { get; } =
     [
         new("model", PortTypes.Model),
-        new("offload_device", PortTypes.Text, Optional: true),
-        new("cache_dtype", PortTypes.Text, Optional: true),
+        new("offload_device", PortTypes.Text, Optional: true, DefaultValue: "cpu"),
+        new("cache_dtype", PortTypes.Text, Optional: true, DefaultValue: "int8"),
     ];
 
     /// <inheritdoc />

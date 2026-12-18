@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>MxEngine.AceMusicProbe</AssemblyName>
+    <RootNamespace>MxEngine.AceMusicProbe</RootNamespace>
+    <NoWarn>$(NoWarn);CS1591</NoWarn>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\MxEngine.Plugins.AceMusic.csproj" />
+    <ProjectReference Include="..\..\..\src\MxEngine.Plugins\MxEngine.Plugins.csproj" />
+    <ProjectReference Include="..\..\..\src\MxEngine.Engine\MxEngine.Engine.csproj" />
+    <ProjectReference Include="..\..\..\src\MxEngine.Worker\MxEngine.Worker.csproj" />
+    <ProjectReference Include="..\..\..\src\MxEngine.Nodes.Sdk\MxEngine.Nodes.Sdk.csproj" />
+  </ItemGroup>
+</Project>

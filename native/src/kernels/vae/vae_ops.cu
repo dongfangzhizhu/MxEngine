@@ -292,14 +292,17 @@ __global__ __launch_bounds__(256) void vae_spatial_attn_kernel(
 
 __global__ __launch_bounds__(256) void im2col_nchw_k3p1_strip_kernel(
     const float* __restrict__ x,      // [C_in, H, W]
-    float* __restrict__ col_out,      // [C_in * 9, strip_h * W]
+    float* __restrict__ col_out,      // [C_in * K*K, strip_h * W]
     int c_in,
     int h,
     int w,
     int h_start,
-    int strip_h) {
+    int strip_h,
+    int ksize,
+    int pad) {
     const size_t strip_hw = static_cast<size_t>(strip_h) * w;
-    const size_t k_dim = static_cast<size_t>(c_in) * 9;
+    const size_t kk = static_cast<size_t>(ksize) * ksize;
+    const size_t k_dim = static_cast<size_t>(c_in) * kk;
     const size_t total = k_dim * strip_hw;
     const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= total) return;
@@ -309,13 +312,13 @@ __global__ __launch_bounds__(256) void im2col_nchw_k3p1_strip_kernel(
     const int ow = static_cast<int>(col_pos % static_cast<size_t>(w));
     const int oh = h_start + static_cast<int>(col_pos / static_cast<size_t>(w));
 
-    const int ci = static_cast<int>(k_idx / 9);
-    const int k_rem = static_cast<int>(k_idx % 9);
-    const int ky = k_rem / 3;
-    const int kx = k_rem % 3;
+    const int ci = static_cast<int>(k_idx / kk);
+    const int k_rem = static_cast<int>(k_idx % kk);
+    const int ky = k_rem / ksize;
+    const int kx = k_rem % ksize;
 
-    const int ih = oh + ky - 1;
-    const int iw = ow + kx - 1;
+    const int ih = oh + ky - pad;
+    const int iw = ow + kx - pad;
     float val = 0.0f;
     if (ih >= 0 && ih < h && iw >= 0 && iw < w) {
         val = x[(static_cast<size_t>(ci) * h + ih) * w + iw];
@@ -537,7 +540,7 @@ mx_status launch_row_softmax_f32(
     return mx::detail::map_cuda_error(err, "row_softmax_f32_kernel");
 }
 
-mx_status launch_im2col_nchw_k3p1_strip(
+mx_status launch_im2col_nchw_strip(
     cudaStream_t stream,
     const float* x,
     float* col_out,
@@ -545,15 +548,19 @@ mx_status launch_im2col_nchw_k3p1_strip(
     int32_t h,
     int32_t w,
     int32_t h_start,
-    int32_t strip_h) noexcept {
-    if (c_in <= 0 || h <= 0 || w <= 0 || strip_h <= 0 || !x || !col_out) return MX_ERR_INVALID_ARGUMENT;
-    nvtxRangePushA("vae.im2col_k3p1");
-    const size_t total = static_cast<size_t>(c_in) * 9 * strip_h * w;
+    int32_t strip_h,
+    int32_t ksize,
+    int32_t pad) noexcept {
+    if (c_in <= 0 || h <= 0 || w <= 0 || strip_h <= 0 || ksize <= 0 || pad < 0 || !x || !col_out) {
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    nvtxRangePushA("vae.im2col");
+    const size_t total = static_cast<size_t>(c_in) * ksize * ksize * strip_h * w;
     const dim3 grid(static_cast<unsigned int>((total + 255) / 256));
-    im2col_nchw_k3p1_strip_kernel<<<grid, 256, 0, stream>>>(x, col_out, c_in, h, w, h_start, strip_h);
+    im2col_nchw_k3p1_strip_kernel<<<grid, 256, 0, stream>>>(x, col_out, c_in, h, w, h_start, strip_h, ksize, pad);
     cudaError_t err = cudaGetLastError();
     nvtxRangePop();
-    return mx::detail::map_cuda_error(err, "im2col_nchw_k3p1_strip_kernel");
+    return mx::detail::map_cuda_error(err, "im2col_nchw_strip_kernel");
 }
 
 mx_status launch_add_bias_nchw(
@@ -628,7 +635,7 @@ mx_status launch_conv2d_nchw(
     int32_t w,
     int32_t ksize,
     int32_t pad) noexcept {
-    if (c_in <= 0 || c_out <= 0 || h <= 0 || w <= 0 || (ksize != 1 && ksize != 3) || !x || !weight || !y) {
+    if (c_in <= 0 || c_out <= 0 || h <= 0 || w <= 0 || ksize <= 0 || pad < 0 || !x || !weight || !y) {
         return MX_ERR_INVALID_ARGUMENT;
     }
     nvtxRangePushA("vae.conv2d_nchw");

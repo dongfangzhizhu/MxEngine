@@ -27,34 +27,39 @@ public sealed class S1Profile1024Tests
         _output = output;
     }
 
-    [Fact]
+    [GpuWeightsFact(Required =
+        "ComfyUI_MOSS-Image-V3/ComfyUI/models|text_encoders/qwen3.5_9b_w4a8_gptq.safetensors;" +
+        "diffusion_models/1111_hina_MOSSImage_R4_int8-convrot.safetensors;vae/flux2-vae_small.safetensors;" +
+        "loras/MOSS-Image-Base-8-steps-dmd.safetensors")]
     public void S1_1024x1024_8StepDmd_GeneratesRealImageAndProfilesEveryStage()
     {
-        DirectoryInfo? dir = new(AppContext.BaseDirectory);
-        string? repoRoot = null;
-        while (dir is not null)
-        {
-            if (File.Exists(Path.Combine(dir.FullName, "AGENTS.md"))) { repoRoot = dir.FullName; break; }
-            dir = dir.Parent;
-        }
+        string modelsRoot = GpuTestSupport.ResolveModelsDir(
+            "ComfyUI_MOSS-Image-V3/ComfyUI/models",
+            "text_encoders/qwen3.5_9b_w4a8_gptq.safetensors",
+            "diffusion_models/1111_hina_MOSSImage_R4_int8-convrot.safetensors",
+            "vae/flux2-vae_small.safetensors",
+            "loras/MOSS-Image-Base-8-steps-dmd.safetensors")
+            ?? throw new FileNotFoundException("Real MOSS-Image checkpoints not found. Set MXENGINE_MODELS_ROOT.");
+        string? repoRoot = GpuTestSupport.FindRepoRoot();
         Assert.NotNull(repoRoot);
-
-        string modelsRoot = Path.GetFullPath(Path.Combine(repoRoot!, "..", "ComfyUI_MOSS-Image-V3", "ComfyUI", "models"));
         string tePath = Path.Combine(modelsRoot, "text_encoders", "qwen3.5_9b_w4a8_gptq.safetensors");
         string ditPath = Path.Combine(modelsRoot, "diffusion_models", "1111_hina_MOSSImage_R4_int8-convrot.safetensors");
         string vaePath = Path.Combine(modelsRoot, "vae", "flux2-vae_small.safetensors");
         string loraPath = Path.Combine(modelsRoot, "loras", "MOSS-Image-Base-8-steps-dmd.safetensors");
         string tokDir = Path.GetFullPath(Path.Combine(repoRoot!, "..", "ComfyUI_MOSS-Image-V3", "ComfyUI", "comfy", "text_encoders", "qwen35_tokenizer"));
-
-        if (!File.Exists(tePath) || !File.Exists(ditPath) || !File.Exists(vaePath) || !File.Exists(loraPath) || !Directory.Exists(tokDir))
+        if (!Directory.Exists(tokDir))
         {
-            _output.WriteLine("Skipping S1 1024x1024 profile test: real checkpoints or tokenizer not present.");
-            return;
+            string? alt = GpuTestSupport.ResolveModelsDir(
+                "ComfyUI_MOSS-Image-V3/ComfyUI/comfy/text_encoders/qwen35_tokenizer", "vocab.json");
+            if (alt is null)
+            {
+                throw new DirectoryNotFoundException(
+                    $"Qwen3.5 tokenizer directory not found at {tokDir} or under MXENGINE_MODELS_ROOT.");
+            }
+            tokDir = alt;
         }
 
-        string preset = PlatformServices.IsWindows ? "win-release" : "linux-release";
-        string libPath = Path.Combine(repoRoot!, "native", "build", preset, PlatformServices.GetNativeLibraryFileName("mxengine_native"));
-        MxNativeMethods.SetNativeLibrarySearchPath(libPath);
+        MxNativeMethods.SetNativeLibrarySearchPath(GpuTestSupport.ResolveNativeLib());
 
         MxCtxOptions opts = new()
         {

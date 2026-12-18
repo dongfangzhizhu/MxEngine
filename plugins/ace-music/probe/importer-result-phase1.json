@@ -1,0 +1,274 @@
+{
+  "schema_version": 1,
+  "nodes": [
+    {
+      "id": "1",
+      "type_id": "ace_music.checkpoint_loader",
+      "x": -210,
+      "y": 50,
+      "widgets": {
+        "ckpt_name": "ace_music_v1_flash_int8_convrot.safetensors"
+      }
+    },
+    {
+      "id": "2",
+      "type_id": "core.primitive_string",
+      "x": -220,
+      "y": 430,
+      "widgets": {
+        "value": "A bright Japanese anime opening theme, J-pop meets J-rock hybrid, 172 BPM, 4/4, A major, Japanese-language vocals.\nLead is a youthful, clear female voice with a slight breathy edge, doubled in the choruses and joined by a small sing-along backing choir in the final chorus.\nInstrumentation: driving twin electric guitars with palm-muted eighth-note chugs, punchy hybrid drums, bright piano octaves, arpeggiated FM synth, glockenspiel sparkles, a string swell in the pre-chorus and a round electric bass locked to the kick.\nIntro: a lone detuned music box arpeggio over soft tape hiss, then a snare pickup launches the full band. Verses stay light with piano, bass and fingerpicked guitar. Pre-choruses add string swell and 16th-note hats. Choruses are full-band with an anthemic sing-along hook. Bridge drops to half-time with reverse cymbal and a filtered vocal, then the final chorus adds choir and a bell countermelody and ends on a sustained A chord with a short tape stop.\nProduction: glossy modern J-pop mix, wide guitars, tight low end, light sidechain pumping, restrained vocal reverb, tasteful rock drive only — no harsh distortion"
+      }
+    },
+    {
+      "id": "3",
+      "type_id": "core.primitive_string",
+      "x": -220,
+      "y": 710,
+      "widgets": {
+        "value": "[Intro]\n(music box)\n\n[Verse 1]\n夜のディスプレイ　カーソルが踊る\n四角いノードを　指でつないで\nプロンプトひとつ　書きかけては\n消して　また書く　魔法の呪文\n\n[Pre-Chorus]\nキューが回り出す　ドキドキの音\nシードを変えたら　何が生まれる？\n\n[Chorus]\nつながって　ひらけ！　ノードの海\n線と線が　光になる\nレンダリングの向こう側\nわたしだけの　世界が生まれてく\n\n[Verse 2]\nサンプラー回して　ステップ数えて\nCFG ちょっと　上げてみよう\nVAE くぐらせ　ぴかぴかの色\n失敗もぜんぶ　素材になるよ\n\n[Pre-Chorus]\nキューが回り出す　ドキドキの音\nシードを変えたら　何が生まれる？\n\n[Bridge]\n真っ白なキャンバス　ノイズの向こう\nまだ見ぬ絵が　手を振ってる\n\n[Final Chorus]\nつながって　ひらけ！　ノードの海\nぜんぶの線が　歌になる\n保存した PNG の中\n明日のわたしが　笑ってる\n\n[Outro]\nららら…"
+      }
+    },
+    {
+      "id": "4",
+      "type_id": "core.primitive_float",
+      "x": -220,
+      "y": 980,
+      "widgets": {
+        "value": 60
+      }
+    },
+    {
+      "id": "5",
+      "type_id": "core.seed",
+      "x": -220,
+      "y": 1130,
+      "widgets": {
+        "seed": 42
+      }
+    },
+    {
+      "id": "6",
+      "type_id": "ace_music.generate_abc",
+      "x": 310,
+      "y": 60,
+      "widgets": {
+        "max_abc_tokens": 8192,
+        "plan_mode": "generate",
+        "plan_temperature": 1,
+        "plan_top_k": 30,
+        "plan_top_p": 0.9,
+        "plan_repetition_penalty": 1,
+        "plan_penalty_window": 0,
+        "abc_temperature": 0.7,
+        "abc_top_k": 30,
+        "abc_top_p": 0.9,
+        "abc_repetition_penalty": 1.005,
+        "abc_penalty_window": 100,
+        "loop_depth": 2
+      }
+    },
+    {
+      "id": "7",
+      "type_id": "ace_music.text_encode",
+      "x": 310,
+      "y": 690,
+      "widgets": {
+        "use_abc": false,
+        "plan_mode": "use supplied plan",
+        "music_temperature": 1,
+        "music_top_k": 100,
+        "music_top_p": 0.95,
+        "music_repetition_penalty": 1.2,
+        "music_penalty_window": 50,
+        "abc_temperature": 0.7,
+        "abc_top_k": 30,
+        "abc_top_p": 0.9,
+        "abc_repetition_penalty": 1.005,
+        "abc_penalty_window": 100,
+        "loop_depth": 2
+      }
+    },
+    {
+      "id": "8",
+      "type_id": "ace_music.empty_latent_audio",
+      "x": 870,
+      "y": 100,
+      "widgets": {
+        "batch_size": 1
+      }
+    },
+    {
+      "id": "9",
+      "type_id": "core.conditioning_zero_out",
+      "x": 550,
+      "y": 1390,
+      "widgets": {}
+    },
+    {
+      "id": "10",
+      "type_id": "ace_music.ksampler",
+      "x": 880,
+      "y": 430,
+      "widgets": {
+        "steps": 15,
+        "cfg": 1,
+        "sampler_name": "ab3",
+        "scheduler": "simple",
+        "denoise": 1
+      }
+    },
+    {
+      "id": "11",
+      "type_id": "ace_music.vae_decode_audio",
+      "x": 1310,
+      "y": 370,
+      "widgets": {}
+    },
+    {
+      "id": "13",
+      "type_id": "ace_music.save_audio",
+      "x": 1310,
+      "y": 510,
+      "widgets": {
+        "filename_prefix": "audio/ace_music_flash",
+        "format": "mp3",
+        "quality": "V0"
+      }
+    }
+  ],
+  "edges": [
+    {
+      "from_node": "2",
+      "from_port": "value",
+      "to_node": "6",
+      "to_port": "caption"
+    },
+    {
+      "from_node": "3",
+      "from_port": "value",
+      "to_node": "6",
+      "to_port": "lyrics"
+    },
+    {
+      "from_node": "4",
+      "from_port": "value",
+      "to_node": "6",
+      "to_port": "duration"
+    },
+    {
+      "from_node": "5",
+      "from_port": "seed",
+      "to_node": "6",
+      "to_port": "seed"
+    },
+    {
+      "from_node": "1",
+      "from_port": "clip",
+      "to_node": "6",
+      "to_port": "clip"
+    },
+    {
+      "from_node": "2",
+      "from_port": "value",
+      "to_node": "7",
+      "to_port": "caption"
+    },
+    {
+      "from_node": "3",
+      "from_port": "value",
+      "to_node": "7",
+      "to_port": "lyrics"
+    },
+    {
+      "from_node": "4",
+      "from_port": "value",
+      "to_node": "7",
+      "to_port": "duration"
+    },
+    {
+      "from_node": "5",
+      "from_port": "seed",
+      "to_node": "7",
+      "to_port": "seed"
+    },
+    {
+      "from_node": "6",
+      "from_port": "plan",
+      "to_node": "7",
+      "to_port": "plan"
+    },
+    {
+      "from_node": "6",
+      "from_port": "abc",
+      "to_node": "7",
+      "to_port": "abc"
+    },
+    {
+      "from_node": "1",
+      "from_port": "clip",
+      "to_node": "7",
+      "to_port": "clip"
+    },
+    {
+      "from_node": "7",
+      "from_port": "seconds",
+      "to_node": "8",
+      "to_port": "seconds"
+    },
+    {
+      "from_node": "7",
+      "from_port": "conditioning",
+      "to_node": "9",
+      "to_port": "conditioning"
+    },
+    {
+      "from_node": "5",
+      "from_port": "seed",
+      "to_node": "10",
+      "to_port": "seed"
+    },
+    {
+      "from_node": "1",
+      "from_port": "model",
+      "to_node": "10",
+      "to_port": "model"
+    },
+    {
+      "from_node": "7",
+      "from_port": "conditioning",
+      "to_node": "10",
+      "to_port": "positive"
+    },
+    {
+      "from_node": "9",
+      "from_port": "conditioning",
+      "to_node": "10",
+      "to_port": "negative"
+    },
+    {
+      "from_node": "8",
+      "from_port": "latent",
+      "to_node": "10",
+      "to_port": "latent"
+    },
+    {
+      "from_node": "10",
+      "from_port": "latent",
+      "to_node": "11",
+      "to_port": "latent"
+    },
+    {
+      "from_node": "1",
+      "from_port": "vae",
+      "to_node": "11",
+      "to_port": "vae"
+    },
+    {
+      "from_node": "11",
+      "from_port": "audio",
+      "to_node": "13",
+      "to_port": "audio"
+    }
+  ],
+  "unmapped": []
+}

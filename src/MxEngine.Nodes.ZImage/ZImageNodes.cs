@@ -15,7 +15,7 @@ public sealed class ModelSamplingAuraFlowNode : NodeBase
     public override IReadOnlyList<PortDescriptor> Inputs { get; } =
     [
         new("model", PortTypes.Model),
-        new("shift", PortTypes.Number, Optional: true),
+        new("shift", PortTypes.Number, Optional: true, DefaultValue: 3.0f),
     ];
     /// <inheritdoc />
     public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("model", PortTypes.Model)];
@@ -71,8 +71,8 @@ public sealed class ZImageControlNetApplyNode : NodeBase
         new("model", PortTypes.Model),
         new("vae", PortTypes.Vae),
         new("control_image", PortTypes.Image),
-        new("strength", PortTypes.Number, Optional: true),
-        new("control_type", PortTypes.Text, Optional: true),
+        new("strength", PortTypes.Number, Optional: true, DefaultValue: 0.85f),
+        new("control_type", PortTypes.Text, Optional: true, DefaultValue: "depth"),
     ];
     /// <inheritdoc />
     public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("model", PortTypes.Model)];
@@ -108,8 +108,8 @@ public sealed class NunchakuZImageDiTLoaderNode : NodeBase
     /// <inheritdoc />
     public override IReadOnlyList<PortDescriptor> Inputs { get; } =
     [
-        new("model_path", PortTypes.Text),
-        new("cache_threshold", PortTypes.Number, Optional: true),
+        new("model_path", PortTypes.Text, DefaultValue: "", AssetRoot: "diffusion_models"),
+        new("cache_threshold", PortTypes.Number, Optional: true, DefaultValue: 0.0f),
     ];
     /// <inheritdoc />
     public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("model", PortTypes.Model)];
@@ -136,8 +136,8 @@ public sealed class NunchakuZImageLoraLoaderNode : NodeBase
     public override IReadOnlyList<PortDescriptor> Inputs { get; } =
     [
         new("model", PortTypes.Model),
-        new("lora_path", PortTypes.Text),
-        new("strength", PortTypes.Number, Optional: true),
+        new("lora_path", PortTypes.Text, DefaultValue: "", AssetRoot: "loras"),
+        new("strength", PortTypes.Number, Optional: true, DefaultValue: 1.0f),
     ];
     /// <inheritdoc />
     public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("model", PortTypes.Model)];

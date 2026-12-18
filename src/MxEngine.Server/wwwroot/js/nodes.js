@@ -143,6 +143,8 @@ export class MxKSamplerNode extends MxNodeBase {
         { name: 'shift', label: 'Flow Shift', control: 'number', default: 5.0, min: 0.5, max: 10.0, step: 0.5 },
         { name: 'denoise', label: 'Denoise', control: 'number', default: 1.0, min: 0.05, max: 1.0, step: 0.05 },
         { name: 'skip_layers', label: 'Uncond Skip Layers', control: 'text', default: '22' },
+        { name: 'sampler_name', label: 'Sampler', control: 'text', default: 'euler' },
+        { name: 'scheduler', label: 'Scheduler', control: 'text', default: 'simple' },
     ];
 }
 
@@ -294,7 +296,9 @@ export class MxSplitSigmasNode extends MxNodeBase {
 
 export class MxLongCatAvatarToVideoNode extends MxNodeBase {
     static typeId = 'longcat.avatar_to_video';
-    static title = 'LongCat Avatar To Video';
+    static title = 'LongCat Avatar Conditioning + Empty Latent';
+    static experimental = true;
+    static experimentalNote = 'LongCat-Avatar is GPU kernel-verified only; end-to-end video sampling is not wired yet.';
     static category = 'LongCat Avatar';
     static headerColor = '#0369a1';
     static inputPorts = [
@@ -321,6 +325,8 @@ export class MxLongCatAvatarToVideoNode extends MxNodeBase {
 
 export class MxLongCatCacheNode extends MxNodeBase {
     static typeId = 'longcat.cache';
+    static experimental = true;
+    static experimentalNote = 'LongCat-Avatar is GPU kernel-verified only; end-to-end video sampling is not wired yet.';
     static title = 'LongCat Cache';
     static category = 'LongCat Avatar';
     static headerColor = '#0369a1';
@@ -334,6 +340,8 @@ export class MxLongCatCacheNode extends MxNodeBase {
 
 export class MxHyperFlowSigmasNode extends MxNodeBase {
     static typeId = 'minimax.hyperflow_sigmas';
+    static experimental = true;
+    static experimentalNote = 'MiniMax-H3-V8 is GPU kernel-verified only; end-to-end video/audio sampling is not wired yet.';
     static title = 'HyperFlow Sigmas';
     static category = 'MiniMax H3';
     static headerColor = '#9333ea';
@@ -344,7 +352,9 @@ export class MxHyperFlowSigmasNode extends MxNodeBase {
 
 export class MxMiniMaxH3ImageToVideoNode extends MxNodeBase {
     static typeId = 'minimax.image_to_video';
-    static title = 'MiniMax H3 Image To Video (FL2VA)';
+    static title = 'MiniMax H3 Image Conditioning + Empty Latents (FL2VA)';
+    static experimental = true;
+    static experimentalNote = 'MiniMax-H3-V8 is GPU kernel-verified only; end-to-end video/audio sampling is not wired yet.';
     static category = 'MiniMax H3';
     static headerColor = '#9333ea';
     static inputPorts = [
@@ -367,7 +377,9 @@ export class MxMiniMaxH3ImageToVideoNode extends MxNodeBase {
 
 export class MxMiniMaxH3ReferenceToVideoNode extends MxNodeBase {
     static typeId = 'minimax.reference_to_video';
-    static title = 'MiniMax H3 Reference To Video (Ref2VA)';
+    static title = 'MiniMax H3 Reference Conditioning + Empty Latents (Ref2VA)';
+    static experimental = true;
+    static experimentalNote = 'MiniMax-H3-V8 is GPU kernel-verified only; end-to-end video/audio sampling is not wired yet.';
     static category = 'MiniMax H3';
     static headerColor = '#9333ea';
     static inputPorts = [
@@ -391,6 +403,8 @@ export class MxMiniMaxH3ReferenceToVideoNode extends MxNodeBase {
 
 export class MxModelSamplingAuraFlowNode extends MxNodeBase {
     static typeId = 'zimage.sampling_auraflow';
+    static experimental = true;
+    static experimentalNote = 'Z-Image is GPU kernel-verified only; end-to-end sampling is not wired yet.';
     static title = 'Model Sampling AuraFlow';
     static category = 'Z-Image';
     static headerColor = '#0284c7';
@@ -400,8 +414,20 @@ export class MxModelSamplingAuraFlowNode extends MxNodeBase {
 }
 
 export class MxConditioningZeroOutNode extends MxNodeBase {
-    static typeId = 'zimage.conditioning_zero_out';
+    static typeId = 'core.conditioning_zero_out';
     static title = 'Conditioning Zero Out';
+    static category = 'Conditioning';
+    static headerColor = '#fb923c';
+    static inputPorts = [{ name: 'conditioning', type: 'CONDITIONING' }];
+    static outputPorts = [{ name: 'conditioning', type: 'CONDITIONING' }];
+    static widgetSpecs = [];
+}
+
+export class MxLegacyConditioningZeroOutNode extends MxNodeBase {
+    static typeId = 'zimage.conditioning_zero_out';
+    static experimental = true;
+    static experimentalNote = 'Legacy alias of core.conditioning_zero_out kept for old saved workflows.';
+    static title = 'Conditioning Zero Out (legacy zimage alias)';
     static category = 'Z-Image';
     static headerColor = '#0284c7';
     static inputPorts = [{ name: 'conditioning', type: 'CONDITIONING' }];
@@ -411,6 +437,8 @@ export class MxConditioningZeroOutNode extends MxNodeBase {
 
 export class MxZImageControlNetApplyNode extends MxNodeBase {
     static typeId = 'zimage.controlnet_apply';
+    static experimental = true;
+    static experimentalNote = 'Z-Image is GPU kernel-verified only; end-to-end sampling is not wired yet.';
     static title = 'Z-Image ControlNet Apply';
     static category = 'Z-Image';
     static headerColor = '#0284c7';
@@ -428,6 +456,8 @@ export class MxZImageControlNetApplyNode extends MxNodeBase {
 
 export class MxNunchakuZImageDiTLoaderNode extends MxNodeBase {
     static typeId = 'zimage.nunchaku_dit_loader';
+    static experimental = true;
+    static experimentalNote = 'Z-Image is GPU kernel-verified only; end-to-end sampling is not wired yet.';
     static title = 'Nunchaku Z-Image DiT Loader';
     static category = 'Z-Image';
     static headerColor = '#0284c7';
@@ -441,6 +471,8 @@ export class MxNunchakuZImageDiTLoaderNode extends MxNodeBase {
 
 export class MxNunchakuZImageLoraLoaderNode extends MxNodeBase {
     static typeId = 'zimage.nunchaku_lora_loader';
+    static experimental = true;
+    static experimentalNote = 'Z-Image is GPU kernel-verified only; end-to-end sampling is not wired yet.';
     static title = 'Nunchaku Z-Image LoRA Loader';
     static category = 'Z-Image';
     static headerColor = '#0284c7';
@@ -454,6 +486,8 @@ export class MxNunchakuZImageLoraLoaderNode extends MxNodeBase {
 
 export class MxTextEncodeQwenImage21Node extends MxNodeBase {
     static typeId = 'qwen_image.text_encode_21';
+    static experimental = true;
+    static experimentalNote = 'Qwen-Image 2.1 is GPU kernel-verified only; end-to-end sampling is not wired yet.';
     static title = 'Text Encode Qwen-Image 2.1';
     static category = 'Qwen-Image';
     static headerColor = '#d97706';
@@ -468,6 +502,8 @@ export class MxTextEncodeQwenImage21Node extends MxNodeBase {
 
 export class MxQwenImage21CacheNode extends MxNodeBase {
     static typeId = 'qwen_image.cache_21';
+    static experimental = true;
+    static experimentalNote = 'Qwen-Image 2.1 is GPU kernel-verified only; end-to-end sampling is not wired yet.';
     static title = 'Qwen-Image 2.1 Cache';
     static category = 'Qwen-Image';
     static headerColor = '#d97706';
@@ -478,6 +514,8 @@ export class MxQwenImage21CacheNode extends MxNodeBase {
 
 export class MxEmptyYuE2LatentAudioNode extends MxNodeBase {
     static typeId = 'yue2.empty_latent_audio';
+    static experimental = true;
+    static experimentalNote = 'YuE2 is GPU kernel-verified only; end-to-end music generation is not wired yet.';
     static title = 'Empty YuE2 Latent Audio';
     static category = 'YuE2 Music';
     static headerColor = '#059669';
@@ -488,6 +526,8 @@ export class MxEmptyYuE2LatentAudioNode extends MxNodeBase {
 
 export class MxSheetSage2AudioToAbcNode extends MxNodeBase {
     static typeId = 'yue2.sheetsage2_audio_to_abc';
+    static experimental = true;
+    static experimentalNote = 'YuE2/SheetSage2 is GPU kernel-verified only; end-to-end ABC transcription is not wired yet.';
     static title = 'SheetSage2 Audio To ABC';
     static category = 'YuE2 Music';
     static headerColor = '#059669';
@@ -501,6 +541,8 @@ export class MxSheetSage2AudioToAbcNode extends MxNodeBase {
 
 export class MxYuE2GenerateAbcNode extends MxNodeBase {
     static typeId = 'yue2.generate_abc';
+    static experimental = true;
+    static experimentalNote = 'YuE2 is GPU kernel-verified only; end-to-end ABC generation is not wired yet.';
     static title = 'YuE2 Generate ABC';
     static category = 'YuE2 Music';
     static headerColor = '#059669';
@@ -514,6 +556,8 @@ export class MxYuE2GenerateAbcNode extends MxNodeBase {
 
 export class MxYuE2GenerateMusicNode extends MxNodeBase {
     static typeId = 'yue2.generate_music';
+    static experimental = true;
+    static experimentalNote = 'YuE2 is GPU kernel-verified only; end-to-end music conditioning is not wired yet.';
     static title = 'YuE2 Generate Music';
     static category = 'YuE2 Music';
     static headerColor = '#059669';
@@ -529,6 +573,56 @@ export class MxYuE2GenerateMusicNode extends MxNodeBase {
         { name: 'tags', label: 'Genre Tags', control: 'text', default: 'pop, energetic, female vocal' },
         { name: 'lyrics', label: 'Lyrics', control: 'textarea', default: '' },
     ];
+}
+
+export class MxPrimitiveStringNode extends MxNodeBase {
+    static typeId = 'core.primitive_string';
+    static title = 'String (Multiline)';
+    static category = 'Primitives';
+    static headerColor = '#10b981';
+    static inputPorts = [];
+    static outputPorts = [{ name: 'value', type: 'STRING' }];
+    static widgetSpecs = [{ name: 'value', label: 'Value', control: 'textarea', default: '' }];
+}
+
+export class MxPrimitiveIntNode extends MxNodeBase {
+    static typeId = 'core.primitive_int';
+    static title = 'Int';
+    static category = 'Primitives';
+    static headerColor = '#3b82f6';
+    static inputPorts = [];
+    static outputPorts = [{ name: 'value', type: 'INT' }];
+    static widgetSpecs = [{ name: 'value', label: 'Value', control: 'int', default: 0, step: 1 }];
+}
+
+export class MxPrimitiveFloatNode extends MxNodeBase {
+    static typeId = 'core.primitive_float';
+    static title = 'Float';
+    static category = 'Primitives';
+    static headerColor = '#6366f1';
+    static inputPorts = [];
+    static outputPorts = [{ name: 'value', type: 'FLOAT' }];
+    static widgetSpecs = [{ name: 'value', label: 'Value', control: 'number', default: 0, step: 0.1 }];
+}
+
+export class MxPrimitiveBoolNode extends MxNodeBase {
+    static typeId = 'core.primitive_bool';
+    static title = 'Boolean';
+    static category = 'Primitives';
+    static headerColor = '#64748b';
+    static inputPorts = [];
+    static outputPorts = [{ name: 'value', type: 'BOOL' }];
+    static widgetSpecs = [{ name: 'value', label: 'Value', control: 'bool', default: false }];
+}
+
+export class MxSeedNode extends MxNodeBase {
+    static typeId = 'core.seed';
+    static title = 'Seed';
+    static category = 'Primitives';
+    static headerColor = '#3b82f6';
+    static inputPorts = [];
+    static outputPorts = [{ name: 'seed', type: 'INT' }];
+    static widgetSpecs = [{ name: 'seed', label: 'Seed', control: 'int', default: 42, min: 0, step: 1 }];
 }
 
 export function registerBuiltInNodes() {
@@ -561,6 +655,12 @@ export function registerBuiltInNodes() {
         MxMiniMaxH3ReferenceToVideoNode,
         MxModelSamplingAuraFlowNode,
         MxConditioningZeroOutNode,
+        MxLegacyConditioningZeroOutNode,
+        MxPrimitiveStringNode,
+        MxPrimitiveIntNode,
+        MxPrimitiveFloatNode,
+        MxPrimitiveBoolNode,
+        MxSeedNode,
         MxZImageControlNetApplyNode,
         MxNunchakuZImageDiTLoaderNode,
         MxNunchakuZImageLoraLoaderNode,

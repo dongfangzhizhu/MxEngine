@@ -1,0 +1,110 @@
+{
+ "cases": [
+  {
+   "name": "plan",
+   "stage": "plan",
+   "limit": 16,
+   "prefix_len": 91,
+   "sampling": [
+    30,
+    0.9,
+    0.0,
+    0,
+    1.0
+   ],
+   "tokens": [
+    248068,
+    198,
+    65,
+    5022,
+    25,
+    220,
+    16,
+    22,
+    21,
+    198,
+    22622,
+    25,
+    1473,
+    31955,
+    19899,
+    314
+   ],
+   "captured_steps": [
+    0,
+    1
+   ]
+  },
+  {
+   "name": "abc",
+   "stage": "abc",
+   "limit": 16,
+   "prefix_len": 140,
+   "sampling": [
+    30,
+    0.9,
+    0.0,
+    100,
+    1.005
+   ],
+   "tokens": [
+    55,
+    25,
+    16,
+    198,
+    51,
+    25,
+    198,
+    44,
+    25,
+    19,
+    14,
+    19,
+    198,
+    43,
+    25,
+    16
+   ],
+   "captured_steps": [
+    0,
+    1
+   ]
+  },
+  {
+   "name": "music",
+   "stage": "music",
+   "limit": 16,
+   "prefix_len": 136,
+   "sampling": [
+    100,
+    0.95,
+    0.0,
+    50,
+    1.2
+   ],
+   "tokens": [
+    32116,
+    17367,
+    11023,
+    6563,
+    6443,
+    23781,
+    11138,
+    22418,
+    6436,
+    1103,
+    7866,
+    6114,
+    13042,
+    28186,
+    31014,
+    7237
+   ],
+   "captured_steps": [
+    0,
+    1
+   ]
+  }
+ ],
+ "note": "greedy (temperature=0); head_input is the final RMSNorm output [1,2048] bf16; logits are float32 casts of the bf16 matmul"
+}

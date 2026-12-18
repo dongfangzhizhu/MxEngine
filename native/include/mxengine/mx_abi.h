@@ -496,6 +496,34 @@ typedef struct mx_fwht256_quant_i8_desc {
     uint64_t reserved[4];
 } mx_fwht256_quant_i8_desc;
 
+typedef struct mx_fwht256_quant_i8_rmsnorm_desc {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int32_t  rows;
+    int32_t  cols;
+    int32_t  segment_id;
+    float    eps;
+    mx_buf   x;                   /* BF16 [rows, cols] */
+    mx_buf   norm_weight;         /* BF16 [cols], raw zero-centered weight (1+weight) */
+    mx_buf   out_i8;
+    mx_buf   out_scale;           /* F32 [rows] */
+    uint64_t reserved[4];
+} mx_fwht256_quant_i8_rmsnorm_desc;
+
+typedef struct mx_fwht256_quant_i8_swiglu_desc {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int32_t  rows;
+    int32_t  cols;
+    int32_t  segment_id;
+    int32_t  reserved_i32;
+    mx_buf   gate;                /* BF16 [rows, cols] */
+    mx_buf   up;                  /* BF16 [rows, cols] */
+    mx_buf   out_i8;
+    mx_buf   out_scale;           /* F32 [rows] */
+    uint64_t reserved[4];
+} mx_fwht256_quant_i8_swiglu_desc;
+
 typedef struct mx_dequant_i32_desc {
     uint32_t struct_size;
     uint32_t abi_version;
@@ -512,6 +540,8 @@ typedef struct mx_dequant_i32_desc {
 
 MX_API mx_status mx_plan_add_nchw_to_nhwc(mx_plan plan, const mx_nchw_to_nhwc_desc* desc);
 MX_API mx_status mx_plan_add_fwht256_quant_i8(mx_plan plan, const mx_fwht256_quant_i8_desc* desc);
+MX_API mx_status mx_plan_add_fwht256_quant_i8_rmsnorm(mx_plan plan, const mx_fwht256_quant_i8_rmsnorm_desc* desc);
+MX_API mx_status mx_plan_add_fwht256_quant_i8_swiglu(mx_plan plan, const mx_fwht256_quant_i8_swiglu_desc* desc);
 /* Qwen3.5-9B Text Encoder Plan op descriptors (C-12, V-01, V-10) */
 typedef struct mx_dequant_w4a8_desc {
     uint32_t struct_size;
@@ -585,6 +615,232 @@ typedef struct mx_qwen35_gqa_desc {
     uint64_t reserved[4];
 } mx_qwen35_gqa_desc;
 
+/* ABI v0.10 ACE-Music language model op descriptors */
+typedef struct mx_embed_bf16_desc {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int32_t  seq_len;
+    int32_t  dim;
+    int32_t  vocab_size;
+    int32_t  base;
+    int32_t  segment_id;
+    int32_t  reserved_i32;
+    mx_buf   ids;                 /* nullable I32 [seq_len]; null -> base + s */
+    mx_buf   table;               /* BF16 [vocab_size, dim] */
+    mx_buf   out;                 /* BF16 [seq_len, dim] */
+    uint64_t reserved[4];
+} mx_embed_bf16_desc;
+
+typedef struct mx_state_inject_desc {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int32_t  rows;
+    int32_t  hidden_dim;
+    int32_t  first;
+    int32_t  segment_id;
+    float    eps;
+    uint32_t reserved_u32;
+    mx_buf   x;
+    mx_buf   initial;             /* nullable when first == 0 */
+    mx_buf   write_raw;
+    mx_buf   scale;
+    mx_buf   decay;
+    mx_buf   out;
+    uint64_t reserved[4];
+} mx_state_inject_desc;
+
+typedef struct mx_conv1d_k4_state_desc {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int32_t  seq_len;
+    int32_t  channels;
+    int32_t  segment_id;
+    int32_t  reserved_i32;
+    mx_buf   x;
+    mx_buf   weight;
+    mx_buf   state;               /* BF16 [channels, 3] in/out */
+    mx_buf   out;
+    uint64_t reserved[4];
+} mx_conv1d_k4_state_desc;
+
+typedef struct mx_deltanet_state_desc {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int32_t  seq_len;
+    int32_t  segment_id;
+    mx_buf   qkv_conv;
+    mx_buf   z_gate;
+    mx_buf   a_in;
+    mx_buf   b_in;
+    mx_buf   a_log;
+    mx_buf   dt_bias;
+    mx_buf   norm_w;
+    mx_buf   state;               /* F32 [16, 128, 128] in/out */
+    mx_buf   out;
+    uint64_t reserved[4];
+} mx_deltanet_state_desc;
+
+typedef struct mx_gqa_attn_cache_desc {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int32_t  seq_len;
+    int32_t  start_pos;
+    int32_t  capacity;
+    int32_t  causal;
+    int32_t  segment_id;
+    int32_t  reserved_i32;
+    mx_buf   q_and_gate;
+    mx_buf   k_in;
+    mx_buf   v_in;
+    mx_buf   q_norm_w;
+    mx_buf   k_norm_w;
+    mx_buf   k_cache;
+    mx_buf   v_cache;
+    mx_buf   out;
+    mx_buf   pos_buf;             /* nullable I32[1]: device-side start position override */
+    mx_buf   q_rot_out;           /* nullable BF16 [seq, H_Q, D]: post-norm + post-RoPE query */
+    uint64_t reserved[4];
+} mx_gqa_attn_cache_desc;
+
+/* ABI v0.10 ACE-Music DiT / VAE auxiliary op descriptors */
+typedef struct mx_concat_cols_desc {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int32_t  rows;
+    int32_t  total_cols;
+    int32_t  num_src;
+    int32_t  segment_id;
+    int32_t  src_cols[4];
+    int32_t  reserved_i32;
+    mx_buf   src0;
+    mx_buf   src1;
+    mx_buf   src2;
+    mx_buf   src3;
+    mx_buf   out;                 /* BF16 [rows, total_cols] */
+    uint64_t reserved[4];
+} mx_concat_cols_desc;
+
+typedef struct mx_seq_flip_desc {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int32_t  seq_len;
+    int32_t  width;
+    int32_t  segment_id;
+    int32_t  reserved_i32;
+    mx_buf   x;                   /* BF16 [seq_len, width] */
+    mx_buf   out;                 /* BF16 [seq_len, width] */
+    uint64_t reserved[4];
+} mx_seq_flip_desc;
+
+typedef struct mx_folded_snake_desc {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int32_t  channels;
+    int32_t  height;
+    int32_t  width;
+    int32_t  mode;                /* 0 = channelwise (alpha[C]), 1 = last-dim (alpha[W]) */
+    int32_t  segment_id;
+    int32_t  reserved_i32;
+    mx_buf   x;                   /* F32 [channels, height, width] */
+    mx_buf   alpha;               /* F32 [C] or [W] */
+    mx_buf   inverse_beta;        /* F32 [C] or [W] */
+    mx_buf   out;                 /* F32 [channels, height, width] */
+    uint64_t reserved[4];
+} mx_folded_snake_desc;
+
+typedef struct mx_conv_transpose2d_desc {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int32_t  c_in;
+    int32_t  c_out;
+    int32_t  h_in;
+    int32_t  w_in;
+    int32_t  k_h;
+    int32_t  k_w;
+    int32_t  stride_h;
+    int32_t  stride_w;
+    int32_t  pad_h;
+    int32_t  pad_w;
+    int32_t  segment_id;
+    int32_t  reserved_i32;
+    mx_buf   x;                   /* F32 [c_in, h_in, w_in] */
+    mx_buf   weight;              /* F32 [c_in, c_out, k_h, k_w] */
+    mx_buf   bias;                /* nullable F32 [c_out] */
+    mx_buf   out;                 /* F32 [c_out, h_in*stride_h, w_in*stride_w] */
+    uint64_t reserved[4];
+} mx_conv_transpose2d_desc;
+
+typedef struct mx_upsample_nearest_desc {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int32_t  channels;
+    int32_t  h_in;
+    int32_t  w_in;
+    int32_t  scale_h;
+    int32_t  scale_w;
+    int32_t  segment_id;
+    mx_buf   x;                   /* F32 [channels, h_in, w_in] */
+    mx_buf   out;                 /* F32 [channels, h_in*scale_h, w_in*scale_w] */
+    uint64_t reserved[4];
+} mx_upsample_nearest_desc;
+
+typedef struct mx_copy_submatrix_desc {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int32_t  rows;
+    int32_t  cols;
+    int32_t  src_stride_cols;
+    int32_t  src_row_offset;
+    int32_t  src_col_offset;
+    int32_t  segment_id;
+    mx_buf   src;                 /* BF16 [src_rows, src_stride_cols] */
+    mx_buf   out;                 /* BF16 [rows, cols] */
+    uint64_t reserved[4];
+} mx_copy_submatrix_desc;
+
+/* ACE audio VAE bottleneck reshape: [outer*inner, frames] -> [outer, frames, inner] F32. */
+typedef struct mx_split_transpose_desc {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int32_t  outer;
+    int32_t  inner;
+    int32_t  frames;
+    int32_t  segment_id;
+    mx_buf   x;                   /* F32 [outer*inner, frames] */
+    mx_buf   out;                 /* F32 [outer, frames, inner] */
+    uint64_t reserved[4];
+} mx_split_transpose_desc;
+
+/* ACE audio VAE transposed-conv phase scatter: [c_out, h_in, w_in] -> [c_out, h_in*sh, w_in*sw]. */
+typedef struct mx_phase_scatter_desc {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int32_t  c_out;
+    int32_t  h_in;
+    int32_t  w_in;
+    int32_t  stride_h;
+    int32_t  stride_w;
+    int32_t  phase_h;
+    int32_t  phase_w;
+    int32_t  segment_id;
+    mx_buf   src;                 /* F32 [c_out, h_in, w_in] */
+    mx_buf   out;                 /* F32 [c_out, h_in*stride_h, w_in*stride_w] */
+    uint64_t reserved[4];
+} mx_phase_scatter_desc;
+
+typedef struct mx_logits_gemv_bf16_desc {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int32_t  rows;
+    int32_t  k;
+    int32_t  segment_id;
+    int32_t  reserved_i32;
+    mx_buf   x;                   /* BF16 [k] */
+    mx_buf   table;               /* BF16 [rows, k] (slice allowed) */
+    mx_buf   out;                 /* BF16 [rows] (slice allowed) */
+    uint64_t reserved[4];
+} mx_logits_gemv_bf16_desc;
+
 MX_API mx_status mx_plan_add_dequant_i32(mx_plan plan, const mx_dequant_i32_desc* desc);
 MX_API mx_status mx_plan_add_dequant_w4a8(mx_plan plan, const mx_dequant_w4a8_desc* desc);
 MX_API mx_status mx_plan_add_swiglu_pair(mx_plan plan, const mx_elem_binary_desc* desc);
@@ -593,6 +849,20 @@ MX_API mx_status mx_plan_add_rmsnorm_unit_offset(mx_plan plan, const mx_rmsnorm_
 MX_API mx_status mx_plan_add_embed_i8(mx_plan plan, const mx_embed_i8_desc* desc);
 MX_API mx_status mx_plan_add_deltanet(mx_plan plan, const mx_deltanet_desc* desc);
 MX_API mx_status mx_plan_add_qwen35_gqa(mx_plan plan, const mx_qwen35_gqa_desc* desc);
+MX_API mx_status mx_plan_add_embed_bf16(mx_plan plan, const mx_embed_bf16_desc* desc);
+MX_API mx_status mx_plan_add_state_inject(mx_plan plan, const mx_state_inject_desc* desc);
+MX_API mx_status mx_plan_add_conv1d_k4_state(mx_plan plan, const mx_conv1d_k4_state_desc* desc);
+MX_API mx_status mx_plan_add_deltanet_state(mx_plan plan, const mx_deltanet_state_desc* desc);
+MX_API mx_status mx_plan_add_gqa_attn_cache(mx_plan plan, const mx_gqa_attn_cache_desc* desc);
+MX_API mx_status mx_plan_add_logits_gemv_bf16(mx_plan plan, const mx_logits_gemv_bf16_desc* desc);
+MX_API mx_status mx_plan_add_concat_cols(mx_plan plan, const mx_concat_cols_desc* desc);
+MX_API mx_status mx_plan_add_seq_flip(mx_plan plan, const mx_seq_flip_desc* desc);
+MX_API mx_status mx_plan_add_folded_snake(mx_plan plan, const mx_folded_snake_desc* desc);
+MX_API mx_status mx_plan_add_conv_transpose2d(mx_plan plan, const mx_conv_transpose2d_desc* desc);
+MX_API mx_status mx_plan_add_upsample_nearest(mx_plan plan, const mx_upsample_nearest_desc* desc);
+MX_API mx_status mx_plan_add_copy_submatrix(mx_plan plan, const mx_copy_submatrix_desc* desc);
+MX_API mx_status mx_plan_add_split_transpose_f32(mx_plan plan, const mx_split_transpose_desc* desc);
+MX_API mx_status mx_plan_add_phase_scatter_f32(mx_plan plan, const mx_phase_scatter_desc* desc);
 MX_API mx_status mx_plan_add_nhwc_to_nchw(mx_plan plan, const mx_nchw_to_nhwc_desc* desc);
 MX_API mx_status mx_plan_add_conv2d_s2(mx_plan plan, const mx_conv2d_desc* desc);
 MX_API mx_status mx_plan_add_vae_patchify(mx_plan plan, const mx_vae_unpatch_desc* desc);

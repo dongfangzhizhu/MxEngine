@@ -124,6 +124,17 @@
           "MxEngine.Runtime": "[0.1.0-dev, )"
         }
       },
+      "mxengine.models.acemusic": {
+        "type": "Project",
+        "dependencies": {
+          "MxEngine.Formats": "[0.1.0-dev, )",
+          "MxEngine.Interop": "[0.1.0-dev, )",
+          "MxEngine.Models.Abstractions": "[0.1.0-dev, )",
+          "MxEngine.Runtime": "[0.1.0-dev, )",
+          "MxEngine.Sampling": "[0.1.0-dev, )",
+          "MxEngine.Tokenizers": "[0.1.0-dev, )"
+        }
+      },
       "mxengine.models.longcatavatar": {
         "type": "Project",
         "dependencies": {
@@ -237,6 +248,12 @@
           "MxEngine.Nodes.Sdk": "[0.1.0-dev, )"
         }
       },
+      "mxengine.plugins.acemusic": {
+        "type": "Project",
+        "dependencies": {
+          "MxEngine.Nodes.Sdk": "[0.1.0-dev, )"
+        }
+      },
       "mxengine.runtime": {
         "type": "Project",
         "dependencies": {
@@ -257,6 +274,13 @@
           "MxEngine.Platform": "[0.1.0-dev, )"
         }
       },
+      "mxengine.testplugin": {
+        "type": "Project",
+        "dependencies": {
+          "MxEngine.Nodes.Sdk": "[0.1.0-dev, )",
+          "MxEngine.Plugins": "[0.1.0-dev, )"
+        }
+      },
       "mxengine.tokenizers": {
         "type": "Project"
       },
@@ -264,6 +288,8 @@
         "type": "Project",
         "dependencies": {
           "MxEngine.Engine": "[0.1.0-dev, )",
+          "MxEngine.Models.AceMusic": "[0.1.0-dev, )",
+          "MxEngine.Models.LongCatAvatar": "[0.1.0-dev, )",
           "MxEngine.Models.MossImage": "[0.1.0-dev, )",
           "MxEngine.Nodes.Core": "[0.1.0-dev, )",
           "MxEngine.Nodes.LongCatAvatar": "[0.1.0-dev, )",

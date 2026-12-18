@@ -57,3 +57,11 @@ Thumbs.db
 
 # Generated preview images
 bench/*.png
+
+# Local scratch and generated runtime outputs (never commit)
+.tmp/
+/output/
+/output_preset_test/
+
+# Small deterministic ACE golden fixtures required by unit tests
+!tools/golden/ace/*.npz

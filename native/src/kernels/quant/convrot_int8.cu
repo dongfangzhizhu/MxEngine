@@ -126,6 +126,126 @@ __device__ __forceinline__ float warp_max(float v) {
     return v;
 }
 
+__device__ __forceinline__ float warp_sum(float v) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        v += __shfl_down_sync(0xFFFFFFFFu, v, off);
+    }
+    return v;
+}
+
+// Shared epilogue: reduce absmax across the block, write the per-row scale and quantize smem -> int8.
+// Mirrors comfy_kitchen's quantize_int8_rowwise_convrot64 numerics exactly:
+//   scale      = max(absmax * (1/127), 1e-30)
+//   inv_scale  = rcp.approx(bf16(scale))
+//   q          = round_even(bf16(bf16(x) * inv_scale)) clamped to [-128, 127]
+__device__ __forceinline__ void quantize_smem_row_i8(
+    const float* smem, int8_t* o_row, float* out_scale_row, int tid, int cols, float* warp_scratch) {
+    float local_max = 0.0f;
+    for (int i = tid; i < cols; i += 128) {
+        local_max = fmaxf(local_max, fabsf(smem[i]));
+    }
+    local_max = warp_max(local_max);
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    if (lane == 0) warp_scratch[wid] = local_max;
+    __syncthreads();
+    if (tid == 0) {
+        float m = fmaxf(fmaxf(warp_scratch[0], warp_scratch[1]), fmaxf(warp_scratch[2], warp_scratch[3]));
+        const float sc = fmaxf(m * 0.0078740157186985015869f, 1.0e-30f);
+        warp_scratch[0] = sc;
+        *out_scale_row = sc;
+    }
+    __syncthreads();
+    const float sc_bf = __bfloat162float(__float2bfloat16(warp_scratch[0]));
+    float inv_scale;
+    asm("rcp.approx.f32 %0, %1;" : "=f"(inv_scale) : "f"(sc_bf));
+    for (int i = tid; i < cols; i += 128) {
+        const float xb = __bfloat162float(__float2bfloat16(smem[i]));
+        const float prod = __bfloat162float(__float2bfloat16(xb * inv_scale));
+        int q = __float2int_rn(prod);
+        q = max(-128, min(127, q));
+        o_row[i] = static_cast<int8_t>(q);
+    }
+}
+
+// Fused (1+weight) RMSNorm in FP32 + FWHT-256 + per-row INT8 quantization (matches comfy_kitchen's
+// fused ConvRot quantizer: the normalized activation is NOT rounded to BF16 before rotation).
+template <typename T>
+__global__ __launch_bounds__(128) void fwht256_quant_i8_rmsnorm_kernel(
+    const T* __restrict__ x,
+    const T* __restrict__ norm_weight,
+    int8_t* __restrict__ out_i8,
+    float* __restrict__ out_scale,
+    int rows,
+    int cols,
+    float eps) {
+    const int row = blockIdx.x;
+    if (row >= rows) return;
+    extern __shared__ float smem[];
+    __shared__ float warp_scratch[4];
+    const int tid = threadIdx.x;
+    const T* x_row = x + static_cast<size_t>(row) * cols;
+    int8_t* o_row = out_i8 + static_cast<size_t>(row) * cols;
+
+    float local_sq = 0.0f;
+    for (int i = tid; i < cols; i += 128) {
+        const float v = to_f32(x_row[i]);
+        smem[i] = v;
+        local_sq += v * v;
+    }
+    local_sq = warp_sum(local_sq);
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    if (lane == 0) warp_scratch[wid] = local_sq;
+    __syncthreads();
+    const float total_sq = warp_scratch[0] + warp_scratch[1] + warp_scratch[2] + warp_scratch[3];
+    const float inv_rms = rsqrtf(total_sq / static_cast<float>(cols) + eps);
+    for (int i = tid; i < cols; i += 128) {
+        const float w = __bfloat162float(__float2bfloat16(1.0f + to_f32(norm_weight[i])));
+        smem[i] = smem[i] * inv_rms * w;
+    }
+    __syncthreads();
+
+    const int num_groups = cols >> 8;
+    for (int g = 0; g < num_groups; ++g) {
+        convrot_regular_hadamard_256(smem + (g << 8), tid);
+    }
+    quantize_smem_row_i8(smem, o_row, out_scale + row, tid, cols, warp_scratch);
+}
+
+// Fused SiLU(gate) * up in FP32 + FWHT-256 + per-row INT8 quantization (no BF16 round-trip).
+template <typename T>
+__global__ __launch_bounds__(128) void fwht256_quant_i8_swiglu_kernel(
+    const T* __restrict__ gate,
+    const T* __restrict__ up,
+    int8_t* __restrict__ out_i8,
+    float* __restrict__ out_scale,
+    int rows,
+    int cols) {
+    const int row = blockIdx.x;
+    if (row >= rows) return;
+    extern __shared__ float smem[];
+    __shared__ float warp_scratch[4];
+    const int tid = threadIdx.x;
+    const T* gate_row = gate + static_cast<size_t>(row) * cols;
+    const T* up_row = up + static_cast<size_t>(row) * cols;
+    int8_t* o_row = out_i8 + static_cast<size_t>(row) * cols;
+
+    for (int i = tid; i < cols; i += 128) {
+        const float g = to_f32(gate_row[i]);
+        const float u = to_f32(up_row[i]);
+        smem[i] = (g / (1.0f + expf(-g))) * u;
+    }
+    __syncthreads();
+
+    const int num_groups = cols >> 8;
+    for (int g = 0; g < num_groups; ++g) {
+        convrot_regular_hadamard_256(smem + (g << 8), tid);
+    }
+    quantize_smem_row_i8(smem, o_row, out_scale + row, tid, cols, warp_scratch);
+}
+
 /*
  * Fused single-pass FWHT-256 + dynamic per-row symmetric INT8 quantization (P-08 #1).
  * One block (128 threads) processes one row of length `cols` (multiple of 256, up to 8192):
@@ -177,17 +297,21 @@ __global__ __launch_bounds__(128) void fwht256_quant_i8_rowwise_kernel(
         float m = (lane < 4) ? warp_maxes[lane] : 0.0f;
         m = warp_max(m);
         if (lane == 0) {
-            const float sc = fmaxf(m, 1e-8f) / 127.0f;
+            const float sc = fmaxf(m * 0.0078740157186985015869f, 1.0e-30f);
             warp_maxes[0] = sc;
             out_scale[row] = sc;
         }
     }
     __syncthreads();
 
-    const float inv_scale = 1.0f / warp_maxes[0];
+    const float sc_bf = __bfloat162float(__float2bfloat16(warp_maxes[0]));
+    float inv_scale;
+    asm("rcp.approx.f32 %0, %1;" : "=f"(inv_scale) : "f"(sc_bf));
     for (int i = tid; i < cols; i += 128) {
-        int q = __float2int_rn(smem[i] * inv_scale);
-        q = max(-127, min(127, q));
+        const float xb = __bfloat162float(__float2bfloat16(smem[i]));
+        const float prod = __bfloat162float(__float2bfloat16(xb * inv_scale));
+        int q = __float2int_rn(prod);
+        q = max(-128, min(127, q));
         o_row[i] = static_cast<int8_t>(q);
     }
 }
@@ -231,22 +355,28 @@ __global__ __launch_bounds__(128) void fwht256_quant_i8_wide_kernel(
         float m = (lane < 4) ? warp_maxes[lane] : 0.0f;
         m = warp_max(m);
         if (lane == 0) {
-            const float sc = fmaxf(m, 1e-8f) / 127.0f;
+            const float sc = fmaxf(m * 0.0078740157186985015869f, 1.0e-30f);
             warp_maxes[0] = sc;
             out_scale[row] = sc;
         }
     }
     __syncthreads();
 
-    const float inv_scale = 1.0f / warp_maxes[0];
+    const float sc_bf = __bfloat162float(__float2bfloat16(warp_maxes[0]));
+    float inv_scale;
+    asm("rcp.approx.f32 %0, %1;" : "=f"(inv_scale) : "f"(sc_bf));
     for (int g = 0; g < num_groups; ++g) {
         const int g_base = g << 8;
         s[tid]       = to_f32(x_row[g_base + tid]);
         s[tid + 128] = to_f32(x_row[g_base + tid + 128]);
         __syncthreads();
         convrot_regular_hadamard_256(s, tid);
-        int q0 = max(-127, min(127, __float2int_rn(s[tid] * inv_scale)));
-        int q1 = max(-127, min(127, __float2int_rn(s[tid + 128] * inv_scale)));
+        const float xb0 = __bfloat162float(__float2bfloat16(s[tid]));
+        const float xb1 = __bfloat162float(__float2bfloat16(s[tid + 128]));
+        int q0 = __float2int_rn(__bfloat162float(__float2bfloat16(xb0 * inv_scale)));
+        int q1 = __float2int_rn(__bfloat162float(__float2bfloat16(xb1 * inv_scale)));
+        q0 = max(-128, min(127, q0));
+        q1 = max(-128, min(127, q1));
         o_row[g_base + tid]       = static_cast<int8_t>(q0);
         o_row[g_base + tid + 128] = static_cast<int8_t>(q1);
         __syncthreads();
@@ -270,7 +400,7 @@ __global__ __launch_bounds__(256) void dequant_i32_to_out_kernel(
     if (idx >= total) return;
     const int r = static_cast<int>(idx / static_cast<size_t>(cols));
     const int c = static_cast<int>(idx % static_cast<size_t>(cols));
-    const float val = static_cast<float>(c_i32[idx]) * (x_scale[r] * w_scale[c]);
+    const float val = static_cast<float>(c_i32[idx]) * x_scale[r] * w_scale[c];
     out[idx] = from_f32<T>(val);
 }
 
@@ -321,6 +451,77 @@ mx_status launch_fwht256_quant_i8(
     cudaError_t err = cudaGetLastError();
     nvtxRangePop();
     return mx::detail::map_cuda_error(err, "fwht256_quant_i8_rowwise_kernel");
+}
+
+mx_status launch_fwht256_quant_i8_rmsnorm(
+    cudaStream_t stream,
+    int32_t in_dtype,
+    const void* x,
+    const void* norm_weight,
+    int8_t* out_i8,
+    float* out_scale,
+    int32_t rows,
+    int32_t cols,
+    float eps) noexcept {
+    if (rows <= 0 || cols <= 0 || (cols % 256) != 0 || cols > 8192 || !x || !norm_weight || !out_i8 || !out_scale) {
+        mx::detail::set_last_error("invalid arguments to launch_fwht256_quant_i8_rmsnorm (cols must be multiple of 256, <= 8192)");
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    nvtxRangePushA("quant.fwht256_quant_i8_rmsnorm");
+    const dim3 grid(static_cast<unsigned int>(rows));
+    const dim3 block(128);
+    const size_t smem_bytes = static_cast<size_t>(cols) * sizeof(float);
+    if (in_dtype == MX_DTYPE_BF16) {
+        fwht256_quant_i8_rmsnorm_kernel<__nv_bfloat16><<<grid, block, smem_bytes, stream>>>(
+            static_cast<const __nv_bfloat16*>(x), static_cast<const __nv_bfloat16*>(norm_weight),
+            out_i8, out_scale, rows, cols, eps);
+    } else if (in_dtype == MX_DTYPE_F32) {
+        fwht256_quant_i8_rmsnorm_kernel<float><<<grid, block, smem_bytes, stream>>>(
+            static_cast<const float*>(x), static_cast<const float*>(norm_weight),
+            out_i8, out_scale, rows, cols, eps);
+    } else {
+        nvtxRangePop();
+        mx::detail::set_last_error("unsupported in_dtype for fwht256_quant_i8_rmsnorm");
+        return MX_ERR_UNSUPPORTED;
+    }
+    cudaError_t err = cudaGetLastError();
+    nvtxRangePop();
+    return mx::detail::map_cuda_error(err, "fwht256_quant_i8_rmsnorm_kernel");
+}
+
+mx_status launch_fwht256_quant_i8_swiglu(
+    cudaStream_t stream,
+    int32_t in_dtype,
+    const void* gate,
+    const void* up,
+    int8_t* out_i8,
+    float* out_scale,
+    int32_t rows,
+    int32_t cols) noexcept {
+    if (rows <= 0 || cols <= 0 || (cols % 256) != 0 || cols > 8192 || !gate || !up || !out_i8 || !out_scale) {
+        mx::detail::set_last_error("invalid arguments to launch_fwht256_quant_i8_swiglu (cols must be multiple of 256, <= 8192)");
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    nvtxRangePushA("quant.fwht256_quant_i8_swiglu");
+    const dim3 grid(static_cast<unsigned int>(rows));
+    const dim3 block(128);
+    const size_t smem_bytes = static_cast<size_t>(cols) * sizeof(float);
+    if (in_dtype == MX_DTYPE_BF16) {
+        fwht256_quant_i8_swiglu_kernel<__nv_bfloat16><<<grid, block, smem_bytes, stream>>>(
+            static_cast<const __nv_bfloat16*>(gate), static_cast<const __nv_bfloat16*>(up),
+            out_i8, out_scale, rows, cols);
+    } else if (in_dtype == MX_DTYPE_F32) {
+        fwht256_quant_i8_swiglu_kernel<float><<<grid, block, smem_bytes, stream>>>(
+            static_cast<const float*>(gate), static_cast<const float*>(up),
+            out_i8, out_scale, rows, cols);
+    } else {
+        nvtxRangePop();
+        mx::detail::set_last_error("unsupported in_dtype for fwht256_quant_i8_swiglu");
+        return MX_ERR_UNSUPPORTED;
+    }
+    cudaError_t err = cudaGetLastError();
+    nvtxRangePop();
+    return mx::detail::map_cuda_error(err, "fwht256_quant_i8_swiglu_kernel");
 }
 
 mx_status launch_dequant_i32_to_out(

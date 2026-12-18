@@ -13,6 +13,7 @@ using MxEngine.Nodes.Sdk;
 using MxEngine.Nodes.YuE2;
 using MxEngine.Nodes.ZImage;
 using MxEngine.Platform;
+using MxEngine.Plugins;
 using MxEngine.Runtime;
 using MxEngine.Tokenizers;
 
@@ -21,12 +22,14 @@ namespace MxEngine.Worker;
 /// <summary>
 /// Isolated GPU inference Worker process (AGENTS.md C-17, C-20, A-60..A-65).
 /// Runs startup self-check before accepting jobs; handles versioned NDJSON IPC commands on stdin/stdout.
+/// Supports <c>--plugins-dir</c> to load isolated plugins (AGENTS.md A-56..A-59).
 /// </summary>
 public static class Program
 {
     private const int SelfCheckFailedExitCode = 71;
+    private const int PluginLoadFailedExitCode = 72;
 
-    /// <summary>Worker entry point supporting <c>--ipc</c> and <c>--self-check</c>.</summary>
+    /// <summary>Worker entry point supporting <c>--ipc</c>, <c>--self-check</c>, and <c>--plugins-dir</c>.</summary>
     public static int Main(string[] args)
     {
         bool ipcMode = args.Contains("--ipc", StringComparer.OrdinalIgnoreCase);
@@ -40,9 +43,49 @@ public static class Program
 
         MxContextHandle? ctx = null;
         MossImageHostServices? host = null;
+        PluginHost? pluginHost = null;
 
         try
         {
+            // A-56..A-59: load plugins before readiness; failures refuse startup (C-20, no "sick" startup).
+            string? pluginsDirArg = FindArgValue(args, "--plugins-dir");
+            if (!string.IsNullOrWhiteSpace(pluginsDirArg))
+            {
+                try
+                {
+                    pluginHost = PluginHost.LoadFromDirectories(SplitPluginDirs(pluginsDirArg));
+                    s_nodeFactory = MergeNodeFactories(pluginHost);
+                    if (pluginHost.ModelFamilyProviders.Count > 0)
+                    {
+                        // E-06: validate plugin model family providers against built-ins before serving (C-20).
+                        ModelFamilyRegistry probeRegistry = BuiltInModelFamilies.CreateRegistry(host: null);
+                        probeRegistry.RegisterRange(pluginHost.ModelFamilyProviders);
+                    }
+                    foreach (LoadedPlugin plugin in pluginHost.Plugins)
+                    {
+                        Console.Error.WriteLine(
+                            $"[MxEngine.Worker] Loaded plugin {plugin.Manifest.PluginId} v{plugin.Manifest.Version} " +
+                            $"({plugin.NodeFactories.Count} nodes, {plugin.ModelFamilyProviders.Count} model families): " +
+                            $"{string.Join(", ", plugin.NodeFactories.Keys.OrderBy(static k => k, StringComparer.Ordinal))}");
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Console.Error.WriteLine(JsonSerializer.Serialize(new
+                    {
+                        error = "plugin_load_failed",
+                        error_type = ex.GetType().Name,
+                        message = ex.Message,
+                        plugins_dir = pluginsDirArg,
+                    }));
+                    return PluginLoadFailedExitCode;
+                }
+            }
+            else
+            {
+                s_nodeFactory = s_builtInNodeFactory;
+            }
+
             if (!skipGpuInit)
             {
                 string? nativeLib = FindArgValue(args, "--native-lib");
@@ -83,7 +126,13 @@ public static class Program
                 WorkerPid: Environment.ProcessId)));
             Console.Out.Flush();
 
-            var executor = new GraphExecutor();
+            // A-48: executor gets a port registry containing built-in + plugin-declared port types.
+            var portRegistry = new PortTypeRegistry();
+            if (pluginHost is not null)
+            {
+                foreach (string portType in pluginHost.PortTypes) portRegistry.Register(portType);
+            }
+            var executor = new GraphExecutor(portRegistry);
             string? line;
             while ((line = Console.In.ReadLine()) is not null)
             {
@@ -108,6 +157,16 @@ public static class Program
                         resp = new WorkerIpcResponse(
                             WorkerIpcProtocol.CurrentVersion, req.RequestId, Success: true, WorkerPid: Environment.ProcessId);
                     }
+                    else if (req.Command == "nodes")
+                    {
+                        resp = new WorkerIpcResponse(
+                            WorkerIpcProtocol.CurrentVersion,
+                            req.RequestId,
+                            Success: true,
+                            WorkerPid: Environment.ProcessId,
+                            Nodes: BuildNodeCatalog(pluginHost),
+                            ComfyMappings: BuildComfyMappings(pluginHost));
+                    }
                     else if (req.Command == "t2i")
                     {
                         if (ctx is null || req.T2I is null)
@@ -122,28 +181,31 @@ public static class Program
                             BpeTokenizer? tok = !string.IsNullOrWhiteSpace(req.T2I.TokenizerDir) && Directory.Exists(req.T2I.TokenizerDir)
                                 ? BpeTokenizer.LoadFromDirectory(req.T2I.TokenizerDir)
                                 : null;
-                            host ??= new MossImageHostServices(ctx, tok);
-                            resp = ExecuteT2I(ctx, host, executor, req.RequestId, req.T2I);
+                            host ??= new MossImageHostServices(ctx, tok, pluginHost?.ModelFamilyProviders);
+                            resp = ExecuteT2I(ctx, host, executor, pluginHost, req.RequestId, req.T2I);
                         }
                     }
                     else if (req.Command == "workflow")
                     {
-                        if (ctx is null || string.IsNullOrWhiteSpace(req.WorkflowJson))
+                        if (string.IsNullOrWhiteSpace(req.WorkflowJson))
                         {
                             resp = new WorkerIpcResponse(
                                 WorkerIpcProtocol.CurrentVersion, req.RequestId, Success: false,
-                                ErrorCode: "INVALID_STATE", ErrorMessage: "GPU context or workflow_json missing.",
+                                ErrorCode: "INVALID_STATE", ErrorMessage: "workflow_json missing.",
                                 WorkerPid: Environment.ProcessId);
                         }
                         else
                         {
                             string? modelsDir = FindArgValue(args, "--models-dir");
                             string? tokDir = FindArgValue(args, "--tokenizer-dir");
-                            BpeTokenizer? tok = !string.IsNullOrWhiteSpace(tokDir) && Directory.Exists(tokDir)
+                            BpeTokenizer? tok = ctx is not null && !string.IsNullOrWhiteSpace(tokDir) && Directory.Exists(tokDir)
                                 ? BpeTokenizer.LoadFromDirectory(tokDir)
                                 : null;
-                            host ??= new MossImageHostServices(ctx, tok);
-                            resp = ExecuteDynamicWorkflow(ctx, host, executor, req.RequestId, req.WorkflowJson, modelsDir);
+                            if (ctx is not null)
+                            {
+                                host ??= new MossImageHostServices(ctx, tok, pluginHost?.ModelFamilyProviders);
+                            }
+                            resp = ExecuteDynamicWorkflow(ctx, host, executor, pluginHost, req.RequestId, req.WorkflowJson, modelsDir);
                         }
                     }
                     else
@@ -171,6 +233,7 @@ public static class Program
         }
         finally
         {
+            pluginHost?.Dispose();
             host?.Dispose();
             ctx?.Dispose();
         }
@@ -180,6 +243,7 @@ public static class Program
         MxContextHandle ctx,
         MossImageHostServices host,
         GraphExecutor executor,
+        PluginHost? pluginHost,
         string requestId,
         T2IJobPayload job)
     {
@@ -240,14 +304,7 @@ public static class Program
             edges.Add(new("load_dit", "model", "sample", "model"));
         }
 
-        var services = new Dictionary<Type, object>
-        {
-            [typeof(IModelAssetLoader)] = host,
-            [typeof(IDiffusionSamplerService)] = host,
-            [typeof(IMediaCodecService)] = new DefaultMediaCodecService(),
-        };
-
-        _ = executor.Execute(new WorkflowGraph(FormatVersion: 1, nodes, edges), services);
+        _ = executor.Execute(new WorkflowGraph(FormatVersion: 1, nodes, edges), BuildServices(host, pluginHost));
         sw.Stop();
 
         MxMemStats mem = new()
@@ -265,13 +322,14 @@ public static class Program
             ElapsedMs: sw.Elapsed.TotalMilliseconds,
             WeightVramBytes: mem.WeightCurrentBytes,
             ActPeakVramBytes: mem.ActivationPeakBytes,
-            WorkerPid: Environment.ProcessId);
+            WorkerPid: Environment.ProcessId,
+            Artifacts: [new ArtifactInfo(job.OutputPath, InferArtifactKind(job.OutputPath))]);
     }
 
-    /// <summary>Exposes the complete Worker node factory table for WebUI-to-Worker parity verification (Audit S0-01).</summary>
+    /// <summary>Exposes the active Worker node factory table for WebUI-to-Worker parity verification (Audit S0-01).</summary>
     public static IReadOnlyDictionary<string, Func<NodeBase>> RegisteredNodeFactories => s_nodeFactory;
 
-    private static readonly Dictionary<string, Func<NodeBase>> s_nodeFactory = new(StringComparer.Ordinal)
+    private static readonly Dictionary<string, Func<NodeBase>> s_builtInNodeFactory = new(StringComparer.Ordinal)
     {
         // MOSS-Image & Core Image
         ["moss_image.text_encoder_loader"] = static () => new MossImageTextEncoderLoaderNode(),
@@ -286,6 +344,13 @@ public static class Program
         ["core.ksampler"] = static () => new KSamplerNode(),
         ["core.vae_decode"] = static () => new VaeDecodeNode(),
         ["core.save_image"] = static () => new SaveImageNode(),
+        // Generic primitives (E-14)
+        ["core.primitive_string"] = static () => new PrimitiveStringNode(),
+        ["core.primitive_int"] = static () => new PrimitiveIntNode(),
+        ["core.primitive_float"] = static () => new PrimitiveFloatNode(),
+        ["core.primitive_bool"] = static () => new PrimitiveBooleanNode(),
+        ["core.seed"] = static () => new SeedNode(),
+        ["core.conditioning_zero_out"] = static () => new MxEngine.Nodes.Core.ConditioningZeroOutNode(),
         // Shared Video / Audio / Schedule Core Nodes
         ["core.load_audio"] = static () => new LoadAudioNode(),
         ["core.save_audio"] = static () => new SaveAudioNode(),
@@ -305,7 +370,7 @@ public static class Program
         ["minimax.reference_to_video"] = static () => new MiniMaxH3ReferenceToVideoNode(),
         // Z-Image (V6 / ControlNet / Nunchaku)
         ["zimage.sampling_auraflow"] = static () => new ModelSamplingAuraFlowNode(),
-        ["zimage.conditioning_zero_out"] = static () => new ConditioningZeroOutNode(),
+        ["zimage.conditioning_zero_out"] = static () => new MxEngine.Nodes.ZImage.ConditioningZeroOutNode(),
         ["zimage.controlnet_apply"] = static () => new ZImageControlNetApplyNode(),
         ["zimage.nunchaku_dit_loader"] = static () => new NunchakuZImageDiTLoaderNode(),
         ["zimage.nunchaku_lora_loader"] = static () => new NunchakuZImageLoraLoaderNode(),
@@ -319,10 +384,54 @@ public static class Program
         ["yue2.generate_music"] = static () => new YuE2GenerateMusicNode(),
     };
 
+    private static Dictionary<string, Func<NodeBase>> s_nodeFactory = s_builtInNodeFactory;
+
+    private static Dictionary<string, Func<NodeBase>> MergeNodeFactories(PluginHost pluginHost)
+    {
+        var merged = new Dictionary<string, Func<NodeBase>>(s_builtInNodeFactory, StringComparer.Ordinal);
+        foreach ((string typeId, Func<NodeBase> factory) in pluginHost.NodeFactories)
+        {
+            if (!merged.TryAdd(typeId, factory))
+            {
+                throw new InvalidDataException($"Plugin node type_id '{typeId}' collides with a built-in node.");
+            }
+        }
+        return merged;
+    }
+
+    private static string[] SplitPluginDirs(string raw) =>
+        raw.Split([Path.PathSeparator, ';'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+
+    private static Dictionary<Type, object> BuildServices(MossImageHostServices? host, PluginHost? pluginHost)
+    {
+        var services = new Dictionary<Type, object>
+        {
+            [typeof(IMediaCodecService)] = new DefaultMediaCodecService(),
+        };
+        if (host is not null)
+        {
+            services[typeof(IModelAssetLoader)] = host;
+            services[typeof(IDiffusionSamplerService)] = host;
+            services[typeof(IAceMusicCheckpointLoader)] = host;
+            services[typeof(IAceMusicLlmService)] = host;
+            services[typeof(IAceMusicConditioningService)] = host;
+            services[typeof(IAceMusicSamplerService)] = host;
+        }
+        if (pluginHost is not null)
+        {
+            foreach ((Type serviceType, object instance) in pluginHost.ResolveServices(services))
+            {
+                services[serviceType] = instance;
+            }
+        }
+        return services;
+    }
+
     private static WorkerIpcResponse ExecuteDynamicWorkflow(
-        MxContextHandle ctx,
-        MossImageHostServices host,
+        MxContextHandle? ctx,
+        MossImageHostServices? host,
         GraphExecutor executor,
+        PluginHost? pluginHost,
         string requestId,
         string workflowJson,
         string? modelsDir)
@@ -357,18 +466,14 @@ public static class Program
             {
                 foreach (KeyValuePair<string, JsonNode?> kv in wObj)
                 {
-                    literals[kv.Key] = ConvertWidgetValue(typeId, kv.Key, kv.Value, modelsDir);
+                    if (kv.Value is null) continue; // treat explicit null as omitted so descriptor defaults apply
+                    literals[kv.Key] = ConvertWidgetValue(nodeInst, kv.Key, kv.Value, modelsDir);
                 }
             }
 
-            // Fill standard defaults for EmptyLatentNode if omitted by WebUI
-            if (typeId == "core.empty_latent")
-            {
-                literals.TryAdd("batch_size", 1);
-                literals.TryAdd("channels", 128);
-                literals.TryAdd("downsample", 16);
-                literals.TryAdd("model_family", "moss_image_r4");
-            }
+            // Audit P1-02: apply server-side defaults declared on each node's PortDescriptor so API/imported
+            // workflows behave identically to WebUI submissions (single source of truth lives with the node).
+            ApplyNodeDefaults(nodeInst, literals);
 
             nodes.Add(new GraphNodeInstance(id, nodeInst, literals));
         }
@@ -384,31 +489,31 @@ public static class Program
                 eObj["to_port"]!.GetValue<string>()));
         }
 
-        var services = new Dictionary<Type, object>
-        {
-            [typeof(IModelAssetLoader)] = host,
-            [typeof(IDiffusionSamplerService)] = host,
-            [typeof(IMediaCodecService)] = new DefaultMediaCodecService(),
-        };
-
-        GraphExecutionResult result = executor.Execute(new WorkflowGraph(FormatVersion: 1, nodes, edges), services);
+        GraphExecutionResult result = executor.Execute(new WorkflowGraph(FormatVersion: 1, nodes, edges), BuildServices(host, pluginHost));
         sw.Stop();
 
-        string? savedPath = null;
+        var artifacts = new List<ArtifactInfo>();
+        var seenPaths = new HashSet<string>(StringComparer.Ordinal);
         foreach (IReadOnlyDictionary<string, object?> outMap in result.Outputs.Values)
         {
-            if (outMap.TryGetValue("saved_path", out object? sp) && sp is string s)
+            if (outMap.TryGetValue("saved_path", out object? sp) && sp is string s &&
+                !string.IsNullOrWhiteSpace(s) && seenPaths.Add(s))
             {
-                savedPath = s;
+                artifacts.Add(new ArtifactInfo(s, InferArtifactKind(s)));
             }
         }
+        string? savedPath = artifacts.Count > 0 ? artifacts[^1].Path : null;
 
-        MxMemStats mem = new()
+        MxMemStats mem = new();
+        if (ctx is not null)
         {
-            StructSize = (uint)Marshal.SizeOf<MxMemStats>(),
-            AbiVersion = MxNativeMethods.ExpectedAbiVersion,
-        };
-        _ = MxNativeMethods.ContextMemStats(ctx, ref mem);
+            mem = new MxMemStats
+            {
+                StructSize = (uint)Marshal.SizeOf<MxMemStats>(),
+                AbiVersion = MxNativeMethods.ExpectedAbiVersion,
+            };
+            _ = MxNativeMethods.ContextMemStats(ctx, ref mem);
+        }
 
         return new WorkerIpcResponse(
             WorkerIpcProtocol.CurrentVersion,
@@ -418,40 +523,183 @@ public static class Program
             ElapsedMs: sw.Elapsed.TotalMilliseconds,
             WeightVramBytes: mem.WeightCurrentBytes,
             ActPeakVramBytes: mem.ActivationPeakBytes,
-            WorkerPid: Environment.ProcessId);
+            WorkerPid: Environment.ProcessId,
+            Artifacts: artifacts.Count > 0 ? artifacts : null);
     }
 
-    private static object? ConvertWidgetValue(string typeId, string key, JsonNode? val, string? modelsDir)
+    /// <summary>
+    /// Fills omitted literal inputs from <see cref="PortDescriptor.DefaultValue"/> declarations (Audit P1-02).
+    /// Exposed for unit verification that direct Worker submissions match WebUI defaults.
+    /// </summary>
+    public static void ApplyNodeDefaults(NodeBase node, IDictionary<string, object?> literals)
     {
-        if (val is null) return null;
-        if (val is JsonValue jv)
+        ArgumentNullException.ThrowIfNull(node);
+        ArgumentNullException.ThrowIfNull(literals);
+        foreach (PortDescriptor input in node.Inputs)
         {
-            if (jv.TryGetValue(out string? s))
+            if (input.DefaultValue is not null && !literals.ContainsKey(input.Name))
             {
-                if (!string.IsNullOrWhiteSpace(modelsDir) && !Path.IsPathRooted(s))
+                literals[input.Name] = input.DefaultValue;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Descriptor-driven widget coercion (E-05): uses each input's <see cref="PortDescriptor.ResolveValueKind"/>
+    /// and <see cref="PortDescriptor.AssetRoot"/> instead of hardcoded key-name or typeId tables.
+    /// Exposed for unit and plugin verification.
+    /// </summary>
+    public static object? ConvertWidgetValue(NodeBase node, string key, JsonNode? val, string? modelsDir = null)
+    {
+        ArgumentNullException.ThrowIfNull(node);
+        if (val is null) return null;
+        PortDescriptor? port = node.Inputs.FirstOrDefault(p => string.Equals(p.Name, key, StringComparison.Ordinal));
+        if (val is not JsonValue jv)
+        {
+            return val.ToJsonString();
+        }
+
+        if (port is null)
+        {
+            // Undeclared extra widget: preserve JSON primitive shape without key-name hardcoding.
+            if (jv.TryGetValue(out string? extraString)) return extraString;
+            if (jv.TryGetValue(out bool extraBool)) return extraBool;
+            if (jv.TryGetValue(out long extraLong)) return extraLong;
+            if (jv.TryGetValue(out double extraDouble)) return (float)extraDouble;
+            return val.ToJsonString();
+        }
+
+        string kind = port.ResolveValueKind();
+        switch (kind)
+        {
+            case PortValueKinds.Path:
+            {
+                if (!jv.TryGetValue(out string? s))
                 {
-                    string? sub = (typeId, key) switch
-                    {
-                        ("moss_image.text_encoder_loader", "text_encoder_path") => "text_encoders",
-                        ("moss_image.dit_loader", "checkpoint_path") => "diffusion_models",
-                        ("moss_image.vae_loader", "vae_path") => "vae",
-                        ("core.lora_loader", "lora_path") => "loras",
-                        _ => null,
-                    };
-                    if (sub is not null)
-                    {
-                        string candidate = Path.Combine(modelsDir, sub, s);
-                        if (File.Exists(candidate)) return candidate;
-                    }
+                    throw new InvalidDataException($"Widget '{key}' on '{node.TypeId}' expects a string path.");
+                }
+                if (!string.IsNullOrWhiteSpace(modelsDir) && !string.IsNullOrWhiteSpace(port.AssetRoot) && !Path.IsPathRooted(s))
+                {
+                    string candidate = Path.Combine(modelsDir, port.AssetRoot, s);
+                    if (File.Exists(candidate)) return candidate;
+                    string flat = Path.Combine(modelsDir, s);
+                    if (File.Exists(flat)) return flat;
                 }
                 return s;
             }
-            if (key == "seed" && jv.TryGetValue(out long l)) return l;
-            if ((key is "width" or "height" or "steps" or "batch_size" or "channels" or "downsample") && jv.TryGetValue(out int i)) return i;
-            if (jv.TryGetValue(out double d)) return (float)d;
-            if (jv.TryGetValue(out bool b)) return b;
+            case PortValueKinds.Whole:
+            {
+                if (jv.TryGetValue(out int i)) return i;
+                if (jv.TryGetValue(out long l) && l is >= int.MinValue and <= int.MaxValue) return (int)l;
+                if (jv.TryGetValue(out double d) && d == Math.Truncate(d) && d is >= int.MinValue and <= int.MaxValue) return (int)d;
+                throw new InvalidDataException($"Widget '{key}' on '{node.TypeId}' expects an int value.");
+            }
+            case PortValueKinds.WideInteger:
+            {
+                if (jv.TryGetValue(out long l)) return l;
+                if (jv.TryGetValue(out int i)) return (long)i;
+                if (jv.TryGetValue(out double d) && d == Math.Truncate(d)) return (long)d;
+                throw new InvalidDataException($"Widget '{key}' on '{node.TypeId}' expects an int64 value.");
+            }
+            case PortValueKinds.RealNumber:
+            {
+                if (jv.TryGetValue(out double d)) return (float)d;
+                if (jv.TryGetValue(out long l)) return (float)l;
+                throw new InvalidDataException($"Widget '{key}' on '{node.TypeId}' expects a float value.");
+            }
+            case PortValueKinds.Bool:
+            {
+                if (jv.TryGetValue(out bool b)) return b;
+                throw new InvalidDataException($"Widget '{key}' on '{node.TypeId}' expects a bool value.");
+            }
+            default:
+            {
+                if (jv.TryGetValue(out string? s)) return s;
+                return val.ToJsonString();
+            }
         }
-        return val.ToJsonString();
+    }
+
+    private static List<NodeCatalogEntry> BuildNodeCatalog(PluginHost? pluginHost)
+    {
+        var entries = new List<NodeCatalogEntry>(s_nodeFactory.Count);
+        foreach ((string typeId, Func<NodeBase> factory) in s_nodeFactory.OrderBy(static kv => kv.Key, StringComparer.Ordinal))
+        {
+            NodeBase node = factory();
+            var inputs = node.Inputs.Select(ToCatalogPort).ToList();
+            var outputs = node.Outputs.Select(ToCatalogPort).ToList();
+            List<NodeCatalogWidget> widgets = BuildWidgets(node);
+            string source = pluginHost?.GetPluginIdForNodeType(typeId) ?? "builtin";
+            entries.Add(new NodeCatalogEntry(
+                node.TypeId,
+                node.DisplayName,
+                node.Category,
+                node.Version,
+                node.IsDeterministic,
+                node.HasSideEffects,
+                inputs,
+                outputs,
+                widgets,
+                source));
+        }
+        return entries;
+    }
+
+    private static NodeCatalogPort ToCatalogPort(PortDescriptor port) =>
+        new(port.Name, port.PortType, port.Optional, port.DefaultValue, port.ResolveValueKind(), port.AssetRoot);
+
+    private static List<NodeCatalogWidget> BuildWidgets(NodeBase node)
+    {
+        if (node.Widgets.Count > 0)
+        {
+            return node.Widgets
+                .Select(static w => new NodeCatalogWidget(w.Name, w.ControlType, w.DefaultValue, w.Min, w.Max, w.Step))
+                .ToList();
+        }
+
+        var widgets = new List<NodeCatalogWidget>();
+        foreach (PortDescriptor input in node.Inputs)
+        {
+            string control = input.PortType switch
+            {
+                PortTypes.Text => "text",
+                PortTypes.WholeNumber => "int",
+                PortTypes.Number => "number",
+                PortTypes.Boolean => "bool",
+                _ => string.Empty,
+            };
+            if (control.Length == 0) continue;
+            widgets.Add(new NodeCatalogWidget(input.Name, control, input.DefaultValue));
+        }
+        return widgets;
+    }
+
+    private static Dictionary<string, ComfyNodeMappingDto>? BuildComfyMappings(PluginHost? pluginHost)
+    {
+        if (pluginHost is null || pluginHost.ComfyMappings.Count == 0) return null;
+        var result = new Dictionary<string, ComfyNodeMappingDto>(StringComparer.Ordinal);
+        foreach ((string classType, ComfyNodeMapping mapping) in pluginHost.ComfyMappings)
+        {
+            result[classType] = new ComfyNodeMappingDto(
+                mapping.TypeId,
+                mapping.WidgetMap,
+                mapping.PortMap,
+                mapping.Outputs,
+                mapping.When);
+        }
+        return result;
+    }
+
+    private static string InferArtifactKind(string path)
+    {
+        string ext = Path.GetExtension(path).ToLowerInvariant();
+        return ext switch
+        {
+            ".png" or ".jpg" or ".jpeg" or ".webp" or ".bmp" => "image",
+            ".wav" or ".mp3" or ".flac" or ".opus" or ".ogg" => "audio",
+            ".mp4" or ".webm" or ".avi" or ".mov" or ".mkv" => "video",
+            _ => "file",
+        };
     }
 
     private static ulong ComputeVramBudgetBytes(string[] args, int deviceIndex)

@@ -4,6 +4,8 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\MxEngine.Engine\MxEngine.Engine.csproj" />
+    <ProjectReference Include="..\MxEngine.Models.AceMusic\MxEngine.Models.AceMusic.csproj" />
+    <ProjectReference Include="..\MxEngine.Models.LongCatAvatar\MxEngine.Models.LongCatAvatar.csproj" />
     <ProjectReference Include="..\MxEngine.Models.MossImage\MxEngine.Models.MossImage.csproj" />
     <ProjectReference Include="..\MxEngine.Nodes.Core\MxEngine.Nodes.Core.csproj" />
     <ProjectReference Include="..\MxEngine.Nodes.LongCatAvatar\MxEngine.Nodes.LongCatAvatar.csproj" />

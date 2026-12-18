@@ -51,16 +51,17 @@
 
 ## 模型成熟度矩阵
 
-> MxEngine 严格区分**端到端数值对齐生产级（Golden-Aligned Production）**与**真实权重 GPU Kernel 冒烟验证级（GPU Kernel-Verified）**（详见 [`docs/audit/remediation-log.md`](docs/audit/remediation-log.md)）。
+> MxEngine 严格区分**端到端数值对齐生产级（Golden-Aligned Production）**与**真实权重 GPU Kernel 冒烟验证级（GPU Kernel-Verified）**（详见 [`docs/audit/remediation-log.md`](docs/audit/remediation-log.md)）。只有加载器 → 采样器 → 解码器整条链路可在 GPU 上实际执行的家族才在「端到端工作流可执行」列标记为**是**；其余家族提供 kernel 级已验证的 Plan 与诚实的句柄（请求采样时抛出明确的 `NotSupportedException`），其 WebUI 节点标记为 `EXPERIMENTAL`。
 
-| 模型家族 | 当前成熟度 | Worker 与 WebUI 节点状态 | 数值与功能验证范围 |
-|---|---|---|---|
-| **MOSS-Image (V3)** | **生产级端到端（Golden 对齐）** | 已全量接入（TextEncoder + 42L DiT + 8 步 DMD LoRA + FLUX.2 VAE + Prompt 增强 + Depth/Edit/Layout） | 通过 PyTorch Golden 数值对齐（`VAE cos=0.999608`），RTX 4090 端到端 `1024×1024` 实图生成验证通过 |
-| **Z-Image（V6 / CN / Nunchaku）** | **GPU Kernel 已验证 + Worker 已接入** | 已在 `MxEngine.Worker` 与 WebUI 注册；已实现 `IModelFamily` | 全 30 层 Int8-ConvRot DiT 已接入 PTX FlashSDPA + RoPE + 正弦时间步 AdaLN（`tDiff(100 vs 900) = 1820.0`）与 GGUF `Q4_K_M` GPU 反量化；端到端 PyTorch Golden 像素对齐待补齐 |
-| **Qwen-Image（2.1 / 2.1-V4）** | **GPU Kernel 已验证 + Worker 已接入** | 已在 `MxEngine.Worker` 与 WebUI 注册；已实现 `IModelFamily` | 全 32 层 Int8-ConvRot DiT 已接入 RoPE + PTX FlashSDPA 真实权重验证；双流文本-图像完整 Golden 对齐待补齐 |
-| **LongCat-Video-Avatar** | **GPU Kernel 已验证 + Worker 已接入** | 已在 `MxEngine.Worker` 与 WebUI 注册；已实现 `IModelFamily` | Whisper-Large-V3、UMT5-XXL、DiT（PTX FlashSDPA）、Wan 2.1 3D 因果 VAE（已接入真实训练通道投影权重）真实权重验证通过；完整多步视频 Golden 对齐待补齐 |
-| **MiniMax-H3-V8** | **GPU Kernel 已验证 + Worker 已接入** | 已在 `MxEngine.Worker` 与 WebUI 注册；已实现 `IModelFamily` | Qwen3VL-32B GGUF `Q4_K_M`、FL2VA DiT（PTX FlashSDPA）、SolVAE 24L、BigVGAN AudioVAE 真实权重验证通过；完整音视频 Golden 对齐待补齐 |
-| **YuE2** | **GPU Kernel 已验证 + Worker 已接入** | 已在 `MxEngine.Worker` 与 WebUI 注册；已实现 `IModelFamily` | 3B 28 层 Int8-ConvRot 音乐 DiT 与 SheetSage2 BF16 真实权重验证通过；完整全曲 Codec Golden 对齐待补齐 |
+| 模型家族 | 当前成熟度 | 端到端工作流可执行 | Worker 与 WebUI 节点状态 | 数值与功能验证范围 |
+|---|---|---|---|---|
+| **MOSS-Image (V3)** | **生产级端到端（Golden 对齐）** | **是** — 文生图、布局引导、图生图、编辑/深度图工作流均可在 GPU 上执行 | 已全量接入（TextEncoder + 42L DiT + 8 步 DMD LoRA + FLUX.2 VAE + Prompt 增强 + Depth/Edit/Layout） | 通过 PyTorch Golden 数值对齐（`VAE cos=0.999608`），RTX 4090 端到端 `1024×1024` 实图生成验证通过 |
+| **ACE-Music-V1-Flash** | **生产级端到端（Golden 对齐，插件承载）** | **是** — 检查点 → plan/ABC 自回归 → 条件编码 → `ab3` 采样 → 音频 VAE → Worker IPC 输出 WAV/mp3 | `plugins/ace-music/` 11 个插件节点经 `--plugins-dir` 注册；DiT/LM/VAE 计算由内置模型家族提供 | 分层 Golden 对齐（tokenizer id、贪心 LM logits、条件编码、DiT 层、`ab3` 轨迹、VAE 波形）；真实 Worker IPC 产出 48 kHz 立体声 WAV 与 mp3 V0。LM 采样 RNG 分布等价但不与 CUDA Philox 逐位相同（见 `docs/model-spec/ace-music.md` §9） |
+| **Z-Image（V6 / CN / Nunchaku）** | **GPU Kernel 已验证（非端到端）** | **否** — 加载器返回 kernel 级句柄，`Sample` 抛出 `NotSupportedException` | 已在 `MxEngine.Worker` 注册（家族检测 + 诚实句柄），WebUI 节点标记 `EXPERIMENTAL`；已实现 `IModelFamily` | 全 30 层 Int8-ConvRot DiT 已接入 PTX FlashSDPA + RoPE + 正弦时间步 AdaLN（`tDiff(100 vs 900) = 1820.0`）与 GGUF `Q4_K_M` GPU 反量化；采样流水线与端到端 PyTorch Golden 像素对齐待补齐 |
+| **Qwen-Image（2.1 / 2.1-V4）** | **GPU Kernel 已验证（非端到端）** | **否** — 加载器返回 kernel 级句柄，`Sample` 抛出 `NotSupportedException` | 已在 `MxEngine.Worker` 注册（家族检测 + 诚实句柄），WebUI 节点标记 `EXPERIMENTAL`；已实现 `IModelFamily` | 全 32 层 Int8-ConvRot DiT 已接入 RoPE + PTX FlashSDPA 真实权重验证；采样流水线与双流文本-图像完整 Golden 对齐待补齐 |
+| **LongCat-Video-Avatar** | **GPU Kernel 已验证（非端到端）** | **否** — Whisper / UMT5 / Wan 2.1 VAE 句柄已接入，但 DiT 采样抛出 `NotSupportedException` | 已在 `MxEngine.Worker` 注册（家族检测 + Whisper/UMT5/Wan21 句柄），WebUI 节点标记 `EXPERIMENTAL`；已实现 `IModelFamily` | Whisper-Large-V3、UMT5-XXL、DiT（PTX FlashSDPA）、Wan 2.1 3D 因果 VAE（已接入真实训练通道投影权重）真实权重验证通过；多步视频采样流水线与 Golden 对齐待补齐 |
+| **MiniMax-H3-V8** | **GPU Kernel 已验证（非端到端）** | **否** — 加载器返回 kernel 级句柄，`Sample` 抛出 `NotSupportedException` | 已在 `MxEngine.Worker` 注册（家族检测 + 诚实句柄），WebUI 节点标记 `EXPERIMENTAL`；已实现 `IModelFamily` | Qwen3VL-32B GGUF `Q4_K_M`、FL2VA DiT（PTX FlashSDPA）、SolVAE 24L、BigVGAN AudioVAE 真实权重验证通过；音视频采样流水线与 Golden 对齐待补齐 |
+| **YuE2** | **GPU Kernel 已验证（非端到端）** | **否** — 音乐/ABC 节点要求显式能力接口，不支持即显式失败；DiT 采样抛出 `NotSupportedException` | 已在 `MxEngine.Worker` 注册（家族检测 + 诚实句柄），WebUI 节点标记 `EXPERIMENTAL`；已实现 `IModelFamily` | 3B 28 层 Int8-ConvRot 音乐 DiT 与 SheetSage2 BF16 真实权重验证通过；全曲 Codec 采样流水线与 Golden 对齐待补齐 |
 
 ---
 

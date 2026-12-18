@@ -150,7 +150,102 @@ public static class ConvRotPlanOps
             OutScale = actScale,
         };
         Check(MxNativeMethods.PlanAddFwht256QuantI8(plan, in qDesc), $"{prefix}.fwht_qi8");
+        AddConvRotLinearTail(plan, weights, prefix, actI8, actScale, gemmI32, yBf16,
+            rows, inDim, outDim, segmentId, hasBias);
+    }
 
+    /// <summary>
+    /// Appends a ConvRot linear whose input is fused RMSNorm(x) in FP32 (no BF16 round-trip before
+    /// rotation), matching comfy_kitchen's <c>int8_linear(input_act="rms_norm")</c> path.
+    /// </summary>
+    public static void AddConvRotLinearRmsNorm(
+        MxPlanHandle plan,
+        ResidentWeightStore weights,
+        string prefix,
+        IntPtr xBf16,
+        IntPtr normWeight,
+        float eps,
+        IntPtr yBf16,
+        IntPtr actI8,
+        IntPtr actScale,
+        IntPtr gemmI32,
+        int rows,
+        int inDim,
+        int outDim,
+        int segmentId,
+        bool hasBias = false)
+    {
+        ArgumentNullException.ThrowIfNull(weights);
+        var qDesc = new MxFwht256QuantI8RmsNormDesc
+        {
+            StructSize = (uint)Marshal.SizeOf<MxFwht256QuantI8RmsNormDesc>(),
+            AbiVersion = MxNativeMethods.ExpectedAbiVersion,
+            Rows = rows,
+            Cols = inDim,
+            SegmentId = segmentId,
+            Eps = eps,
+            X = xBf16,
+            NormWeight = normWeight,
+            OutI8 = actI8,
+            OutScale = actScale,
+        };
+        Check(MxNativeMethods.PlanAddFwht256QuantI8RmsNorm(plan, in qDesc), $"{prefix}.fwht_qi8_rmsnorm");
+        AddConvRotLinearTail(plan, weights, prefix, actI8, actScale, gemmI32, yBf16,
+            rows, inDim, outDim, segmentId, hasBias);
+    }
+
+    /// <summary>
+    /// Appends a ConvRot linear whose input is fused SwiGLU(gate, up) in FP32 (no BF16 round-trip
+    /// before rotation), matching comfy_kitchen's <c>int8_linear(input_act="swiglu")</c> path.
+    /// </summary>
+    public static void AddConvRotLinearSwiglu(
+        MxPlanHandle plan,
+        ResidentWeightStore weights,
+        string prefix,
+        IntPtr gateBf16,
+        IntPtr upBf16,
+        IntPtr yBf16,
+        IntPtr actI8,
+        IntPtr actScale,
+        IntPtr gemmI32,
+        int rows,
+        int inDim,
+        int outDim,
+        int segmentId,
+        bool hasBias = false)
+    {
+        ArgumentNullException.ThrowIfNull(weights);
+        var qDesc = new MxFwht256QuantI8SwigluDesc
+        {
+            StructSize = (uint)Marshal.SizeOf<MxFwht256QuantI8SwigluDesc>(),
+            AbiVersion = MxNativeMethods.ExpectedAbiVersion,
+            Rows = rows,
+            Cols = inDim,
+            SegmentId = segmentId,
+            Gate = gateBf16,
+            Up = upBf16,
+            OutI8 = actI8,
+            OutScale = actScale,
+        };
+        Check(MxNativeMethods.PlanAddFwht256QuantI8Swiglu(plan, in qDesc), $"{prefix}.fwht_qi8_swiglu");
+        AddConvRotLinearTail(plan, weights, prefix, actI8, actScale, gemmI32, yBf16,
+            rows, inDim, outDim, segmentId, hasBias);
+    }
+
+    private static void AddConvRotLinearTail(
+        MxPlanHandle plan,
+        ResidentWeightStore weights,
+        string prefix,
+        IntPtr actI8,
+        IntPtr actScale,
+        IntPtr gemmI32,
+        IntPtr yBf16,
+        int rows,
+        int inDim,
+        int outDim,
+        int segmentId,
+        bool hasBias)
+    {
         var gDesc = new MxGemmDesc
         {
             StructSize = (uint)Marshal.SizeOf<MxGemmDesc>(),

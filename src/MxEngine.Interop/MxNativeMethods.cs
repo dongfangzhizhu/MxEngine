@@ -458,6 +458,14 @@ public static partial class MxNativeMethods
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
     private static partial MxStatus NativePlanAddFwht256QuantI8(MxPlanHandle plan, in MxFwht256QuantI8Desc desc);
 
+    [LibraryImport(LibraryName, EntryPoint = "mx_plan_add_fwht256_quant_i8_rmsnorm")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativePlanAddFwht256QuantI8RmsNorm(MxPlanHandle plan, in MxFwht256QuantI8RmsNormDesc desc);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_plan_add_fwht256_quant_i8_swiglu")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativePlanAddFwht256QuantI8Swiglu(MxPlanHandle plan, in MxFwht256QuantI8SwigluDesc desc);
+
     [LibraryImport(LibraryName, EntryPoint = "mx_plan_add_dequant_i32")]
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
     private static partial MxStatus NativePlanAddDequantI32(MxPlanHandle plan, in MxDequantI32Desc desc);
@@ -489,6 +497,62 @@ public static partial class MxNativeMethods
     [LibraryImport(LibraryName, EntryPoint = "mx_plan_add_qwen35_gqa")]
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
     private static partial MxStatus NativePlanAddQwen35Gqa(MxPlanHandle plan, in MxQwen35GqaDesc desc);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_plan_add_embed_bf16")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativePlanAddEmbedBf16(MxPlanHandle plan, in MxEmbedBf16Desc desc);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_plan_add_state_inject")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativePlanAddStateInject(MxPlanHandle plan, in MxStateInjectDesc desc);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_plan_add_conv1d_k4_state")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativePlanAddConv1dK4State(MxPlanHandle plan, in MxConv1dK4StateDesc desc);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_plan_add_deltanet_state")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativePlanAddDeltaNetState(MxPlanHandle plan, in MxDeltaNetStateDesc desc);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_plan_add_gqa_attn_cache")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativePlanAddGqaAttnCache(MxPlanHandle plan, in MxGqaAttnCacheDesc desc);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_plan_add_logits_gemv_bf16")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativePlanAddLogitsGemvBf16(MxPlanHandle plan, in MxLogitsGemvBf16Desc desc);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_plan_add_concat_cols")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativePlanAddConcatCols(MxPlanHandle plan, in MxConcatColsDesc desc);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_plan_add_seq_flip")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativePlanAddSeqFlip(MxPlanHandle plan, in MxSeqFlipDesc desc);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_plan_add_folded_snake")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativePlanAddFoldedSnake(MxPlanHandle plan, in MxFoldedSnakeDesc desc);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_plan_add_conv_transpose2d")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativePlanAddConvTranspose2d(MxPlanHandle plan, in MxConvTranspose2dDesc desc);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_plan_add_upsample_nearest")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativePlanAddUpsampleNearest(MxPlanHandle plan, in MxUpsampleNearestDesc desc);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_plan_add_copy_submatrix")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativePlanAddCopySubmatrix(MxPlanHandle plan, in MxCopySubmatrixDesc desc);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_plan_add_split_transpose_f32")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativePlanAddSplitTransposeF32(MxPlanHandle plan, in MxSplitTransposeDesc desc);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_plan_add_phase_scatter_f32")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativePlanAddPhaseScatterF32(MxPlanHandle plan, in MxPhaseScatterDesc desc);
 
     [LibraryImport(LibraryName, EntryPoint = "mx_plan_add_nhwc_to_nchw")]
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
@@ -690,6 +754,12 @@ public static partial class MxNativeMethods
     /// <summary>Appends a fused FWHT-256 + dynamic per-row INT8 quantization op.</summary>
     public static MxStatus PlanAddFwht256QuantI8(MxPlanHandle plan, in MxFwht256QuantI8Desc desc) => NativePlanAddFwht256QuantI8(plan, in desc);
 
+    /// <summary>Appends a fused RMSNorm + FWHT-256 + per-row INT8 quantization op.</summary>
+    public static MxStatus PlanAddFwht256QuantI8RmsNorm(MxPlanHandle plan, in MxFwht256QuantI8RmsNormDesc desc) => NativePlanAddFwht256QuantI8RmsNorm(plan, in desc);
+
+    /// <summary>Appends a fused SwiGLU + FWHT-256 + per-row INT8 quantization op.</summary>
+    public static MxStatus PlanAddFwht256QuantI8Swiglu(MxPlanHandle plan, in MxFwht256QuantI8SwigluDesc desc) => NativePlanAddFwht256QuantI8Swiglu(plan, in desc);
+
     /// <summary>Appends an INT32 GEMM output dequantization op.</summary>
     public static MxStatus PlanAddDequantI32(MxPlanHandle plan, in MxDequantI32Desc desc) => NativePlanAddDequantI32(plan, in desc);
 
@@ -713,6 +783,48 @@ public static partial class MxNativeMethods
 
     /// <summary>Appends a Qwen3.5 causal GQA self_attn op.</summary>
     public static MxStatus PlanAddQwen35Gqa(MxPlanHandle plan, in MxQwen35GqaDesc desc) => NativePlanAddQwen35Gqa(plan, in desc);
+
+    /// <summary>Appends a BF16 embedding lookup op.</summary>
+    public static MxStatus PlanAddEmbedBf16(MxPlanHandle plan, in MxEmbedBf16Desc desc) => NativePlanAddEmbedBf16(plan, in desc);
+
+    /// <summary>Appends a looped-LM state injection op.</summary>
+    public static MxStatus PlanAddStateInject(MxPlanHandle plan, in MxStateInjectDesc desc) => NativePlanAddStateInject(plan, in desc);
+
+    /// <summary>Appends a causal Conv1d k=4 + SiLU op with BF16 state.</summary>
+    public static MxStatus PlanAddConv1dK4State(MxPlanHandle plan, in MxConv1dK4StateDesc desc) => NativePlanAddConv1dK4State(plan, in desc);
+
+    /// <summary>Appends a Gated DeltaNet op with FP32 state I/O.</summary>
+    public static MxStatus PlanAddDeltaNetState(MxPlanHandle plan, in MxDeltaNetStateDesc desc) => NativePlanAddDeltaNetState(plan, in desc);
+
+    /// <summary>Appends a Gated GQA op with KV cache.</summary>
+    public static MxStatus PlanAddGqaAttnCache(MxPlanHandle plan, in MxGqaAttnCacheDesc desc) => NativePlanAddGqaAttnCache(plan, in desc);
+
+    /// <summary>Appends a BF16 logits GEMV op (x[k] against table[rows, k]).</summary>
+    public static MxStatus PlanAddLogitsGemvBf16(MxPlanHandle plan, in MxLogitsGemvBf16Desc desc) => NativePlanAddLogitsGemvBf16(plan, in desc);
+
+    /// <summary>Appends a column-wise BF16 concatenation op (up to 4 inputs).</summary>
+    public static MxStatus PlanAddConcatCols(MxPlanHandle plan, in MxConcatColsDesc desc) => NativePlanAddConcatCols(plan, in desc);
+
+    /// <summary>Appends a sequence-axis row flip op for BF16 matrices.</summary>
+    public static MxStatus PlanAddSeqFlip(MxPlanHandle plan, in MxSeqFlipDesc desc) => NativePlanAddSeqFlip(plan, in desc);
+
+    /// <summary>Appends a FoldedSnake F32 activation op.</summary>
+    public static MxStatus PlanAddFoldedSnake(MxPlanHandle plan, in MxFoldedSnakeDesc desc) => NativePlanAddFoldedSnake(plan, in desc);
+
+    /// <summary>Appends an F32 ConvTranspose2d op.</summary>
+    public static MxStatus PlanAddConvTranspose2d(MxPlanHandle plan, in MxConvTranspose2dDesc desc) => NativePlanAddConvTranspose2d(plan, in desc);
+
+    /// <summary>Appends a nearest-neighbor upsample op with independent (sh, sw).</summary>
+    public static MxStatus PlanAddUpsampleNearest(MxPlanHandle plan, in MxUpsampleNearestDesc desc) => NativePlanAddUpsampleNearest(plan, in desc);
+
+    /// <summary>Appends a strided BF16 submatrix copy op.</summary>
+    public static MxStatus PlanAddCopySubmatrix(MxPlanHandle plan, in MxCopySubmatrixDesc desc) => NativePlanAddCopySubmatrix(plan, in desc);
+
+    /// <summary>Appends an F32 split/transpose reshape op.</summary>
+    public static MxStatus PlanAddSplitTransposeF32(MxPlanHandle plan, in MxSplitTransposeDesc desc) => NativePlanAddSplitTransposeF32(plan, in desc);
+
+    /// <summary>Appends an F32 transposed-conv phase scatter op.</summary>
+    public static MxStatus PlanAddPhaseScatterF32(MxPlanHandle plan, in MxPhaseScatterDesc desc) => NativePlanAddPhaseScatterF32(plan, in desc);
 
     /// <summary>Appends an NHWC [0,1] to NCHW [-1,1] conversion op for VAE encoder.</summary>
     public static MxStatus PlanAddNhwcToNchw(MxPlanHandle plan, in MxNchwToNhwcDesc desc) => NativePlanAddNhwcToNchw(plan, in desc);

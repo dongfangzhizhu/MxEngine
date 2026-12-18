@@ -22,33 +22,34 @@ public sealed class MultiModelFamiliesGpuTests
 
     public MultiModelFamiliesGpuTests(ITestOutputHelper output) => _output = output;
 
-    private static string? ResolveModelsRoot()
-    {
-        // Audit P2-06: configurable via MXENGINE_MODELS_ROOT instead of hardcoding a local drive path
-        string? env = Environment.GetEnvironmentVariable("MXENGINE_MODELS_ROOT");
-        if (!string.IsNullOrWhiteSpace(env) && Directory.Exists(env)) return env;
-        string fallback = OperatingSystem.IsWindows() ? @"E:\baskup" : "/mnt/e/baskup";
-        return Directory.Exists(fallback) ? fallback : null;
-    }
-
-    private static string ResolveNativeLib()
-    {
-        string dir = AppContext.BaseDirectory;
-        for (int i = 0; i < 8; i++)
-        {
-            string candidate = OperatingSystem.IsWindows()
-                ? Path.Combine(dir, "native", "build", "win-release", "mxengine_native.dll")
-                : Path.Combine(dir, "native", "build", "linux-release", "libmxengine_native.so");
-            if (File.Exists(candidate)) return candidate;
-            dir = Directory.GetParent(dir)?.FullName ?? dir;
-        }
-        throw new FileNotFoundException("mxengine_native library not found.");
-    }
-
     private sealed class DummyModel : IModelHandle
     {
         public string ArchitectureId => "dummy";
         public string Fingerprint => "dummy-fp";
+    }
+
+    private sealed class DummyMusicModel : IModelHandle, IAbcNotationGenerator, IMusicConditioningEncoder
+    {
+        public string ArchitectureId => "dummy-music";
+        public string Fingerprint => "dummy-music-fp";
+
+        public string GenerateAbc(string tags, string lyrics) => $"X:1\nT:{tags}\n% lyric_chars:{lyrics.Length}";
+
+        public (ConditioningPayload Positive, ConditioningPayload Negative) EncodeMusicConditioning(
+            string tags, string lyrics, string? abcNotation)
+        {
+            var meta = new Dictionary<string, object?>(StringComparer.Ordinal)
+            {
+                ["tags"] = tags,
+                ["lyrics"] = lyrics,
+                ["abc_notation"] = abcNotation,
+            };
+            ushort[] hidden = new ushort[64 * 2048];
+            Array.Fill(hidden, (ushort)0x3C00);
+            return (
+                new ConditioningPayload(64, 2048, hidden, new byte[64], meta),
+                new ConditioningPayload(64, 2048, new ushort[64 * 2048], new byte[64], meta));
+        }
     }
 
     private sealed class DummyTextEnc : ITextEncoderHandle
@@ -57,9 +58,16 @@ public sealed class MultiModelFamiliesGpuTests
         public ConditioningPayload Encode(string prompt) => new(64, 4096, new ushort[64 * 4096], new byte[64]);
     }
 
-    private sealed class DummyAudioEnc : IAudioEncoderHandle
+    private sealed class DummyAudioEnc : IAudioEncoderHandle, IMusicNotationEncoder
     {
         public string Fingerprint => "dummy-ae";
+        public AudioConditioningPayload Encode(AudioPayload audio) => new(64, 512, new float[64 * 512]);
+        public string AudioToAbc(AudioPayload audio) => $"X:1\n% samples:{audio.SamplesInterleaved.Length}";
+    }
+
+    private sealed class PlainAudioEnc : IAudioEncoderHandle
+    {
+        public string Fingerprint => "plain-ae";
         public AudioConditioningPayload Encode(AudioPayload audio) => new(64, 512, new float[64 * 512]);
     }
 
@@ -103,34 +111,51 @@ public sealed class MultiModelFamiliesGpuTests
         var yLat = Assert.IsType<LatentPayload>(new EmptyYuE2LatentAudioNode().Execute(new NodeExecutionContext(new Dictionary<string, object?> { ["duration_sec"] = 10.0f }))["latent"]);
         Assert.Equal("yue2-audio-64", yLat.Format.ModelFamilyId);
         Assert.Equal(250, yLat.BatchSize);
-        Assert.IsType<string>(new SheetSage2AudioToAbcNode().Execute(new NodeExecutionContext(new Dictionary<string, object?> { ["audio_encoder"] = ae, ["audio"] = aud }))["abc_notation"]);
-        Assert.IsType<string>(new YuE2GenerateAbcNode().Execute(new NodeExecutionContext(new Dictionary<string, object?> { ["model"] = m, ["tags"] = "pop", ["lyrics"] = "hello" }))["abc_notation"]);
-        var yMus = new YuE2GenerateMusicNode().Execute(new NodeExecutionContext(new Dictionary<string, object?> { ["model"] = m, ["tags"] = "pop", ["lyrics"] = "hello" }));
-        Assert.IsType<ConditioningPayload>(yMus["positive"]);
+
+        string abcFromAudio = Assert.IsType<string>(new SheetSage2AudioToAbcNode().Execute(new NodeExecutionContext(new Dictionary<string, object?> { ["audio_encoder"] = ae, ["audio"] = aud }))["abc_notation"]);
+        Assert.Contains("samples:16000", abcFromAudio, StringComparison.Ordinal);
+
+        var musicModel = new DummyMusicModel();
+        string generatedAbc = Assert.IsType<string>(new YuE2GenerateAbcNode().Execute(new NodeExecutionContext(new Dictionary<string, object?> { ["model"] = musicModel, ["tags"] = "pop", ["lyrics"] = "hello" }))["abc_notation"]);
+        Assert.Contains("T:pop", generatedAbc, StringComparison.Ordinal);
+
+        var yMus = new YuE2GenerateMusicNode().Execute(new NodeExecutionContext(new Dictionary<string, object?> { ["model"] = musicModel, ["tags"] = "pop", ["lyrics"] = "hello" }));
+        var yPos = Assert.IsType<ConditioningPayload>(yMus["positive"]);
+        Assert.Equal("pop", yPos.Metadata!["tags"]);
+        Assert.Contains(yPos.HiddenStatesBf16, v => v != 0);
+
+        // Audit P0-02: handles without real music capabilities must fail explicitly (no hardcoded ABC / zero conditioning).
+        Assert.Throws<NotSupportedException>(() => new YuE2GenerateAbcNode().Execute(new NodeExecutionContext(new Dictionary<string, object?> { ["model"] = m, ["tags"] = "pop", ["lyrics"] = "hello" })));
+        Assert.Throws<NotSupportedException>(() => new YuE2GenerateMusicNode().Execute(new NodeExecutionContext(new Dictionary<string, object?> { ["model"] = m, ["tags"] = "pop", ["lyrics"] = "hello" })));
+        Assert.Throws<NotSupportedException>(() => new SheetSage2AudioToAbcNode().Execute(new NodeExecutionContext(new Dictionary<string, object?> { ["audio_encoder"] = new PlainAudioEnc(), ["audio"] = aud })));
     }
 
-    [Fact]
+    [GpuWeightsFact(Required =
+        "ComfyUI_Z-Image-V6/ComfyUI/models|diffusion_models/nitrofusion2_int8_convrot_gptq.safetensors && " +
+        "ComfyUI_Qwen-Image-2.1/ComfyUI/models|diffusion_models/qwen_image_2.1_int8_convrot.safetensors && " +
+        "ComfyUI_YuE2/ComfyUI/models|checkpoints/yue2_3b_int8_convrot.safetensors")]
     public void ZImage_QwenImage21_YuE2_RealWeights_KernelSmoke_GpuVerified()
     {
-        string? backup = ResolveModelsRoot();
-        if (backup is null)
-        {
-            _output.WriteLine("Skipping real-weight GPU kernel smoke test: set MXENGINE_MODELS_ROOT to model directory.");
-            return;
-        }
-        string zImgDit = Path.Combine(backup, "ComfyUI_Z-Image-V6", "ComfyUI", "models", "diffusion_models", "nitrofusion2_int8_convrot_gptq.safetensors");
-        string zImgGguf = Path.Combine(backup, "ComfyUI_Z-Image-V6", "ComfyUI", "models", "unet", "nf2-Q4_K_M.gguf");
-        string qwen21Dit = Path.Combine(backup, "ComfyUI_Qwen-Image-2.1", "ComfyUI", "models", "diffusion_models", "qwen_image_2.1_int8_convrot.safetensors");
-        string yue2Dit = Path.Combine(backup, "ComfyUI_YuE2", "ComfyUI", "models", "checkpoints", "yue2_3b_int8_convrot.safetensors");
-        string sheetSage = Path.Combine(backup, "ComfyUI_YuE2", "ComfyUI", "models", "audio_encoders", "sheetsage2_bf16.safetensors");
+        string zRoot = GpuTestSupport.ResolveModelsDir(
+            "ComfyUI_Z-Image-V6/ComfyUI/models",
+            "diffusion_models/nitrofusion2_int8_convrot_gptq.safetensors")
+            ?? throw new FileNotFoundException("Z-Image weights not found.");
+        string qRoot = GpuTestSupport.ResolveModelsDir(
+            "ComfyUI_Qwen-Image-2.1/ComfyUI/models",
+            "diffusion_models/qwen_image_2.1_int8_convrot.safetensors")
+            ?? throw new FileNotFoundException("Qwen-Image 2.1 weights not found.");
+        string yRoot = GpuTestSupport.ResolveModelsDir(
+            "ComfyUI_YuE2/ComfyUI/models",
+            "checkpoints/yue2_3b_int8_convrot.safetensors")
+            ?? throw new FileNotFoundException("YuE2 weights not found.");
 
-        if (!File.Exists(zImgDit) || !File.Exists(qwen21Dit) || !File.Exists(yue2Dit))
-        {
-            _output.WriteLine("Skipping E:\\baskup real-weight GPU test: weights not found.");
-            return;
-        }
+        string zImgDit = Path.Combine(zRoot, "diffusion_models", "nitrofusion2_int8_convrot_gptq.safetensors");
+        string zImgGguf = Path.Combine(zRoot, "unet", "nf2-Q4_K_M.gguf");
+        string qwen21Dit = Path.Combine(qRoot, "diffusion_models", "qwen_image_2.1_int8_convrot.safetensors");
+        string yue2Dit = Path.Combine(yRoot, "checkpoints", "yue2_3b_int8_convrot.safetensors");
+        string sheetSage = Path.Combine(yRoot, "audio_encoders", "sheetsage2_bf16.safetensors");
 
-        MxNativeMethods.SetNativeLibrarySearchPath(ResolveNativeLib());
+        MxNativeMethods.SetNativeLibrarySearchPath(GpuTestSupport.ResolveNativeLib());
         Assert.Equal(MxNativeMethods.ExpectedAbiVersion, MxNativeMethods.GetAbiVersion());
 
         var opts = new MxCtxOptions

@@ -82,18 +82,15 @@ public sealed class MossImageModelTests
         Assert.True(int8.HasFusedQkv);
     }
 
-    [Fact]
+    [GpuWeightsFact(Required =
+        "ComfyUI_MOSS-Image-V3/ComfyUI/models|diffusion_models/1111_hina_MOSSImage_R4_int8-convrot.safetensors")]
     public void InspectDitHeader_ValidatesRealLocalInt8ConvRotCheckpointIfPresent()
     {
-        string localPath = Path.GetFullPath(Path.Combine(
-            AppContext.BaseDirectory,
-            "..", "..", "..", "..", "..", "..", "..",
-            "ComfyUI_MOSS-Image-V3", "ComfyUI", "models", "diffusion_models",
-            "1111_hina_MOSSImage_R4_int8-convrot.safetensors"));
-        if (!File.Exists(localPath))
-        {
-            return; // External 5.4 GB weight file is optional in CI environments without local weights
-        }
+        string modelsRoot = GpuTestSupport.ResolveModelsDir(
+            "ComfyUI_MOSS-Image-V3/ComfyUI/models",
+            "diffusion_models/1111_hina_MOSSImage_R4_int8-convrot.safetensors")
+            ?? throw new FileNotFoundException("Real MOSS-Image DiT checkpoint not found. Set MXENGINE_MODELS_ROOT.");
+        string localPath = Path.Combine(modelsRoot, "diffusion_models", "1111_hina_MOSSImage_R4_int8-convrot.safetensors");
 
         SafeTensorsHeader header = SafeTensorsReader.ReadHeader(localPath);
         MossImageDitConfig cfg = MossImageModelFamily.InspectDitHeader(header);

@@ -18,6 +18,12 @@ public static class Program
         string listenPrefix = FindArg(args, "--listen") ?? "http://127.0.0.1:8188/";
         string workerExe = FindArg(args, "--worker") ?? "dotnet";
         string workerArgs = FindArg(args, "--worker-args") ?? "MxEngine.Worker.dll --ipc";
+        string? pluginsDir = FindArg(args, "--plugins-dir");
+        if (!string.IsNullOrWhiteSpace(pluginsDir) &&
+            !workerArgs.Contains("--plugins-dir", StringComparison.OrdinalIgnoreCase))
+        {
+            workerArgs += $" --plugins-dir \"{pluginsDir.Replace("\"", "\\\"")}\"";
+        }
         string wwwroot = Path.Combine(AppContext.BaseDirectory, "wwwroot");
         string workflowsDir = FindArg(args, "--workflows-dir") ?? Path.Combine(Directory.GetCurrentDirectory(), "workflows");
         string outputsDir = FindArg(args, "--outputs-dir") ?? Path.Combine(Directory.GetCurrentDirectory(), "outputs");
@@ -150,6 +156,25 @@ public static class Program
                 return;
             }
 
+            if (method == "GET" && path == "/api/v1/nodes")
+            {
+                WorkerIpcResponse nodesResp = await supervisor.SendAsync(
+                    new WorkerIpcRequest(WorkerIpcProtocol.CurrentVersion, Guid.NewGuid().ToString("N"), "nodes"), ct).ConfigureAwait(false);
+                if (!nodesResp.Success)
+                {
+                    await WriteJsonAsync(ctx.Response, 500, new { error = nodesResp.ErrorMessage ?? "Failed to enumerate nodes." }, ct).ConfigureAwait(false);
+                    return;
+                }
+                await WriteJsonAsync(ctx.Response, 200, new
+                {
+                    engine = "MxEngine",
+                    protocol_version = WorkerIpcProtocol.CurrentVersion,
+                    nodes = nodesResp.Nodes ?? Array.Empty<NodeCatalogEntry>(),
+                    comfy_mappings = nodesResp.ComfyMappings ?? new Dictionary<string, ComfyNodeMappingDto>(),
+                }, ct).ConfigureAwait(false);
+                return;
+            }
+
             if (method == "GET" && path == "/api/v1/image")
             {
                 string? imgPath = ctx.Request.QueryString["path"];
@@ -165,14 +190,31 @@ public static class Program
                 }
                 byte[] imgBytes = await File.ReadAllBytesAsync(safeImgPath, ct).ConfigureAwait(false);
                 ctx.Response.StatusCode = 200;
-                ctx.Response.ContentType = Path.GetExtension(safeImgPath).ToLowerInvariant() switch
-                {
-                    ".jpg" or ".jpeg" => "image/jpeg",
-                    ".webp" => "image/webp",
-                    _ => "image/png",
-                };
+                ctx.Response.ContentType = ServerPathGuard.GetMediaContentType(safeImgPath);
                 ctx.Response.ContentLength64 = imgBytes.Length;
                 await ctx.Response.OutputStream.WriteAsync(imgBytes, ct).ConfigureAwait(false);
+                ctx.Response.OutputStream.Close();
+                return;
+            }
+
+            if (method == "GET" && path == "/api/v1/media")
+            {
+                string? mediaPath = ctx.Request.QueryString["path"];
+                if (!ServerPathGuard.TryResolveAllowedMediaPath(outputsDir, mediaPath, out string safeMediaPath))
+                {
+                    await WriteJsonAsync(ctx.Response, 403, new { error = "Access denied: media path outside allowed outputs directory." }, ct).ConfigureAwait(false);
+                    return;
+                }
+                if (!File.Exists(safeMediaPath))
+                {
+                    await WriteJsonAsync(ctx.Response, 404, new { error = "Media not found." }, ct).ConfigureAwait(false);
+                    return;
+                }
+                byte[] mediaBytes = await File.ReadAllBytesAsync(safeMediaPath, ct).ConfigureAwait(false);
+                ctx.Response.StatusCode = 200;
+                ctx.Response.ContentType = ServerPathGuard.GetMediaContentType(safeMediaPath);
+                ctx.Response.ContentLength64 = mediaBytes.Length;
+                await ctx.Response.OutputStream.WriteAsync(mediaBytes, ct).ConfigureAwait(false);
                 ctx.Response.OutputStream.Close();
                 return;
             }

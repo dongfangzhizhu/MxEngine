@@ -14,10 +14,24 @@ public sealed partial class WorkerParityAndNodeSemanticsTests
     [GeneratedRegex(@"static\s+typeId\s*=\s*'([^']+)'")]
     private static partial Regex WebUiTypeIdRegex();
 
-    private sealed class DummyModel : IModelHandle
+    private sealed class DummyModel : IModelHandle, IMusicConditioningEncoder, IAbcNotationGenerator
     {
         public string ArchitectureId => "test_arch";
         public string Fingerprint => "test_fp";
+
+        public (ConditioningPayload Positive, ConditioningPayload Negative) EncodeMusicConditioning(
+            string tags, string lyrics, string? abcNotation)
+        {
+            var positive = new ConditioningPayload(
+                8, 8, new ushort[64], new byte[8],
+                new Dictionary<string, object?> { ["tags"] = tags, ["lyrics"] = lyrics, ["abc_notation"] = abcNotation });
+            var negative = new ConditioningPayload(
+                8, 8, new ushort[64], new byte[8],
+                new Dictionary<string, object?> { ["tags"] = "" });
+            return (positive, negative);
+        }
+
+        public string GenerateAbc(string tags, string lyrics) => "X:1";
     }
 
     private sealed class DummyVae : IVaeHandle

@@ -12,7 +12,7 @@ public sealed class LoadAudioNode : NodeBase
     /// <inheritdoc />
     public override string Category => "Audio";
     /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Inputs { get; } = [new("audio_path", PortTypes.Text)];
+    public override IReadOnlyList<PortDescriptor> Inputs { get; } = [new("audio_path", PortTypes.Text, DefaultValue: "")];
     /// <inheritdoc />
     public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("audio", PortTypes.Audio)];
 
@@ -41,7 +41,7 @@ public sealed class SaveAudioNode : NodeBase
     public override IReadOnlyList<PortDescriptor> Inputs { get; } =
     [
         new("audio", PortTypes.Audio),
-        new("output_path", PortTypes.Text),
+        new("output_path", PortTypes.Text, DefaultValue: "output.wav"),
     ];
     /// <inheritdoc />
     public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("saved_path", PortTypes.Text)];
@@ -70,7 +70,7 @@ public sealed class GetAudioDurationNode : NodeBase
     public override IReadOnlyList<PortDescriptor> Inputs { get; } =
     [
         new("audio", PortTypes.Audio),
-        new("fps", PortTypes.Number, Optional: true),
+        new("fps", PortTypes.Number, Optional: true, DefaultValue: 25.0f),
     ];
     /// <inheritdoc />
     public override IReadOnlyList<PortDescriptor> Outputs { get; } =
@@ -104,7 +104,7 @@ public sealed class AudioEncoderLoaderNode : NodeBase
     /// <inheritdoc />
     public override string Category => "Loaders";
     /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Inputs { get; } = [new("model_path", PortTypes.Text)];
+    public override IReadOnlyList<PortDescriptor> Inputs { get; } = [new("model_path", PortTypes.Text, DefaultValue: "", AssetRoot: "audio_encoders")];
     /// <inheritdoc />
     public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("audio_encoder", PortTypes.AudioEncoder)];
 
@@ -159,7 +159,7 @@ public sealed class CreateVideoNode : NodeBase
     public override IReadOnlyList<PortDescriptor> Inputs { get; } =
     [
         new("images", PortTypes.Image),
-        new("fps", PortTypes.Number, Optional: true),
+        new("fps", PortTypes.Number, Optional: true, DefaultValue: 25.0f),
         new("audio", PortTypes.Audio, Optional: true),
     ];
     /// <inheritdoc />
@@ -258,8 +258,8 @@ public sealed class SaveVideoNode : NodeBase
     public override IReadOnlyList<PortDescriptor> Inputs { get; } =
     [
         new("video", PortTypes.Video),
-        new("output_path", PortTypes.Text),
-        new("prefer_mp4", PortTypes.Boolean, Optional: true),
+        new("output_path", PortTypes.Text, DefaultValue: "output.mp4"),
+        new("prefer_mp4", PortTypes.Boolean, Optional: true, DefaultValue: true),
     ];
     /// <inheritdoc />
     public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("saved_path", PortTypes.Text)];
@@ -289,7 +289,7 @@ public sealed class SplitSigmasNode : NodeBase
     public override IReadOnlyList<PortDescriptor> Inputs { get; } =
     [
         new("sigmas", PortTypes.Sigmas),
-        new("step", PortTypes.WholeNumber),
+        new("step", PortTypes.WholeNumber, DefaultValue: 4L),
     ];
     /// <inheritdoc />
     public override IReadOnlyList<PortDescriptor> Outputs { get; } =

@@ -60,32 +60,24 @@ public sealed class EndToEndT2IPipelineTests
         }
     }
 
-    [Fact]
+    [GpuWeightsFact(Required =
+        "ComfyUI_MOSS-Image-V3/ComfyUI/models|text_encoders/qwen3.5_9b_w4a8_gptq.safetensors;" +
+        "diffusion_models/1111_hina_MOSSImage_R4_int8-convrot.safetensors;vae/flux2-vae_small.safetensors")]
     public void FullZeroPythonT2IDag_AllThreeRealModelsResidentSimultaneously_ProducesValidPng()
     {
-        DirectoryInfo? dir = new(AppContext.BaseDirectory);
-        string? repoRoot = null;
-        while (dir is not null)
-        {
-            if (File.Exists(Path.Combine(dir.FullName, "AGENTS.md"))) { repoRoot = dir.FullName; break; }
-            dir = dir.Parent;
-        }
+        string modelsRoot = GpuTestSupport.ResolveModelsDir(
+            "ComfyUI_MOSS-Image-V3/ComfyUI/models",
+            "text_encoders/qwen3.5_9b_w4a8_gptq.safetensors",
+            "diffusion_models/1111_hina_MOSSImage_R4_int8-convrot.safetensors",
+            "vae/flux2-vae_small.safetensors")
+            ?? throw new FileNotFoundException("Real MOSS-Image checkpoints not found. Set MXENGINE_MODELS_ROOT.");
+        string? repoRoot = GpuTestSupport.FindRepoRoot();
         Assert.NotNull(repoRoot);
-
-        string modelsRoot = Path.GetFullPath(Path.Combine(repoRoot!, "..", "ComfyUI_MOSS-Image-V3", "ComfyUI", "models"));
         string tePath = Path.Combine(modelsRoot, "text_encoders", "qwen3.5_9b_w4a8_gptq.safetensors");
         string ditPath = Path.Combine(modelsRoot, "diffusion_models", "1111_hina_MOSSImage_R4_int8-convrot.safetensors");
         string vaePath = Path.Combine(modelsRoot, "vae", "flux2-vae_small.safetensors");
 
-        if (!File.Exists(tePath) || !File.Exists(ditPath) || !File.Exists(vaePath))
-        {
-            _output.WriteLine("Skipping full E2E T2I DAG test: one or more real checkpoints are not present locally.");
-            return;
-        }
-
-        string preset = PlatformServices.IsWindows ? "win-release" : "linux-release";
-        string libPath = Path.Combine(repoRoot!, "native", "build", preset, PlatformServices.GetNativeLibraryFileName("mxengine_native"));
-        MxNativeMethods.SetNativeLibrarySearchPath(libPath);
+        MxNativeMethods.SetNativeLibrarySearchPath(GpuTestSupport.ResolveNativeLib());
 
         string tokDir = Path.GetFullPath(Path.Combine(repoRoot!, "..", "ComfyUI_MOSS-Image-V3", "ComfyUI", "comfy", "text_encoders", "qwen35_tokenizer"));
         BpeTokenizer? tokenizer = Directory.Exists(tokDir) ? BpeTokenizer.LoadFromDirectory(tokDir) : null;

@@ -1,9 +1,61 @@
-import { MxNodeRegistry } from './node-base.js';
+import { MxNodeBase, MxNodeRegistry } from './node-base.js';
 import { registerBuiltInNodes } from './nodes.js';
 import { MxGraphCanvas } from './graph-canvas.js';
 import { importAnyWorkflow } from './workflow-importer.js';
 
 registerBuiltInNodes();
+
+let nodeCatalog = [];
+let comfyMappings = {};
+
+const LITERAL_PORT_TYPES = new Set(['STRING', 'INT', 'FLOAT', 'BOOL']);
+
+function registerDynamicNodes(entries) {
+    for (const entry of entries) {
+        if (!entry || !entry.type_id || MxNodeRegistry.has(entry.type_id)) continue;
+        const DynamicNode = class extends MxNodeBase {};
+        DynamicNode.typeId = entry.type_id;
+        DynamicNode.title = entry.title || entry.type_id;
+        DynamicNode.category = entry.category || 'Plugins';
+        DynamicNode.headerColor = entry.source && entry.source !== 'builtin' ? '#7c3aed' : '#334155';
+        DynamicNode.inputPorts = (entry.inputs || []).map(p => ({
+            name: p.name,
+            type: p.port_type,
+            optional: Boolean(p.optional) || LITERAL_PORT_TYPES.has(p.port_type),
+        }));
+        DynamicNode.outputPorts = (entry.outputs || []).map(p => ({ name: p.name, type: p.port_type }));
+        const widgets = (entry.widgets && entry.widgets.length > 0)
+            ? entry.widgets
+            : (entry.inputs || []).filter(p => LITERAL_PORT_TYPES.has(p.port_type)).map(p => ({
+                name: p.name,
+                control: p.port_type === 'STRING' ? 'text' : p.port_type === 'INT' ? 'int' : p.port_type === 'FLOAT' ? 'number' : 'bool',
+                default: p.default_value,
+            }));
+        DynamicNode.widgetSpecs = widgets.map(w => ({
+            name: w.name,
+            label: w.label || w.name,
+            control: w.control || 'text',
+            default: w.default,
+            min: w.min,
+            max: w.max,
+            step: w.step,
+        }));
+        MxNodeRegistry.register(DynamicNode);
+    }
+}
+
+async function loadNodeCatalog() {
+    try {
+        const r = await fetch('/api/v1/nodes');
+        if (!r.ok) return;
+        const data = await r.json();
+        nodeCatalog = data.nodes || [];
+        comfyMappings = data.comfy_mappings || {};
+        registerDynamicNodes(nodeCatalog);
+    } catch {
+        // offline server: built-in WebUI nodes still work
+    }
+}
 
 const logMsgEl = document.getElementById('log-msg');
 const statsEl = document.getElementById('log-stats');
@@ -67,7 +119,10 @@ function renderPalette(filter = '') {
             swatch.className = 'palette-swatch';
             swatch.style.background = cls.headerColor;
             const titleSpan = document.createElement('span');
-            titleSpan.textContent = cls.title;
+            titleSpan.textContent = cls.experimental ? `${cls.title} (experimental)` : cls.title;
+            if (cls.experimental) {
+                item.title = cls.experimentalNote || 'Kernel-verified only: end-to-end workflow not executable yet.';
+            }
             item.append(swatch, titleSpan);
             item.addEventListener('click', () => {
                 canvas.pushHistory();
@@ -169,7 +224,8 @@ const PRESETS = [
     },
     {
         id: 'moss_img2img',
-        title: 'MOSS-Image Img2Img (VAE Encode)',
+        title: 'MOSS-Image Img2Img (VAE Encode, latest output)',
+        description: 'Leave image_path empty to automatically use the most recent PNG in output/ (or set an explicit path).',
         wf: {
             schema_version: 1,
             nodes: [
@@ -177,7 +233,7 @@ const PRESETS = [
                 { id: 'n2', type_id: 'moss_image.dit_loader', x: 30, y: 220, widgets: {} },
                 { id: 'n3', type_id: 'core.lora_loader', x: 340, y: 220, widgets: { strength: 1.0 } },
                 { id: 'n4', type_id: 'moss_image.vae_loader', x: 30, y: 410, widgets: {} },
-                { id: 'n11', type_id: 'core.load_image', x: 30, y: 560, widgets: { image_path: 'output/moss_1024_dmd8.png' } },
+                { id: 'n11', type_id: 'core.load_image', x: 30, y: 560, widgets: { image_path: '' } },
                 { id: 'n12', type_id: 'core.vae_encode', x: 340, y: 500, widgets: {} },
                 { id: 'n5', type_id: 'core.text_encode', x: 340, y: 20, widgets: { text: 'A golden crystal apple glowing on dark marble' } },
                 { id: 'n6', type_id: 'core.text_encode', x: 660, y: 470, widgets: { text: '' } },
@@ -245,6 +301,7 @@ function renderPresets() {
         const nameSpan = document.createElement('span');
         nameSpan.className = 'wf-row-name';
         nameSpan.textContent = `⚡ ${p.title}`;
+        if (p.description) row.title = p.description;
         row.appendChild(nameSpan);
         row.addEventListener('click', () => {
             canvas.loadWorkflow(p.wf);
@@ -312,10 +369,16 @@ async function saveWorkflowToServer(name) {
 async function importWorkflowFromText(text, label = 'imported') {
     try {
         const raw = JSON.parse(text);
-        const { format, workflow } = importAnyWorkflow(raw);
+        const { format, workflow, unmapped } = importAnyWorkflow(raw, { catalog: nodeCatalog, comfyMappings });
         canvas.loadWorkflow(workflow);
         setActiveWorkflowName(label);
-        log(`Imported '${label}' (format: ${format}, ${workflow.nodes.length} nodes, ${workflow.edges.length} edges).`);
+        let msg = `Imported '${label}' (format: ${format}, ${workflow.nodes.length} nodes, ${workflow.edges.length} edges).`;
+        if (unmapped && unmapped.length > 0) {
+            const summary = unmapped.slice(0, 6).map(u => `${u.id}:${u.class_type}${u.port ? '.' + u.port : ''}`).join(', ');
+            msg += ` Unmapped ${unmapped.length}: ${summary}${unmapped.length > 6 ? '…' : ''}`;
+            console.warn('[MxEngine] Unmapped ComfyUI nodes/ports:', unmapped);
+        }
+        log(msg);
     } catch (err) {
         log(`Import failed: ${err.message}`);
     }
@@ -331,10 +394,23 @@ function renderHistory() {
     for (const item of runHistory) {
         const card = document.createElement('div');
         card.className = 'history-card';
-        const img = document.createElement('img');
-        img.src = item.url;
-        img.alt = item.path;
-        img.addEventListener('click', () => window.open(item.url, '_blank', 'noopener,noreferrer'));
+        let media;
+        if (item.kind === 'audio') {
+            media = document.createElement('audio');
+            media.controls = true;
+            media.src = item.url;
+            media.style.width = '100%';
+        } else if (item.kind === 'video') {
+            media = document.createElement('video');
+            media.controls = true;
+            media.src = item.url;
+            media.style.width = '100%';
+        } else {
+            media = document.createElement('img');
+            media.src = item.url;
+            media.alt = item.path;
+            media.addEventListener('click', () => window.open(item.url, '_blank', 'noopener,noreferrer'));
+        }
         const meta = document.createElement('div');
         meta.className = 'history-meta';
         const timeSpan = document.createElement('span');
@@ -342,7 +418,7 @@ function renderHistory() {
         const elapsedSpan = document.createElement('span');
         elapsedSpan.textContent = item.elapsed;
         meta.append(timeSpan, elapsedSpan);
-        card.append(img, meta);
+        card.append(media, meta);
         el.appendChild(card);
     }
 }
@@ -458,20 +534,27 @@ runBtn.addEventListener('click', async () => {
             throw new Error(data.error_message || data.error || `HTTP ${resp.status}`);
         }
 
-        const previewUrl = data.output_path ? `/api/v1/image?path=${encodeURIComponent(data.output_path)}&t=${Date.now()}` : null;
+        const artifacts = (data.artifacts && data.artifacts.length > 0)
+            ? data.artifacts
+            : (data.output_path ? [{ path: data.output_path, kind: inferMediaKind(data.output_path) }] : []);
+        const mediaUrl = (p) => `/api/v1/media?path=${encodeURIComponent(p)}&t=${Date.now()}`;
+        const firstImage = artifacts.find(a => a.kind === 'image');
         for (const n of canvas.nodes.values()) {
             n.onExecuteDone(data);
-            if (n.typeId === 'core.save_image' && previewUrl && typeof n.setPreviewUrl === 'function') {
-                n.setPreviewUrl(previewUrl);
+            if (n.typeId === 'core.save_image' && firstImage && typeof n.setPreviewUrl === 'function') {
+                n.setPreviewUrl(mediaUrl(firstImage.path));
             }
         }
-        if (previewUrl) {
+        for (const artifact of artifacts) {
             runHistory.unshift({
-                url: previewUrl,
-                path: data.output_path,
+                url: mediaUrl(artifact.path),
+                path: artifact.path,
+                kind: artifact.kind || inferMediaKind(artifact.path),
                 time: new Date().toLocaleTimeString(),
                 elapsed: `${(data.elapsed_ms / 1000).toFixed(2)}s`,
             });
+        }
+        if (artifacts.length > 0) {
             renderHistory();
         }
         const wGib = (data.weight_vram_bytes / (1024 ** 3)).toFixed(2);
@@ -498,9 +581,19 @@ async function pollHealth() {
     }
 }
 
-renderPresets();
-renderPalette();
-refreshSavedWorkflows();
-canvas.loadWorkflow(PRESETS[0].wf);
-pollHealth();
-setInterval(pollHealth, 5000);
+function inferMediaKind(path) {
+    const ext = String(path || '').toLowerCase().split('.').pop();
+    if (['wav', 'mp3', 'flac', 'opus', 'ogg'].includes(ext)) return 'audio';
+    if (['mp4', 'webm', 'avi', 'mov', 'mkv'].includes(ext)) return 'video';
+    return 'image';
+}
+
+(async function initUi() {
+    await loadNodeCatalog();
+    renderPresets();
+    renderPalette();
+    refreshSavedWorkflows();
+    canvas.loadWorkflow(PRESETS[0].wf);
+    pollHealth();
+    setInterval(pollHealth, 5000);
+})();

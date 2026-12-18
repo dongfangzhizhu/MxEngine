@@ -6,24 +6,26 @@
  *   3) ComfyUI API prompt JSON ({ "1": { class_type, inputs } }, e.g. official moss-image-api.json)
  */
 
-export function importAnyWorkflow(rawJson) {
+export function importAnyWorkflow(rawJson, options = {}) {
     if (!rawJson || typeof rawJson !== 'object') {
         throw new Error('Invalid JSON: expected an object.');
     }
     if (rawJson.schema_version === 1 && Array.isArray(rawJson.nodes)) {
-        return { format: 'mxengine', workflow: rawJson };
+        return { format: 'mxengine', workflow: rawJson, unmapped: [] };
     }
     if (Array.isArray(rawJson.nodes) && Array.isArray(rawJson.links)) {
-        return { format: 'comfyui_ui', workflow: translateComfyUiGraph(rawJson) };
+        const wf = translateComfyUiGraph(rawJson, options);
+        return { format: 'comfyui_ui', workflow: wf, unmapped: wf.unmapped || [] };
     }
     const vals = Object.values(rawJson);
     if (vals.length > 0 && vals.every(v => v && typeof v === 'object' && typeof v.class_type === 'string')) {
-        return { format: 'comfyui_api', workflow: translateComfyApiPrompt(rawJson) };
+        const wf = translateComfyApiPrompt(rawJson, new Map(), options);
+        return { format: 'comfyui_api', workflow: wf, unmapped: wf.unmapped || [] };
     }
     throw new Error('Unrecognized workflow JSON format. Expected MxEngine v1, ComfyUI UI JSON, or ComfyUI API JSON.');
 }
 
-function translateComfyUiGraph(comfy) {
+function translateComfyUiGraph(comfy, options = {}) {
     // Convert ComfyUI UI format into a normalized API-like node map first, preserving positions!
     const linkById = new Map();
     for (const l of comfy.links) {
@@ -63,7 +65,81 @@ function translateComfyUiGraph(comfy) {
         apiMap[id] = { class_type: n.type, inputs };
     }
 
-    return translateComfyApiPrompt(apiMap, posMap);
+    return translateComfyApiPrompt(apiMap, posMap, options);
+}
+
+// Built-in ComfyUI primitive / utility mappings (E-13). Plugin manifest `comfyMappings` can override these.
+const BUILTIN_COMFY_MAPPINGS = {
+    PrimitiveStringMultiline: { type_id: 'core.primitive_string', outputs: ['value'] },
+    PrimitiveString: { type_id: 'core.primitive_string', outputs: ['value'] },
+    PrimitiveFloat: { type_id: 'core.primitive_float', outputs: ['value'] },
+    PrimitiveInt: { type_id: 'core.primitive_int', outputs: ['value'] },
+    PrimitiveBoolean: { type_id: 'core.primitive_bool', outputs: ['value'] },
+    SeedNode: { type_id: 'core.seed', outputs: ['seed'] },
+};
+
+// UI-only ComfyUI node types that carry no executable semantics and are intentionally skipped.
+const IGNORED_COMFY_TYPES = new Set(['MarkdownNote', 'Note', 'Reroute', 'PrimitiveNode']);
+
+function stripDynamicComboPrefix(name) {
+    const idx = name.indexOf('.');
+    return idx >= 0 ? name.slice(idx + 1) : name;
+}
+
+function matchWhen(when, inputs) {
+    if (!when) return true;
+    for (const [key, patterns] of Object.entries(when)) {
+        const raw = inputs[key];
+        if (raw === undefined || raw === null || Array.isArray(raw)) return false;
+        const val = String(raw);
+        const list = Array.isArray(patterns) ? patterns : [patterns];
+        const matched = list.some(pattern => {
+            const pat = String(pattern);
+            if (pat.includes('*')) {
+                const escaped = pat.split('*').map(s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('.*');
+                return new RegExp(`^${escaped}$`, 'i').test(val);
+            }
+            return val.toLowerCase() === pat.toLowerCase();
+        });
+        if (!matched) return false;
+    }
+    return true;
+}
+
+function resolveComfyMapping(classType, inputs, effectiveMappings) {
+    const direct = effectiveMappings[classType];
+    if (direct && direct.type_id && matchWhen(direct.when, inputs)) return direct;
+    for (const mapping of Object.values(effectiveMappings)) {
+        if (mapping && mapping.class_type === classType && mapping.type_id && matchWhen(mapping.when, inputs)) {
+            return mapping;
+        }
+    }
+    return null;
+}
+
+function createNodeFromMapping(id, mapping, inputs, pos, nodes, outMap, catalogByType) {
+    const typeId = mapping.type_id;
+    const catalogNode = catalogByType.get(typeId);
+    const inputPortNames = new Set((catalogNode?.inputs || []).map(p => p.name));
+    const widgets = {};
+    for (const [inName, val] of Object.entries(inputs || {})) {
+        if (Array.isArray(val) && val.length >= 2) continue; // linked value handled in edge pass
+        if (val === null || val === undefined) continue;
+        if (inName === 'control_after_generate' || inName === 'audioUI') continue;
+        let target = mapping.widget_map?.[inName];
+        if (!target) {
+            const stripped = stripDynamicComboPrefix(inName);
+            if (inputPortNames.size === 0 || inputPortNames.has(inName)) target = inName;
+            else if (inputPortNames.has(stripped)) target = stripped;
+            else target = stripped;
+        }
+        widgets[target] = val;
+    }
+    nodes.push({ id, type_id: typeId, x: pos.x, y: pos.y, widgets });
+    const outputNames = mapping.outputs || (catalogNode?.outputs || []).map(p => p.name);
+    outputNames.forEach((portName, idx) => {
+        if (portName) outMap.set(`${id}:${idx}`, { nodeId: id, portName });
+    });
 }
 
 function mapPositionalWidgets(type, vals, out) {
@@ -83,23 +159,45 @@ function mapPositionalWidgets(type, vals, out) {
     }
 }
 
-function translateComfyApiPrompt(apiMap, posMap = new Map()) {
+function translateComfyApiPrompt(apiMap, posMap = new Map(), options = {}) {
     const nodes = [];
     const edges = [];
+    const unmapped = [];
+    const catalogByType = new Map((options.catalog || []).map(n => [n.type_id, n]));
+    const effectiveMappings = { ...BUILTIN_COMFY_MAPPINGS, ...(options.comfyMappings || {}) };
 
-    // Resolve passthrough modifier nodes (ModelSamplingSD3, SkipLayerGuidanceDiTSimple)
-    let inheritedShift = 5.0;
-    let inheritedSkipLayers = '22';
+    // Resolve passthrough modifier nodes (ModelSamplingSD3, SkipLayerGuidanceDiTSimple).
+    // Modifier parameters are bound per KSampler by walking its own model-input chain, never inherited globally,
+    // so multi-DiT-branch graphs cannot cross-contaminate each other (Audit P2-03).
     const passthroughSource = new Map(); // nodeId -> [srcNodeId, srcSlot]
-
     for (const [id, spec] of Object.entries(apiMap)) {
-        if (spec.class_type === 'ModelSamplingSD3') {
-            if (typeof spec.inputs?.shift === 'number') inheritedShift = spec.inputs.shift;
-            if (Array.isArray(spec.inputs?.model)) passthroughSource.set(id, spec.inputs.model);
-        } else if (spec.class_type === 'SkipLayerGuidanceDiTSimple') {
-            if (typeof spec.inputs?.single_layers === 'string') inheritedSkipLayers = spec.inputs.single_layers;
-            if (Array.isArray(spec.inputs?.model)) passthroughSource.set(id, spec.inputs.model);
+        if ((spec.class_type === 'ModelSamplingSD3' || spec.class_type === 'SkipLayerGuidanceDiTSimple') &&
+            Array.isArray(spec.inputs?.model)) {
+            passthroughSource.set(id, spec.inputs.model);
         }
+    }
+
+    function resolveModifiersForModel(modelLink) {
+        let shift = null;
+        let skipLayers = null;
+        let cur = modelLink;
+        let guard = 0;
+        while (Array.isArray(cur) && guard++ < 32) {
+            const src = apiMap[String(cur[0])];
+            if (!src) break;
+            if (src.class_type === 'ModelSamplingSD3') {
+                if (typeof src.inputs?.shift === 'number') shift = src.inputs.shift;
+                cur = src.inputs?.model;
+                continue;
+            }
+            if (src.class_type === 'SkipLayerGuidanceDiTSimple') {
+                if (typeof src.inputs?.single_layers === 'string') skipLayers = src.inputs.single_layers;
+                cur = src.inputs?.model;
+                continue;
+            }
+            break;
+        }
+        return { shift, skipLayers };
     }
 
     function resolveLink(link) {
@@ -124,6 +222,13 @@ function translateComfyApiPrompt(apiMap, posMap = new Map()) {
         const ct = spec.class_type;
         const inp = spec.inputs || {};
         if (ct === 'ModelSamplingSD3' || ct === 'SkipLayerGuidanceDiTSimple') continue;
+
+        // E-13: plugin manifest comfyMappings and built-in primitive mappings take precedence over legacy branches.
+        const mappedSpec = resolveComfyMapping(ct, inp, effectiveMappings);
+        if (mappedSpec) {
+            createNodeFromMapping(id, mappedSpec, inp, getPos(id, 0, 0), nodes, outMap, catalogByType);
+            continue;
+        }
 
         if (ct === 'MOSSImageHFLoader') {
             // Split combined HF loader into 3 modular MxEngine loaders
@@ -208,7 +313,7 @@ function translateComfyApiPrompt(apiMap, posMap = new Map()) {
             outMap.set(`${id}:0`, { nodeId: id, portName: 'model' });
         } else if (ct === 'ConditioningZeroOut') {
             const p = getPos(id, 2, 2);
-            nodes.push({ id, type_id: 'zimage.conditioning_zero_out', x: p.x, y: p.y, widgets: {} });
+            nodes.push({ id, type_id: 'core.conditioning_zero_out', x: p.x, y: p.y, widgets: {} });
             outMap.set(`${id}:0`, { nodeId: id, portName: 'conditioning' });
         } else if (ct === 'QwenImageDiffsynthControlnet') {
             const p = getPos(id, 2, 1);
@@ -288,15 +393,16 @@ function translateComfyApiPrompt(apiMap, posMap = new Map()) {
             outMap.set(`${id}:0`, { nodeId: id, portName: 'latent' });
         } else if (ct === 'KSampler') {
             const p = getPos(id, 2, 0);
+            const mods = resolveModifiersForModel(inp.model);
             nodes.push({
                 id, type_id: 'core.ksampler', x: p.x, y: p.y,
                 widgets: {
                     seed: Number(inp.seed ?? 42),
                     steps: Number(inp.steps ?? 50),
                     cfg: Number(inp.cfg ?? 3.0),
-                    shift: inheritedShift,
+                    shift: mods.shift !== null ? mods.shift : 5.0,
                     denoise: Number(inp.denoise ?? 1.0),
-                    skip_layers: inheritedSkipLayers,
+                    skip_layers: mods.skipLayers !== null ? mods.skipLayers : '22',
                 },
             });
             outMap.set(`${id}:0`, { nodeId: id, portName: 'latent' });
@@ -308,6 +414,11 @@ function translateComfyApiPrompt(apiMap, posMap = new Map()) {
             const p = getPos(id, 4, 0);
             const prefix = String(inp.filename_prefix || 'moss_image');
             nodes.push({ id, type_id: 'core.save_image', x: p.x, y: p.y, widgets: { output_path: `output/${prefix}.png` } });
+        } else if (catalogByType.has(ct)) {
+            // E-13: exact typeId match in the dynamic node catalog (built-in or plugin node).
+            createNodeFromMapping(id, { type_id: ct }, inp, getPos(id, 0, 0), nodes, outMap, catalogByType);
+        } else if (!IGNORED_COMFY_TYPES.has(ct)) {
+            unmapped.push({ id, class_type: ct, reason: 'No MxEngine node or plugin mapping for this ComfyUI class_type.' });
         }
     }
 
@@ -320,16 +431,39 @@ function translateComfyApiPrompt(apiMap, posMap = new Map()) {
         pixels: 'image',
     };
 
+    const nodeTypeById = new Map(nodes.map(n => [n.id, n.type_id]));
+    const resolveTargetPort = (inName, targetTypeId) => {
+        const catalogNode = catalogByType.get(targetTypeId);
+        const ports = catalogNode?.inputs || [];
+        const stripped = stripDynamicComboPrefix(inName);
+        const candidates = [inName, stripped, portAliases[inName], portAliases[stripped]].filter(Boolean);
+        if (ports.length === 0) return candidates[0] || inName;
+        for (const candidate of candidates) {
+            if (ports.some(p => p.name === candidate)) return candidate;
+        }
+        return null;
+    };
+
     for (const [id, spec] of Object.entries(apiMap)) {
         if (spec.class_type === 'ModelSamplingSD3' || spec.class_type === 'SkipLayerGuidanceDiTSimple') continue;
-        if (!nodes.some(n => n.id === id)) continue;
+        const targetTypeId = nodeTypeById.get(id);
+        if (!targetTypeId) continue;
         for (const [inName, val] of Object.entries(spec.inputs || {})) {
             if (!Array.isArray(val) || val.length < 2) continue;
             const resolved = resolveLink(val);
             const srcKey = `${resolved[0]}:${resolved[1]}`;
             const mapped = outMap.get(srcKey);
             if (!mapped) continue;
-            const targetPort = portAliases[inName] || inName;
+            const targetPort = resolveTargetPort(inName, targetTypeId);
+            if (!targetPort) {
+                unmapped.push({
+                    id,
+                    class_type: spec.class_type,
+                    port: inName,
+                    reason: `Target node '${targetTypeId}' has no input port matching '${inName}'.`,
+                });
+                continue;
+            }
             edges.push({
                 from_node: mapped.nodeId,
                 from_port: mapped.portName,
@@ -339,5 +473,5 @@ function translateComfyApiPrompt(apiMap, posMap = new Map()) {
         }
     }
 
-    return { schema_version: 1, nodes, edges };
+    return { schema_version: 1, nodes, edges, unmapped };
 }

@@ -1,0 +1,19 @@
+{
+ "schema": 1,
+ "source": "ComfyUI official implementation (black-box oracle, ADR-0005)",
+ "torch": "2.13.0+cu130",
+ "cuda": "13.0",
+ "checkpoint": "ace_music_v1_flash_int8_convrot.safetensors",
+ "inputs": {
+  "caption": "A bright Japanese anime opening theme, J-pop meets J-rock hybrid, 172 BPM, 4/4, A major.",
+  "lyrics": "[Verse 1]\nla la la\n\n[Chorus]\nna na na",
+  "plan": "<think>\ncaption: A bright Japanese anime opening theme\nbpm: 172\ntimesignature: 4/4\nkeyscale: A major\nlanguage: en\nduration: 1\n</think>",
+  "duration": 1.0,
+  "seed": 42
+ },
+ "stages": [
+  "dit",
+  "sampler",
+  "vae"
+ ]
+}

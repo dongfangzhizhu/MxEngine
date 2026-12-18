@@ -11,6 +11,13 @@ public static class ServerPathGuard
 
     private static readonly string[] AllowedImageExtensions = [".png", ".jpg", ".jpeg", ".webp"];
 
+    private static readonly string[] AllowedMediaExtensions =
+    [
+        ".png", ".jpg", ".jpeg", ".webp", ".bmp",
+        ".wav", ".mp3", ".flac", ".opus", ".ogg",
+        ".mp4", ".webm", ".avi", ".mov", ".mkv",
+    ];
+
     /// <summary>
     /// Ensures <paramref name="directoryPath"/> is canonicalized and terminates with <see cref="Path.DirectorySeparatorChar"/>
     /// so prefix checks cannot match sibling directories (e.g. <c>wwwroot_backup</c>).
@@ -63,7 +70,18 @@ public static class ServerPathGuard
     /// Validates that <paramref name="requestedPath"/> refers to an allowed image file strictly inside
     /// <paramref name="allowedOutputsDir"/> (blocks arbitrary host PNG reads per Audit P0-04).
     /// </summary>
-    public static bool TryResolveAllowedImagePath(string allowedOutputsDir, string? requestedPath, out string canonicalPath)
+    public static bool TryResolveAllowedImagePath(string allowedOutputsDir, string? requestedPath, out string canonicalPath) =>
+        TryResolveAllowedPath(allowedOutputsDir, requestedPath, AllowedImageExtensions, out canonicalPath);
+
+    /// <summary>
+    /// Validates that <paramref name="requestedPath"/> refers to an allowed image/audio/video file strictly inside
+    /// <paramref name="allowedOutputsDir"/> (E-15 generic media endpoint).
+    /// </summary>
+    public static bool TryResolveAllowedMediaPath(string allowedOutputsDir, string? requestedPath, out string canonicalPath) =>
+        TryResolveAllowedPath(allowedOutputsDir, requestedPath, AllowedMediaExtensions, out canonicalPath);
+
+    private static bool TryResolveAllowedPath(
+        string allowedOutputsDir, string? requestedPath, string[] allowedExtensions, out string canonicalPath)
     {
         canonicalPath = string.Empty;
         if (string.IsNullOrWhiteSpace(allowedOutputsDir) || string.IsNullOrWhiteSpace(requestedPath) || requestedPath.Contains('\0'))
@@ -90,12 +108,34 @@ public static class ServerPathGuard
         }
 
         string ext = Path.GetExtension(candidate);
-        if (!AllowedImageExtensions.Contains(ext, StringComparer.OrdinalIgnoreCase))
+        if (!allowedExtensions.Contains(ext, StringComparer.OrdinalIgnoreCase))
         {
             return false;
         }
 
         canonicalPath = candidate;
         return true;
+    }
+
+    /// <summary>Maps a media file extension to its HTTP content type.</summary>
+    public static string GetMediaContentType(string filePath)
+    {
+        string ext = Path.GetExtension(filePath).ToLowerInvariant();
+        return ext switch
+        {
+            ".jpg" or ".jpeg" => "image/jpeg",
+            ".webp" => "image/webp",
+            ".bmp" => "image/bmp",
+            ".wav" => "audio/wav",
+            ".mp3" => "audio/mpeg",
+            ".flac" => "audio/flac",
+            ".opus" or ".ogg" => "audio/ogg",
+            ".mp4" => "video/mp4",
+            ".webm" => "video/webm",
+            ".avi" => "video/x-msvideo",
+            ".mov" => "video/quicktime",
+            ".mkv" => "video/x-matroska",
+            _ => "image/png",
+        };
     }
 }

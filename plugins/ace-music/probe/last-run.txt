@@ -1,0 +1,66 @@
+=== 0. Environment ===
+repoRoot   = D:\AI\convert\ComfyUINative\MxEngine
+pluginDir  = D:\AI\convert\ComfyUINative\MxEngine\plugins\ace-music
+checkpoint = D:\AI\convert\ComfyUINative\ComfyUI_ACE-Music-V1-Flash\ComfyUI\models\checkpoints\ace_music_v1_flash_int8_convrot.safetensors (exists=True)
+
+=== 1. PluginLoader.LoadFromDirectory (current host loader) ===
+manifest: id=com.mxengine.ace-music version=0.1.0 entry=bin/Release/net8.0/MxEngine.Plugins.AceMusic.dll
+discovered NodeBase types: 11
+  - ace_music.checkpoint_loader (MxEngine.Plugins.AceMusic.AceMusicCheckpointLoaderNode)
+  - ace_music.string (MxEngine.Plugins.AceMusic.AceMusicStringNode)
+  - ace_music.float (MxEngine.Plugins.AceMusic.AceMusicFloatNode)
+  - ace_music.seed (MxEngine.Plugins.AceMusic.AceMusicSeedNode)
+  - ace_music.generate_abc (MxEngine.Plugins.AceMusic.AceMusicGenerateAbcNode)
+  - ace_music.text_encode (MxEngine.Plugins.AceMusic.AceMusicTextEncodeNode)
+  - ace_music.empty_latent_audio (MxEngine.Plugins.AceMusic.AceMusicEmptyLatentAudioNode)
+  - ace_music.conditioning_zero_out (MxEngine.Plugins.AceMusic.AceMusicConditioningZeroOutNode)
+  - ace_music.ksampler (MxEngine.Plugins.AceMusic.AceMusicKSamplerNode)
+  - ace_music.vae_decode_audio (MxEngine.Plugins.AceMusic.AceMusicVaeDecodeAudioNode)
+  - ace_music.save_audio (MxEngine.Plugins.AceMusic.AceMusicSaveAudioAdvancedNode)
+manifest declares 11 node ids; loader exposes 'Nodes' list? NO (PluginManifest has no Nodes field).
+manifest declares sdkVersionRange/hostVersionRange/requiredCapabilities/license? ignored by loader (fields absent from PluginManifest record).
+
+=== 2. ModelFamilyDetector on the real ACE-Music combined checkpoint ===
+DetectDiffusionModel -> Unknown
+DetectVae            -> Unknown
+DetectTextEncoder    -> Unknown
+DetectAudioEncoder   -> Unknown
+
+=== 3. Worker node factory parity ===
+Worker s_nodeFactory entries: 37; plugin type ids present: 0/11
+  MISSING ace_music.checkpoint_loader
+  MISSING ace_music.string
+  MISSING ace_music.float
+  MISSING ace_music.seed
+  MISSING ace_music.generate_abc
+  MISSING ace_music.text_encode
+  MISSING ace_music.empty_latent_audio
+  MISSING ace_music.conditioning_zero_out
+  MISSING ace_music.ksampler
+  MISSING ace_music.vae_decode_audio
+  MISSING ace_music.save_audio
+Worker has no --plugins-dir argument and never calls MxEngine.Plugins.PluginLoader (see src/MxEngine.Worker/Program.cs).
+
+=== 4. GraphExecutor: port registry + progressive service ladder ===
+4a default PortTypeRegistry: InvalidOperationException: Incompatible port types: ckpt.clip (CLIP) -> abc.clip (CLIP).
+4b no services: InvalidOperationException: Required host service 'IAceMusicCheckpointLoader' is not registered.
+4c + IAceMusicCheckpointLoader: InvalidOperationException: Required host service 'IAceMusicLlmService' is not registered.
+4d + IAceMusicLlmService: InvalidOperationException: Required host service 'IAceMusicConditioningService' is not registered.
+4e + IAceMusicConditioningService: InvalidOperationException: Required host service 'IAceMusicSamplerService' is not registered.
+4f + IAceMusicSamplerService: NotSupportedException: VAE handle 'probe-fake-image-only-vae' does not implement IAceMusicAudioVaeHandle. SDK IVaeHandle.Decode only returns ImagePayload and has no audio decode contract.
+4g + audio-capable VAE, default format=mp3: NotSupportedException: IMediaCodecService cannot write format 'mp3' (quality 'V0'): only PCM16 WAV is exposed.
+4h + wav + IMediaCodecService: SUCCESS executed=12 cached=0
+
+=== 5. Worker ConvertWidgetValue coercion for plugin integer widgets (parsed workflow JSON path) ===
+  ace_music.generate_abc.max_abc_tokens = 8192 -> Single (8192)
+  ace_music.generate_abc.plan_top_k = 30 -> Single (30)
+  ace_music.generate_abc.loop_depth = 2 -> Single (2)
+  ace_music.ksampler.steps = 15 -> Int32 (15)
+  ace_music.empty_latent_audio.batch_size = 1 -> Int32 (1)
+  ace_music.ksampler.seed = 7 -> Int64 (7)
+  ace_music.text_encode.duration = 31.0 -> Single (31)
+Worker ConvertWidgetValue only special-cases width/height/steps/batch_size/channels/downsample/step/length/overlap_frames as int;
+other INT widgets (max_abc_tokens, plan_top_k, loop_depth, ...) become float and fail NodeExecutionContext.GetInput<int>.
+
+
+=== Probe complete ===

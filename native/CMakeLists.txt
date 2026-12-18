@@ -32,6 +32,8 @@ add_library(mxengine_native SHARED
   src/kernels/quant/convrot_int8.cu
   src/kernels/vae/vae_ops.cu
   src/kernels/llm/qwen35_ops.cu
+  src/kernels/llm/ace_ops.cu
+  src/kernels/llm/ace_dit_ops.cu
   src/kernels/sampler/sampler_ops.cu
   src/kernels/media/video_audio_ops.cu
 )

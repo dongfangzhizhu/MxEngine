@@ -19,31 +19,17 @@ public sealed class Qwen35TextEncoderRealWeightTests
         _output = output;
     }
 
-    [Fact]
+    [GpuWeightsFact(Required =
+        "ComfyUI_MOSS-Image-V3/ComfyUI/models|text_encoders/qwen3.5_9b_w4a8_gptq.safetensors")]
     public void RealQwen35_9B_W4A8_LoadsLanguageModelOnlyCompilesCudaGraphAndRunsDeterministically()
     {
-        DirectoryInfo? dir = new(AppContext.BaseDirectory);
-        string? repoRoot = null;
-        while (dir is not null)
-        {
-            if (File.Exists(Path.Combine(dir.FullName, "AGENTS.md"))) { repoRoot = dir.FullName; break; }
-            dir = dir.Parent;
-        }
-        Assert.NotNull(repoRoot);
+        string modelsRoot = GpuTestSupport.ResolveModelsDir(
+            "ComfyUI_MOSS-Image-V3/ComfyUI/models",
+            "text_encoders/qwen3.5_9b_w4a8_gptq.safetensors")
+            ?? throw new FileNotFoundException("Real Qwen3.5-9B W4A8 checkpoint not found. Set MXENGINE_MODELS_ROOT.");
+        string checkpointPath = Path.Combine(modelsRoot, "text_encoders", "qwen3.5_9b_w4a8_gptq.safetensors");
 
-        string checkpointPath = Path.GetFullPath(Path.Combine(
-            repoRoot!, "..",
-            "ComfyUI_MOSS-Image-V3", "ComfyUI", "models", "text_encoders",
-            "qwen3.5_9b_w4a8_gptq.safetensors"));
-        if (!File.Exists(checkpointPath))
-        {
-            _output.WriteLine($"Skipping real-weight Qwen3.5 test: checkpoint not present at {checkpointPath}");
-            return;
-        }
-
-        string preset = PlatformServices.IsWindows ? "win-release" : "linux-release";
-        string libPath = Path.Combine(repoRoot!, "native", "build", preset, PlatformServices.GetNativeLibraryFileName("mxengine_native"));
-        MxNativeMethods.SetNativeLibrarySearchPath(libPath);
+        MxNativeMethods.SetNativeLibrarySearchPath(GpuTestSupport.ResolveNativeLib());
 
         MxCtxOptions opts = new()
         {

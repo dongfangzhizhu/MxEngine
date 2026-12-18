@@ -18,12 +18,12 @@ public sealed class EmptyLatentNode : NodeBase
     /// <inheritdoc />
     public override IReadOnlyList<PortDescriptor> Inputs { get; } =
     [
-        new("width", PortTypes.WholeNumber),
-        new("height", PortTypes.WholeNumber),
-        new("batch_size", PortTypes.WholeNumber),
-        new("channels", PortTypes.WholeNumber),
-        new("downsample", PortTypes.WholeNumber),
-        new("model_family", PortTypes.Text),
+        new("width", PortTypes.WholeNumber, DefaultValue: 1024),
+        new("height", PortTypes.WholeNumber, DefaultValue: 1024),
+        new("batch_size", PortTypes.WholeNumber, DefaultValue: 1),
+        new("channels", PortTypes.WholeNumber, DefaultValue: 128),
+        new("downsample", PortTypes.WholeNumber, DefaultValue: 16),
+        new("model_family", PortTypes.Text, DefaultValue: "moss_image_r4"),
     ];
     /// <inheritdoc />
     public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("latent", PortTypes.Latent)];
@@ -125,7 +125,7 @@ public sealed class TextEncodeNode : NodeBase
     /// <inheritdoc />
     public override IReadOnlyList<PortDescriptor> Inputs { get; } =
     [
-        new("text", PortTypes.Text),
+        new("text", PortTypes.Text, DefaultValue: ""),
         new("text_encoder", PortTypes.TextEncoder),
     ];
     /// <inheritdoc />
@@ -159,12 +159,14 @@ public sealed class KSamplerNode : NodeBase
         new("positive", PortTypes.Conditioning),
         new("negative", PortTypes.Conditioning),
         new("latent", PortTypes.Latent),
-        new("seed", PortTypes.WholeNumber),
-        new("steps", PortTypes.WholeNumber),
-        new("cfg", PortTypes.Number),
-        new("shift", PortTypes.Number),
-        new("denoise", PortTypes.Number, Optional: true),
-        new("skip_layers", PortTypes.Text, Optional: true),
+        new("seed", PortTypes.WholeNumber, DefaultValue: 42L),
+        new("steps", PortTypes.WholeNumber, DefaultValue: 8),
+        new("cfg", PortTypes.Number, DefaultValue: 1.0f),
+        new("shift", PortTypes.Number, DefaultValue: 5.0f),
+        new("denoise", PortTypes.Number, Optional: true, DefaultValue: 1.0f),
+        new("skip_layers", PortTypes.Text, Optional: true, DefaultValue: "22"),
+        new("sampler_name", PortTypes.Text, Optional: true, DefaultValue: SamplerNames.Euler),
+        new("scheduler", PortTypes.Text, Optional: true, DefaultValue: SchedulerNames.Simple),
     ];
     /// <inheritdoc />
     public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("latent", PortTypes.Latent)];
@@ -182,9 +184,21 @@ public sealed class KSamplerNode : NodeBase
         float shift = context.GetInput<float>("shift");
         float denoise = context.TryGetInput<float>("denoise", out float d) ? d : 1.0f;
         string? skipLayers = context.TryGetInput<string>("skip_layers", out string? sl) ? sl : "22";
+        string samplerName = context.TryGetInput<string>("sampler_name", out string? sn) && !string.IsNullOrWhiteSpace(sn)
+            ? sn
+            : SamplerNames.Euler;
+        string scheduler = context.TryGetInput<string>("scheduler", out string? sch) && !string.IsNullOrWhiteSpace(sch)
+            ? sch
+            : SchedulerNames.Simple;
 
         IDiffusionSamplerService sampler = context.GetRequiredService<IDiffusionSamplerService>();
-        LatentPayload denoised = sampler.Sample(model, pos, neg, latent, seed, steps, cfg, shift, context.CancellationToken, denoise, skipLayers);
+        var options = new SamplerOptions(
+            SamplerName: samplerName,
+            Scheduler: scheduler,
+            Shift: shift,
+            Denoise: denoise,
+            UncondSkipLayers: skipLayers);
+        LatentPayload denoised = sampler.Sample(model, pos, neg, latent, seed, steps, cfg, options, context.CancellationToken);
         return new Dictionary<string, object?>(StringComparer.Ordinal) { ["latent"] = denoised };
     }
 }
@@ -205,8 +219,8 @@ public sealed class LoraLoaderNode : NodeBase
     public override IReadOnlyList<PortDescriptor> Inputs { get; } =
     [
         new("model", PortTypes.Model),
-        new("lora_path", PortTypes.Text),
-        new("strength", PortTypes.Number),
+        new("lora_path", PortTypes.Text, DefaultValue: "MOSS-Image-Base-8-steps-dmd.safetensors", AssetRoot: "loras"),
+        new("strength", PortTypes.Number, DefaultValue: 1.0f),
     ];
     /// <inheritdoc />
     public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("model", PortTypes.Model)];
@@ -241,7 +255,7 @@ public sealed class SaveImageNode : NodeBase
     public override IReadOnlyList<PortDescriptor> Inputs { get; } =
     [
         new("image", PortTypes.Image),
-        new("output_path", PortTypes.Text),
+        new("output_path", PortTypes.Text, DefaultValue: "output/moss_preview.png"),
     ];
     /// <inheritdoc />
     public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("saved_path", PortTypes.Text)];
@@ -355,7 +369,10 @@ public sealed class LoadImageNode : NodeBase
     /// <inheritdoc />
     public override string Category => "Image";
     /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Inputs { get; } = [new("image_path", PortTypes.Text)];
+    /// <remarks>Disabled because an empty <c>image_path</c> resolves to the most recent generated image at execution time (Audit P1-03).</remarks>
+    public override bool IsDeterministic => false;
+    /// <inheritdoc />
+    public override IReadOnlyList<PortDescriptor> Inputs { get; } = [new("image_path", PortTypes.Text, DefaultValue: "")];
     /// <inheritdoc />
     public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("image", PortTypes.Image)];
 
@@ -363,8 +380,50 @@ public sealed class LoadImageNode : NodeBase
     protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)
     {
         string path = context.GetInput<string>("image_path");
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            path = ResolveMostRecentOutputImage()
+                ?? throw new FileNotFoundException(
+                    "LoadImage received an empty 'image_path' and no previously generated PNG was found in 'output/' or 'outputs/'. " +
+                    "Set 'image_path' explicitly, or run an image generation preset (e.g. MOSS-Image 8-Step DMD) first.");
+        }
         ImagePayload img = ReadPng(path);
         return new Dictionary<string, object?>(StringComparer.Ordinal) { ["image"] = img };
+    }
+
+    /// <summary>
+    /// Finds the newest PNG under the configured output directories, enabling the Img2Img preset to chain from the
+    /// latest generated result without a hardcoded upstream path (Audit P1-03).
+    /// </summary>
+    public static string? ResolveMostRecentOutputImage()
+    {
+        string? envDir = Environment.GetEnvironmentVariable("MXENGINE_OUTPUTS_DIR");
+        string cwd = Directory.GetCurrentDirectory();
+        string[] candidates =
+        [
+            .. (!string.IsNullOrWhiteSpace(envDir) ? new[] { envDir } : Array.Empty<string>()),
+            Path.Combine(cwd, "output"),
+            Path.Combine(cwd, "outputs"),
+            Path.Combine(AppContext.BaseDirectory, "output"),
+            Path.Combine(AppContext.BaseDirectory, "outputs"),
+        ];
+
+        string? newest = null;
+        DateTime newestUtc = DateTime.MinValue;
+        foreach (string dir in candidates.Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            if (!Directory.Exists(dir)) continue;
+            foreach (string file in Directory.EnumerateFiles(dir, "*.png", SearchOption.TopDirectoryOnly))
+            {
+                DateTime utc = File.GetLastWriteTimeUtc(file);
+                if (utc > newestUtc)
+                {
+                    newestUtc = utc;
+                    newest = Path.GetFullPath(file);
+                }
+            }
+        }
+        return newest;
     }
 
     /// <summary>Decodes an 8-bit RGB or RGBA PNG file into an NHWC FP32 [0,1] <see cref="ImagePayload"/>.</summary>

@@ -1,0 +1,13 @@
+{
+ "caption": "A bright Japanese anime opening theme, J-pop meets J-rock hybrid, 172 BPM, 4/4, A major.",
+ "lyrics": "[Verse 1]\nla la la\n\n[Chorus]\nna na na",
+ "plan": "<think>\ncaption: A bright Japanese anime opening theme\nbpm: 172\ntimesignature: 4/4\nkeyscale: A major\nlanguage: en\nduration: 1\n</think>",
+ "duration": 1.0,
+ "seed": 42,
+ "use_abc": false,
+ "frames": 25,
+ "prompt_len": 1,
+ "lyric_len": 1,
+ "prompt_text": "# Instruction\nGenerate audio semantic tokens based on the given conditions:\n\n# Caption\nA bright Japanese anime opening theme, J-pop meets J-rock hybrid, 172 BPM, 4/4, A major.\n\n# Metas\n- bpm: 172\n- timesignature: 4/4\n- keyscale: A major\n- duration: 1 seconds\n<|endoftext|>\n",
+ "lyric_text": "# Languages\nen\n\n# Lyric\n[Verse 1]\nla la la\n\n[Chorus]\nna na na<|endoftext|>\n"
+}

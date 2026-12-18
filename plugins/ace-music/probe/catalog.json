@@ -1,0 +1,3865 @@
+{
+ "nodes": [
+  {
+   "type_id": "ace_music.checkpoint_loader",
+   "title": "ACE-Music Checkpoint Loader (combined)",
+   "category": "ACE Music",
+   "version": 1,
+   "deterministic": true,
+   "has_side_effects": false,
+   "inputs": [
+    {
+     "name": "ckpt_name",
+     "port_type": "STRING",
+     "optional": false,
+     "default_value": "ace_music_v1_flash_int8_convrot.safetensors",
+     "value_kind": "path",
+     "asset_root": "checkpoints"
+    }
+   ],
+   "outputs": [
+    {
+     "name": "model",
+     "port_type": "MODEL",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    },
+    {
+     "name": "clip",
+     "port_type": "CLIP",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    },
+    {
+     "name": "vae",
+     "port_type": "VAE",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    }
+   ],
+   "widgets": [
+    {
+     "name": "ckpt_name",
+     "control": "text",
+     "default": "ace_music_v1_flash_int8_convrot.safetensors",
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    }
+   ],
+   "source": "com.mxengine.ace-music"
+  },
+  {
+   "type_id": "ace_music.conditioning_zero_out",
+   "title": "Conditioning Zero Out",
+   "category": "ACE Music",
+   "version": 1,
+   "deterministic": true,
+   "has_side_effects": false,
+   "inputs": [
+    {
+     "name": "conditioning",
+     "port_type": "CONDITIONING",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    }
+   ],
+   "outputs": [
+    {
+     "name": "conditioning",
+     "port_type": "CONDITIONING",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    }
+   ],
+   "widgets": [],
+   "source": "com.mxengine.ace-music"
+  },
+  {
+   "type_id": "ace_music.empty_latent_audio",
+   "title": "Empty ACE Music Flash Latent Audio",
+   "category": "ACE Music",
+   "version": 1,
+   "deterministic": true,
+   "has_side_effects": false,
+   "inputs": [
+    {
+     "name": "seconds",
+     "port_type": "FLOAT",
+     "optional": false,
+     "default_value": 31,
+     "value_kind": "float",
+     "asset_root": null
+    },
+    {
+     "name": "batch_size",
+     "port_type": "INT",
+     "optional": false,
+     "default_value": 1,
+     "value_kind": "int",
+     "asset_root": null
+    }
+   ],
+   "outputs": [
+    {
+     "name": "latent",
+     "port_type": "LATENT",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    }
+   ],
+   "widgets": [
+    {
+     "name": "seconds",
+     "control": "number",
+     "default": 31,
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    },
+    {
+     "name": "batch_size",
+     "control": "int",
+     "default": 1,
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    }
+   ],
+   "source": "com.mxengine.ace-music"
+  },
+  {
+   "type_id": "ace_music.float",
+   "title": "Float",
+   "category": "ACE Music",
+   "version": 1,
+   "deterministic": true,
+   "has_side_effects": false,
+   "inputs": [
+    {
+     "name": "value",
+     "port_type": "FLOAT",
+     "optional": false,
+     "default_value": 31,
+     "value_kind": "float",
+     "asset_root": null
+    }
+   ],
+   "outputs": [
+    {
+     "name": "value",
+     "port_type": "FLOAT",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "float",
+     "asset_root": null
+    }
+   ],
+   "widgets": [
+    {
+     "name": "value",
+     "control": "number",
+     "default": 31,
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    }
+   ],
+   "source": "com.mxengine.ace-music"
+  },
+  {
+   "type_id": "ace_music.generate_abc",
+   "title": "ACE Music Flash Generate ABC",
+   "category": "ACE Music",
+   "version": 1,
+   "deterministic": true,
+   "has_side_effects": false,
+   "inputs": [
+    {
+     "name": "clip",
+     "port_type": "CLIP",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    },
+    {
+     "name": "caption",
+     "port_type": "STRING",
+     "optional": false,
+     "default_value": "",
+     "value_kind": "string",
+     "asset_root": null
+    },
+    {
+     "name": "lyrics",
+     "port_type": "STRING",
+     "optional": false,
+     "default_value": "",
+     "value_kind": "string",
+     "asset_root": null
+    },
+    {
+     "name": "duration",
+     "port_type": "FLOAT",
+     "optional": false,
+     "default_value": 31,
+     "value_kind": "float",
+     "asset_root": null
+    },
+    {
+     "name": "seed",
+     "port_type": "INT",
+     "optional": false,
+     "default_value": 7,
+     "value_kind": "int64",
+     "asset_root": null
+    },
+    {
+     "name": "max_abc_tokens",
+     "port_type": "INT",
+     "optional": false,
+     "default_value": 8192,
+     "value_kind": "int",
+     "asset_root": null
+    },
+    {
+     "name": "plan_mode",
+     "port_type": "STRING",
+     "optional": false,
+     "default_value": "generate",
+     "value_kind": "string",
+     "asset_root": null
+    },
+    {
+     "name": "plan_temperature",
+     "port_type": "FLOAT",
+     "optional": false,
+     "default_value": 1,
+     "value_kind": "float",
+     "asset_root": null
+    },
+    {
+     "name": "plan_top_k",
+     "port_type": "INT",
+     "optional": false,
+     "default_value": 30,
+     "value_kind": "int",
+     "asset_root": null
+    },
+    {
+     "name": "plan_top_p",
+     "port_type": "FLOAT",
+     "optional": false,
+     "default_value": 0.9,
+     "value_kind": "float",
+     "asset_root": null
+    },
+    {
+     "name": "plan_repetition_penalty",
+     "port_type": "FLOAT",
+     "optional": false,
+     "default_value": 1,
+     "value_kind": "float",
+     "asset_root": null
+    },
+    {
+     "name": "plan_penalty_window",
+     "port_type": "INT",
+     "optional": false,
+     "default_value": 0,
+     "value_kind": "int",
+     "asset_root": null
+    },
+    {
+     "name": "abc_temperature",
+     "port_type": "FLOAT",
+     "optional": false,
+     "default_value": 0.7,
+     "value_kind": "float",
+     "asset_root": null
+    },
+    {
+     "name": "abc_top_k",
+     "port_type": "INT",
+     "optional": false,
+     "default_value": 30,
+     "value_kind": "int",
+     "asset_root": null
+    },
+    {
+     "name": "abc_top_p",
+     "port_type": "FLOAT",
+     "optional": false,
+     "default_value": 0.9,
+     "value_kind": "float",
+     "asset_root": null
+    },
+    {
+     "name": "abc_repetition_penalty",
+     "port_type": "FLOAT",
+     "optional": false,
+     "default_value": 1.005,
+     "value_kind": "float",
+     "asset_root": null
+    },
+    {
+     "name": "abc_penalty_window",
+     "port_type": "INT",
+     "optional": false,
+     "default_value": 100,
+     "value_kind": "int",
+     "asset_root": null
+    },
+    {
+     "name": "loop_depth",
+     "port_type": "INT",
+     "optional": false,
+     "default_value": 2,
+     "value_kind": "int",
+     "asset_root": null
+    }
+   ],
+   "outputs": [
+    {
+     "name": "abc",
+     "port_type": "STRING",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    },
+    {
+     "name": "plan",
+     "port_type": "STRING",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    }
+   ],
+   "widgets": [
+    {
+     "name": "caption",
+     "control": "text",
+     "default": "",
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    },
+    {
+     "name": "lyrics",
+     "control": "text",
+     "default": "",
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    },
+    {
+     "name": "duration",
+     "control": "number",
+     "default": 31,
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    },
+    {
+     "name": "seed",
+     "control": "int",
+     "default": 7,
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    },
+    {
+     "name": "max_abc_tokens",
+     "control": "int",
+     "default": 8192,
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    },
+    {
+     "name": "plan_mode",
+     "control": "text",
+     "default": "generate",
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    },
+    {
+     "name": "plan_temperature",
+     "control": "number",
+     "default": 1,
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    },
+    {
+     "name": "plan_top_k",
+     "control": "int",
+     "default": 30,
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    },
+    {
+     "name": "plan_top_p",
+     "control": "number",
+     "default": 0.9,
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    },
+    {
+     "name": "plan_repetition_penalty",
+     "control": "number",
+     "default": 1,
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    },
+    {
+     "name": "plan_penalty_window",
+     "control": "int",
+     "default": 0,
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    },
+    {
+     "name": "abc_temperature",
+     "control": "number",
+     "default": 0.7,
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    },
+    {
+     "name": "abc_top_k",
+     "control": "int",
+     "default": 30,
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    },
+    {
+     "name": "abc_top_p",
+     "control": "number",
+     "default": 0.9,
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    },
+    {
+     "name": "abc_repetition_penalty",
+     "control": "number",
+     "default": 1.005,
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    },
+    {
+     "name": "abc_penalty_window",
+     "control": "int",
+     "default": 100,
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    },
+    {
+     "name": "loop_depth",
+     "control": "int",
+     "default": 2,
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    }
+   ],
+   "source": "com.mxengine.ace-music"
+  },
+  {
+   "type_id": "ace_music.ksampler",
+   "title": "KSampler (ACE Music)",
+   "category": "ACE Music",
+   "version": 1,
+   "deterministic": true,
+   "has_side_effects": false,
+   "inputs": [
+    {
+     "name": "model",
+     "port_type": "MODEL",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    },
+    {
+     "name": "seed",
+     "port_type": "INT",
+     "optional": false,
+     "default_value": 7,
+     "value_kind": "int64",
+     "asset_root": null
+    },
+    {
+     "name": "steps",
+     "port_type": "INT",
+     "optional": false,
+     "default_value": 15,
+     "value_kind": "int",
+     "asset_root": null
+    },
+    {
+     "name": "cfg",
+     "port_type": "FLOAT",
+     "optional": false,
+     "default_value": 1,
+     "value_kind": "float",
+     "asset_root": null
+    },
+    {
+     "name": "sampler_name",
+     "port_type": "STRING",
+     "optional": false,
+     "default_value": "ab3",
+     "value_kind": "string",
+     "asset_root": null
+    },
+    {
+     "name": "scheduler",
+     "port_type": "STRING",
+     "optional": false,
+     "default_value": "simple",
+     "value_kind": "string",
+     "asset_root": null
+    },
+    {
+     "name": "positive",
+     "port_type": "CONDITIONING",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    },
+    {
+     "name": "negative",
+     "port_type": "CONDITIONING",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    },
+    {
+     "name": "latent",
+     "port_type": "LATENT",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    },
+    {
+     "name": "denoise",
+     "port_type": "FLOAT",
+     "optional": false,
+     "default_value": 1,
+     "value_kind": "float",
+     "asset_root": null
+    }
+   ],
+   "outputs": [
+    {
+     "name": "latent",
+     "port_type": "LATENT",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    }
+   ],
+   "widgets": [
+    {
+     "name": "seed",
+     "control": "int",
+     "default": 7,
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    },
+    {
+     "name": "steps",
+     "control": "int",
+     "default": 15,
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    },
+    {
+     "name": "cfg",
+     "control": "number",
+     "default": 1,
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    },
+    {
+     "name": "sampler_name",
+     "control": "text",
+     "default": "ab3",
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    },
+    {
+     "name": "scheduler",
+     "control": "text",
+     "default": "simple",
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    },
+    {
+     "name": "denoise",
+     "control": "number",
+     "default": 1,
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    }
+   ],
+   "source": "com.mxengine.ace-music"
+  },
+  {
+   "type_id": "ace_music.save_audio",
+   "title": "Save Audio (Advanced)",
+   "category": "ACE Music",
+   "version": 1,
+   "deterministic": true,
+   "has_side_effects": true,
+   "inputs": [
+    {
+     "name": "audio",
+     "port_type": "AUDIO",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    },
+    {
+     "name": "filename_prefix",
+     "port_type": "STRING",
+     "optional": false,
+     "default_value": "audio/ace_music_flash",
+     "value_kind": "string",
+     "asset_root": null
+    },
+    {
+     "name": "format",
+     "port_type": "STRING",
+     "optional": false,
+     "default_value": "mp3",
+     "value_kind": "string",
+     "asset_root": null
+    },
+    {
+     "name": "quality",
+     "port_type": "STRING",
+     "optional": true,
+     "default_value": "V0",
+     "value_kind": "string",
+     "asset_root": null
+    }
+   ],
+   "outputs": [
+    {
+     "name": "saved_path",
+     "port_type": "STRING",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    },
+    {
+     "name": "audio",
+     "port_type": "AUDIO",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    }
+   ],
+   "widgets": [
+    {
+     "name": "filename_prefix",
+     "control": "text",
+     "default": "audio/ace_music_flash",
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    },
+    {
+     "name": "format",
+     "control": "text",
+     "default": "mp3",
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    },
+    {
+     "name": "quality",
+     "control": "text",
+     "default": "V0",
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    }
+   ],
+   "source": "com.mxengine.ace-music"
+  },
+  {
+   "type_id": "ace_music.seed",
+   "title": "Seed",
+   "category": "ACE Music",
+   "version": 1,
+   "deterministic": true,
+   "has_side_effects": false,
+   "inputs": [
+    {
+     "name": "seed",
+     "port_type": "INT",
+     "optional": false,
+     "default_value": 42,
+     "value_kind": "int64",
+     "asset_root": null
+    }
+   ],
+   "outputs": [
+    {
+     "name": "seed",
+     "port_type": "INT",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "int",
+     "asset_root": null
+    }
+   ],
+   "widgets": [
+    {
+     "name": "seed",
+     "control": "int",
+     "default": 42,
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    }
+   ],
+   "source": "com.mxengine.ace-music"
+  },
+  {
+   "type_id": "ace_music.string",
+   "title": "String (Multiline)",
+   "category": "ACE Music",
+   "version": 1,
+   "deterministic": true,
+   "has_side_effects": false,
+   "inputs": [
+    {
+     "name": "value",
+     "port_type": "STRING",
+     "optional": false,
+     "default_value": "",
+     "value_kind": "string",
+     "asset_root": null
+    }
+   ],
+   "outputs": [
+    {
+     "name": "value",
+     "port_type": "STRING",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    }
+   ],
+   "widgets": [
+    {
+     "name": "value",
+     "control": "text",
+     "default": "",
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    }
+   ],
+   "source": "com.mxengine.ace-music"
+  },
+  {
+   "type_id": "ace_music.text_encode",
+   "title": "Text Encode ACE Music Flash",
+   "category": "ACE Music",
+   "version": 1,
+   "deterministic": true,
+   "has_side_effects": false,
+   "inputs": [
+    {
+     "name": "clip",
+     "port_type": "CLIP",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    },
+    {
+     "name": "caption",
+     "port_type": "STRING",
+     "optional": false,
+     "default_value": "",
+     "value_kind": "string",
+     "asset_root": null
+    },
+    {
+     "name": "lyrics",
+     "port_type": "STRING",
+     "optional": false,
+     "default_value": "",
+     "value_kind": "string",
+     "asset_root": null
+    },
+    {
+     "name": "duration",
+     "port_type": "FLOAT",
+     "optional": false,
+     "default_value": 31,
+     "value_kind": "float",
+     "asset_root": null
+    },
+    {
+     "name": "seed",
+     "port_type": "INT",
+     "optional": false,
+     "default_value": 7,
+     "value_kind": "int64",
+     "asset_root": null
+    },
+    {
+     "name": "use_abc",
+     "port_type": "BOOL",
+     "optional": false,
+     "default_value": false,
+     "value_kind": "bool",
+     "asset_root": null
+    },
+    {
+     "name": "plan_mode",
+     "port_type": "STRING",
+     "optional": false,
+     "default_value": "use supplied plan",
+     "value_kind": "string",
+     "asset_root": null
+    },
+    {
+     "name": "plan",
+     "port_type": "STRING",
+     "optional": true,
+     "default_value": "",
+     "value_kind": "string",
+     "asset_root": null
+    },
+    {
+     "name": "abc",
+     "port_type": "STRING",
+     "optional": true,
+     "default_value": "",
+     "value_kind": "string",
+     "asset_root": null
+    },
+    {
+     "name": "music_temperature",
+     "port_type": "FLOAT",
+     "optional": false,
+     "default_value": 1,
+     "value_kind": "float",
+     "asset_root": null
+    },
+    {
+     "name": "music_top_k",
+     "port_type": "INT",
+     "optional": false,
+     "default_value": 100,
+     "value_kind": "int",
+     "asset_root": null
+    },
+    {
+     "name": "music_top_p",
+     "port_type": "FLOAT",
+     "optional": false,
+     "default_value": 0.95,
+     "value_kind": "float",
+     "asset_root": null
+    },
+    {
+     "name": "music_repetition_penalty",
+     "port_type": "FLOAT",
+     "optional": false,
+     "default_value": 1.2,
+     "value_kind": "float",
+     "asset_root": null
+    },
+    {
+     "name": "music_penalty_window",
+     "port_type": "INT",
+     "optional": false,
+     "default_value": 50,
+     "value_kind": "int",
+     "asset_root": null
+    },
+    {
+     "name": "abc_temperature",
+     "port_type": "FLOAT",
+     "optional": false,
+     "default_value": 0.7,
+     "value_kind": "float",
+     "asset_root": null
+    },
+    {
+     "name": "abc_top_k",
+     "port_type": "INT",
+     "optional": false,
+     "default_value": 30,
+     "value_kind": "int",
+     "asset_root": null
+    },
+    {
+     "name": "abc_top_p",
+     "port_type": "FLOAT",
+     "optional": false,
+     "default_value": 0.9,
+     "value_kind": "float",
+     "asset_root": null
+    },
+    {
+     "name": "abc_repetition_penalty",
+     "port_type": "FLOAT",
+     "optional": false,
+     "default_value": 1.005,
+     "value_kind": "float",
+     "asset_root": null
+    },
+    {
+     "name": "abc_penalty_window",
+     "port_type": "INT",
+     "optional": false,
+     "default_value": 100,
+     "value_kind": "int",
+     "asset_root": null
+    },
+    {
+     "name": "loop_depth",
+     "port_type": "INT",
+     "optional": false,
+     "default_value": 2,
+     "value_kind": "int",
+     "asset_root": null
+    }
+   ],
+   "outputs": [
+    {
+     "name": "conditioning",
+     "port_type": "CONDITIONING",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    },
+    {
+     "name": "seconds",
+     "port_type": "FLOAT",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "float",
+     "asset_root": null
+    }
+   ],
+   "widgets": [
+    {
+     "name": "caption",
+     "control": "text",
+     "default": "",
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    },
+    {
+     "name": "lyrics",
+     "control": "text",
+     "default": "",
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    },
+    {
+     "name": "duration",
+     "control": "number",
+     "default": 31,
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    },
+    {
+     "name": "seed",
+     "control": "int",
+     "default": 7,
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    },
+    {
+     "name": "use_abc",
+     "control": "bool",
+     "default": false,
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    },
+    {
+     "name": "plan_mode",
+     "control": "text",
+     "default": "use supplied plan",
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    },
+    {
+     "name": "plan",
+     "control": "text",
+     "default": "",
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    },
+    {
+     "name": "abc",
+     "control": "text",
+     "default": "",
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    },
+    {
+     "name": "music_temperature",
+     "control": "number",
+     "default": 1,
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    },
+    {
+     "name": "music_top_k",
+     "control": "int",
+     "default": 100,
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    },
+    {
+     "name": "music_top_p",
+     "control": "number",
+     "default": 0.95,
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    },
+    {
+     "name": "music_repetition_penalty",
+     "control": "number",
+     "default": 1.2,
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    },
+    {
+     "name": "music_penalty_window",
+     "control": "int",
+     "default": 50,
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    },
+    {
+     "name": "abc_temperature",
+     "control": "number",
+     "default": 0.7,
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    },
+    {
+     "name": "abc_top_k",
+     "control": "int",
+     "default": 30,
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    },
+    {
+     "name": "abc_top_p",
+     "control": "number",
+     "default": 0.9,
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    },
+    {
+     "name": "abc_repetition_penalty",
+     "control": "number",
+     "default": 1.005,
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    },
+    {
+     "name": "abc_penalty_window",
+     "control": "int",
+     "default": 100,
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    },
+    {
+     "name": "loop_depth",
+     "control": "int",
+     "default": 2,
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    }
+   ],
+   "source": "com.mxengine.ace-music"
+  },
+  {
+   "type_id": "ace_music.vae_decode_audio",
+   "title": "VAE Decode Audio (ACE Music)",
+   "category": "ACE Music",
+   "version": 1,
+   "deterministic": true,
+   "has_side_effects": false,
+   "inputs": [
+    {
+     "name": "latent",
+     "port_type": "LATENT",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    },
+    {
+     "name": "vae",
+     "port_type": "VAE",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    }
+   ],
+   "outputs": [
+    {
+     "name": "audio",
+     "port_type": "AUDIO",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    }
+   ],
+   "widgets": [],
+   "source": "com.mxengine.ace-music"
+  },
+  {
+   "type_id": "core.audio_encode",
+   "title": "Audio Encode",
+   "category": "Audio",
+   "version": 1,
+   "deterministic": true,
+   "has_side_effects": false,
+   "inputs": [
+    {
+     "name": "audio_encoder",
+     "port_type": "AUDIO_ENCODER",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    },
+    {
+     "name": "audio",
+     "port_type": "AUDIO",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    }
+   ],
+   "outputs": [
+    {
+     "name": "audio_cond",
+     "port_type": "AUDIO_COND",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    }
+   ],
+   "widgets": [],
+   "source": "builtin"
+  },
+  {
+   "type_id": "core.audio_encoder_loader",
+   "title": "Audio Encoder Loader",
+   "category": "Loaders",
+   "version": 1,
+   "deterministic": true,
+   "has_side_effects": false,
+   "inputs": [
+    {
+     "name": "model_path",
+     "port_type": "STRING",
+     "optional": false,
+     "default_value": "",
+     "value_kind": "path",
+     "asset_root": "audio_encoders"
+    }
+   ],
+   "outputs": [
+    {
+     "name": "audio_encoder",
+     "port_type": "AUDIO_ENCODER",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    }
+   ],
+   "widgets": [
+    {
+     "name": "model_path",
+     "control": "text",
+     "default": "",
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    }
+   ],
+   "source": "builtin"
+  },
+  {
+   "type_id": "core.concatenate_video",
+   "title": "Concatenate Video",
+   "category": "Video",
+   "version": 1,
+   "deterministic": true,
+   "has_side_effects": false,
+   "inputs": [
+    {
+     "name": "video_a",
+     "port_type": "VIDEO",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    },
+    {
+     "name": "video_b",
+     "port_type": "VIDEO",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    }
+   ],
+   "outputs": [
+    {
+     "name": "video",
+     "port_type": "VIDEO",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    }
+   ],
+   "widgets": [],
+   "source": "builtin"
+  },
+  {
+   "type_id": "core.conditioning_zero_out",
+   "title": "Conditioning Zero Out",
+   "category": "Conditioning",
+   "version": 1,
+   "deterministic": true,
+   "has_side_effects": false,
+   "inputs": [
+    {
+     "name": "conditioning",
+     "port_type": "CONDITIONING",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    }
+   ],
+   "outputs": [
+    {
+     "name": "conditioning",
+     "port_type": "CONDITIONING",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    }
+   ],
+   "widgets": [],
+   "source": "builtin"
+  },
+  {
+   "type_id": "core.create_video",
+   "title": "Create Video",
+   "category": "Video",
+   "version": 1,
+   "deterministic": true,
+   "has_side_effects": false,
+   "inputs": [
+    {
+     "name": "images",
+     "port_type": "IMAGE",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    },
+    {
+     "name": "fps",
+     "port_type": "FLOAT",
+     "optional": true,
+     "default_value": 25,
+     "value_kind": "float",
+     "asset_root": null
+    },
+    {
+     "name": "audio",
+     "port_type": "AUDIO",
+     "optional": true,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    }
+   ],
+   "outputs": [
+    {
+     "name": "video",
+     "port_type": "VIDEO",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    }
+   ],
+   "widgets": [
+    {
+     "name": "fps",
+     "control": "number",
+     "default": 25,
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    }
+   ],
+   "source": "builtin"
+  },
+  {
+   "type_id": "core.empty_latent",
+   "title": "Empty Latent",
+   "category": "Latent",
+   "version": 1,
+   "deterministic": true,
+   "has_side_effects": false,
+   "inputs": [
+    {
+     "name": "width",
+     "port_type": "INT",
+     "optional": false,
+     "default_value": 1024,
+     "value_kind": "int",
+     "asset_root": null
+    },
+    {
+     "name": "height",
+     "port_type": "INT",
+     "optional": false,
+     "default_value": 1024,
+     "value_kind": "int",
+     "asset_root": null
+    },
+    {
+     "name": "batch_size",
+     "port_type": "INT",
+     "optional": false,
+     "default_value": 1,
+     "value_kind": "int",
+     "asset_root": null
+    },
+    {
+     "name": "channels",
+     "port_type": "INT",
+     "optional": false,
+     "default_value": 128,
+     "value_kind": "int",
+     "asset_root": null
+    },
+    {
+     "name": "downsample",
+     "port_type": "INT",
+     "optional": false,
+     "default_value": 16,
+     "value_kind": "int",
+     "asset_root": null
+    },
+    {
+     "name": "model_family",
+     "port_type": "STRING",
+     "optional": false,
+     "default_value": "moss_image_r4",
+     "value_kind": "string",
+     "asset_root": null
+    }
+   ],
+   "outputs": [
+    {
+     "name": "latent",
+     "port_type": "LATENT",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    }
+   ],
+   "widgets": [
+    {
+     "name": "width",
+     "control": "int",
+     "default": 1024,
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    },
+    {
+     "name": "height",
+     "control": "int",
+     "default": 1024,
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    },
+    {
+     "name": "batch_size",
+     "control": "int",
+     "default": 1,
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    },
+    {
+     "name": "channels",
+     "control": "int",
+     "default": 128,
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    },
+    {
+     "name": "downsample",
+     "control": "int",
+     "default": 16,
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    },
+    {
+     "name": "model_family",
+     "control": "text",
+     "default": "moss_image_r4",
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    }
+   ],
+   "source": "builtin"
+  },
+  {
+   "type_id": "core.get_audio_duration",
+   "title": "Get Audio Duration",
+   "category": "Audio",
+   "version": 1,
+   "deterministic": true,
+   "has_side_effects": false,
+   "inputs": [
+    {
+     "name": "audio",
+     "port_type": "AUDIO",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    },
+    {
+     "name": "fps",
+     "port_type": "FLOAT",
+     "optional": true,
+     "default_value": 25,
+     "value_kind": "float",
+     "asset_root": null
+    }
+   ],
+   "outputs": [
+    {
+     "name": "duration_sec",
+     "port_type": "FLOAT",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "float",
+     "asset_root": null
+    },
+    {
+     "name": "frame_count",
+     "port_type": "INT",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "int",
+     "asset_root": null
+    }
+   ],
+   "widgets": [
+    {
+     "name": "fps",
+     "control": "number",
+     "default": 25,
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    }
+   ],
+   "source": "builtin"
+  },
+  {
+   "type_id": "core.ksampler",
+   "title": "KSampler",
+   "category": "Sampling",
+   "version": 1,
+   "deterministic": true,
+   "has_side_effects": false,
+   "inputs": [
+    {
+     "name": "model",
+     "port_type": "MODEL",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    },
+    {
+     "name": "positive",
+     "port_type": "CONDITIONING",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    },
+    {
+     "name": "negative",
+     "port_type": "CONDITIONING",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    },
+    {
+     "name": "latent",
+     "port_type": "LATENT",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    },
+    {
+     "name": "seed",
+     "port_type": "INT",
+     "optional": false,
+     "default_value": 42,
+     "value_kind": "int64",
+     "asset_root": null
+    },
+    {
+     "name": "steps",
+     "port_type": "INT",
+     "optional": false,
+     "default_value": 8,
+     "value_kind": "int",
+     "asset_root": null
+    },
+    {
+     "name": "cfg",
+     "port_type": "FLOAT",
+     "optional": false,
+     "default_value": 1,
+     "value_kind": "float",
+     "asset_root": null
+    },
+    {
+     "name": "shift",
+     "port_type": "FLOAT",
+     "optional": false,
+     "default_value": 5,
+     "value_kind": "float",
+     "asset_root": null
+    },
+    {
+     "name": "denoise",
+     "port_type": "FLOAT",
+     "optional": true,
+     "default_value": 1,
+     "value_kind": "float",
+     "asset_root": null
+    },
+    {
+     "name": "skip_layers",
+     "port_type": "STRING",
+     "optional": true,
+     "default_value": "22",
+     "value_kind": "string",
+     "asset_root": null
+    }
+   ],
+   "outputs": [
+    {
+     "name": "latent",
+     "port_type": "LATENT",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    }
+   ],
+   "widgets": [
+    {
+     "name": "seed",
+     "control": "int",
+     "default": 42,
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    },
+    {
+     "name": "steps",
+     "control": "int",
+     "default": 8,
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    },
+    {
+     "name": "cfg",
+     "control": "number",
+     "default": 1,
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    },
+    {
+     "name": "shift",
+     "control": "number",
+     "default": 5,
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    },
+    {
+     "name": "denoise",
+     "control": "number",
+     "default": 1,
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    },
+    {
+     "name": "skip_layers",
+     "control": "text",
+     "default": "22",
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    }
+   ],
+   "source": "builtin"
+  },
+  {
+   "type_id": "core.load_audio",
+   "title": "Load Audio",
+   "category": "Audio",
+   "version": 1,
+   "deterministic": true,
+   "has_side_effects": false,
+   "inputs": [
+    {
+     "name": "audio_path",
+     "port_type": "STRING",
+     "optional": false,
+     "default_value": "",
+     "value_kind": "string",
+     "asset_root": null
+    }
+   ],
+   "outputs": [
+    {
+     "name": "audio",
+     "port_type": "AUDIO",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    }
+   ],
+   "widgets": [
+    {
+     "name": "audio_path",
+     "control": "text",
+     "default": "",
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    }
+   ],
+   "source": "builtin"
+  },
+  {
+   "type_id": "core.load_image",
+   "title": "Load Image",
+   "category": "Image",
+   "version": 1,
+   "deterministic": false,
+   "has_side_effects": false,
+   "inputs": [
+    {
+     "name": "image_path",
+     "port_type": "STRING",
+     "optional": false,
+     "default_value": "",
+     "value_kind": "string",
+     "asset_root": null
+    }
+   ],
+   "outputs": [
+    {
+     "name": "image",
+     "port_type": "IMAGE",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    }
+   ],
+   "widgets": [
+    {
+     "name": "image_path",
+     "control": "text",
+     "default": "",
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    }
+   ],
+   "source": "builtin"
+  },
+  {
+   "type_id": "core.lora_loader",
+   "title": "LoRA Loader",
+   "category": "Loaders",
+   "version": 1,
+   "deterministic": true,
+   "has_side_effects": false,
+   "inputs": [
+    {
+     "name": "model",
+     "port_type": "MODEL",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    },
+    {
+     "name": "lora_path",
+     "port_type": "STRING",
+     "optional": false,
+     "default_value": "MOSS-Image-Base-8-steps-dmd.safetensors",
+     "value_kind": "path",
+     "asset_root": "loras"
+    },
+    {
+     "name": "strength",
+     "port_type": "FLOAT",
+     "optional": false,
+     "default_value": 1,
+     "value_kind": "float",
+     "asset_root": null
+    }
+   ],
+   "outputs": [
+    {
+     "name": "model",
+     "port_type": "MODEL",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    }
+   ],
+   "widgets": [
+    {
+     "name": "lora_path",
+     "control": "text",
+     "default": "MOSS-Image-Base-8-steps-dmd.safetensors",
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    },
+    {
+     "name": "strength",
+     "control": "number",
+     "default": 1,
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    }
+   ],
+   "source": "builtin"
+  },
+  {
+   "type_id": "core.primitive_bool",
+   "title": "Boolean",
+   "category": "Primitives",
+   "version": 1,
+   "deterministic": true,
+   "has_side_effects": false,
+   "inputs": [
+    {
+     "name": "value",
+     "port_type": "BOOL",
+     "optional": false,
+     "default_value": false,
+     "value_kind": "bool",
+     "asset_root": null
+    }
+   ],
+   "outputs": [
+    {
+     "name": "value",
+     "port_type": "BOOL",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "bool",
+     "asset_root": null
+    }
+   ],
+   "widgets": [
+    {
+     "name": "value",
+     "control": "bool",
+     "default": false,
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    }
+   ],
+   "source": "builtin"
+  },
+  {
+   "type_id": "core.primitive_float",
+   "title": "Float",
+   "category": "Primitives",
+   "version": 1,
+   "deterministic": true,
+   "has_side_effects": false,
+   "inputs": [
+    {
+     "name": "value",
+     "port_type": "FLOAT",
+     "optional": false,
+     "default_value": 0,
+     "value_kind": "float",
+     "asset_root": null
+    }
+   ],
+   "outputs": [
+    {
+     "name": "value",
+     "port_type": "FLOAT",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "float",
+     "asset_root": null
+    }
+   ],
+   "widgets": [
+    {
+     "name": "value",
+     "control": "number",
+     "default": 0,
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    }
+   ],
+   "source": "builtin"
+  },
+  {
+   "type_id": "core.primitive_int",
+   "title": "Int",
+   "category": "Primitives",
+   "version": 1,
+   "deterministic": true,
+   "has_side_effects": false,
+   "inputs": [
+    {
+     "name": "value",
+     "port_type": "INT",
+     "optional": false,
+     "default_value": 0,
+     "value_kind": "int",
+     "asset_root": null
+    }
+   ],
+   "outputs": [
+    {
+     "name": "value",
+     "port_type": "INT",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "int",
+     "asset_root": null
+    }
+   ],
+   "widgets": [
+    {
+     "name": "value",
+     "control": "int",
+     "default": 0,
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    }
+   ],
+   "source": "builtin"
+  },
+  {
+   "type_id": "core.primitive_string",
+   "title": "String (Multiline)",
+   "category": "Primitives",
+   "version": 1,
+   "deterministic": true,
+   "has_side_effects": false,
+   "inputs": [
+    {
+     "name": "value",
+     "port_type": "STRING",
+     "optional": false,
+     "default_value": "",
+     "value_kind": "string",
+     "asset_root": null
+    }
+   ],
+   "outputs": [
+    {
+     "name": "value",
+     "port_type": "STRING",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    }
+   ],
+   "widgets": [
+    {
+     "name": "value",
+     "control": "textarea",
+     "default": "",
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    }
+   ],
+   "source": "builtin"
+  },
+  {
+   "type_id": "core.save_audio",
+   "title": "Save Audio",
+   "category": "Audio",
+   "version": 1,
+   "deterministic": true,
+   "has_side_effects": true,
+   "inputs": [
+    {
+     "name": "audio",
+     "port_type": "AUDIO",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    },
+    {
+     "name": "output_path",
+     "port_type": "STRING",
+     "optional": false,
+     "default_value": "output.wav",
+     "value_kind": "string",
+     "asset_root": null
+    }
+   ],
+   "outputs": [
+    {
+     "name": "saved_path",
+     "port_type": "STRING",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    }
+   ],
+   "widgets": [
+    {
+     "name": "output_path",
+     "control": "text",
+     "default": "output.wav",
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    }
+   ],
+   "source": "builtin"
+  },
+  {
+   "type_id": "core.save_image",
+   "title": "Save Image",
+   "category": "Image",
+   "version": 1,
+   "deterministic": true,
+   "has_side_effects": true,
+   "inputs": [
+    {
+     "name": "image",
+     "port_type": "IMAGE",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    },
+    {
+     "name": "output_path",
+     "port_type": "STRING",
+     "optional": false,
+     "default_value": "output/moss_preview.png",
+     "value_kind": "string",
+     "asset_root": null
+    }
+   ],
+   "outputs": [
+    {
+     "name": "saved_path",
+     "port_type": "STRING",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    }
+   ],
+   "widgets": [
+    {
+     "name": "output_path",
+     "control": "text",
+     "default": "output/moss_preview.png",
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    }
+   ],
+   "source": "builtin"
+  },
+  {
+   "type_id": "core.save_video",
+   "title": "Save Video",
+   "category": "Video",
+   "version": 1,
+   "deterministic": true,
+   "has_side_effects": true,
+   "inputs": [
+    {
+     "name": "video",
+     "port_type": "VIDEO",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    },
+    {
+     "name": "output_path",
+     "port_type": "STRING",
+     "optional": false,
+     "default_value": "output.mp4",
+     "value_kind": "string",
+     "asset_root": null
+    },
+    {
+     "name": "prefer_mp4",
+     "port_type": "BOOL",
+     "optional": true,
+     "default_value": true,
+     "value_kind": "bool",
+     "asset_root": null
+    }
+   ],
+   "outputs": [
+    {
+     "name": "saved_path",
+     "port_type": "STRING",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    }
+   ],
+   "widgets": [
+    {
+     "name": "output_path",
+     "control": "text",
+     "default": "output.mp4",
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    },
+    {
+     "name": "prefer_mp4",
+     "control": "bool",
+     "default": true,
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    }
+   ],
+   "source": "builtin"
+  },
+  {
+   "type_id": "core.seed",
+   "title": "Seed",
+   "category": "Primitives",
+   "version": 1,
+   "deterministic": true,
+   "has_side_effects": false,
+   "inputs": [
+    {
+     "name": "seed",
+     "port_type": "INT",
+     "optional": false,
+     "default_value": 42,
+     "value_kind": "int64",
+     "asset_root": null
+    }
+   ],
+   "outputs": [
+    {
+     "name": "seed",
+     "port_type": "INT",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "int",
+     "asset_root": null
+    }
+   ],
+   "widgets": [
+    {
+     "name": "seed",
+     "control": "int",
+     "default": 42,
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    }
+   ],
+   "source": "builtin"
+  },
+  {
+   "type_id": "core.split_sigmas",
+   "title": "Split Sigmas",
+   "category": "Sampling",
+   "version": 1,
+   "deterministic": true,
+   "has_side_effects": false,
+   "inputs": [
+    {
+     "name": "sigmas",
+     "port_type": "SIGMAS",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    },
+    {
+     "name": "step",
+     "port_type": "INT",
+     "optional": false,
+     "default_value": 4,
+     "value_kind": "int64",
+     "asset_root": null
+    }
+   ],
+   "outputs": [
+    {
+     "name": "high_sigmas",
+     "port_type": "SIGMAS",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    },
+    {
+     "name": "low_sigmas",
+     "port_type": "SIGMAS",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    }
+   ],
+   "widgets": [
+    {
+     "name": "step",
+     "control": "int",
+     "default": 4,
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    }
+   ],
+   "source": "builtin"
+  },
+  {
+   "type_id": "core.text_encode",
+   "title": "Text Encode",
+   "category": "Conditioning",
+   "version": 1,
+   "deterministic": true,
+   "has_side_effects": false,
+   "inputs": [
+    {
+     "name": "text",
+     "port_type": "STRING",
+     "optional": false,
+     "default_value": "",
+     "value_kind": "string",
+     "asset_root": null
+    },
+    {
+     "name": "text_encoder",
+     "port_type": "TEXT_ENCODER",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    }
+   ],
+   "outputs": [
+    {
+     "name": "conditioning",
+     "port_type": "CONDITIONING",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    }
+   ],
+   "widgets": [
+    {
+     "name": "text",
+     "control": "text",
+     "default": "",
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    }
+   ],
+   "source": "builtin"
+  },
+  {
+   "type_id": "core.vae_decode",
+   "title": "VAE Decode",
+   "category": "VAE",
+   "version": 1,
+   "deterministic": true,
+   "has_side_effects": false,
+   "inputs": [
+    {
+     "name": "latent",
+     "port_type": "LATENT",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    },
+    {
+     "name": "vae",
+     "port_type": "VAE",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    }
+   ],
+   "outputs": [
+    {
+     "name": "image",
+     "port_type": "IMAGE",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    }
+   ],
+   "widgets": [],
+   "source": "builtin"
+  },
+  {
+   "type_id": "core.vae_encode",
+   "title": "VAE Encode",
+   "category": "VAE",
+   "version": 1,
+   "deterministic": true,
+   "has_side_effects": false,
+   "inputs": [
+    {
+     "name": "image",
+     "port_type": "IMAGE",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    },
+    {
+     "name": "vae",
+     "port_type": "VAE",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    }
+   ],
+   "outputs": [
+    {
+     "name": "latent",
+     "port_type": "LATENT",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    }
+   ],
+   "widgets": [],
+   "source": "builtin"
+  },
+  {
+   "type_id": "longcat.avatar_to_video",
+   "title": "LongCat Avatar Conditioning + Empty Latent",
+   "category": "LongCat Avatar",
+   "version": 1,
+   "deterministic": true,
+   "has_side_effects": false,
+   "inputs": [
+    {
+     "name": "positive",
+     "port_type": "CONDITIONING",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    },
+    {
+     "name": "negative",
+     "port_type": "CONDITIONING",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    },
+    {
+     "name": "vae",
+     "port_type": "VAE",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    },
+    {
+     "name": "ref_image",
+     "port_type": "IMAGE",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    },
+    {
+     "name": "audio_cond",
+     "port_type": "AUDIO_COND",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    },
+    {
+     "name": "audio_cond_2",
+     "port_type": "AUDIO_COND",
+     "optional": true,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    },
+    {
+     "name": "width",
+     "port_type": "INT",
+     "optional": true,
+     "default_value": 768,
+     "value_kind": "int64",
+     "asset_root": null
+    },
+    {
+     "name": "height",
+     "port_type": "INT",
+     "optional": true,
+     "default_value": 512,
+     "value_kind": "int64",
+     "asset_root": null
+    },
+    {
+     "name": "length",
+     "port_type": "INT",
+     "optional": true,
+     "default_value": 125,
+     "value_kind": "int64",
+     "asset_root": null
+    },
+    {
+     "name": "mode",
+     "port_type": "STRING",
+     "optional": true,
+     "default_value": "single_speaker",
+     "value_kind": "string",
+     "asset_root": null
+    },
+    {
+     "name": "overlap_frames",
+     "port_type": "INT",
+     "optional": true,
+     "default_value": 17,
+     "value_kind": "int64",
+     "asset_root": null
+    }
+   ],
+   "outputs": [
+    {
+     "name": "positive",
+     "port_type": "CONDITIONING",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    },
+    {
+     "name": "negative",
+     "port_type": "CONDITIONING",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    },
+    {
+     "name": "latent",
+     "port_type": "LATENT",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    }
+   ],
+   "widgets": [
+    {
+     "name": "width",
+     "control": "int",
+     "default": 768,
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    },
+    {
+     "name": "height",
+     "control": "int",
+     "default": 512,
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    },
+    {
+     "name": "length",
+     "control": "int",
+     "default": 125,
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    },
+    {
+     "name": "mode",
+     "control": "text",
+     "default": "single_speaker",
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    },
+    {
+     "name": "overlap_frames",
+     "control": "int",
+     "default": 17,
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    }
+   ],
+   "source": "builtin"
+  },
+  {
+   "type_id": "longcat.cache",
+   "title": "LongCat Cache",
+   "category": "LongCat Avatar",
+   "version": 1,
+   "deterministic": true,
+   "has_side_effects": false,
+   "inputs": [
+    {
+     "name": "model",
+     "port_type": "MODEL",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    },
+    {
+     "name": "offload_device",
+     "port_type": "STRING",
+     "optional": true,
+     "default_value": "cpu",
+     "value_kind": "string",
+     "asset_root": null
+    },
+    {
+     "name": "cache_dtype",
+     "port_type": "STRING",
+     "optional": true,
+     "default_value": "int8",
+     "value_kind": "string",
+     "asset_root": null
+    }
+   ],
+   "outputs": [
+    {
+     "name": "model",
+     "port_type": "MODEL",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    }
+   ],
+   "widgets": [
+    {
+     "name": "offload_device",
+     "control": "text",
+     "default": "cpu",
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    },
+    {
+     "name": "cache_dtype",
+     "control": "text",
+     "default": "int8",
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    }
+   ],
+   "source": "builtin"
+  },
+  {
+   "type_id": "minimax.hyperflow_sigmas",
+   "title": "HyperFlow Sigmas",
+   "category": "MiniMax H3",
+   "version": 1,
+   "deterministic": true,
+   "has_side_effects": false,
+   "inputs": [
+    {
+     "name": "steps",
+     "port_type": "INT",
+     "optional": true,
+     "default_value": 6,
+     "value_kind": "int64",
+     "asset_root": null
+    }
+   ],
+   "outputs": [
+    {
+     "name": "sigmas",
+     "port_type": "SIGMAS",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    }
+   ],
+   "widgets": [
+    {
+     "name": "steps",
+     "control": "int",
+     "default": 6,
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    }
+   ],
+   "source": "builtin"
+  },
+  {
+   "type_id": "minimax.image_to_video",
+   "title": "MiniMax H3 Image Conditioning + Empty Latents (FL2VA)",
+   "category": "MiniMax H3",
+   "version": 1,
+   "deterministic": true,
+   "has_side_effects": false,
+   "inputs": [
+    {
+     "name": "positive",
+     "port_type": "CONDITIONING",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    },
+    {
+     "name": "vae",
+     "port_type": "VAE",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    },
+    {
+     "name": "first_frame",
+     "port_type": "IMAGE",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    },
+    {
+     "name": "last_frame",
+     "port_type": "IMAGE",
+     "optional": true,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    },
+    {
+     "name": "width",
+     "port_type": "INT",
+     "optional": true,
+     "default_value": 1344,
+     "value_kind": "int64",
+     "asset_root": null
+    },
+    {
+     "name": "height",
+     "port_type": "INT",
+     "optional": true,
+     "default_value": 768,
+     "value_kind": "int64",
+     "asset_root": null
+    },
+    {
+     "name": "length",
+     "port_type": "INT",
+     "optional": true,
+     "default_value": 124,
+     "value_kind": "int64",
+     "asset_root": null
+    }
+   ],
+   "outputs": [
+    {
+     "name": "positive",
+     "port_type": "CONDITIONING",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    },
+    {
+     "name": "video_latent",
+     "port_type": "LATENT",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    },
+    {
+     "name": "audio_latent",
+     "port_type": "LATENT",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    }
+   ],
+   "widgets": [
+    {
+     "name": "width",
+     "control": "int",
+     "default": 1344,
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    },
+    {
+     "name": "height",
+     "control": "int",
+     "default": 768,
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    },
+    {
+     "name": "length",
+     "control": "int",
+     "default": 124,
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    }
+   ],
+   "source": "builtin"
+  },
+  {
+   "type_id": "minimax.reference_to_video",
+   "title": "MiniMax H3 Reference Conditioning + Empty Latents (Ref2VA)",
+   "category": "MiniMax H3",
+   "version": 1,
+   "deterministic": true,
+   "has_side_effects": false,
+   "inputs": [
+    {
+     "name": "positive",
+     "port_type": "CONDITIONING",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    },
+    {
+     "name": "vae",
+     "port_type": "VAE",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    },
+    {
+     "name": "ref_image_1",
+     "port_type": "IMAGE",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    },
+    {
+     "name": "ref_image_2",
+     "port_type": "IMAGE",
+     "optional": true,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    },
+    {
+     "name": "ref_audio",
+     "port_type": "AUDIO",
+     "optional": true,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    },
+    {
+     "name": "width",
+     "port_type": "INT",
+     "optional": true,
+     "default_value": 1344,
+     "value_kind": "int64",
+     "asset_root": null
+    },
+    {
+     "name": "height",
+     "port_type": "INT",
+     "optional": true,
+     "default_value": 768,
+     "value_kind": "int64",
+     "asset_root": null
+    },
+    {
+     "name": "length",
+     "port_type": "INT",
+     "optional": true,
+     "default_value": 124,
+     "value_kind": "int64",
+     "asset_root": null
+    }
+   ],
+   "outputs": [
+    {
+     "name": "positive",
+     "port_type": "CONDITIONING",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    },
+    {
+     "name": "video_latent",
+     "port_type": "LATENT",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    },
+    {
+     "name": "audio_latent",
+     "port_type": "LATENT",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    }
+   ],
+   "widgets": [
+    {
+     "name": "width",
+     "control": "int",
+     "default": 1344,
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    },
+    {
+     "name": "height",
+     "control": "int",
+     "default": 768,
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    },
+    {
+     "name": "length",
+     "control": "int",
+     "default": 124,
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    }
+   ],
+   "source": "builtin"
+  },
+  {
+   "type_id": "moss_image.dit_loader",
+   "title": "MOSS-Image DiT Loader",
+   "category": "Loaders",
+   "version": 1,
+   "deterministic": true,
+   "has_side_effects": false,
+   "inputs": [
+    {
+     "name": "checkpoint_path",
+     "port_type": "STRING",
+     "optional": false,
+     "default_value": "1111_hina_MOSSImage_R4_int8-convrot.safetensors",
+     "value_kind": "path",
+     "asset_root": "diffusion_models"
+    }
+   ],
+   "outputs": [
+    {
+     "name": "model",
+     "port_type": "MODEL",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    }
+   ],
+   "widgets": [
+    {
+     "name": "checkpoint_path",
+     "control": "text",
+     "default": "1111_hina_MOSSImage_R4_int8-convrot.safetensors",
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    }
+   ],
+   "source": "builtin"
+  },
+  {
+   "type_id": "moss_image.layout_prompt",
+   "title": "MOSS-Image Layout Prompt",
+   "category": "Conditioning",
+   "version": 1,
+   "deterministic": true,
+   "has_side_effects": false,
+   "inputs": [
+    {
+     "name": "layout_json",
+     "port_type": "STRING",
+     "optional": false,
+     "default_value": "{\"width\":1024,\"height\":1024,\"bbox_coord_space\":\"abs\",\"bbox_format\":\"xyxy\",\"summary\":\"A red apple\",\"items\":[{\"bbox\":[256,256,768,768],\"desc\":\"red apple\"}]}",
+     "value_kind": "string",
+     "asset_root": null
+    }
+   ],
+   "outputs": [
+    {
+     "name": "prompt",
+     "port_type": "STRING",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    }
+   ],
+   "widgets": [
+    {
+     "name": "layout_json",
+     "control": "text",
+     "default": "{\"width\":1024,\"height\":1024,\"bbox_coord_space\":\"abs\",\"bbox_format\":\"xyxy\",\"summary\":\"A red apple\",\"items\":[{\"bbox\":[256,256,768,768],\"desc\":\"red apple\"}]}",
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    }
+   ],
+   "source": "builtin"
+  },
+  {
+   "type_id": "moss_image.text_encoder_loader",
+   "title": "Qwen3.5 Text Encoder Loader",
+   "category": "Loaders",
+   "version": 1,
+   "deterministic": true,
+   "has_side_effects": false,
+   "inputs": [
+    {
+     "name": "text_encoder_path",
+     "port_type": "STRING",
+     "optional": false,
+     "default_value": "qwen3.5_9b_w4a8_gptq.safetensors",
+     "value_kind": "path",
+     "asset_root": "text_encoders"
+    }
+   ],
+   "outputs": [
+    {
+     "name": "text_encoder",
+     "port_type": "TEXT_ENCODER",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    }
+   ],
+   "widgets": [
+    {
+     "name": "text_encoder_path",
+     "control": "text",
+     "default": "qwen3.5_9b_w4a8_gptq.safetensors",
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    }
+   ],
+   "source": "builtin"
+  },
+  {
+   "type_id": "moss_image.vae_loader",
+   "title": "FLUX.2 VAE Loader",
+   "category": "Loaders",
+   "version": 1,
+   "deterministic": true,
+   "has_side_effects": false,
+   "inputs": [
+    {
+     "name": "vae_path",
+     "port_type": "STRING",
+     "optional": false,
+     "default_value": "flux2-vae_small.safetensors",
+     "value_kind": "path",
+     "asset_root": "vae"
+    }
+   ],
+   "outputs": [
+    {
+     "name": "vae",
+     "port_type": "VAE",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    }
+   ],
+   "widgets": [
+    {
+     "name": "vae_path",
+     "control": "text",
+     "default": "flux2-vae_small.safetensors",
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    }
+   ],
+   "source": "builtin"
+  },
+  {
+   "type_id": "qwen_image.cache_21",
+   "title": "Qwen-Image 2.1 Cache",
+   "category": "Qwen-Image",
+   "version": 1,
+   "deterministic": true,
+   "has_side_effects": false,
+   "inputs": [
+    {
+     "name": "model",
+     "port_type": "MODEL",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    },
+    {
+     "name": "threshold",
+     "port_type": "FLOAT",
+     "optional": true,
+     "default_value": 0.1,
+     "value_kind": "float",
+     "asset_root": null
+    }
+   ],
+   "outputs": [
+    {
+     "name": "model",
+     "port_type": "MODEL",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    }
+   ],
+   "widgets": [
+    {
+     "name": "threshold",
+     "control": "number",
+     "default": 0.1,
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    }
+   ],
+   "source": "builtin"
+  },
+  {
+   "type_id": "qwen_image.text_encode_21",
+   "title": "Text Encode Qwen-Image 2.1",
+   "category": "Qwen-Image",
+   "version": 1,
+   "deterministic": true,
+   "has_side_effects": false,
+   "inputs": [
+    {
+     "name": "text_encoder",
+     "port_type": "TEXT_ENCODER",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    },
+    {
+     "name": "prompt",
+     "port_type": "STRING",
+     "optional": false,
+     "default_value": "",
+     "value_kind": "string",
+     "asset_root": null
+    },
+    {
+     "name": "ref_image",
+     "port_type": "IMAGE",
+     "optional": true,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    },
+    {
+     "name": "vae",
+     "port_type": "VAE",
+     "optional": true,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    }
+   ],
+   "outputs": [
+    {
+     "name": "conditioning",
+     "port_type": "CONDITIONING",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    }
+   ],
+   "widgets": [
+    {
+     "name": "prompt",
+     "control": "text",
+     "default": "",
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    }
+   ],
+   "source": "builtin"
+  },
+  {
+   "type_id": "yue2.empty_latent_audio",
+   "title": "Empty YuE2 Latent Audio",
+   "category": "YuE2 Music",
+   "version": 1,
+   "deterministic": true,
+   "has_side_effects": false,
+   "inputs": [
+    {
+     "name": "duration_sec",
+     "port_type": "FLOAT",
+     "optional": true,
+     "default_value": 30,
+     "value_kind": "float",
+     "asset_root": null
+    },
+    {
+     "name": "batch_size",
+     "port_type": "INT",
+     "optional": true,
+     "default_value": 1,
+     "value_kind": "int",
+     "asset_root": null
+    }
+   ],
+   "outputs": [
+    {
+     "name": "latent",
+     "port_type": "LATENT",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    }
+   ],
+   "widgets": [
+    {
+     "name": "duration_sec",
+     "control": "number",
+     "default": 30,
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    },
+    {
+     "name": "batch_size",
+     "control": "int",
+     "default": 1,
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    }
+   ],
+   "source": "builtin"
+  },
+  {
+   "type_id": "yue2.generate_abc",
+   "title": "YuE2 Generate ABC",
+   "category": "YuE2 Music",
+   "version": 1,
+   "deterministic": true,
+   "has_side_effects": false,
+   "inputs": [
+    {
+     "name": "model",
+     "port_type": "MODEL",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    },
+    {
+     "name": "tags",
+     "port_type": "STRING",
+     "optional": false,
+     "default_value": "pop, energetic, female vocal",
+     "value_kind": "string",
+     "asset_root": null
+    },
+    {
+     "name": "lyrics",
+     "port_type": "STRING",
+     "optional": false,
+     "default_value": "",
+     "value_kind": "string",
+     "asset_root": null
+    }
+   ],
+   "outputs": [
+    {
+     "name": "abc_notation",
+     "port_type": "STRING",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    }
+   ],
+   "widgets": [
+    {
+     "name": "tags",
+     "control": "text",
+     "default": "pop, energetic, female vocal",
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    },
+    {
+     "name": "lyrics",
+     "control": "text",
+     "default": "",
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    }
+   ],
+   "source": "builtin"
+  },
+  {
+   "type_id": "yue2.generate_music",
+   "title": "YuE2 Generate Music",
+   "category": "YuE2 Music",
+   "version": 1,
+   "deterministic": true,
+   "has_side_effects": false,
+   "inputs": [
+    {
+     "name": "model",
+     "port_type": "MODEL",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    },
+    {
+     "name": "tags",
+     "port_type": "STRING",
+     "optional": false,
+     "default_value": "pop, energetic, female vocal",
+     "value_kind": "string",
+     "asset_root": null
+    },
+    {
+     "name": "lyrics",
+     "port_type": "STRING",
+     "optional": false,
+     "default_value": "",
+     "value_kind": "string",
+     "asset_root": null
+    },
+    {
+     "name": "abc_notation",
+     "port_type": "STRING",
+     "optional": true,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    }
+   ],
+   "outputs": [
+    {
+     "name": "positive",
+     "port_type": "CONDITIONING",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    },
+    {
+     "name": "negative",
+     "port_type": "CONDITIONING",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    }
+   ],
+   "widgets": [
+    {
+     "name": "tags",
+     "control": "text",
+     "default": "pop, energetic, female vocal",
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    },
+    {
+     "name": "lyrics",
+     "control": "text",
+     "default": "",
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    },
+    {
+     "name": "abc_notation",
+     "control": "text",
+     "default": null,
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    }
+   ],
+   "source": "builtin"
+  },
+  {
+   "type_id": "yue2.sheetsage2_audio_to_abc",
+   "title": "SheetSage2 Audio To ABC",
+   "category": "YuE2 Music",
+   "version": 1,
+   "deterministic": true,
+   "has_side_effects": false,
+   "inputs": [
+    {
+     "name": "audio_encoder",
+     "port_type": "AUDIO_ENCODER",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    },
+    {
+     "name": "audio",
+     "port_type": "AUDIO",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    }
+   ],
+   "outputs": [
+    {
+     "name": "abc_notation",
+     "port_type": "STRING",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    }
+   ],
+   "widgets": [],
+   "source": "builtin"
+  },
+  {
+   "type_id": "zimage.conditioning_zero_out",
+   "title": "Conditioning Zero Out",
+   "category": "Z-Image",
+   "version": 1,
+   "deterministic": true,
+   "has_side_effects": false,
+   "inputs": [
+    {
+     "name": "conditioning",
+     "port_type": "CONDITIONING",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    }
+   ],
+   "outputs": [
+    {
+     "name": "conditioning",
+     "port_type": "CONDITIONING",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    }
+   ],
+   "widgets": [],
+   "source": "builtin"
+  },
+  {
+   "type_id": "zimage.controlnet_apply",
+   "title": "Z-Image ControlNet Apply",
+   "category": "Z-Image",
+   "version": 1,
+   "deterministic": true,
+   "has_side_effects": false,
+   "inputs": [
+    {
+     "name": "model",
+     "port_type": "MODEL",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    },
+    {
+     "name": "vae",
+     "port_type": "VAE",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    },
+    {
+     "name": "control_image",
+     "port_type": "IMAGE",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    },
+    {
+     "name": "strength",
+     "port_type": "FLOAT",
+     "optional": true,
+     "default_value": 0.85,
+     "value_kind": "float",
+     "asset_root": null
+    },
+    {
+     "name": "control_type",
+     "port_type": "STRING",
+     "optional": true,
+     "default_value": "depth",
+     "value_kind": "string",
+     "asset_root": null
+    }
+   ],
+   "outputs": [
+    {
+     "name": "model",
+     "port_type": "MODEL",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    }
+   ],
+   "widgets": [
+    {
+     "name": "strength",
+     "control": "number",
+     "default": 0.85,
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    },
+    {
+     "name": "control_type",
+     "control": "text",
+     "default": "depth",
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    }
+   ],
+   "source": "builtin"
+  },
+  {
+   "type_id": "zimage.nunchaku_dit_loader",
+   "title": "Nunchaku Z-Image DiT Loader",
+   "category": "Z-Image",
+   "version": 1,
+   "deterministic": true,
+   "has_side_effects": false,
+   "inputs": [
+    {
+     "name": "model_path",
+     "port_type": "STRING",
+     "optional": false,
+     "default_value": "",
+     "value_kind": "path",
+     "asset_root": "diffusion_models"
+    },
+    {
+     "name": "cache_threshold",
+     "port_type": "FLOAT",
+     "optional": true,
+     "default_value": 0,
+     "value_kind": "float",
+     "asset_root": null
+    }
+   ],
+   "outputs": [
+    {
+     "name": "model",
+     "port_type": "MODEL",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    }
+   ],
+   "widgets": [
+    {
+     "name": "model_path",
+     "control": "text",
+     "default": "",
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    },
+    {
+     "name": "cache_threshold",
+     "control": "number",
+     "default": 0,
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    }
+   ],
+   "source": "builtin"
+  },
+  {
+   "type_id": "zimage.nunchaku_lora_loader",
+   "title": "Nunchaku Z-Image LoRA Loader",
+   "category": "Z-Image",
+   "version": 1,
+   "deterministic": true,
+   "has_side_effects": false,
+   "inputs": [
+    {
+     "name": "model",
+     "port_type": "MODEL",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    },
+    {
+     "name": "lora_path",
+     "port_type": "STRING",
+     "optional": false,
+     "default_value": "",
+     "value_kind": "path",
+     "asset_root": "loras"
+    },
+    {
+     "name": "strength",
+     "port_type": "FLOAT",
+     "optional": true,
+     "default_value": 1,
+     "value_kind": "float",
+     "asset_root": null
+    }
+   ],
+   "outputs": [
+    {
+     "name": "model",
+     "port_type": "MODEL",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    }
+   ],
+   "widgets": [
+    {
+     "name": "lora_path",
+     "control": "text",
+     "default": "",
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    },
+    {
+     "name": "strength",
+     "control": "number",
+     "default": 1,
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    }
+   ],
+   "source": "builtin"
+  },
+  {
+   "type_id": "zimage.sampling_auraflow",
+   "title": "Model Sampling AuraFlow",
+   "category": "Z-Image",
+   "version": 1,
+   "deterministic": true,
+   "has_side_effects": false,
+   "inputs": [
+    {
+     "name": "model",
+     "port_type": "MODEL",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    },
+    {
+     "name": "shift",
+     "port_type": "FLOAT",
+     "optional": true,
+     "default_value": 3,
+     "value_kind": "float",
+     "asset_root": null
+    }
+   ],
+   "outputs": [
+    {
+     "name": "model",
+     "port_type": "MODEL",
+     "optional": false,
+     "default_value": null,
+     "value_kind": "string",
+     "asset_root": null
+    }
+   ],
+   "widgets": [
+    {
+     "name": "shift",
+     "control": "number",
+     "default": 3,
+     "min": null,
+     "max": null,
+     "step": null,
+     "label": null
+    }
+   ],
+   "source": "builtin"
+  }
+ ],
+ "comfy_mappings": {
+  "CheckpointLoaderSimple": {
+   "type_id": "ace_music.checkpoint_loader",
+   "widget_map": null,
+   "port_map": null,
+   "outputs": null,
+   "when": {
+    "ckpt_name": [
+     "*ace_music*"
+    ]
+   }
+  },
+  "AceMusicFlashGenerateABC": {
+   "type_id": "ace_music.generate_abc",
+   "widget_map": null,
+   "port_map": null,
+   "outputs": null,
+   "when": null
+  },
+  "TextEncodeAceMusicFlash": {
+   "type_id": "ace_music.text_encode",
+   "widget_map": null,
+   "port_map": null,
+   "outputs": null,
+   "when": null
+  },
+  "EmptyAceMusicFlashLatentAudio": {
+   "type_id": "ace_music.empty_latent_audio",
+   "widget_map": null,
+   "port_map": null,
+   "outputs": null,
+   "when": null
+  },
+  "KSampler": {
+   "type_id": "ace_music.ksampler",
+   "widget_map": null,
+   "port_map": null,
+   "outputs": null,
+   "when": {
+    "sampler_name": [
+     "ab3"
+    ]
+   }
+  },
+  "VAEDecodeAudio": {
+   "type_id": "ace_music.vae_decode_audio",
+   "widget_map": null,
+   "port_map": null,
+   "outputs": null,
+   "when": null
+  },
+  "SaveAudioAdvanced": {
+   "type_id": "ace_music.save_audio",
+   "widget_map": null,
+   "port_map": null,
+   "outputs": null,
+   "when": {
+    "format": [
+     "mp3",
+     "flac",
+     "opus"
+    ]
+   }
+  }
+ }
+}

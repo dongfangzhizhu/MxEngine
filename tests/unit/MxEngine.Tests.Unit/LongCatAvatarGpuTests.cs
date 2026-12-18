@@ -18,27 +18,6 @@ public sealed class LongCatAvatarGpuTests
 
     public LongCatAvatarGpuTests(ITestOutputHelper output) => _output = output;
 
-    private static string ResolveModelsRoot()
-    {
-        if (OperatingSystem.IsWindows())
-            return @"D:\AI\convert\ComfyUINative\ComfyUI_LongCat-Video-Avatar\ComfyUI\models";
-        return "/mnt/d/AI/convert/ComfyUINative/ComfyUI_LongCat-Video-Avatar/ComfyUI/models";
-    }
-
-    private static string ResolveNativeLib()
-    {
-        string dir = AppContext.BaseDirectory;
-        for (int i = 0; i < 8; i++)
-        {
-            string candidate = OperatingSystem.IsWindows()
-                ? Path.Combine(dir, "native", "build", "win-release", "mxengine_native.dll")
-                : Path.Combine(dir, "native", "build", "linux-release", "libmxengine_native.so");
-            if (File.Exists(candidate)) return candidate;
-            dir = Directory.GetParent(dir)?.FullName ?? dir;
-        }
-        throw new FileNotFoundException("mxengine_native library not found.");
-    }
-
     private sealed class DummyVae : IVaeHandle
     {
         public string Fingerprint => "dummy-wan";
@@ -82,22 +61,27 @@ public sealed class LongCatAvatarGpuTests
         Assert.Equal(96, lat.Width);     // 768 / 8
     }
 
-    [Fact]
+    [GpuWeightsFact(Required =
+        "ComfyUI_LongCat-Video-Avatar/ComfyUI/models|" +
+        "audio_encoders/whisper_large_v3_encoder_int8_convrot.safetensors;" +
+        "text_encoders/umt5_xxl_int8_convrot.safetensors;" +
+        "diffusion_models/longcat-avatar-1.6_int8_convrot.safetensors;" +
+        "vae/wan_2.1_vae.safetensors")]
     public void LongCatAvatar_StageOnDemand_RealWeights_KernelSmoke_GpuVerified()
     {
-        string root = ResolveModelsRoot();
+        string root = GpuTestSupport.ResolveModelsDir(
+            "ComfyUI_LongCat-Video-Avatar/ComfyUI/models",
+            "audio_encoders/whisper_large_v3_encoder_int8_convrot.safetensors",
+            "text_encoders/umt5_xxl_int8_convrot.safetensors",
+            "diffusion_models/longcat-avatar-1.6_int8_convrot.safetensors",
+            "vae/wan_2.1_vae.safetensors")
+            ?? throw new FileNotFoundException("LongCat-Avatar weights not found.");
         string whisperPath = Path.Combine(root, "audio_encoders", "whisper_large_v3_encoder_int8_convrot.safetensors");
         string umt5Path = Path.Combine(root, "text_encoders", "umt5_xxl_int8_convrot.safetensors");
         string ditPath = Path.Combine(root, "diffusion_models", "longcat-avatar-1.6_int8_convrot.safetensors");
         string vaePath = Path.Combine(root, "vae", "wan_2.1_vae.safetensors");
 
-        if (!File.Exists(whisperPath) || !File.Exists(umt5Path) || !File.Exists(ditPath) || !File.Exists(vaePath))
-        {
-            _output.WriteLine("Skipping LongCat-Avatar real-weight GPU test: weights not found.");
-            return;
-        }
-
-        MxNativeMethods.SetNativeLibrarySearchPath(ResolveNativeLib());
+        MxNativeMethods.SetNativeLibrarySearchPath(GpuTestSupport.ResolveNativeLib());
         Assert.Equal(MxNativeMethods.ExpectedAbiVersion, MxNativeMethods.GetAbiVersion());
 
         var opts = new MxCtxOptions

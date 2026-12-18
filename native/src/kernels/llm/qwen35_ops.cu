@@ -24,6 +24,7 @@
 #include "kernels/mx_kernels.hpp"
 
 #include <cuda_bf16.h>
+#include <cstdio>
 #include <cuda_fp8.h>
 #include <nvtx3/nvToolsExt.h>
 
@@ -90,7 +91,10 @@ __global__ __launch_bounds__(256) void swiglu_pair_kernel(
     if (idx >= n) return;
     const float g = to_f32(gate[idx]);
     const float u = to_f32(up[idx]);
-    const float silu_g = g / (1.0f + expf(-g));
+    // Reference computes F.silu(gate) * up on BF16 tensors: SiLU is rounded to BF16
+    // before the multiply, and the product is rounded again.
+    const __nv_bfloat16 silu_bf = from_f32<T>(g / (1.0f + expf(-g)));
+    const float silu_g = to_f32(silu_bf);
     out[idx] = from_f32<T>(silu_g * u);
 }
 
@@ -162,7 +166,10 @@ __global__ __launch_bounds__(256) void rmsnorm_unit_offset_bf16_kernel(
     __syncthreads();
     const float inv_rms = s_w[0];
     for (int i = threadIdx.x; i < hidden_dim; i += 256) {
-        const float v = __bfloat162float(xr[i]) * inv_rms * (1.0f + __bfloat162float(weight[i]));
+        // PyTorch evaluates RMSNorm(add=True) as F.rms_norm(x, (weight + 1.0).to(bf16), eps):
+        // the (weight + 1) scale is rounded to BF16 before the FP32 multiply.
+        const __nv_bfloat16 scale_bf = __float2bfloat16(1.0f + __bfloat162float(weight[i]));
+        const float v = __bfloat162float(xr[i]) * inv_rms * __bfloat162float(scale_bf);
         yr[i] = __float2bfloat16(v);
     }
 }

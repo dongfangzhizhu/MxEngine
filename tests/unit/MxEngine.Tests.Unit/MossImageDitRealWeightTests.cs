@@ -19,31 +19,17 @@ public sealed class MossImageDitRealWeightTests
         _output = output;
     }
 
-    [Fact]
+    [GpuWeightsFact(Required =
+        "ComfyUI_MOSS-Image-V3/ComfyUI/models|diffusion_models/1111_hina_MOSSImage_R4_int8-convrot.safetensors")]
     public void RealInt8ConvRotDit42Layers_LoadsCompilesCudaGraphAndRunsDeterministically()
     {
-        DirectoryInfo? dir = new(AppContext.BaseDirectory);
-        string? repoRoot = null;
-        while (dir is not null)
-        {
-            if (File.Exists(Path.Combine(dir.FullName, "AGENTS.md"))) { repoRoot = dir.FullName; break; }
-            dir = dir.Parent;
-        }
-        Assert.NotNull(repoRoot);
+        string modelsRoot = GpuTestSupport.ResolveModelsDir(
+            "ComfyUI_MOSS-Image-V3/ComfyUI/models",
+            "diffusion_models/1111_hina_MOSSImage_R4_int8-convrot.safetensors")
+            ?? throw new FileNotFoundException("Real MOSS-Image DiT checkpoint not found. Set MXENGINE_MODELS_ROOT.");
+        string checkpointPath = Path.Combine(modelsRoot, "diffusion_models", "1111_hina_MOSSImage_R4_int8-convrot.safetensors");
 
-        string checkpointPath = Path.GetFullPath(Path.Combine(
-            repoRoot!, "..",
-            "ComfyUI_MOSS-Image-V3", "ComfyUI", "models", "diffusion_models",
-            "1111_hina_MOSSImage_R4_int8-convrot.safetensors"));
-        if (!File.Exists(checkpointPath))
-        {
-            _output.WriteLine($"Skipping real-weight DiT test: checkpoint not present at {checkpointPath}");
-            return;
-        }
-
-        string preset = PlatformServices.IsWindows ? "win-release" : "linux-release";
-        string libPath = Path.Combine(repoRoot!, "native", "build", preset, PlatformServices.GetNativeLibraryFileName("mxengine_native"));
-        try { MxNativeMethods.SetNativeLibrarySearchPath(libPath); } catch (InvalidOperationException) { /* already registered */ }
+        try { MxNativeMethods.SetNativeLibrarySearchPath(GpuTestSupport.ResolveNativeLib()); } catch (InvalidOperationException) { /* already registered */ }
 
         MxCtxOptions opts = new()
         {

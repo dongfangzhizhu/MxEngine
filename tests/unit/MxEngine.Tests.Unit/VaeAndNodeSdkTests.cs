@@ -32,31 +32,16 @@ public sealed class VaeAndNodeSdkTests
         Assert.True(registry.AreCompatible("CUSTOM_DEPTH", "CUSTOM_DEPTH"));
     }
 
-    [Fact]
+    [GpuWeightsFact(Required = "ComfyUI_MOSS-Image-V3/ComfyUI/models|vae/flux2-vae_small.safetensors")]
     public void ReusableNodes_EmptyLatentAndRealFlux2SmallVaeDecode_ProduceValidRgbImage()
     {
-        DirectoryInfo? dir = new(AppContext.BaseDirectory);
-        string? repoRoot = null;
-        while (dir is not null)
-        {
-            if (File.Exists(Path.Combine(dir.FullName, "AGENTS.md"))) { repoRoot = dir.FullName; break; }
-            dir = dir.Parent;
-        }
-        Assert.NotNull(repoRoot);
+        string modelsRoot = GpuTestSupport.ResolveModelsDir(
+            "ComfyUI_MOSS-Image-V3/ComfyUI/models",
+            "vae/flux2-vae_small.safetensors")
+            ?? throw new FileNotFoundException("Real flux2-vae_small.safetensors not found. Set MXENGINE_MODELS_ROOT.");
+        string vaePath = Path.Combine(modelsRoot, "vae", "flux2-vae_small.safetensors");
 
-        string vaePath = Path.GetFullPath(Path.Combine(
-            repoRoot!, "..",
-            "ComfyUI_MOSS-Image-V3", "ComfyUI", "models", "vae",
-            "flux2-vae_small.safetensors"));
-        if (!File.Exists(vaePath))
-        {
-            _output.WriteLine($"Skipping real VAE decode test: {vaePath} not present.");
-            return;
-        }
-
-        string preset = PlatformServices.IsWindows ? "win-release" : "linux-release";
-        string libPath = Path.Combine(repoRoot!, "native", "build", preset, PlatformServices.GetNativeLibraryFileName("mxengine_native"));
-        MxNativeMethods.SetNativeLibrarySearchPath(libPath);
+        MxNativeMethods.SetNativeLibrarySearchPath(GpuTestSupport.ResolveNativeLib());
 
         MxCtxOptions opts = new()
         {

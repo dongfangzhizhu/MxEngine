@@ -123,6 +123,27 @@ mx_status launch_fwht256_quant_i8(
     int32_t rows,
     int32_t cols) noexcept;
 
+mx_status launch_fwht256_quant_i8_rmsnorm(
+    cudaStream_t stream,
+    int32_t in_dtype,
+    const void* x,
+    const void* norm_weight,
+    int8_t* out_i8,
+    float* out_scale,
+    int32_t rows,
+    int32_t cols,
+    float eps) noexcept;
+
+mx_status launch_fwht256_quant_i8_swiglu(
+    cudaStream_t stream,
+    int32_t in_dtype,
+    const void* gate,
+    const void* up,
+    int8_t* out_i8,
+    float* out_scale,
+    int32_t rows,
+    int32_t cols) noexcept;
+
 mx_status launch_dequant_i32_to_out(
     cudaStream_t stream,
     int32_t out_dtype,
@@ -179,7 +200,7 @@ mx_status launch_conv2d_nchw(
     int32_t ksize,
     int32_t pad) noexcept;
 
-mx_status launch_im2col_nchw_k3p1_strip(
+mx_status launch_im2col_nchw_strip(
     cudaStream_t stream,
     const float* x,
     float* col_out,
@@ -187,7 +208,9 @@ mx_status launch_im2col_nchw_k3p1_strip(
     int32_t h,
     int32_t w,
     int32_t h_start,
-    int32_t strip_h) noexcept;
+    int32_t strip_h,
+    int32_t ksize,
+    int32_t pad) noexcept;
 
 mx_status launch_add_bias_nchw(
     cudaStream_t stream,
@@ -370,5 +393,160 @@ mx_status launch_conv3d_causal_bf16(
     cudaStream_t stream, const void* x, const void* w, const void* bias, void* y,
     int32_t c_in, int32_t c_out, int32_t t_len, int32_t h, int32_t w_dim,
     int32_t kt, int32_t kh, int32_t kw, int32_t pad_h, int32_t pad_w) noexcept;
+
+mx_status launch_embed_bf16(
+    cudaStream_t stream,
+    const int32_t* ids,
+    const void* table,
+    void* out,
+    int32_t seq_len,
+    int32_t dim,
+    int32_t vocab_size,
+    int32_t base) noexcept;
+
+mx_status launch_state_inject(
+    cudaStream_t stream,
+    const void* x,
+    const void* initial,
+    const void* write_raw,
+    const void* scale,
+    const void* decay,
+    void* out,
+    int32_t rows,
+    int32_t hidden,
+    int32_t first,
+    float eps) noexcept;
+
+mx_status launch_conv1d_k4_silu_state(
+    cudaStream_t stream,
+    const void* x,
+    const void* weight,
+    void* state,
+    void* out,
+    int32_t seq_len,
+    int32_t channels) noexcept;
+
+mx_status launch_deltanet_state(
+    cudaStream_t stream,
+    const void* qkv_conv,
+    const void* z_gate,
+    const void* a_in,
+    const void* b_in,
+    const void* a_log,
+    const void* dt_bias,
+    const void* norm_w,
+    float* state,
+    void* out,
+    int32_t seq_len) noexcept;
+
+mx_status launch_gqa_attn_cache(
+    cudaStream_t stream,
+    const void* q_and_gate,
+    const void* k_in,
+    const void* v_in,
+    const void* q_norm_w,
+    const void* k_norm_w,
+    void* k_cache,
+    void* v_cache,
+    void* out,
+    void* q_rot_out,
+    int32_t seq_len,
+    int32_t start_pos,
+    int32_t capacity,
+    int32_t causal,
+    const int32_t* pos_buf) noexcept;
+
+mx_status launch_logits_gemv_bf16(
+    cudaStream_t stream,
+    const void* x,
+    const void* table,
+    void* out,
+    int32_t rows,
+    int32_t k) noexcept;
+
+// ACE-Music DiT / VAE auxiliary kernels
+mx_status launch_concat_cols_bf16(
+    cudaStream_t stream,
+    const void* const* srcs,
+    const int32_t* src_cols,
+    int32_t num_src,
+    void* out,
+    int32_t rows,
+    int32_t total_cols) noexcept;
+
+mx_status launch_seq_flip_bf16(
+    cudaStream_t stream,
+    const void* x,
+    void* out,
+    int32_t seq_len,
+    int32_t width) noexcept;
+
+mx_status launch_folded_snake_f32(
+    cudaStream_t stream,
+    const float* x,
+    const float* alpha,
+    const float* inverse_beta,
+    float* out,
+    int32_t channels,
+    int32_t height,
+    int32_t width,
+    int32_t mode) noexcept;
+
+mx_status launch_conv_transpose2d_f32(
+    cudaStream_t stream,
+    const float* x,
+    const float* weight,
+    const float* bias,
+    float* out,
+    int32_t c_in,
+    int32_t c_out,
+    int32_t h_in,
+    int32_t w_in,
+    int32_t k_h,
+    int32_t k_w,
+    int32_t stride_h,
+    int32_t stride_w,
+    int32_t pad_h,
+    int32_t pad_w) noexcept;
+
+mx_status launch_upsample_nearest_f32(
+    cudaStream_t stream,
+    const float* x,
+    float* out,
+    int32_t channels,
+    int32_t h_in,
+    int32_t w_in,
+    int32_t scale_h,
+    int32_t scale_w) noexcept;
+
+mx_status launch_copy_submatrix_bf16(
+    cudaStream_t stream,
+    const void* src,
+    void* out,
+    int32_t rows,
+    int32_t cols,
+    int32_t src_stride_cols,
+    int32_t src_row_offset,
+    int32_t src_col_offset) noexcept;
+
+mx_status launch_split_transpose_f32(
+    cudaStream_t stream,
+    const float* x,
+    float* out,
+    int32_t outer,
+    int32_t inner,
+    int32_t frames) noexcept;
+
+mx_status launch_phase_scatter_f32(
+    cudaStream_t stream,
+    const float* src,
+    float* out,
+    int32_t c_out,
+    int32_t h_in,
+    int32_t w_in,
+    int32_t stride_h,
+    int32_t stride_w,
+    int32_t phase_h,
+    int32_t phase_w) noexcept;
 
 } // namespace mx::kernels

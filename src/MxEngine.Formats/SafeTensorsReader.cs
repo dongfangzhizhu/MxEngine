@@ -104,4 +104,30 @@ public static class SafeTensorsReader
 
         return new SafeTensorsHeader(dataBase, metadata, tensors);
     }
+
+    /// <summary>
+    /// Reads the raw bytes of a single tensor (used for embedded tokenizer JSON blobs stored as U8 tensors).
+    /// </summary>
+    public static byte[] ReadTensorBytes(string filePath, string tensorName)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(filePath);
+        ArgumentException.ThrowIfNullOrWhiteSpace(tensorName);
+
+        SafeTensorsHeader header = ReadHeader(filePath);
+        if (!header.Tensors.TryGetValue(tensorName, out SafeTensorEntry? entry))
+        {
+            throw new KeyNotFoundException($"Tensor '{tensorName}' not found in {filePath}.");
+        }
+
+        if (entry.ByteLength > int.MaxValue)
+        {
+            throw new InvalidDataException($"Tensor '{tensorName}' is too large to read into memory ({entry.ByteLength} bytes).");
+        }
+
+        byte[] buffer = new byte[entry.ByteLength];
+        using FileStream fs = File.OpenRead(filePath);
+        fs.Seek(header.DataBaseOffset + entry.DataOffsetStart, SeekOrigin.Begin);
+        fs.ReadExactly(buffer);
+        return buffer;
+    }
 }

@@ -15,7 +15,10 @@ public sealed class HyperFlowSigmasNode : NodeBase
     /// <inheritdoc />
     public override string Category => "MiniMax H3";
     /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Inputs { get; } = [new("steps", PortTypes.WholeNumber, Optional: true)];
+    public override IReadOnlyList<PortDescriptor> Inputs { get; } =
+    [
+        new("steps", PortTypes.WholeNumber, Optional: true, DefaultValue: 6L),
+    ];
     /// <inheritdoc />
     public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("sigmas", PortTypes.Sigmas)];
 
@@ -39,14 +42,15 @@ public sealed class HyperFlowSigmasNode : NodeBase
 }
 
 /// <summary>
-/// MiniMax-H3 First/Last-Frame to Video+Audio initializer (<c>MiniMaxH3ImageToVideo</c>, FL2VA).
+/// MiniMax-H3 First/Last-Frame to Video+Audio conditioning + empty-latent initializer (<c>MiniMaxH3ImageToVideo</c>, FL2VA).
+/// Emits zero-initialized empty video/audio latents plus conditioning metadata; it does not run diffusion sampling itself.
 /// </summary>
 public sealed class MiniMaxH3ImageToVideoNode : NodeBase
 {
     /// <inheritdoc />
     public override string TypeId => "minimax.image_to_video";
     /// <inheritdoc />
-    public override string DisplayName => "MiniMax H3 Image To Video (FL2VA)";
+    public override string DisplayName => "MiniMax H3 Image Conditioning + Empty Latents (FL2VA)";
     /// <inheritdoc />
     public override string Category => "MiniMax H3";
     /// <inheritdoc />
@@ -56,9 +60,9 @@ public sealed class MiniMaxH3ImageToVideoNode : NodeBase
         new("vae", PortTypes.Vae),
         new("first_frame", PortTypes.Image),
         new("last_frame", PortTypes.Image, Optional: true),
-        new("width", PortTypes.WholeNumber, Optional: true),
-        new("height", PortTypes.WholeNumber, Optional: true),
-        new("length", PortTypes.WholeNumber, Optional: true),
+        new("width", PortTypes.WholeNumber, Optional: true, DefaultValue: 1344, ValueKind: PortValueKinds.WideInteger),
+        new("height", PortTypes.WholeNumber, Optional: true, DefaultValue: 768, ValueKind: PortValueKinds.WideInteger),
+        new("length", PortTypes.WholeNumber, Optional: true, DefaultValue: 124, ValueKind: PortValueKinds.WideInteger),
     ];
     /// <inheritdoc />
     public override IReadOnlyList<PortDescriptor> Outputs { get; } =
@@ -105,14 +109,15 @@ public sealed class MiniMaxH3ImageToVideoNode : NodeBase
 }
 
 /// <summary>
-/// MiniMax-H3 Multi-Reference Images (+ optional Audio) to Video+Audio initializer (<c>MiniMaxH3ReferenceToVideo</c>, Ref2VA).
+/// MiniMax-H3 Multi-Reference Images (+ optional Audio) to Video+Audio conditioning + empty-latent initializer
+/// (<c>MiniMaxH3ReferenceToVideo</c>, Ref2VA). It does not run diffusion sampling itself.
 /// </summary>
 public sealed class MiniMaxH3ReferenceToVideoNode : NodeBase
 {
     /// <inheritdoc />
     public override string TypeId => "minimax.reference_to_video";
     /// <inheritdoc />
-    public override string DisplayName => "MiniMax H3 Reference To Video (Ref2VA)";
+    public override string DisplayName => "MiniMax H3 Reference Conditioning + Empty Latents (Ref2VA)";
     /// <inheritdoc />
     public override string Category => "MiniMax H3";
     /// <inheritdoc />
@@ -123,9 +128,9 @@ public sealed class MiniMaxH3ReferenceToVideoNode : NodeBase
         new("ref_image_1", PortTypes.Image),
         new("ref_image_2", PortTypes.Image, Optional: true),
         new("ref_audio", PortTypes.Audio, Optional: true),
-        new("width", PortTypes.WholeNumber, Optional: true),
-        new("height", PortTypes.WholeNumber, Optional: true),
-        new("length", PortTypes.WholeNumber, Optional: true),
+        new("width", PortTypes.WholeNumber, Optional: true, DefaultValue: 1344, ValueKind: PortValueKinds.WideInteger),
+        new("height", PortTypes.WholeNumber, Optional: true, DefaultValue: 768, ValueKind: PortValueKinds.WideInteger),
+        new("length", PortTypes.WholeNumber, Optional: true, DefaultValue: 124, ValueKind: PortValueKinds.WideInteger),
     ];
     /// <inheritdoc />
     public override IReadOnlyList<PortDescriptor> Outputs { get; } =

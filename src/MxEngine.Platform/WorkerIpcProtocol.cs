@@ -77,6 +77,49 @@ public sealed record WorkerIpcRequest(
     T2IJobPayload? T2I = null,
     string? WorkflowJson = null);
 
+/// <summary>Serialized port descriptor for the dynamic node catalog (<c>GET /api/v1/nodes</c>, AGENTS.md A-47).</summary>
+public sealed record NodeCatalogPort(
+    string Name,
+    string PortType,
+    bool Optional = false,
+    object? DefaultValue = null,
+    string? ValueKind = null,
+    string? AssetRoot = null);
+
+/// <summary>Serialized widget metadata for the dynamic node catalog.</summary>
+public sealed record NodeCatalogWidget(
+    string Name,
+    string Control,
+    object? Default = null,
+    double? Min = null,
+    double? Max = null,
+    double? Step = null,
+    string? Label = null);
+
+/// <summary>Serialized node descriptor returned by the Worker <c>nodes</c> IPC command.</summary>
+public sealed record NodeCatalogEntry(
+    string TypeId,
+    string Title,
+    string Category,
+    int Version,
+    bool Deterministic,
+    bool HasSideEffects,
+    IReadOnlyList<NodeCatalogPort> Inputs,
+    IReadOnlyList<NodeCatalogPort> Outputs,
+    IReadOnlyList<NodeCatalogWidget> Widgets,
+    string Source = "builtin");
+
+/// <summary>Serialized plugin-declared ComfyUI class_type mapping.</summary>
+public sealed record ComfyNodeMappingDto(
+    string TypeId,
+    IReadOnlyDictionary<string, string>? WidgetMap = null,
+    IReadOnlyDictionary<string, string>? PortMap = null,
+    IReadOnlyList<string>? Outputs = null,
+    IReadOnlyDictionary<string, IReadOnlyList<string>>? When = null);
+
+/// <summary>Artifact produced by a workflow execution (image/audio/video file on disk).</summary>
+public sealed record ArtifactInfo(string Path, string Kind);
+
 /// <summary>Versioned Worker → Server IPC response envelope.</summary>
 public sealed record WorkerIpcResponse(
     int ProtocolVersion,
@@ -88,4 +131,7 @@ public sealed record WorkerIpcResponse(
     double ElapsedMs = 0.0,
     ulong WeightVramBytes = 0,
     ulong ActPeakVramBytes = 0,
-    int WorkerPid = 0);
+    int WorkerPid = 0,
+    IReadOnlyList<NodeCatalogEntry>? Nodes = null,
+    IReadOnlyDictionary<string, ComfyNodeMappingDto>? ComfyMappings = null,
+    IReadOnlyList<ArtifactInfo>? Artifacts = null);

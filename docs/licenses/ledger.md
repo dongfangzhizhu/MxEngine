@@ -28,3 +28,9 @@
 
 - 禁止：TorchSharp、libtorch、ONNX Runtime（Phase 1）、ILGPU、ManagedCuda、任何运行期 Python 组件。
 - 禁止：复制或翻译 ComfyUI `comfy/`（GPL-3.0）源码。
+
+## 5. 偏离登记（人类批准的例外）
+
+| 编号 | 偏离条款 | 范围 | 批准来源 | 约束 |
+|---|---|---|---|---|
+| ADR-0005 | C-14（禁止阅读 ComfyUI GPL 源码） | 仅 ACE-Music-V1-Flash：允许阅读 `ComfyUI/comfy_extras/nodes_ace.py`、`comfy/ldm/ace/*`、`comfy/text_encoders/{ace_music_flash,qwen35,llama}.py` 及采样/VAE/量化接线段，提取算法规格 | 2026-12-17 人类指令「先按照 ComfyUI 官方实现来精准实现」 | 只提取规格与数值行为，用自有语言重写实现；仓库不得包含 GPL 代码片段；ComfyUI 不得成为构建/运行/测试前置依赖（仅 `tools/golden/` 开发期生成数值 fixture） |

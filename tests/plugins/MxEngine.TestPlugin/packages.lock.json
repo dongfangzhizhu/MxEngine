@@ -1,0 +1,16 @@
+{
+  "version": 2,
+  "dependencies": {
+    "net8.0": {
+      "mxengine.nodes.sdk": {
+        "type": "Project"
+      },
+      "mxengine.plugins": {
+        "type": "Project",
+        "dependencies": {
+          "MxEngine.Nodes.Sdk": "[0.1.0-dev, )"
+        }
+      }
+    }
+  }
+}

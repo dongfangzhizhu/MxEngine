@@ -8,15 +8,18 @@ using MxEngine.Tokenizers;
 namespace MxEngine.Worker;
 
 /// <summary>
-/// Composition-root host runtime services bridging <c>MxEngine.Nodes.Sdk</c> contracts
-/// (<see cref="IModelAssetLoader"/>, <see cref="IDiffusionSamplerService"/>) to GPU-native
-/// Qwen3.5-9B, MOSS-Image 42-layer DiT, and FLUX.2 Small VAE CUDA Graph Plans (AGENTS.md A-01..A-03, A-40, A-44).
+/// Composition-root multi-family host runtime services bridging <c>MxEngine.Nodes.Sdk</c> contracts
+/// (<see cref="IModelAssetLoader"/>, <see cref="IDiffusionSamplerService"/>) to GPU-native model plans
+/// (AGENTS.md A-01..A-03, A-40, A-44). Detects the model family from checkpoint headers and returns typed handles:
+/// MOSS-Image runs the full production end-to-end GPU hot path; the five kernel-verified families return honest
+/// family-specific handles and explicitly reject end-to-end sampling instead of being mis-parsed as MOSS (Audit P0-01).
 /// </summary>
-public sealed class MossImageHostServices : IModelAssetLoader, IDiffusionSamplerService, IDisposable
+public sealed partial class MossImageHostServices : IModelAssetLoader, IDiffusionSamplerService, IDisposable
 {
     private readonly MxContextHandle _ctx;
     private readonly BpeTokenizer? _tokenizer;
     private readonly List<IDisposable> _ownedResources = new();
+    private readonly ModelFamilyRegistry _registry;
     // Audit P0-02: bounded LRU cache for LoRA overlays so tweaking strength evicts & disposes prior 567 MiB weights
     private readonly BoundedLruCache<string, LoraOverlayEntry> _loraCache = new(capacity: 1, StringComparer.Ordinal);
     private bool _disposed;
@@ -32,50 +35,285 @@ public sealed class MossImageHostServices : IModelAssetLoader, IDiffusionSampler
         }
     }
 
-    /// <summary>Initializes MOSS-Image host services bound to an active CUDA context.</summary>
-    public MossImageHostServices(MxContextHandle ctx, BpeTokenizer? tokenizer = null)
+    /// <summary>Initializes host services bound to an active CUDA context, optionally extending the built-in model family registry.</summary>
+    public MossImageHostServices(
+        MxContextHandle ctx,
+        BpeTokenizer? tokenizer = null,
+        IEnumerable<IModelFamilyProvider>? pluginProviders = null)
     {
         _ctx = ctx ?? throw new ArgumentNullException(nameof(ctx));
         _tokenizer = tokenizer;
+        _registry = BuiltInModelFamilies.CreateRegistry(this);
+        if (pluginProviders is not null)
+        {
+            _registry.RegisterRange(pluginProviders);
+        }
+    }
+
+    /// <summary>Gets the model family registry (built-in providers plus any registered plugin providers, E-06).</summary>
+    public ModelFamilyRegistry ModelFamilies => _registry;
+
+    private T Track<T>(T handle)
+        where T : class
+    {
+        if (handle is IDisposable disposable)
+        {
+            _ownedResources.Add(disposable);
+        }
+        return handle;
     }
 
     /// <inheritdoc />
     public IModelHandle LoadDiffusionModel(string filePath)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        ResidentWeightStore weights = ResidentWeightStore.LoadFromSafeTensors(_ctx, filePath);
-        var handle = new MossImageDitModelHandle(_ctx, weights);
-        _ownedResources.Add(handle);
-        return handle;
+        ArgumentException.ThrowIfNullOrWhiteSpace(filePath);
+
+        CheckpointProbe probe = CheckpointProbeFactory.Create(filePath);
+        IDiffusionModelFamilyProvider? provider = _registry.DetectDiffusionModel(probe);
+        if (provider is null)
+        {
+            throw new InvalidDataException(
+                $"Unrecognized diffusion model checkpoint '{Path.GetFileName(filePath)}'. " +
+                "Supported families: MOSS-Image, Z-Image, Qwen-Image 2.1, LongCat-Video-Avatar, MiniMax-H3-V8, YuE2, plus any plugin-registered family.");
+        }
+
+        return Track(provider.CreateHandle(new ModelFamilyLoadContext(filePath, probe)));
+    }
+
+    /// <summary>Materializes the built-in diffusion family handle selected by the registry (E-06).</summary>
+    internal IModelHandle CreateDiffusionHandle(ModelFamilyKind family, ModelFamilyLoadContext context)
+    {
+        if (family != ModelFamilyKind.MossImage)
+        {
+            // Audit P0-01: never mis-wrap non-MOSS checkpoints as MOSS-Image (would fail obscurely or waste VRAM).
+            return new KernelVerifiedModelHandle(family, context.FilePath);
+        }
+
+        ResidentWeightStore weights = ResidentWeightStore.LoadFromSafeTensors(_ctx, context.FilePath);
+        return new MossImageDitModelHandle(_ctx, weights);
     }
 
     /// <inheritdoc />
     public IVaeHandle LoadVae(string filePath)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        ResidentWeightStore weights = ResidentWeightStore.LoadFromSafeTensors(_ctx, filePath);
-        var handle = new Flux2VaeModelHandle(_ctx, weights);
-        _ownedResources.Add(handle);
-        return handle;
+        ArgumentException.ThrowIfNullOrWhiteSpace(filePath);
+
+        CheckpointProbe probe = CheckpointProbeFactory.Create(filePath);
+        IVaeFamilyProvider? provider = _registry.DetectVae(probe);
+        if (provider is null)
+        {
+            throw new InvalidDataException(
+                $"Unrecognized VAE checkpoint '{Path.GetFileName(filePath)}' (expected FLUX.2, Wan 2.1, MiniMax Sol/Audio VAE, or Flux-style image VAE).");
+        }
+
+        return Track(provider.CreateHandle(new ModelFamilyLoadContext(filePath, probe)));
+    }
+
+    /// <summary>Materializes the built-in VAE handle selected by the registry (E-06).</summary>
+    internal IVaeHandle CreateVaeHandle(VaeKind kind, ModelFamilyLoadContext context)
+    {
+        switch (kind)
+        {
+            case VaeKind.Flux2:
+            {
+                ResidentWeightStore weights = ResidentWeightStore.LoadFromSafeTensors(_ctx, context.FilePath);
+                return new Flux2VaeModelHandle(_ctx, weights);
+            }
+            case VaeKind.Wan21:
+                return new Wan21VaeHandle(_ctx, context.FilePath);
+            case VaeKind.Unknown:
+                throw new InvalidDataException(
+                    $"Unrecognized VAE checkpoint '{Path.GetFileName(context.FilePath)}' (expected FLUX.2, Wan 2.1, MiniMax Sol/Audio VAE, or Flux-style image VAE).");
+            default:
+                return new KernelVerifiedVaeHandle(kind, context.FilePath);
+        }
     }
 
     /// <inheritdoc />
     public ITextEncoderHandle LoadTextEncoder(string filePath)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        ResidentWeightStore weights = ResidentWeightStore.LoadFromSafeTensors(
-            _ctx,
-            filePath,
-            tensorFilter: Qwen35TextEncoderPlan.LanguageModelOnlyFilter);
-        var handle = new Qwen35TextEncoderHandle(_ctx, weights, _tokenizer);
-        _ownedResources.Add(handle);
-        return handle;
+        ArgumentException.ThrowIfNullOrWhiteSpace(filePath);
+
+        CheckpointProbe probe = CheckpointProbeFactory.Create(filePath);
+        ITextEncoderFamilyProvider? provider = _registry.DetectTextEncoder(probe);
+        if (provider is null)
+        {
+            throw new InvalidDataException(
+                $"Unrecognized text encoder checkpoint '{Path.GetFileName(filePath)}' (expected Qwen3.5, UMT5-XXL, or Qwen3-VL).");
+        }
+
+        return Track(provider.CreateHandle(new ModelFamilyLoadContext(filePath, probe)));
+    }
+
+    /// <summary>Materializes the built-in text encoder handle selected by the registry (E-06).</summary>
+    internal ITextEncoderHandle CreateTextEncoderHandle(TextEncoderKind kind, ModelFamilyLoadContext context)
+    {
+        switch (kind)
+        {
+            case TextEncoderKind.Qwen35:
+            {
+                ResidentWeightStore weights = ResidentWeightStore.LoadFromSafeTensors(
+                    _ctx,
+                    context.FilePath,
+                    tensorFilter: Qwen35TextEncoderPlan.LanguageModelOnlyFilter);
+                return new Qwen35TextEncoderHandle(_ctx, weights, _tokenizer);
+            }
+            case TextEncoderKind.Umt5:
+                return new Umt5TextEncoderHandle(_ctx, context.FilePath);
+            case TextEncoderKind.Qwen3Vl:
+                return new KernelVerifiedTextEncoderHandle(kind, context.FilePath);
+            case TextEncoderKind.Unknown:
+            default:
+                throw new InvalidDataException(
+                    $"Unrecognized text encoder checkpoint '{Path.GetFileName(context.FilePath)}' (expected Qwen3.5, UMT5-XXL, or Qwen3-VL).");
+        }
+    }
+
+    /// <inheritdoc />
+    public IAudioEncoderHandle LoadAudioEncoder(string filePath)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentException.ThrowIfNullOrWhiteSpace(filePath);
+
+        CheckpointProbe probe = CheckpointProbeFactory.Create(filePath);
+        IAudioEncoderFamilyProvider? provider = _registry.DetectAudioEncoder(probe);
+        if (provider is null)
+        {
+            throw new InvalidDataException(
+                $"Unrecognized audio encoder checkpoint '{Path.GetFileName(filePath)}' (expected Whisper-Large-V3 or SheetSage2).");
+        }
+
+        return Track(provider.CreateHandle(new ModelFamilyLoadContext(filePath, probe)));
+    }
+
+    /// <summary>Materializes the built-in audio encoder handle selected by the registry (E-06).</summary>
+    internal IAudioEncoderHandle CreateAudioEncoderHandle(AudioEncoderKind kind, ModelFamilyLoadContext context)
+    {
+        switch (kind)
+        {
+            case AudioEncoderKind.Whisper:
+                return new WhisperAudioEncoderHandle(_ctx, context.FilePath);
+            case AudioEncoderKind.SheetSage2:
+                return new KernelVerifiedAudioEncoderHandle(kind, context.FilePath);
+            case AudioEncoderKind.Unknown:
+            default:
+                throw new InvalidDataException(
+                    $"Unrecognized audio encoder checkpoint '{Path.GetFileName(context.FilePath)}' (expected Whisper-Large-V3 or SheetSage2).");
+        }
+    }
+
+    /// <inheritdoc />
+    public IModelBundle LoadBundle(string filePath)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentException.ThrowIfNullOrWhiteSpace(filePath);
+
+        CheckpointProbe probe = CheckpointProbeFactory.Create(filePath);
+        var components = new Dictionary<string, object>(StringComparer.Ordinal);
+        var owned = new List<IDisposable>();
+        try
+        {
+            var context = new ModelFamilyLoadContext(filePath, probe);
+            if (_registry.DetectDiffusionModel(probe) is { } diffusion)
+            {
+                IModelHandle handle = diffusion.CreateHandle(context);
+                components[ModelBundleRoles.DiffusionModel] = handle;
+                if (handle is IDisposable d) owned.Add(d);
+            }
+            if (_registry.DetectTextEncoder(probe) is { } textEncoder)
+            {
+                ITextEncoderHandle handle = textEncoder.CreateHandle(context);
+                components[ModelBundleRoles.TextEncoder] = handle;
+                if (handle is IDisposable d) owned.Add(d);
+            }
+            if (_registry.DetectVae(probe) is { } vae)
+            {
+                IVaeHandle handle = vae.CreateHandle(context);
+                components[ModelBundleRoles.Vae] = handle;
+                if (handle is IDisposable d) owned.Add(d);
+            }
+            if (_registry.DetectAudioEncoder(probe) is { } audioEncoder)
+            {
+                IAudioEncoderHandle handle = audioEncoder.CreateHandle(context);
+                components[ModelBundleRoles.AudioEncoder] = handle;
+                if (handle is IDisposable d) owned.Add(d);
+            }
+
+            if (components.Count == 0)
+            {
+                throw new InvalidDataException(
+                    $"Composite checkpoint '{Path.GetFileName(filePath)}' contains no recognizable model unit " +
+                    "(no diffusion model, text encoder, VAE or audio encoder provider accepted its header).");
+            }
+
+            var metadata = new Dictionary<string, object?>(StringComparer.Ordinal)
+            {
+                ["file_name"] = probe.FileName,
+                ["component_count"] = components.Count,
+            };
+            if (probe.Metadata is not null)
+            {
+                foreach ((string key, string value) in probe.Metadata)
+                {
+                    metadata[$"header.{key}"] = value;
+                }
+            }
+
+            return new CompositeModelBundle(
+                ModelFamilyDetector.ComputeFileFingerprint(filePath), components, metadata, owned);
+        }
+        catch
+        {
+            for (int i = owned.Count - 1; i >= 0; i--) owned[i].Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>Bundle returned by <see cref="LoadBundle"/> owning all component handles for a composite checkpoint.</summary>
+    private sealed class CompositeModelBundle(
+        string fingerprint,
+        Dictionary<string, object> components,
+        Dictionary<string, object?> metadata,
+        List<IDisposable> owned) : IModelBundle
+    {
+        private bool _disposed;
+
+        public string Fingerprint => fingerprint;
+        public IReadOnlyDictionary<string, object> Components => components;
+        public IReadOnlyDictionary<string, object?> Metadata => metadata;
+
+        public void Dispose()
+        {
+            if (_disposed) return;
+            _disposed = true;
+            for (int i = owned.Count - 1; i >= 0; i--) owned[i].Dispose();
+            owned.Clear();
+        }
     }
 
     /// <inheritdoc />
     public IModelHandle ApplyLora(IModelHandle baseModel, string loraPath, float strength)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentNullException.ThrowIfNull(baseModel);
+        ArgumentException.ThrowIfNullOrWhiteSpace(loraPath);
+
+        // Preserve configured modifier wrappers around the patched base handle.
+        if (baseModel is ConfiguredModelHandle configured)
+        {
+            IModelHandle innerPatched = ApplyLora(configured.Inner, loraPath, strength);
+            return new ConfiguredModelHandle(innerPatched, configured.ModifierTag, configured.Parameters);
+        }
+
+        if (baseModel is KernelVerifiedModelHandle kv)
+        {
+            throw new NotSupportedException(
+                $"LoRA overlay is not supported for kernel-verified family '{kv.FamilyId}' ({kv.ArchitectureId}) in this build.");
+        }
+
         if (baseModel is not MossImageDitModelHandle ditHandle)
         {
             throw new InvalidOperationException($"Unsupported base model handle type for LoRA: {baseModel.GetType().Name}");
@@ -106,13 +344,25 @@ public sealed class MossImageHostServices : IModelAssetLoader, IDiffusionSampler
         string? uncondSkipLayers = "22")
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        if (model is not MossImageDitModelHandle ditHandle)
+        ArgumentNullException.ThrowIfNull(model);
+
+        // Unwrap modifier decorators (ConfiguredModelHandle) so modifiers like AuraFlow shift are honored, not rejected.
+        IModelHandle effectiveModel = UnwrapModel(model);
+        if (effectiveModel is KernelVerifiedModelHandle kv)
+        {
+            throw new NotSupportedException(kv.BuildUnsupportedSamplingMessage());
+        }
+        if (effectiveModel is not MossImageDitModelHandle ditHandle)
         {
             throw new InvalidOperationException($"Unsupported diffusion model handle type: {model.GetType().Name}");
         }
         if (denoise <= 0.0f || denoise > 1.0f)
         {
             throw new ArgumentOutOfRangeException(nameof(denoise), "Denoise must be in (0, 1].");
+        }
+        if (TryGetModifierFloat(model, "sampling_shift", out float modifierShift) && modifierShift > 0f)
+        {
+            shift = modifierShift;
         }
 
         // Deterministic Box-Muller Gaussian initial noise on CPU (AGENTS.md V-15, N-03)
@@ -209,6 +459,76 @@ public sealed class MossImageHostServices : IModelAssetLoader, IDiffusionSampler
         {
             _ = MxNativeMethods.BufFree(_ctx, dLatentF32);
         }
+    }
+
+    /// <inheritdoc />
+    public LatentPayload Sample(
+        IModelHandle model,
+        ConditioningPayload positive,
+        ConditioningPayload? negative,
+        LatentPayload initialLatent,
+        long seed,
+        int steps,
+        float cfgScale,
+        SamplerOptions options,
+        CancellationToken cancellationToken)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentNullException.ThrowIfNull(options);
+        if (!options.IsDefaultEulerSimple)
+        {
+            throw new NotSupportedException(
+                $"Sampler '{options.SamplerName}' with scheduler '{options.Scheduler}' is not supported by the built-in diffusion sampler. " +
+                "Supported: sampler 'euler' with scheduler 'simple'.");
+        }
+        if (negative is null)
+        {
+            throw new ArgumentNullException(nameof(negative), "Negative conditioning is required for CFG sampling.");
+        }
+        return Sample(
+            model,
+            positive,
+            negative,
+            initialLatent,
+            seed,
+            steps,
+            cfgScale,
+            options.Shift,
+            cancellationToken,
+            options.Denoise,
+            options.UncondSkipLayers);
+    }
+
+    private static IModelHandle UnwrapModel(IModelHandle model)
+    {
+        IModelHandle cur = model;
+        int guard = 0;
+        while (cur is ConfiguredModelHandle cfg && guard++ < 16)
+        {
+            cur = cfg.Inner;
+        }
+        return cur;
+    }
+
+    private static bool TryGetModifierFloat(IModelHandle model, string key, out float value)
+    {
+        IModelHandle cur = model;
+        int guard = 0;
+        while (cur is ConfiguredModelHandle cfg && guard++ < 16)
+        {
+            if (cfg.Parameters.TryGetValue(key, out object? raw))
+            {
+                switch (raw)
+                {
+                    case float f: value = f; return true;
+                    case double d: value = (float)d; return true;
+                    case int i: value = i; return true;
+                }
+            }
+            cur = cfg.Inner;
+        }
+        value = 0f;
+        return false;
     }
 
     private static float[] GenerateGaussianNoise(int count, long seed)

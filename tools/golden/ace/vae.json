@@ -1,0 +1,16 @@
+{
+ "frames": 26,
+ "z_seed": 43,
+ "z_shape": [
+  1,
+  128,
+  26
+ ],
+ "audio_shape": [
+  1,
+  49920,
+  2
+ ],
+ "sample_rate": 48000,
+ "samples_per_frame": 1920
+}

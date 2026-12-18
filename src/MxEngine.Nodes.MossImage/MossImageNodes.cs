@@ -16,7 +16,10 @@ public sealed class MossImageDitLoaderNode : NodeBase
     /// <inheritdoc />
     public override string Category => "Loaders";
     /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Inputs { get; } = [new("checkpoint_path", PortTypes.Text)];
+    public override IReadOnlyList<PortDescriptor> Inputs { get; } =
+    [
+        new("checkpoint_path", PortTypes.Text, DefaultValue: "1111_hina_MOSSImage_R4_int8-convrot.safetensors", AssetRoot: "diffusion_models"),
+    ];
     /// <inheritdoc />
     public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("model", PortTypes.Model)];
 
@@ -42,7 +45,10 @@ public sealed class MossImageVaeLoaderNode : NodeBase
     /// <inheritdoc />
     public override string Category => "Loaders";
     /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Inputs { get; } = [new("vae_path", PortTypes.Text)];
+    public override IReadOnlyList<PortDescriptor> Inputs { get; } =
+    [
+        new("vae_path", PortTypes.Text, DefaultValue: "flux2-vae_small.safetensors", AssetRoot: "vae"),
+    ];
     /// <inheritdoc />
     public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("vae", PortTypes.Vae)];
 
@@ -68,7 +74,10 @@ public sealed class MossImageTextEncoderLoaderNode : NodeBase
     /// <inheritdoc />
     public override string Category => "Loaders";
     /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Inputs { get; } = [new("text_encoder_path", PortTypes.Text)];
+    public override IReadOnlyList<PortDescriptor> Inputs { get; } =
+    [
+        new("text_encoder_path", PortTypes.Text, DefaultValue: "qwen3.5_9b_w4a8_gptq.safetensors", AssetRoot: "text_encoders"),
+    ];
     /// <inheritdoc />
     public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("text_encoder", PortTypes.TextEncoder)];
 
@@ -96,7 +105,10 @@ public sealed class MossImageLayoutPromptNode : NodeBase
     /// <inheritdoc />
     public override string Category => "Conditioning";
     /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Inputs { get; } = [new("layout_json", PortTypes.Text)];
+    public override IReadOnlyList<PortDescriptor> Inputs { get; } =
+    [
+        new("layout_json", PortTypes.Text, DefaultValue: "{\"width\":1024,\"height\":1024,\"bbox_coord_space\":\"abs\",\"bbox_format\":\"xyxy\",\"summary\":\"A red apple\",\"items\":[{\"bbox\":[256,256,768,768],\"desc\":\"red apple\"}]}"),
+    ];
     /// <inheritdoc />
     public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("prompt", PortTypes.Text)];
 
