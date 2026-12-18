@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using MxEngine.Interop;
+using MxEngine.Models.ZImage;
 using MxEngine.Runtime;
 using Xunit;
 using Xunit.Abstractions;
@@ -130,5 +131,86 @@ public sealed class ZImageGoldenTests
         _output.WriteLine($"[FLUX.1 AE Golden] 128x128 decode={sw.Elapsed.TotalMilliseconds:F1} ms, cosine={cosine:F6}, PSNR={psnr:F2} dB, maxAbs={maxAbs:F5}");
         Assert.True(cosine > 0.9995, $"Expected FLUX.1 AE cosine > 0.9995, got {cosine:F6}");
         Assert.True(psnr > 40.0, $"Expected FLUX.1 AE PSNR > 40 dB, got {psnr:F2} dB");
+    }
+
+    [Fact]
+    public void ZImage_V6_FullPipeline_1Step_512x512_ProducesRealRgbImage()
+    {
+        string? modelsDir = ResolveZImageModelsDir();
+        string repoRoot = GpuTestSupport.FindRepoRoot()!;
+        string goldenPath = Path.Combine(repoRoot, "tools", "golden", "zimage", "qwen3_4b.npz");
+        if (modelsDir is null || !File.Exists(goldenPath))
+        {
+            if (GpuTestSupport.RequireWeights) Assert.Fail("Z-Image models or qwen3_4b.npz missing.");
+            _output.WriteLine("Skipping Z-Image-V6 E2E test: weights not present.");
+            return;
+        }
+
+        string tePath = Path.Combine(modelsDir, "text_encoders", "qwen_3_4b.safetensors");
+        string ditPath = Path.Combine(modelsDir, "diffusion_models", "nitrofusion2_int8_convrot_gptq.safetensors");
+        string vaePath = Path.Combine(modelsDir, "vae", "ae.safetensors");
+
+        using var npz = new NpzReader(goldenPath);
+        int[] tokenIds = npz.GetInt32("token_ids");
+
+        using MxContextHandle ctx = CreateContext();
+        Stopwatch totalSw = Stopwatch.StartNew();
+
+        // 1. Text Encode (Qwen3-4B)
+        ushort[] capFeats;
+        using (var te = Qwen3TextEncoderPlan.LoadFromSafeTensors(ctx, tePath, Qwen3EncoderConfig.ZImageQwen34B))
+        {
+            capFeats = te.Encode(tokenIds, enableCudaGraph: true);
+        }
+
+        // 2. Full Z-Image DiT 1-step Euler (512x512 -> latent 64x64)
+        const int latH = 64, latW = 64;
+        float[] sampledLatent;
+        Stopwatch ditSw = Stopwatch.StartNew();
+        using (var dit = ZImageFullDitPlan.LoadFromSafeTensors(ctx, ditPath))
+        {
+            sampledLatent = ZImageSampling.SampleEuler(
+                dit,
+                new float[16 * latH * latW],
+                latH,
+                latW,
+                capFeats,
+                tokenIds.Length,
+                ReadOnlySpan<ushort>.Empty,
+                0,
+                steps: 1,
+                cfgScale: 1.0f,
+                shift: 3.0f,
+                seed: 42L,
+                enableCudaGraph: true);
+        }
+        ditSw.Stop();
+
+        // 3. FLUX.1 AE Decode (64x64 -> 512x512 RGB)
+        float[] rgb;
+        Stopwatch vaeSw = Stopwatch.StartNew();
+        using (var vaeWeights = ResidentWeightStore.LoadFromSafeTensors(
+            ctx, vaePath, tensorFilter: k => k.StartsWith("decoder.", StringComparison.Ordinal)))
+        using (var vae = Flux1AeDecoderPlan.Compile(ctx, vaeWeights, latH, latW, enableCudaGraph: true))
+        {
+            rgb = vae.Decode(sampledLatent);
+        }
+        vaeSw.Stop();
+        totalSw.Stop();
+
+        Assert.Equal(512 * 512 * 3, rgb.Length);
+        Assert.All(rgb, v => Assert.True(float.IsFinite(v)));
+
+        double sum = 0, sumSq = 0;
+        for (int i = 0; i < rgb.Length; i++)
+        {
+            sum += rgb[i];
+            sumSq += (double)rgb[i] * rgb[i];
+        }
+        double mean = sum / rgb.Length;
+        double std = Math.Sqrt(Math.Max(0.0, sumSq / rgb.Length - mean * mean));
+        _output.WriteLine($"[Z-Image-V6 E2E 512x512 1-step] total={totalSw.Elapsed.TotalSeconds:F2}s, DiT={ditSw.Elapsed.TotalSeconds:F2}s, VAE={vaeSw.Elapsed.TotalMilliseconds:F0}ms, mean={mean:F4}, std={std:F4}");
+        Assert.InRange(mean, 0.05, 0.95);
+        Assert.True(std > 0.05, $"Expected non-degenerate image std > 0.05, got {std:F4}");
     }
 }
