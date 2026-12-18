@@ -109,7 +109,7 @@ public sealed class ModelExtensionContractTests
         Assert.NotNull(zProvider);
         Assert.Equal("z_image", zProvider!.FamilyId);
         Assert.Equal("z_image_nitrofusion2", zProvider.ArchitectureId);
-        Assert.False(zProvider.EndToEndExecutable);
+        Assert.True(zProvider.EndToEndExecutable);
 
         var mossProbe = new CheckpointProbe("moss.safetensors", "moss.safetensors", ["video_embedder.bias"]);
         IDiffusionModelFamilyProvider? mossProvider = registry.DetectDiffusionModel(mossProbe);

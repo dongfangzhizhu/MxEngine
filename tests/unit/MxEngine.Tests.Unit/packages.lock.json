@@ -254,6 +254,12 @@
           "MxEngine.Nodes.Sdk": "[0.1.0-dev, )"
         }
       },
+      "mxengine.plugins.zimage": {
+        "type": "Project",
+        "dependencies": {
+          "MxEngine.Nodes.Sdk": "[0.1.0-dev, )"
+        }
+      },
       "mxengine.runtime": {
         "type": "Project",
         "dependencies": {
@@ -291,6 +297,7 @@
           "MxEngine.Models.AceMusic": "[0.1.0-dev, )",
           "MxEngine.Models.LongCatAvatar": "[0.1.0-dev, )",
           "MxEngine.Models.MossImage": "[0.1.0-dev, )",
+          "MxEngine.Models.ZImage": "[0.1.0-dev, )",
           "MxEngine.Nodes.Core": "[0.1.0-dev, )",
           "MxEngine.Nodes.LongCatAvatar": "[0.1.0-dev, )",
           "MxEngine.Nodes.MiniMaxH3": "[0.1.0-dev, )",

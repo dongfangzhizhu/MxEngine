@@ -17,5 +17,6 @@
     <ProjectReference Include="..\MxEngine.Plugins\MxEngine.Plugins.csproj" />
     <ProjectReference Include="..\MxEngine.Sampling\MxEngine.Sampling.csproj" />
     <ProjectReference Include="..\MxEngine.Tokenizers\MxEngine.Tokenizers.csproj" />
+    <ProjectReference Include="..\MxEngine.Models.ZImage\MxEngine.Models.ZImage.csproj" />
   </ItemGroup>
 </Project>

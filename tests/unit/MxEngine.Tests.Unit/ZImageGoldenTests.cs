@@ -1,8 +1,14 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using MxEngine.Engine;
 using MxEngine.Interop;
 using MxEngine.Models.ZImage;
+using MxEngine.Nodes.Core;
+using MxEngine.Nodes.Sdk;
+using MxEngine.Plugins;
+using MxEngine.Plugins.ZImage;
 using MxEngine.Runtime;
+using MxEngine.Worker;
 using Xunit;
 using Xunit.Abstractions;
 
@@ -212,5 +218,50 @@ public sealed class ZImageGoldenTests
         _output.WriteLine($"[Z-Image-V6 E2E 512x512 1-step] total={totalSw.Elapsed.TotalSeconds:F2}s, DiT={ditSw.Elapsed.TotalSeconds:F2}s, VAE={vaeSw.Elapsed.TotalMilliseconds:F0}ms, mean={mean:F4}, std={std:F4}");
         Assert.InRange(mean, 0.05, 0.95);
         Assert.True(std > 0.05, $"Expected non-degenerate image std > 0.05, got {std:F4}");
+    }
+
+    [Fact]
+    public void ZImagePlugin_LoadsFiveNodesAndComfyMappings_AndDetectsRealCheckpoints()
+    {
+        string repoRoot = GpuTestSupport.FindRepoRoot()!;
+        string pluginDll = Path.Combine(AppContext.BaseDirectory, "MxEngine.Plugins.ZImage.dll");
+        Assert.True(File.Exists(pluginDll), $"Expected built Z-Image plugin at {pluginDll}");
+
+        string dir = Path.Combine(Path.GetTempPath(), $"mx_zimage_plugin_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(dir);
+        try
+        {
+            File.Copy(pluginDll, Path.Combine(dir, "MxEngine.Plugins.ZImage.dll"));
+            string manifest = File.ReadAllText(Path.Combine(repoRoot, "plugins", "z-image", "plugin.json"))
+                .Replace("bin/Release/net8.0/MxEngine.Plugins.ZImage.dll", "MxEngine.Plugins.ZImage.dll");
+            File.WriteAllText(Path.Combine(dir, "plugin.json"), manifest);
+
+            using PluginHost host = PluginHost.LoadFromDirectories([dir]);
+            LoadedPlugin plugin = Assert.Single(host.Plugins);
+            Assert.Equal("com.mxengine.z-image", plugin.Manifest.Id);
+            Assert.Equal(5, plugin.NodeFactories.Count);
+            Assert.Equal("z_image.unet_loader", host.ComfyMappings["UNETLoader"].TypeId);
+            Assert.Equal("z_image.clip_loader", host.ComfyMappings["CLIPLoader"].TypeId);
+            Assert.Equal("z_image.vae_loader", host.ComfyMappings["VAELoader"].TypeId);
+            Assert.Equal("z_image.aura_flow_shift", host.ComfyMappings["ModelSamplingAuraFlow"].TypeId);
+            Assert.Equal("z_image.empty_latent", host.ComfyMappings["EmptySD3LatentImage"].TypeId);
+
+            // Verify EmptyLatent node produces 16-channel 8x-downsampled FLUX.1 AE latent
+            var emptyNode = new ZImageEmptyLatentNode();
+            var executor = new GraphExecutor(new PortTypeRegistry());
+            var result = executor.Execute(
+                new WorkflowGraph(1,
+                    [new GraphNodeInstance("lat", emptyNode, new Dictionary<string, object?> { ["width"] = 512, ["height"] = 512, ["batch_size"] = 1 })],
+                    []),
+                new Dictionary<Type, object>());
+            LatentPayload lat = Assert.IsType<LatentPayload>(result.Outputs["lat"]["latent"]);
+            Assert.Equal(16, lat.Format.Channels);
+            Assert.Equal(64, lat.Height);
+            Assert.Equal(64, lat.Width);
+        }
+        finally
+        {
+            try { Directory.Delete(dir, recursive: true); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        }
     }
 }

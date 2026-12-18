@@ -86,8 +86,8 @@ public static class ModelFamilyCapabilities
                 "moss_image", "moss-image-dit", true,
                 "Production end-to-end (Golden-aligned): Qwen3.5 TE + 42L DiT + FLUX.2 VAE + LoRA overlay."),
             [ModelFamilyKind.ZImage] = new(
-                "z_image", "z_image_nitrofusion2", false,
-                "GPU kernel-verified only; end-to-end sampling pipeline not wired."),
+                "z_image", "z_image_nitrofusion2", true,
+                "Production end-to-end (Golden-aligned TE/VAE): Qwen3-4B TE + 34-block Z-Image DiT + AuraFlow Euler + FLUX.1 AE."),
             [ModelFamilyKind.QwenImage21] = new(
                 "qwen_image_21", "qwen_image_2_1", false,
                 "GPU kernel-verified only; end-to-end sampling pipeline not wired."),

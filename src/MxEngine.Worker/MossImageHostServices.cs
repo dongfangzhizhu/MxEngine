@@ -84,6 +84,11 @@ public sealed partial class MossImageHostServices : IModelAssetLoader, IDiffusio
     /// <summary>Materializes the built-in diffusion family handle selected by the registry (E-06).</summary>
     internal IModelHandle CreateDiffusionHandle(ModelFamilyKind family, ModelFamilyLoadContext context)
     {
+        if (family == ModelFamilyKind.ZImage && context.FilePath.EndsWith(".safetensors", StringComparison.OrdinalIgnoreCase))
+        {
+            return new ZImageDitModelHandle(_ctx, context.FilePath);
+        }
+
         if (family != ModelFamilyKind.MossImage)
         {
             // Audit P0-01: never mis-wrap non-MOSS checkpoints as MOSS-Image (would fail obscurely or waste VRAM).
@@ -123,6 +128,8 @@ public sealed partial class MossImageHostServices : IModelAssetLoader, IDiffusio
             }
             case VaeKind.Wan21:
                 return new Wan21VaeHandle(_ctx, context.FilePath);
+            case VaeKind.FluxStyleImageVae when context.Probe.HasTensor("decoder.mid.block_1.conv1.weight"):
+                return new Flux1AeVaeHandle(_ctx, context.FilePath);
             case VaeKind.Unknown:
                 throw new InvalidDataException(
                     $"Unrecognized VAE checkpoint '{Path.GetFileName(context.FilePath)}' (expected FLUX.2, Wan 2.1, MiniMax Sol/Audio VAE, or Flux-style image VAE).");
@@ -163,6 +170,8 @@ public sealed partial class MossImageHostServices : IModelAssetLoader, IDiffusio
             }
             case TextEncoderKind.Umt5:
                 return new Umt5TextEncoderHandle(_ctx, context.FilePath);
+            case TextEncoderKind.Qwen3Vl when context.Probe.HasTensor("model.embed_tokens.weight") && !context.Probe.HasPrefix("visual."):
+                return new Qwen3TextEncoderHandle(_ctx, context.FilePath, _tokenizer);
             case TextEncoderKind.Qwen3Vl:
                 return new KernelVerifiedTextEncoderHandle(kind, context.FilePath);
             case TextEncoderKind.Unknown:
@@ -348,6 +357,10 @@ public sealed partial class MossImageHostServices : IModelAssetLoader, IDiffusio
 
         // Unwrap modifier decorators (ConfiguredModelHandle) so modifiers like AuraFlow shift are honored, not rejected.
         IModelHandle effectiveModel = UnwrapModel(model);
+        if (effectiveModel is ZImageDitModelHandle zImageDit)
+        {
+            return SampleZImage(zImageDit, model, positive, negative, initialLatent, seed, steps, cfgScale, shift, cancellationToken);
+        }
         if (effectiveModel is KernelVerifiedModelHandle kv)
         {
             throw new NotSupportedException(kv.BuildUnsupportedSamplingMessage());

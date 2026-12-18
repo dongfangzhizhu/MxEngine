@@ -1,0 +1,43 @@
+{
+  "manifestVersion": 1,
+  "pluginId": "com.mxengine.z-image",
+  "version": "0.1.0",
+  "entryAssembly": "bin/Release/net8.0/MxEngine.Plugins.ZImage.dll",
+  "description": "Z-Image / NitroFusion2 plugin (V6 1-step & 2-step workflows: Qwen3-4B TE + 34-block Z-Image DiT + FLUX.1 AE).",
+  "format_version": 1,
+  "id": "com.mxengine.z-image",
+  "sdkVersionRange": ">=0.1.0 <1.0.0",
+  "hostVersionRange": ">=0.1.0 <1.0.0",
+  "nodes": [
+    "z_image.unet_loader",
+    "z_image.clip_loader",
+    "z_image.vae_loader",
+    "z_image.aura_flow_shift",
+    "z_image.empty_latent"
+  ],
+  "requiredCapabilities": [
+    "cuda.sm_89",
+    "quant.int8_convrot"
+  ],
+  "license": "Apache-2.0",
+  "comfyMappings": {
+    "UNETLoader": {
+      "type_id": "z_image.unet_loader",
+      "when": { "unet_name": "*nitrofusion2*" }
+    },
+    "CLIPLoader": {
+      "type_id": "z_image.clip_loader",
+      "when": { "type": "lumina2" }
+    },
+    "VAELoader": {
+      "type_id": "z_image.vae_loader",
+      "when": { "vae_name": "ae.safetensors" }
+    },
+    "ModelSamplingAuraFlow": {
+      "type_id": "z_image.aura_flow_shift"
+    },
+    "EmptySD3LatentImage": {
+      "type_id": "z_image.empty_latent"
+    }
+  }
+}
