@@ -414,6 +414,18 @@ public static partial class MxNativeMethods
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
     private static partial MxStatus NativePlanAddSilu(MxPlanHandle plan, in MxElemUnaryDesc desc);
 
+    [LibraryImport(LibraryName, EntryPoint = "mx_plan_add_tanh")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativePlanAddTanh(MxPlanHandle plan, in MxElemUnaryDesc desc);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_plan_add_rope_interleaved")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativePlanAddRopeInterleaved(MxPlanHandle plan, in MxRopeDesc desc);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_plan_add_gqa_sdpa")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativePlanAddGqaSdpa(MxPlanHandle plan, in MxGqaSdpaDesc desc);
+
     [LibraryImport(LibraryName, EntryPoint = "mx_plan_add_add_bias")]
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
     private static partial MxStatus NativePlanAddAddBias(MxPlanHandle plan, in MxAddBiasDesc desc);
@@ -858,6 +870,15 @@ public static partial class MxNativeMethods
 
     /// <summary>Appends a Causal 3D convolution op (ABI v0.9).</summary>
     public static MxStatus PlanAddConv3dCausal(MxPlanHandle plan, in MxConv3dCausalDesc desc) => NativePlanAddConv3dCausal(plan, in desc);
+
+    /// <summary>Appends an elementwise hyperbolic tangent op.</summary>
+    public static MxStatus PlanAddTanh(MxPlanHandle plan, in MxElemUnaryDesc desc) => NativePlanAddTanh(plan, in desc);
+
+    /// <summary>Appends an interleaved complex RoPE rotation op (Z-Image / Qwen-Image / FLUX).</summary>
+    public static MxStatus PlanAddRopeInterleaved(MxPlanHandle plan, in MxRopeDesc desc) => NativePlanAddRopeInterleaved(plan, in desc);
+
+    /// <summary>Appends a general (causal or bidirectional) GQA SDPA op (Qwen3 / Qwen3-VL / YuE2).</summary>
+    public static MxStatus PlanAddGqaSdpa(MxPlanHandle plan, in MxGqaSdpaDesc desc) => NativePlanAddGqaSdpa(plan, in desc);
 
     /// <summary>Converts an FP32 device buffer to BF16 on the compute stream (zero host round-trip).</summary>
     public static MxStatus SamplerF32ToBf16(MxContextHandle context, IntPtr srcF32, IntPtr dstBf16, long count) =>

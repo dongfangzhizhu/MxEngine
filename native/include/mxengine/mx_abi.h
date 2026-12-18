@@ -980,6 +980,28 @@ MX_API mx_status mx_plan_add_snake(mx_plan plan, const mx_snake_desc* desc);
 MX_API mx_status mx_plan_add_dequant_q4_k_m(mx_plan plan, const mx_dequant_q4_k_m_desc* desc);
 MX_API mx_status mx_plan_add_conv3d_causal(mx_plan plan, const mx_conv3d_causal_desc* desc);
 
+typedef struct mx_gqa_sdpa_desc {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int32_t  dtype;
+    int32_t  seq_len;
+    int32_t  num_q_heads;
+    int32_t  num_kv_heads;
+    int32_t  head_dim;
+    int32_t  is_causal;
+    int32_t  segment_id;
+    int32_t  reserved_i32;
+    mx_buf   q;                   /* [seq_len, num_q_heads, head_dim] */
+    mx_buf   k;                   /* [seq_len, num_kv_heads, head_dim] */
+    mx_buf   v;                   /* [seq_len, num_kv_heads, head_dim] */
+    mx_buf   out;                 /* [seq_len, num_q_heads, head_dim] */
+    uint64_t reserved[4];
+} mx_gqa_sdpa_desc;
+
+MX_API mx_status mx_plan_add_tanh(mx_plan plan, const mx_elem_unary_desc* desc);
+MX_API mx_status mx_plan_add_rope_interleaved(mx_plan plan, const mx_rope_desc* desc);
+MX_API mx_status mx_plan_add_gqa_sdpa(mx_plan plan, const mx_gqa_sdpa_desc* desc);
+
 MX_API mx_status mx_plan_compile(mx_plan plan, int32_t enable_cuda_graph);
 MX_API mx_status mx_plan_get_info(mx_plan plan, mx_plan_info* out_info);
 MX_API mx_status mx_plan_run(mx_plan plan);

@@ -77,6 +77,36 @@ __global__ __launch_bounds__(256) void rope_half_split_kernel(
 }
 
 template <typename T>
+__global__ __launch_bounds__(256) void rope_interleaved_kernel(
+    const T* __restrict__ x,
+    const float* __restrict__ rope_cos_sin,
+    T* __restrict__ out,
+    int seq_len,
+    int num_heads,
+    int head_dim) {
+    const int half = head_dim >> 1;
+    const size_t total_pairs = static_cast<size_t>(seq_len) * num_heads * half;
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total_pairs) return;
+
+    const int d = static_cast<int>(idx % static_cast<size_t>(half));
+    const size_t sh = idx / static_cast<size_t>(half);
+    const int h = static_cast<int>(sh % static_cast<size_t>(num_heads));
+    const int s = static_cast<int>(sh / static_cast<size_t>(num_heads));
+
+    const size_t x_base = (static_cast<size_t>(s) * num_heads + h) * head_dim;
+    const size_t r_base = static_cast<size_t>(s) * head_dim;
+
+    const float cos_v = rope_cos_sin[r_base + 2 * d];
+    const float sin_v = rope_cos_sin[r_base + 2 * d + 1];
+    const float a = to_f32(x[x_base + 2 * d]);
+    const float b = to_f32(x[x_base + 2 * d + 1]);
+
+    out[x_base + 2 * d]     = from_f32<T>(a * cos_v - b * sin_v);
+    out[x_base + 2 * d + 1] = from_f32<T>(a * sin_v + b * cos_v);
+}
+
+template <typename T>
 __global__ __launch_bounds__(256) void split_qkv_kernel(
     const T* __restrict__ qkv,
     T* __restrict__ q,
@@ -176,6 +206,44 @@ mx_status launch_rope_apply(
     cudaError_t err = cudaGetLastError();
     nvtxRangePop();
     return mx::detail::map_cuda_error(err, "rope_half_split_kernel");
+}
+
+mx_status launch_rope_interleaved(
+    cudaStream_t stream,
+    int32_t dtype,
+    const void* x,
+    const float* rope_cos_sin,
+    void* out,
+    int32_t seq_len,
+    int32_t num_heads,
+    int32_t head_dim) noexcept {
+    if (seq_len <= 0 || num_heads <= 0 || head_dim <= 0 || (head_dim & 1) != 0 ||
+        x == nullptr || rope_cos_sin == nullptr || out == nullptr) {
+        mx::detail::set_last_error("invalid arguments to launch_rope_interleaved");
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    nvtxRangePushA("rope.apply_interleaved");
+    const size_t total_pairs = static_cast<size_t>(seq_len) * num_heads * (head_dim >> 1);
+    constexpr int kThreads = 256;
+    const dim3 grid(static_cast<unsigned int>((total_pairs + kThreads - 1) / kThreads));
+    const dim3 block(kThreads);
+
+    if (dtype == MX_DTYPE_F32) {
+        rope_interleaved_kernel<float><<<grid, block, 0, stream>>>(
+            static_cast<const float*>(x), rope_cos_sin, static_cast<float*>(out),
+            seq_len, num_heads, head_dim);
+    } else if (dtype == MX_DTYPE_BF16) {
+        rope_interleaved_kernel<__nv_bfloat16><<<grid, block, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(x), rope_cos_sin, static_cast<__nv_bfloat16*>(out),
+            seq_len, num_heads, head_dim);
+    } else {
+        nvtxRangePop();
+        mx::detail::set_last_error("unsupported dtype for rope_interleaved");
+        return MX_ERR_UNSUPPORTED;
+    }
+    cudaError_t err = cudaGetLastError();
+    nvtxRangePop();
+    return mx::detail::map_cuda_error(err, "rope_interleaved_kernel");
 }
 
 } // namespace mx::kernels

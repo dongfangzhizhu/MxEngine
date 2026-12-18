@@ -549,4 +549,34 @@ mx_status launch_phase_scatter_f32(
     int32_t phase_h,
     int32_t phase_w) noexcept;
 
+mx_status launch_tanh(
+    cudaStream_t stream,
+    int32_t dtype,
+    const void* x,
+    void* out,
+    int64_t count) noexcept;
+
+mx_status launch_rope_interleaved(
+    cudaStream_t stream,
+    int32_t dtype,
+    const void* x,
+    const float* rope_cos_sin,
+    void* out,
+    int32_t seq_len,
+    int32_t num_heads,
+    int32_t head_dim) noexcept;
+
+mx_status launch_gqa_sdpa(
+    cudaStream_t stream,
+    int32_t dtype,
+    const void* q,
+    const void* k,
+    const void* v,
+    void* out,
+    int32_t seq_len,
+    int32_t num_q_heads,
+    int32_t num_kv_heads,
+    int32_t head_dim,
+    int32_t is_causal) noexcept;
+
 } // namespace mx::kernels

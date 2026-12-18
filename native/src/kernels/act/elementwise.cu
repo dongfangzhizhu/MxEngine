@@ -53,6 +53,13 @@ __global__ __launch_bounds__(256) void silu_kernel(const T* __restrict__ x, T* _
 }
 
 template <typename T>
+__global__ __launch_bounds__(256) void tanh_kernel(const T* __restrict__ x, T* __restrict__ out, size_t n) {
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+    out[idx] = from_f32<T>(tanhf(to_f32(x[idx])));
+}
+
+template <typename T>
 __global__ __launch_bounds__(256) void add_bias_kernel(
     const T* __restrict__ x,
     const T* __restrict__ bias,
@@ -272,6 +279,38 @@ mx_status launch_add_bias(
     cudaError_t err = cudaGetLastError();
     nvtxRangePop();
     return mx::detail::map_cuda_error(err, "add_bias_kernel");
+}
+
+mx_status launch_tanh(
+    cudaStream_t stream,
+    int32_t dtype,
+    const void* x,
+    void* out,
+    int64_t count) noexcept {
+    if (count <= 0 || x == nullptr || out == nullptr) {
+        mx::detail::set_last_error("invalid arguments to launch_tanh");
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    nvtxRangePushA("act.tanh");
+    constexpr int kThreads = 256;
+    const size_t n = static_cast<size_t>(count);
+    const dim3 grid(static_cast<unsigned int>((n + kThreads - 1) / kThreads));
+    const dim3 block(kThreads);
+
+    if (dtype == MX_DTYPE_F32) {
+        tanh_kernel<float><<<grid, block, 0, stream>>>(
+            static_cast<const float*>(x), static_cast<float*>(out), n);
+    } else if (dtype == MX_DTYPE_BF16) {
+        tanh_kernel<__nv_bfloat16><<<grid, block, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(x), static_cast<__nv_bfloat16*>(out), n);
+    } else {
+        nvtxRangePop();
+        mx::detail::set_last_error("unsupported dtype for tanh");
+        return MX_ERR_UNSUPPORTED;
+    }
+    cudaError_t err = cudaGetLastError();
+    nvtxRangePop();
+    return mx::detail::map_cuda_error(err, "tanh_kernel");
 }
 
 } // namespace mx::kernels

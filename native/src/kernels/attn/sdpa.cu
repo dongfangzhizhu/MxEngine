@@ -480,4 +480,139 @@ mx_status launch_sdpa(
     return mx::detail::map_cuda_error(err, "sdpa_online_warp_kernel");
 }
 
+namespace {
+
+template <typename T, int kElemsPerLane>
+__global__ __launch_bounds__(128) void gqa_sdpa_online_warp_kernel(
+    const T* __restrict__ q,
+    const T* __restrict__ k,
+    const T* __restrict__ v,
+    T* __restrict__ out,
+    int seq_len,
+    int num_q_heads,
+    int num_kv_heads,
+    int head_dim,
+    int is_causal,
+    float inv_sqrt_d) {
+    const int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int lane = threadIdx.x & 31;
+    const int total_warps = seq_len * num_q_heads;
+    if (warp_id >= total_warps) return;
+
+    const int q_h = warp_id % num_q_heads;
+    const int s = warp_id / num_q_heads;
+    const int kv_h = q_h / (num_q_heads / num_kv_heads);
+    const int t_end = is_causal ? (s + 1) : seq_len;
+
+    const size_t q_off = (static_cast<size_t>(s) * num_q_heads + q_h) * head_dim;
+    float q_reg[kElemsPerLane];
+    float acc[kElemsPerLane];
+    #pragma unroll
+    for (int i = 0; i < kElemsPerLane; ++i) {
+        const int d = lane + i * 32;
+        q_reg[i] = (d < head_dim) ? to_f32(q[q_off + d]) : 0.0f;
+        acc[i] = 0.0f;
+    }
+
+    float m_i = -FLT_MAX;
+    float l_i = 0.0f;
+
+    for (int t = 0; t < t_end; ++t) {
+        const size_t kv_off = (static_cast<size_t>(t) * num_kv_heads + kv_h) * head_dim;
+        float dot = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < kElemsPerLane; ++i) {
+            const int d = lane + i * 32;
+            if (d < head_dim) {
+                dot += q_reg[i] * to_f32(k[kv_off + d]);
+            }
+        }
+        dot = warp_reduce_sum(dot);
+        float score = __shfl_sync(0xFFFFFFFFu, dot, 0) * inv_sqrt_d;
+
+        const float m_new = fmaxf(m_i, score);
+        const float alpha = (m_i == -FLT_MAX) ? 0.0f : expf(m_i - m_new);
+        const float p = expf(score - m_new);
+        l_i = l_i * alpha + p;
+        m_i = m_new;
+
+        #pragma unroll
+        for (int i = 0; i < kElemsPerLane; ++i) {
+            const int d = lane + i * 32;
+            const float vv = (d < head_dim) ? to_f32(v[kv_off + d]) : 0.0f;
+            acc[i] = acc[i] * alpha + p * vv;
+        }
+    }
+
+    const float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
+    #pragma unroll
+    for (int i = 0; i < kElemsPerLane; ++i) {
+        const int d = lane + i * 32;
+        if (d < head_dim) {
+            out[q_off + d] = from_f32<T>(acc[i] * inv_l);
+        }
+    }
+}
+
+} // namespace
+
+mx_status launch_gqa_sdpa(
+    cudaStream_t stream,
+    int32_t dtype,
+    const void* q,
+    const void* k,
+    const void* v,
+    void* out,
+    int32_t seq_len,
+    int32_t num_q_heads,
+    int32_t num_kv_heads,
+    int32_t head_dim,
+    int32_t is_causal) noexcept {
+    if (seq_len <= 0 || num_q_heads <= 0 || num_kv_heads <= 0 ||
+        (num_q_heads % num_kv_heads) != 0 || head_dim <= 0 || head_dim > 256 ||
+        q == nullptr || k == nullptr || v == nullptr || out == nullptr) {
+        mx::detail::set_last_error("invalid arguments to launch_gqa_sdpa");
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(head_dim));
+    nvtxRangePushA("attn.gqa_sdpa");
+    const int total_warps = seq_len * num_q_heads;
+    constexpr int kWarpsPerBlock = 4;
+    const dim3 grid(static_cast<unsigned int>((total_warps + kWarpsPerBlock - 1) / kWarpsPerBlock));
+    const dim3 block(kWarpsPerBlock * 32);
+
+    if (dtype == MX_DTYPE_BF16) {
+        if (head_dim <= 128) {
+            gqa_sdpa_online_warp_kernel<__nv_bfloat16, 4><<<grid, block, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(q), static_cast<const __nv_bfloat16*>(k),
+                static_cast<const __nv_bfloat16*>(v), static_cast<__nv_bfloat16*>(out),
+                seq_len, num_q_heads, num_kv_heads, head_dim, is_causal, inv_sqrt_d);
+        } else {
+            gqa_sdpa_online_warp_kernel<__nv_bfloat16, 8><<<grid, block, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(q), static_cast<const __nv_bfloat16*>(k),
+                static_cast<const __nv_bfloat16*>(v), static_cast<__nv_bfloat16*>(out),
+                seq_len, num_q_heads, num_kv_heads, head_dim, is_causal, inv_sqrt_d);
+        }
+    } else if (dtype == MX_DTYPE_F32) {
+        if (head_dim <= 128) {
+            gqa_sdpa_online_warp_kernel<float, 4><<<grid, block, 0, stream>>>(
+                static_cast<const float*>(q), static_cast<const float*>(k),
+                static_cast<const float*>(v), static_cast<float*>(out),
+                seq_len, num_q_heads, num_kv_heads, head_dim, is_causal, inv_sqrt_d);
+        } else {
+            gqa_sdpa_online_warp_kernel<float, 8><<<grid, block, 0, stream>>>(
+                static_cast<const float*>(q), static_cast<const float*>(k),
+                static_cast<const float*>(v), static_cast<float*>(out),
+                seq_len, num_q_heads, num_kv_heads, head_dim, is_causal, inv_sqrt_d);
+        }
+    } else {
+        nvtxRangePop();
+        mx::detail::set_last_error("unsupported dtype for gqa_sdpa");
+        return MX_ERR_UNSUPPORTED;
+    }
+    cudaError_t err = cudaGetLastError();
+    nvtxRangePop();
+    return mx::detail::map_cuda_error(err, "gqa_sdpa_online_warp_kernel");
+}
+
 } // namespace mx::kernels

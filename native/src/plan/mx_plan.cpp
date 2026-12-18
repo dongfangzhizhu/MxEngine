@@ -79,6 +79,9 @@ enum class PlanOpKind : int32_t {
     CopySubmatrix = 53,
     SplitTranspose = 54,
     PhaseScatter = 55,
+    Tanh = 56,
+    RopeInterleaved = 57,
+    GqaSdpa = 58,
 };
 
 struct CompiledPlanOp {
@@ -118,6 +121,7 @@ struct CompiledPlanOp {
     mx_cross_attn_desc cross_attn{};
     mx_snake_desc snake{};
     mx_dequant_q4_k_m_desc dequant_q4km{};
+    mx_gqa_sdpa_desc gqa_sdpa{};
     mx_conv3d_causal_desc conv3d_causal{};
     mx_embed_bf16_desc embed_bf16{};
     mx_state_inject_desc state_inject{};
@@ -779,6 +783,29 @@ mx_status execute_ops_eager(mx_plan_t* plan) noexcept {
                 nvtxRangePushA("media.gelu");
                 st = mx::kernels::launch_gelu_bf16(
                     stream, op.unary.x->ptr, op.unary.out->ptr, op.unary.count);
+                nvtxRangePop();
+                break;
+            case PlanOpKind::Tanh:
+                nvtxRangePushA("act.tanh");
+                st = mx::kernels::launch_tanh(
+                    stream, op.unary.dtype, op.unary.x->ptr, op.unary.out->ptr, op.unary.count);
+                nvtxRangePop();
+                break;
+            case PlanOpKind::RopeInterleaved:
+                nvtxRangePushA("rope.interleaved");
+                st = mx::kernels::launch_rope_interleaved(
+                    stream, op.rope.dtype, op.rope.x->ptr,
+                    static_cast<const float*>(op.rope.rope_sin_cos->ptr),
+                    op.rope.out->ptr, op.rope.seq_len, op.rope.num_heads, op.rope.head_dim);
+                nvtxRangePop();
+                break;
+            case PlanOpKind::GqaSdpa:
+                nvtxRangePushA("attn.gqa_sdpa");
+                st = mx::kernels::launch_gqa_sdpa(
+                    stream, op.gqa_sdpa.dtype,
+                    op.gqa_sdpa.q->ptr, op.gqa_sdpa.k->ptr, op.gqa_sdpa.v->ptr, op.gqa_sdpa.out->ptr,
+                    op.gqa_sdpa.seq_len, op.gqa_sdpa.num_q_heads, op.gqa_sdpa.num_kv_heads,
+                    op.gqa_sdpa.head_dim, op.gqa_sdpa.is_causal);
                 nvtxRangePop();
                 break;
             case PlanOpKind::GegluPair:
@@ -1697,6 +1724,47 @@ MX_API mx_status mx_plan_add_dequant_q4_k_m(mx_plan plan, const mx_dequant_q4_k_
     op.kind = PlanOpKind::DequantQ4KM;
     op.segment_id = desc->segment_id;
     op.dequant_q4km = *desc;
+    plan->ops.push_back(op);
+    return MX_STATUS_OK;
+}
+
+MX_API mx_status mx_plan_add_tanh(mx_plan plan, const mx_elem_unary_desc* desc) {
+    mx_status st = validate_plan_add(plan, desc, "mx_elem_unary_desc ABI mismatch");
+    if (st != MX_STATUS_OK) return st;
+    if (desc->count <= 0 || !desc->x || !desc->out) return MX_ERR_INVALID_ARGUMENT;
+    CompiledPlanOp op{};
+    op.kind = PlanOpKind::Tanh;
+    op.segment_id = desc->segment_id;
+    op.unary = *desc;
+    plan->ops.push_back(op);
+    return MX_STATUS_OK;
+}
+
+MX_API mx_status mx_plan_add_rope_interleaved(mx_plan plan, const mx_rope_desc* desc) {
+    mx_status st = validate_plan_add(plan, desc, "mx_rope_desc ABI mismatch");
+    if (st != MX_STATUS_OK) return st;
+    if (desc->seq_len <= 0 || desc->num_heads <= 0 || desc->head_dim <= 0 || (desc->head_dim & 1) != 0 ||
+        !desc->x || !desc->rope_sin_cos || !desc->out)
+        return MX_ERR_INVALID_ARGUMENT;
+    CompiledPlanOp op{};
+    op.kind = PlanOpKind::RopeInterleaved;
+    op.segment_id = desc->segment_id;
+    op.rope = *desc;
+    plan->ops.push_back(op);
+    return MX_STATUS_OK;
+}
+
+MX_API mx_status mx_plan_add_gqa_sdpa(mx_plan plan, const mx_gqa_sdpa_desc* desc) {
+    mx_status st = validate_plan_add(plan, desc, "mx_gqa_sdpa_desc ABI mismatch");
+    if (st != MX_STATUS_OK) return st;
+    if (desc->seq_len <= 0 || desc->num_q_heads <= 0 || desc->num_kv_heads <= 0 ||
+        (desc->num_q_heads % desc->num_kv_heads) != 0 || desc->head_dim <= 0 || desc->head_dim > 256 ||
+        !desc->q || !desc->k || !desc->v || !desc->out)
+        return MX_ERR_INVALID_ARGUMENT;
+    CompiledPlanOp op{};
+    op.kind = PlanOpKind::GqaSdpa;
+    op.segment_id = desc->segment_id;
+    op.gqa_sdpa = *desc;
     plan->ops.push_back(op);
     return MX_STATUS_OK;
 }

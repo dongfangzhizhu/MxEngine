@@ -301,7 +301,7 @@ public static class ConvRotPlanOps
         }
     }
 
-    /// <summary>Appends a 4D/1D RoPE rotation op to Q or K (Audit S0-04).</summary>
+    /// <summary>Appends a 4D/1D NeoX half-split RoPE rotation op to Q or K (Audit S0-04).</summary>
     public static void AddRope(
         MxPlanHandle plan, IntPtr x, IntPtr ropeSinCosF32, IntPtr outBuf,
         int seqLen, int numHeads, int headDim, int segmentId)
@@ -320,6 +320,124 @@ public static class ConvRotPlanOps
             Out = outBuf,
         };
         Check(MxNativeMethods.PlanAddRope(plan, in desc), "rope");
+    }
+
+    /// <summary>Appends an interleaved complex RoPE rotation op (<c>(cos, sin)</c> pairs) to Q or K.</summary>
+    public static void AddRopeInterleaved(
+        MxPlanHandle plan, IntPtr x, IntPtr ropeCosSinF32, IntPtr outBuf,
+        int seqLen, int numHeads, int headDim, int segmentId)
+    {
+        var desc = new MxRopeDesc
+        {
+            StructSize = (uint)Marshal.SizeOf<MxRopeDesc>(),
+            AbiVersion = MxNativeMethods.ExpectedAbiVersion,
+            DType = MxDType.BF16,
+            SeqLen = seqLen,
+            NumHeads = numHeads,
+            HeadDim = headDim,
+            SegmentId = segmentId,
+            X = x,
+            RopeSinCos = ropeCosSinF32,
+            Out = outBuf,
+        };
+        Check(MxNativeMethods.PlanAddRopeInterleaved(plan, in desc), "rope_interleaved");
+    }
+
+    /// <summary>Appends an elementwise BF16 SiLU activation op.</summary>
+    public static void AddSilu(MxPlanHandle plan, IntPtr x, IntPtr outBuf, long count, int segmentId)
+    {
+        var desc = new MxElemUnaryDesc
+        {
+            StructSize = (uint)Marshal.SizeOf<MxElemUnaryDesc>(),
+            AbiVersion = MxNativeMethods.ExpectedAbiVersion,
+            DType = MxDType.BF16,
+            Count = count,
+            SegmentId = segmentId,
+            X = x,
+            Out = outBuf,
+        };
+        Check(MxNativeMethods.PlanAddSilu(plan, in desc), "silu");
+    }
+
+    /// <summary>Appends an elementwise BF16 Tanh activation op.</summary>
+    public static void AddTanh(MxPlanHandle plan, IntPtr x, IntPtr outBuf, long count, int segmentId)
+    {
+        var desc = new MxElemUnaryDesc
+        {
+            StructSize = (uint)Marshal.SizeOf<MxElemUnaryDesc>(),
+            AbiVersion = MxNativeMethods.ExpectedAbiVersion,
+            DType = MxDType.BF16,
+            Count = count,
+            SegmentId = segmentId,
+            X = x,
+            Out = outBuf,
+        };
+        Check(MxNativeMethods.PlanAddTanh(plan, in desc), "tanh");
+    }
+
+    /// <summary>Appends a SwiGLU pair op (<c>SiLU(gate) * up</c>).</summary>
+    public static void AddSwigluPair(MxPlanHandle plan, IntPtr gate, IntPtr up, IntPtr outBuf, long count, int segmentId)
+    {
+        var desc = new MxElemBinaryDesc
+        {
+            StructSize = (uint)Marshal.SizeOf<MxElemBinaryDesc>(),
+            AbiVersion = MxNativeMethods.ExpectedAbiVersion,
+            DType = MxDType.BF16,
+            Count = count,
+            SegmentId = segmentId,
+            A = gate,
+            B = up,
+            Out = outBuf,
+        };
+        Check(MxNativeMethods.PlanAddSwigluPair(plan, in desc), "swiglu_pair");
+    }
+
+    /// <summary>Appends a general GQA SDPA op (causal or bidirectional).</summary>
+    public static void AddGqaSdpa(
+        MxPlanHandle plan, IntPtr q, IntPtr k, IntPtr v, IntPtr outBuf,
+        int seqLen, int numQHeads, int numKvHeads, int headDim, bool isCausal, int segmentId)
+    {
+        var desc = new MxGqaSdpaDesc
+        {
+            StructSize = (uint)Marshal.SizeOf<MxGqaSdpaDesc>(),
+            AbiVersion = MxNativeMethods.ExpectedAbiVersion,
+            DType = MxDType.BF16,
+            SeqLen = seqLen,
+            NumQHeads = numQHeads,
+            NumKvHeads = numKvHeads,
+            HeadDim = headDim,
+            IsCausal = isCausal ? 1 : 0,
+            SegmentId = segmentId,
+            Q = q,
+            K = k,
+            V = v,
+            Out = outBuf,
+        };
+        Check(MxNativeMethods.PlanAddGqaSdpa(plan, in desc), "gqa_sdpa");
+    }
+
+    /// <summary>Builds a NeoX half-split RoPE table <c>[seqLen, headDim]</c> (<c>[sin_half, cos_half]</c>) in FP32 for <see cref="AddRope"/>.</summary>
+    public static float[] BuildNeoXRopeSinCosTable(int seqLen, int headDim = 128, double theta = 1_000_000.0)
+    {
+        int half = headDim / 2;
+        float[] table = new float[seqLen * headDim];
+        double[] invFreq = new double[half];
+        for (int i = 0; i < half; i++)
+        {
+            invFreq[i] = 1.0 / Math.Pow(theta, (2.0 * i) / headDim);
+        }
+
+        for (int pos = 0; pos < seqLen; pos++)
+        {
+            int row = pos * headDim;
+            for (int i = 0; i < half; i++)
+            {
+                double angle = pos * invFreq[i];
+                table[row + i] = (float)Math.Sin(angle);
+                table[row + half + i] = (float)Math.Cos(angle);
+            }
+        }
+        return table;
     }
 
     /// <summary>Appends PTX FlashAttention-2 SDPA for self-attention instead of scalar CrossAttn (Audit P1-03).</summary>

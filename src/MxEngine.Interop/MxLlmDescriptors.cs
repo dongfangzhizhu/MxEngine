@@ -709,3 +709,45 @@ public struct MxPhaseScatterDesc
     /// <summary>Reserved padding.</summary>
     public ulong Reserved3;
 }
+
+/// <summary>General GQA SDPA descriptor matching <c>mx_gqa_sdpa_desc</c>.</summary>
+[StructLayout(LayoutKind.Sequential)]
+public struct MxGqaSdpaDesc
+{
+    /// <summary>Size of this struct in bytes.</summary>
+    public uint StructSize;
+    /// <summary>Expected ABI version.</summary>
+    public uint AbiVersion;
+    /// <summary>Tensor dtype (BF16 or F32).</summary>
+    public MxDType DType;
+    /// <summary>Sequence length.</summary>
+    public int SeqLen;
+    /// <summary>Number of query heads.</summary>
+    public int NumQHeads;
+    /// <summary>Number of key/value heads (divides NumQHeads).</summary>
+    public int NumKvHeads;
+    /// <summary>Head dimension (1..256).</summary>
+    public int HeadDim;
+    /// <summary>Non-zero for causal masking.</summary>
+    public int IsCausal;
+    /// <summary>Plan segment index.</summary>
+    public int SegmentId;
+    /// <summary>Reserved padding.</summary>
+    public int ReservedI32;
+    /// <summary>Query buffer [seq_len, num_q_heads, head_dim].</summary>
+    public IntPtr Q;
+    /// <summary>Key buffer [seq_len, num_kv_heads, head_dim].</summary>
+    public IntPtr K;
+    /// <summary>Value buffer [seq_len, num_kv_heads, head_dim].</summary>
+    public IntPtr V;
+    /// <summary>Output buffer [seq_len, num_q_heads, head_dim].</summary>
+    public IntPtr Out;
+    /// <summary>Reserved padding.</summary>
+    public ulong Reserved0;
+    /// <summary>Reserved padding.</summary>
+    public ulong Reserved1;
+    /// <summary>Reserved padding.</summary>
+    public ulong Reserved2;
+    /// <summary>Reserved padding.</summary>
+    public ulong Reserved3;
+}
