@@ -49,7 +49,7 @@ public sealed class WorkflowVerificationRegressionTests
         Assert.True(ModelFamilyCapabilities.All[ModelFamilyKind.MossImage].EndToEndWorkflowExecutable);
         foreach (ModelFamilyKind kind in Enum.GetValues<ModelFamilyKind>())
         {
-            if (kind is ModelFamilyKind.Unknown or ModelFamilyKind.MossImage or ModelFamilyKind.ZImage) continue;
+            if (kind is ModelFamilyKind.Unknown or ModelFamilyKind.MossImage or ModelFamilyKind.ZImage or ModelFamilyKind.QwenImage21) continue;
             Assert.True(ModelFamilyCapabilities.All.ContainsKey(kind), $"Missing capability entry for {kind}");
             Assert.False(ModelFamilyCapabilities.All[kind].EndToEndWorkflowExecutable, $"{kind} must not claim E2E executability");
             Assert.False(string.IsNullOrWhiteSpace(ModelFamilyCapabilities.GetArchitectureId(kind)));
@@ -95,7 +95,7 @@ public sealed class WorkflowVerificationRegressionTests
         Directory.CreateDirectory(temp);
         try
         {
-            string qwenImgPath = WriteSyntheticSafetensors(temp, "qwen_image_synthetic.safetensors", "transformer_blocks.0.attn.qkv.weight");
+            string longCatPath = WriteSyntheticSafetensors(temp, "longcat_synthetic.safetensors", "patch_embedding.weight");
             string qwenVaePath = WriteSyntheticSafetensors(temp, "qwen_image_2.1_vae.safetensors", "decoder.mid.attn_1.weight", "decoder.conv_in.weight");
             string qwen3VlPath = WriteSyntheticSafetensors(temp, "qwen3vl_8b.safetensors", "model.layers.0.mlp.gate_proj.weight");
             string sheetSagePath = WriteSyntheticSafetensors(temp, "sheetsage2_bf16.safetensors", "encoder.feature_extractor.mel_mean");
@@ -103,17 +103,17 @@ public sealed class WorkflowVerificationRegressionTests
 
             using var host = new MossImageHostServices(new MxContextHandle());
 
-            IModelHandle qHandle = host.LoadDiffusionModel(qwenImgPath);
-            Assert.Equal("qwen_image_2_1", qHandle.ArchitectureId);
-            Assert.NotEmpty(qHandle.Fingerprint);
+            IModelHandle lcHandle = host.LoadDiffusionModel(longCatPath);
+            Assert.Equal("longcat_avatar_1_6", lcHandle.ArchitectureId);
+            Assert.NotEmpty(lcHandle.Fingerprint);
 
-            var latent = new LatentPayload(new LatentFormatInfo("qwen_image", 16, 8, false), 1, 8, 8, new float[8 * 8 * 16]);
+            var latent = new LatentPayload(new LatentFormatInfo("longcat", 16, 8, true), 1, 8, 8, new float[8 * 8 * 16]);
             var cond = new ConditioningPayload(8, 16, new ushort[8 * 16], new byte[8]);
             var ex = Assert.Throws<NotSupportedException>(() =>
-                host.Sample(qHandle, cond, cond, latent, seed: 1, steps: 4, cfgScale: 1.0f, shift: 3.0f, CancellationToken.None));
-            Assert.Contains("qwen_image_21", ex.Message, StringComparison.Ordinal);
+                host.Sample(lcHandle, cond, cond, latent, seed: 1, steps: 4, cfgScale: 1.0f, shift: 3.0f, CancellationToken.None));
+            Assert.Contains("longcat_avatar", ex.Message, StringComparison.Ordinal);
 
-            Assert.Throws<NotSupportedException>(() => host.ApplyLora(qHandle, qwenVaePath, 1.0f));
+            Assert.Throws<NotSupportedException>(() => host.ApplyLora(lcHandle, qwenVaePath, 1.0f));
 
             IVaeHandle vae = host.LoadVae(qwenVaePath);
             Assert.Throws<NotSupportedException>(() => vae.Decode(latent));

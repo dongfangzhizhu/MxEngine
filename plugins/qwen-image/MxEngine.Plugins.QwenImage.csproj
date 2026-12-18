@@ -1,0 +1,10 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <AssemblyName>MxEngine.Plugins.QwenImage</AssemblyName>
+    <RootNamespace>MxEngine.Plugins.QwenImage</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- A-03: plugins may only reference the public Nodes.Sdk. -->
+    <ProjectReference Include="..\..\src\MxEngine.Nodes.Sdk\MxEngine.Nodes.Sdk.csproj" Private="false" />
+  </ItemGroup>
+</Project>

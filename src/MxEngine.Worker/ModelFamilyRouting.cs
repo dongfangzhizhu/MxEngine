@@ -89,8 +89,8 @@ public static class ModelFamilyCapabilities
                 "z_image", "z_image_nitrofusion2", true,
                 "Production end-to-end (Golden-aligned TE/VAE): Qwen3-4B TE + 34-block Z-Image DiT + AuraFlow Euler + FLUX.1 AE."),
             [ModelFamilyKind.QwenImage21] = new(
-                "qwen_image_21", "qwen_image_2_1", false,
-                "GPU kernel-verified only; end-to-end sampling pipeline not wired."),
+                "qwen_image_21", "qwen_image_2_1", true,
+                "Production end-to-end: Qwen3-VL-8B Int8-ConvRot TE + 32L Qwen-Image 2.1 DiT + 64ch 16x Qwen-Image 2.1 VAE."),
             [ModelFamilyKind.LongCatAvatar] = new(
                 "longcat_avatar", "longcat_avatar_1_6", false,
                 "GPU kernel-verified only; end-to-end sampling pipeline not wired."),

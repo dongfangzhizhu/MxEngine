@@ -55,6 +55,16 @@
           "MxEngine.Tokenizers": "[0.1.0-dev, )"
         }
       },
+      "mxengine.models.qwenimage": {
+        "type": "Project",
+        "dependencies": {
+          "MxEngine.Formats": "[0.1.0-dev, )",
+          "MxEngine.Interop": "[0.1.0-dev, )",
+          "MxEngine.Models.Abstractions": "[0.1.0-dev, )",
+          "MxEngine.Runtime": "[0.1.0-dev, )",
+          "MxEngine.Sampling": "[0.1.0-dev, )"
+        }
+      },
       "mxengine.models.zimage": {
         "type": "Project",
         "dependencies": {

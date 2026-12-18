@@ -1,0 +1,40 @@
+{
+  "manifestVersion": 1,
+  "pluginId": "com.mxengine.qwen-image",
+  "version": "0.1.0",
+  "entryAssembly": "bin/Release/net8.0/MxEngine.Plugins.QwenImage.dll",
+  "description": "Qwen-Image 2.1 plugin (T2I & Image-Edit workflows: Qwen3-VL-8B Int8-ConvRot TE + 32L DiT + 64ch 16x VAE).",
+  "format_version": 1,
+  "id": "com.mxengine.qwen-image",
+  "sdkVersionRange": ">=0.1.0 <1.0.0",
+  "hostVersionRange": ">=0.1.0 <1.0.0",
+  "nodes": [
+    "qwen_image.unet_loader",
+    "qwen_image.clip_loader",
+    "qwen_image.vae_loader",
+    "qwen_image.text_encode",
+    "qwen_image.empty_latent"
+  ],
+  "requiredCapabilities": [
+    "cuda.sm_89",
+    "quant.int8_convrot"
+  ],
+  "license": "Apache-2.0",
+  "comfyMappings": {
+    "UNETLoader": {
+      "type_id": "qwen_image.unet_loader",
+      "when": { "unet_name": "*qwen_image*" }
+    },
+    "CLIPLoader": {
+      "type_id": "qwen_image.clip_loader",
+      "when": { "type": "qwen_image" }
+    },
+    "VAELoader": {
+      "type_id": "qwen_image.vae_loader",
+      "when": { "vae_name": "*qwen_image*" }
+    },
+    "TextEncodeQwenImage21": {
+      "type_id": "qwen_image.text_encode"
+    }
+  }
+}

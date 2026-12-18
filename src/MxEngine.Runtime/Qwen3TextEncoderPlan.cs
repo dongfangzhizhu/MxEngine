@@ -32,6 +32,21 @@ public sealed record Qwen3EncoderConfig(
         RopeTheta: 1_000_000.0,
         ApplyFinalNorm: false,
         Prefix: "model.");
+
+    /// <summary>Qwen3-VL-8B text trunk config for Qwen-Image 2.1 (Int8-ConvRot or BF16, 36 layers, hidden 4096).</summary>
+    public static Qwen3EncoderConfig Qwen3Vl8B { get; } = new(
+        VocabSize: 151936,
+        HiddenDim: 4096,
+        NumLayers: 36,
+        OutputLayerCount: 36,
+        NumQHeads: 32,
+        NumKvHeads: 8,
+        HeadDim: 128,
+        FfnDim: 12288,
+        RmsNormEps: 1e-6f,
+        RopeTheta: 1_000_000.0,
+        ApplyFinalNorm: true,
+        Prefix: "model.");
 }
 
 /// <summary>
@@ -84,7 +99,7 @@ public sealed class Qwen3TextEncoderPlan : IDisposable
 
         bool Filter(string name)
         {
-            if (name == pfx + "embed_tokens.weight") return true;
+            if (name == pfx + "embed_tokens.weight" || name == pfx + "embed_tokens.weight_scale") return true;
             if (cfg.ApplyFinalNorm && name == pfx + "norm.weight") return true;
             if (!name.StartsWith(layersPrefix, StringComparison.Ordinal)) return false;
             int dot = name.IndexOf('.', layersPrefix.Length);
@@ -148,20 +163,40 @@ public sealed class Qwen3TextEncoderPlan : IDisposable
         try
         {
             string pfx = _cfg.Prefix.EndsWith('.') ? _cfg.Prefix : _cfg.Prefix + ".";
-            var emb = new MxEmbedBf16Desc
+            if (_weights.HasWeight($"{pfx}embed_tokens.weight_scale"))
             {
-                StructSize = (uint)Marshal.SizeOf<MxEmbedBf16Desc>(),
-                AbiVersion = MxNativeMethods.ExpectedAbiVersion,
-                SeqLen = seq,
-                Dim = hidden,
-                VocabSize = _cfg.VocabSize,
-                Base = 0,
-                SegmentId = 0,
-                Ids = dTokens,
-                Table = _weights.GetRequiredWeight($"{pfx}embed_tokens.weight"),
-                Out = dX,
-            };
-            ConvRotPlanOps.Check(MxNativeMethods.PlanAddEmbedBf16(plan, in emb), "qwen3.embed");
+                var embI8 = new MxEmbedI8Desc
+                {
+                    StructSize = (uint)Marshal.SizeOf<MxEmbedI8Desc>(),
+                    AbiVersion = MxNativeMethods.ExpectedAbiVersion,
+                    SeqLen = seq,
+                    HiddenDim = hidden,
+                    VocabSize = _cfg.VocabSize,
+                    SegmentId = 0,
+                    TokenIds = dTokens,
+                    WeightI8 = _weights.GetRequiredWeight($"{pfx}embed_tokens.weight"),
+                    WeightScale = _weights.GetRequiredWeight($"{pfx}embed_tokens.weight_scale"),
+                    Out = dX,
+                };
+                ConvRotPlanOps.Check(MxNativeMethods.PlanAddEmbedI8(plan, in embI8), "qwen3.embed_i8");
+            }
+            else
+            {
+                var emb = new MxEmbedBf16Desc
+                {
+                    StructSize = (uint)Marshal.SizeOf<MxEmbedBf16Desc>(),
+                    AbiVersion = MxNativeMethods.ExpectedAbiVersion,
+                    SeqLen = seq,
+                    Dim = hidden,
+                    VocabSize = _cfg.VocabSize,
+                    Base = 0,
+                    SegmentId = 0,
+                    Ids = dTokens,
+                    Table = _weights.GetRequiredWeight($"{pfx}embed_tokens.weight"),
+                    Out = dX,
+                };
+                ConvRotPlanOps.Check(MxNativeMethods.PlanAddEmbedBf16(plan, in emb), "qwen3.embed");
+            }
 
             void Linear(IntPtr x, string keyPrefix, IntPtr y, int inDim, int outDim, int seg)
             {

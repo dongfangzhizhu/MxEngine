@@ -88,6 +88,10 @@ public sealed partial class MossImageHostServices : IModelAssetLoader, IDiffusio
         {
             return new ZImageDitModelHandle(_ctx, context.FilePath);
         }
+        if (family == ModelFamilyKind.QwenImage21 && context.FilePath.EndsWith(".safetensors", StringComparison.OrdinalIgnoreCase))
+        {
+            return new QwenImage21DitModelHandle(_ctx, context.FilePath);
+        }
 
         if (family != ModelFamilyKind.MossImage)
         {
@@ -130,6 +134,8 @@ public sealed partial class MossImageHostServices : IModelAssetLoader, IDiffusio
                 return new Wan21VaeHandle(_ctx, context.FilePath);
             case VaeKind.FluxStyleImageVae when context.Probe.HasTensor("decoder.mid.block_1.conv1.weight"):
                 return new Flux1AeVaeHandle(_ctx, context.FilePath);
+            case VaeKind.FluxStyleImageVae when context.Probe.HasTensor("decoder.conv1.weight") && context.Probe.HasTensor("decoder.head.2.weight"):
+                return new QwenImage21VaeHandle(_ctx, context.FilePath);
             case VaeKind.Unknown:
                 throw new InvalidDataException(
                     $"Unrecognized VAE checkpoint '{Path.GetFileName(context.FilePath)}' (expected FLUX.2, Wan 2.1, MiniMax Sol/Audio VAE, or Flux-style image VAE).");
@@ -170,8 +176,10 @@ public sealed partial class MossImageHostServices : IModelAssetLoader, IDiffusio
             }
             case TextEncoderKind.Umt5:
                 return new Umt5TextEncoderHandle(_ctx, context.FilePath);
-            case TextEncoderKind.Qwen3Vl when context.Probe.HasTensor("model.embed_tokens.weight") && !context.Probe.HasPrefix("visual."):
+            case TextEncoderKind.Qwen3Vl when context.Probe.HasTensor("model.embed_tokens.weight") && !context.Probe.HasPrefix("model.visual.") && !context.Probe.HasPrefix("visual."):
                 return new Qwen3TextEncoderHandle(_ctx, context.FilePath, _tokenizer);
+            case TextEncoderKind.Qwen3Vl when context.Probe.HasTensor("model.embed_tokens.weight") && (context.Probe.HasPrefix("model.visual.") || context.Probe.HasPrefix("visual.")):
+                return new Qwen3VlTextEncoderHandle(_ctx, context.FilePath, _tokenizer);
             case TextEncoderKind.Qwen3Vl:
                 return new KernelVerifiedTextEncoderHandle(kind, context.FilePath);
             case TextEncoderKind.Unknown:
@@ -360,6 +368,10 @@ public sealed partial class MossImageHostServices : IModelAssetLoader, IDiffusio
         if (effectiveModel is ZImageDitModelHandle zImageDit)
         {
             return SampleZImage(zImageDit, model, positive, negative, initialLatent, seed, steps, cfgScale, shift, cancellationToken);
+        }
+        if (effectiveModel is QwenImage21DitModelHandle qwenImageDit)
+        {
+            return SampleQwenImage21(qwenImageDit, model, positive, negative, initialLatent, seed, steps, cfgScale, shift, cancellationToken);
         }
         if (effectiveModel is KernelVerifiedModelHandle kv)
         {

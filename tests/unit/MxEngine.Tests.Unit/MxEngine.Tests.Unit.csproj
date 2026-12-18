@@ -32,5 +32,6 @@
     <ProjectReference Include="..\..\..\plugins\ace-music\MxEngine.Plugins.AceMusic.csproj" />
     <ProjectReference Include="..\..\plugins\MxEngine.TestPlugin\MxEngine.TestPlugin.csproj" />
     <ProjectReference Include="..\..\..\plugins\z-image\MxEngine.Plugins.ZImage.csproj" />
+    <ProjectReference Include="..\..\..\plugins\qwen-image\MxEngine.Plugins.QwenImage.csproj" />
   </ItemGroup>
 </Project>
