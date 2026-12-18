@@ -1,0 +1,33 @@
+{
+  "manifestVersion": 1,
+  "pluginId": "com.mxengine.yue2",
+  "version": "0.1.0",
+  "entryAssembly": "bin/Release/net8.0/MxEngine.Plugins.YuE2.dll",
+  "description": "YuE2 3B Music Generation plugin (combined Int8-ConvRot checkpoint: 28L Music DiT + 1D Snake Audio VAE + SheetSage2).",
+  "format_version": 1,
+  "id": "com.mxengine.yue2",
+  "sdkVersionRange": ">=0.1.0 <1.0.0",
+  "hostVersionRange": ">=0.1.0 <1.0.0",
+  "nodes": [
+    "yue2.checkpoint_loader",
+    "yue2.empty_latent_audio",
+    "yue2.vae_decode_audio_tiled"
+  ],
+  "requiredCapabilities": [
+    "cuda.sm_89",
+    "quant.int8_convrot"
+  ],
+  "license": "Apache-2.0",
+  "comfyMappings": {
+    "CheckpointLoaderSimple": {
+      "type_id": "yue2.checkpoint_loader",
+      "when": { "ckpt_name": "*yue2*" }
+    },
+    "EmptyYuE2LatentAudio": {
+      "type_id": "yue2.empty_latent_audio"
+    },
+    "VAEDecodeAudioTiled": {
+      "type_id": "yue2.vae_decode_audio_tiled"
+    }
+  }
+}
