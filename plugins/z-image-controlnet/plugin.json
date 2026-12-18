@@ -1,0 +1,32 @@
+{
+  "manifestVersion": 1,
+  "pluginId": "com.mxengine.z-image-controlnet",
+  "version": "0.1.0",
+  "entryAssembly": "bin/Release/net8.0/MxEngine.Plugins.ZImageControlNet.dll",
+  "description": "Z-Image-Turbo Fun ControlNet Union plugin (reuses Z-Image DiT + Qwen3-4B TE + FLUX.1 AE).",
+  "format_version": 1,
+  "id": "com.mxengine.z-image-controlnet",
+  "sdkVersionRange": ">=0.1.0 <1.0.0",
+  "hostVersionRange": ">=0.1.0 <1.0.0",
+  "nodes": [
+    "z_image_controlnet.patch_loader",
+    "z_image_controlnet.apply_diffsynth",
+    "z_image_controlnet.canny_preprocessor"
+  ],
+  "requiredCapabilities": [
+    "cuda.sm_89"
+  ],
+  "license": "Apache-2.0",
+  "comfyMappings": {
+    "ModelPatchLoader": {
+      "type_id": "z_image_controlnet.patch_loader",
+      "when": { "name": "*Controlnet*" }
+    },
+    "QwenImageDiffsynthControlnet": {
+      "type_id": "z_image_controlnet.apply_diffsynth"
+    },
+    "CannyEdgePreprocessor": {
+      "type_id": "z_image_controlnet.canny_preprocessor"
+    }
+  }
+}
