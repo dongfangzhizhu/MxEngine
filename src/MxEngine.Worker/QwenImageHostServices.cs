@@ -25,17 +25,19 @@ public sealed partial class MossImageHostServices
         {
             shift = modShift;
         }
-        if (initialLatent.Format.Channels != QwenImage21FullDitPlan.LatentChannels)
+        LatentPayload targetLatent = AdaptEmptyLatentIfNeeded(
+            initialLatent, targetChannels: QwenImage21FullDitPlan.LatentChannels, targetDownsample: 16, targetFamily: "qwen_image_2_1");
+        if (targetLatent.Format.Channels != QwenImage21FullDitPlan.LatentChannels)
         {
             throw new InvalidOperationException(
-                $"Qwen-Image 2.1 expects 64-channel latents, got {initialLatent.Format.Channels} channels.");
+                $"Qwen-Image 2.1 expects 64-channel latents, got {targetLatent.Format.Channels} channels.");
         }
 
         float[] sampled = QwenImage21Sampling.SampleEuler(
             ditHandle.Plan,
-            initialLatent.Data,
-            initialLatent.Height,
-            initialLatent.Width,
+            targetLatent.Data,
+            targetLatent.Height,
+            targetLatent.Width,
             positive.HiddenStatesBf16,
             positive.SequenceLength,
             negative.HiddenStatesBf16,
@@ -46,7 +48,7 @@ public sealed partial class MossImageHostServices
             seed,
             enableCudaGraph: true);
 
-        return new LatentPayload(initialLatent.Format, initialLatent.BatchSize, initialLatent.Height, initialLatent.Width, sampled);
+        return new LatentPayload(targetLatent.Format, targetLatent.BatchSize, targetLatent.Height, targetLatent.Width, sampled);
     }
 }
 

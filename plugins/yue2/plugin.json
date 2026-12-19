@@ -10,7 +10,7 @@
   "hostVersionRange": ">=0.1.0 <1.0.0",
   "nodes": [
     "yue2.checkpoint_loader",
-    "yue2.empty_latent_audio",
+    "yue2.audio_latent",
     "yue2.vae_decode_audio_tiled"
   ],
   "requiredCapabilities": [
@@ -21,13 +21,16 @@
   "comfyMappings": {
     "CheckpointLoaderSimple": {
       "type_id": "yue2.checkpoint_loader",
+      "outputs": ["model", "text_encoder", "vae"],
       "when": { "ckpt_name": "*yue2*" }
     },
     "EmptyYuE2LatentAudio": {
-      "type_id": "yue2.empty_latent_audio"
+      "type_id": "yue2.audio_latent",
+      "outputs": ["latent"]
     },
     "VAEDecodeAudioTiled": {
-      "type_id": "yue2.vae_decode_audio_tiled"
+      "type_id": "yue2.vae_decode_audio_tiled",
+      "outputs": ["audio"]
     }
   }
 }

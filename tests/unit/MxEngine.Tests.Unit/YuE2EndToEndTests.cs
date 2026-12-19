@@ -67,7 +67,7 @@ public sealed class YuE2EndToEndTests
             Assert.Equal("com.mxengine.yue2", plugin.Manifest.Id);
             Assert.Equal(3, plugin.NodeFactories.Count);
             Assert.Equal("yue2.checkpoint_loader", host.ComfyMappings["CheckpointLoaderSimple"].TypeId);
-            Assert.Equal("yue2.empty_latent_audio", host.ComfyMappings["EmptyYuE2LatentAudio"].TypeId);
+            Assert.Equal("yue2.audio_latent", host.ComfyMappings["EmptyYuE2LatentAudio"].TypeId);
             Assert.Equal("yue2.vae_decode_audio_tiled", host.ComfyMappings["VAEDecodeAudioTiled"].TypeId);
 
             var executor = new GraphExecutor(new PortTypeRegistry());

@@ -35,6 +35,14 @@ function translateComfyUiGraph(comfy, options = {}) {
         }
     }
 
+    const primitiveValues = new Map();
+    for (const n of comfy.nodes) {
+        if (n.type === 'PrimitiveNode' && Array.isArray(n.widgets_values) && n.widgets_values.length > 0) {
+            primitiveValues.set(String(n.id), n.widgets_values[0]);
+        }
+    }
+
+    const CONTROL_AFTER_GEN = new Set(['randomize', 'fixed', 'increment', 'decrement']);
     const apiMap = {};
     const posMap = new Map();
     for (const n of comfy.nodes) {
@@ -48,9 +56,17 @@ function translateComfyUiGraph(comfy, options = {}) {
             Object.assign(inputs, n.widgets_values_named);
         } else if (Array.isArray(n.widgets_values)) {
             const widgetInputs = (n.inputs || []).filter(i => i.widget && i.widget.name);
-            widgetInputs.forEach((wi, idx) => {
-                if (idx < n.widgets_values.length) inputs[wi.name] = n.widgets_values[idx];
-            });
+            let wIdx = 0;
+            for (const wi of widgetInputs) {
+                if (wIdx >= n.widgets_values.length) break;
+                inputs[wi.name] = n.widgets_values[wIdx++];
+                if ((wi.name === 'seed' || wi.name === 'noise_seed') &&
+                    wIdx < n.widgets_values.length &&
+                    typeof n.widgets_values[wIdx] === 'string' &&
+                    CONTROL_AFTER_GEN.has(n.widgets_values[wIdx])) {
+                    wIdx++; // skip ComfyUI UI-only control_after_generate slot
+                }
+            }
             // Fallback for classic ComfyUI nodes where widgets aren't listed in inputs[]
             if (widgetInputs.length === 0) {
                 mapPositionalWidgets(n.type, n.widgets_values, inputs);
@@ -59,7 +75,11 @@ function translateComfyUiGraph(comfy, options = {}) {
         for (const inp of (n.inputs || [])) {
             if (inp.link !== null && inp.link !== undefined && linkById.has(inp.link)) {
                 const lk = linkById.get(inp.link);
-                inputs[inp.name] = [lk.fromNode, lk.fromSlot];
+                if (primitiveValues.has(lk.fromNode)) {
+                    inputs[inp.name] = primitiveValues.get(lk.fromNode);
+                } else {
+                    inputs[inp.name] = [lk.fromNode, lk.fromSlot];
+                }
             }
         }
         apiMap[id] = { class_type: n.type, inputs };
@@ -79,7 +99,10 @@ const BUILTIN_COMFY_MAPPINGS = {
 };
 
 // UI-only ComfyUI node types that carry no executable semantics and are intentionally skipped.
-const IGNORED_COMFY_TYPES = new Set(['MarkdownNote', 'Note', 'Reroute', 'PrimitiveNode']);
+const IGNORED_COMFY_TYPES = new Set([
+    'MarkdownNote', 'Note', 'Reroute', 'PrimitiveNode',
+    'PreviewAny', 'Image Comparer (rgthree)', 'GetImageSize',
+]);
 
 function stripDynamicComboPrefix(name) {
     const idx = name.indexOf('.');
@@ -146,14 +169,27 @@ function mapPositionalWidgets(type, vals, out) {
     if (type === 'CLIPTextEncode' && vals.length >= 1) out.text = vals[0];
     else if (type === 'KSampler' && vals.length >= 7) {
         out.seed = vals[0]; out.steps = vals[2]; out.cfg = vals[3]; out.denoise = vals[6];
-    } else if ((type === 'EmptyFlux2LatentImage' || type === 'EmptyLatentImage') && vals.length >= 2) {
+    } else if (type === 'KSamplerAdvanced' && vals.length >= 9) {
+        out.noise_seed = vals[1]; out.steps = vals[3]; out.cfg = vals[4]; out.start_at_step = vals[7]; out.end_at_step = vals[8];
+    } else if ((type === 'EmptyFlux2LatentImage' || type === 'EmptyLatentImage' || type === 'EmptySD3LatentImage') && vals.length >= 2) {
         out.width = vals[0]; out.height = vals[1];
-    } else if (type === 'ModelSamplingSD3' && vals.length >= 1) out.shift = vals[0];
+        if (vals.length >= 3) out.batch_size = vals[2];
+    } else if ((type === 'ModelSamplingSD3' || type === 'ModelSamplingAuraFlow') && vals.length >= 1) out.shift = vals[0];
     else if (type === 'SkipLayerGuidanceDiTSimple' && vals.length >= 2) out.single_layers = vals[1];
-    else if (type === 'SaveImage' && vals.length >= 1) out.filename_prefix = vals[0];
-    else if ((type === 'MOSSImageUNETLoader' || type === 'UNETLoader') && vals.length >= 1) out.unet_name = vals[0];
-    else if ((type === 'MOSSImageCLIPLoader' || type === 'CLIPLoader') && vals.length >= 1) out.clip_name = vals[0];
-    else if (type === 'VAELoader' && vals.length >= 1) out.vae_name = vals[0];
+    else if ((type === 'SaveImage' || type === 'SaveImageAdvanced') && vals.length >= 1) out.filename_prefix = vals[0];
+    else if ((type === 'MOSSImageUNETLoader' || type === 'UNETLoader' || type === 'UnetLoaderGGUF') && vals.length >= 1) out.unet_name = vals[0];
+    else if ((type === 'MOSSImageCLIPLoader' || type === 'CLIPLoader' || type === 'CLIPLoaderGGUF') && vals.length >= 1) {
+        out.clip_name = vals[0];
+        if (vals.length >= 2) out.type = vals[1];
+    } else if (type === 'VAELoader' && vals.length >= 1) out.vae_name = vals[0];
+    else if (type === 'CheckpointLoaderSimple' && vals.length >= 1) out.ckpt_name = vals[0];
+    else if (type === 'ModelPatchLoader' && vals.length >= 1) out.name = vals[0];
+    else if (type === 'QwenImageDiffsynthControlnet' && vals.length >= 1) out.strength = vals[0];
+    else if ((type === 'NunchakuZImageDiTLoader' || type === 'NunchakuQwenImageDiTLoader') && vals.length >= 1) out.model_name = vals[0];
+    else if (type === 'NunchakuZImageLoraLoader' && vals.length >= 2) { out.lora_name = vals[0]; out.lora_strength = vals[1]; }
+    else if (type === 'LoadImage' && vals.length >= 1) out.image = vals[0];
+    else if (type === 'LoadAudio' && vals.length >= 1) out.audio = vals[0];
+    else if (type === 'AudioEncoderLoader' && vals.length >= 1) out.audio_encoder_name = vals[0];
     else if ((type === 'LoraLoader' || type === 'LoraLoaderModelOnly') && vals.length >= 2) {
         out.lora_name = vals[0]; out.strength_model = vals[1];
     }
@@ -166,14 +202,23 @@ function translateComfyApiPrompt(apiMap, posMap = new Map(), options = {}) {
     const catalogByType = new Map((options.catalog || []).map(n => [n.type_id, n]));
     const effectiveMappings = { ...BUILTIN_COMFY_MAPPINGS, ...(options.comfyMappings || {}) };
 
-    // Resolve passthrough modifier nodes (ModelSamplingSD3, SkipLayerGuidanceDiTSimple).
-    // Modifier parameters are bound per KSampler by walking its own model-input chain, never inherited globally,
-    // so multi-DiT-branch graphs cannot cross-contaminate each other (Audit P2-03).
+    // Resolve passthrough modifier/routing nodes (ModelSamplingSD3, SkipLayerGuidanceDiTSimple,
+    // Reroute, ComfySwitchNode, ImageScaleToTotalPixels).
     const passthroughSource = new Map(); // nodeId -> [srcNodeId, srcSlot]
     for (const [id, spec] of Object.entries(apiMap)) {
-        if ((spec.class_type === 'ModelSamplingSD3' || spec.class_type === 'SkipLayerGuidanceDiTSimple') &&
-            Array.isArray(spec.inputs?.model)) {
+        const ct = spec.class_type;
+        if ((ct === 'ModelSamplingSD3' || ct === 'SkipLayerGuidanceDiTSimple') && Array.isArray(spec.inputs?.model)) {
             passthroughSource.set(id, spec.inputs.model);
+        } else if (ct === 'ImageScaleToTotalPixels' && Array.isArray(spec.inputs?.image)) {
+            passthroughSource.set(id, spec.inputs.image);
+        } else if (ct === 'ComfySwitchNode') {
+            const pick = spec.inputs?.switch ? spec.inputs?.on_true : spec.inputs?.on_false;
+            const fallback = Array.isArray(spec.inputs?.on_true) ? spec.inputs.on_true : spec.inputs?.on_false;
+            if (Array.isArray(pick)) passthroughSource.set(id, pick);
+            else if (Array.isArray(fallback)) passthroughSource.set(id, fallback);
+        } else if (ct === 'Reroute') {
+            const firstLink = Object.values(spec.inputs || {}).find(v => Array.isArray(v) && v.length >= 2);
+            if (firstLink) passthroughSource.set(id, firstLink);
         }
     }
 
@@ -221,7 +266,8 @@ function translateComfyApiPrompt(apiMap, posMap = new Map(), options = {}) {
     for (const [id, spec] of Object.entries(apiMap)) {
         const ct = spec.class_type;
         const inp = spec.inputs || {};
-        if (ct === 'ModelSamplingSD3' || ct === 'SkipLayerGuidanceDiTSimple') continue;
+        if (ct === 'ModelSamplingSD3' || ct === 'SkipLayerGuidanceDiTSimple' ||
+            ct === 'ComfySwitchNode' || ct === 'ImageScaleToTotalPixels') continue;
 
         // E-13: plugin manifest comfyMappings and built-in primitive mappings take precedence over legacy branches.
         const mappedSpec = resolveComfyMapping(ct, inp, effectiveMappings);
@@ -240,7 +286,7 @@ function translateComfyApiPrompt(apiMap, posMap = new Map(), options = {}) {
             outMap.set(`${id}:0`, { nodeId: ditId, portName: 'model' });
             outMap.set(`${id}:1`, { nodeId: teId, portName: 'text_encoder' });
             outMap.set(`${id}:2`, { nodeId: vaeId, portName: 'vae' });
-        } else if (ct === 'MOSSImageUNETLoader' || ct === 'UNETLoader' || ct === 'MOSSImageHFDiTLoader') {
+        } else if (ct === 'MOSSImageUNETLoader' || ct === 'UNETLoader' || ct === 'UnetLoaderGGUF' || ct === 'MOSSImageHFDiTLoader') {
             const p = getPos(id, 0, 1);
             const w = {};
             if (inp.unet_name) w.checkpoint_path = inp.unet_name;
@@ -376,7 +422,7 @@ function translateComfyApiPrompt(apiMap, posMap = new Map(), options = {}) {
             const p = getPos(id, 1, autoCol++ % 2);
             nodes.push({ id, type_id: 'core.text_encode', x: p.x, y: p.y, widgets: { text: String(inp.text ?? '') } });
             outMap.set(`${id}:0`, { nodeId: id, portName: 'conditioning' });
-        } else if (ct === 'EmptyFlux2LatentImage' || ct === 'EmptyLatentImage') {
+        } else if (ct === 'EmptyFlux2LatentImage' || ct === 'EmptyLatentImage' || ct === 'EmptySD3LatentImage') {
             const p = getPos(id, 1, 2);
             nodes.push({
                 id, type_id: 'core.empty_latent', x: p.x, y: p.y,
@@ -391,17 +437,23 @@ function translateComfyApiPrompt(apiMap, posMap = new Map(), options = {}) {
             const p = getPos(id, 1, 2);
             nodes.push({ id, type_id: 'core.vae_encode', x: p.x, y: p.y, widgets: {} });
             outMap.set(`${id}:0`, { nodeId: id, portName: 'latent' });
-        } else if (ct === 'KSampler') {
+        } else if (ct === 'KSampler' || ct === 'KSamplerAdvanced') {
             const p = getPos(id, 2, 0);
             const mods = resolveModifiersForModel(inp.model);
+            const rawSeed = ct === 'KSamplerAdvanced' ? (inp.noise_seed ?? inp.seed ?? 42) : (inp.seed ?? 42);
+            const stepsVal = Number.isFinite(Number(inp.steps)) ? Number(inp.steps) : 50;
+            let denoiseVal = Number.isFinite(Number(inp.denoise)) ? Number(inp.denoise) : 1.0;
+            if (ct === 'KSamplerAdvanced' && typeof inp.start_at_step === 'number' && stepsVal > 0 && inp.start_at_step > 0) {
+                denoiseVal = Math.max(0.05, Math.min(1.0, (stepsVal - inp.start_at_step) / stepsVal));
+            }
             nodes.push({
                 id, type_id: 'core.ksampler', x: p.x, y: p.y,
                 widgets: {
-                    seed: Number(inp.seed ?? 42),
-                    steps: Number(inp.steps ?? 50),
-                    cfg: Number(inp.cfg ?? 3.0),
+                    seed: Number.isFinite(Number(rawSeed)) ? Number(rawSeed) : 42,
+                    steps: stepsVal,
+                    cfg: Number.isFinite(Number(inp.cfg)) ? Number(inp.cfg) : 3.0,
                     shift: mods.shift !== null ? mods.shift : 5.0,
-                    denoise: Number(inp.denoise ?? 1.0),
+                    denoise: denoiseVal,
                     skip_layers: mods.skipLayers !== null ? mods.skipLayers : '22',
                 },
             });
@@ -410,7 +462,7 @@ function translateComfyApiPrompt(apiMap, posMap = new Map(), options = {}) {
             const p = getPos(id, 3, 0);
             nodes.push({ id, type_id: 'core.vae_decode', x: p.x, y: p.y, widgets: {} });
             outMap.set(`${id}:0`, { nodeId: id, portName: 'image' });
-        } else if (ct === 'SaveImage' || ct === 'PreviewImage') {
+        } else if (ct === 'SaveImage' || ct === 'SaveImageAdvanced' || ct === 'PreviewImage') {
             const p = getPos(id, 4, 0);
             const prefix = String(inp.filename_prefix || 'moss_image');
             nodes.push({ id, type_id: 'core.save_image', x: p.x, y: p.y, widgets: { output_path: `output/${prefix}.png` } });
@@ -445,7 +497,8 @@ function translateComfyApiPrompt(apiMap, posMap = new Map(), options = {}) {
     };
 
     for (const [id, spec] of Object.entries(apiMap)) {
-        if (spec.class_type === 'ModelSamplingSD3' || spec.class_type === 'SkipLayerGuidanceDiTSimple') continue;
+        if (spec.class_type === 'ModelSamplingSD3' || spec.class_type === 'SkipLayerGuidanceDiTSimple' ||
+            spec.class_type === 'ComfySwitchNode' || spec.class_type === 'ImageScaleToTotalPixels') continue;
         const targetTypeId = nodeTypeById.get(id);
         if (!targetTypeId) continue;
         for (const [inName, val] of Object.entries(spec.inputs || {})) {

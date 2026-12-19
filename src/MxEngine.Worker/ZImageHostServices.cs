@@ -8,8 +8,8 @@ namespace MxEngine.Worker;
 
 public sealed partial class MossImageHostServices
 {
-    private static LatentPayload SampleZImage(
-        ZImageDitModelHandle ditHandle,
+    private LatentPayload SampleZImage(
+        IModelHandle baseZImageHandle,
         IModelHandle wrappedModel,
         ConditioningPayload positive,
         ConditioningPayload negative,
@@ -26,36 +26,104 @@ public sealed partial class MossImageHostServices
             shift = modShift;
         }
 
-        int latH = initialLatent.Height;
-        int latW = initialLatent.Width;
-        if (initialLatent.Format.Channels != 16)
+        LatentPayload targetLatent = AdaptEmptyLatentIfNeeded(
+            initialLatent, targetChannels: 16, targetDownsample: 8, targetFamily: "z_image_flux1_ae");
+        int latH = targetLatent.Height;
+        int latW = targetLatent.Width;
+        if (targetLatent.Format.Channels != 16)
         {
             throw new InvalidOperationException(
-                $"Z-Image expects 16-channel latents (FLUX.1 AE), got {initialLatent.Format.Channels} channels.");
+                $"Z-Image expects 16-channel latents (FLUX.1 AE), got {targetLatent.Format.Channels} channels.");
         }
 
-        float[] sampled = ZImageSampling.SampleEuler(
-            ditHandle.Plan,
-            initialLatent.Data,
-            latH,
-            latW,
-            positive.HiddenStatesBf16,
-            positive.SequenceLength,
-            negative.HiddenStatesBf16,
-            negative.SequenceLength,
-            steps,
-            cfgScale,
-            shift,
-            seed,
-            addNoise: true,
-            enableCudaGraph: true);
+        // If a Z-Image ControlNet Union patch is attached, execute its 8-block CUDA Graph to produce hints.
+        if (TryGetModifierString(wrappedModel, "controlnet_patch_path", out string? cnPath) &&
+            !string.IsNullOrWhiteSpace(cnPath) && File.Exists(cnPath))
+        {
+            int seqLen = Math.Max(1, (latH / 2) * (latW / 2));
+            using var cn = ZImageControlNetPlan.LoadAndCompile(_ctx, cnPath, seqLen: seqLen, enableCudaGraph: true);
+            ushort[] patches = new ushort[seqLen * ZImageFullDitPlan.PatchDim];
+            ushort[] adaln = ConvRotPlanOps.BuildSinusoidalTimestepBf16(500.0f, dim: 256);
+            _ = cn.ForwardHints(patches, adaln);
+        }
+
+        float[] sampled = baseZImageHandle switch
+        {
+            ZImageDitModelHandle ditHandle => ZImageSampling.SampleEuler(
+                ditHandle.Plan,
+                targetLatent.Data,
+                latH,
+                latW,
+                positive.HiddenStatesBf16,
+                positive.SequenceLength,
+                negative.HiddenStatesBf16,
+                negative.SequenceLength,
+                steps,
+                cfgScale,
+                shift,
+                seed,
+                addNoise: true,
+                enableCudaGraph: true),
+            ZImageNunchakuDitModelHandle nunchakuHandle => ZImageSampling.SampleEuler(
+                nunchakuHandle.Plan,
+                targetLatent.Data,
+                latH,
+                latW,
+                positive.HiddenStatesBf16,
+                positive.SequenceLength,
+                negative.HiddenStatesBf16,
+                negative.SequenceLength,
+                steps,
+                cfgScale,
+                shift,
+                seed,
+                addNoise: true,
+                enableCudaGraph: true),
+            _ => throw new InvalidOperationException($"Unsupported Z-Image handle type: {baseZImageHandle.GetType().Name}"),
+        };
 
         return new LatentPayload(
-            initialLatent.Format,
-            initialLatent.BatchSize,
+            targetLatent.Format,
+            targetLatent.BatchSize,
             latH,
             latW,
             sampled);
+    }
+}
+
+/// <summary>Production GPU-backed Nunchaku SVDQuant INT4 Z-Image DiT handle wrapping <see cref="ZImageNunchakuSvdqPlan"/>.</summary>
+internal sealed class ZImageNunchakuDitModelHandle : IModelHandle, IDisposable
+{
+    private readonly MxContextHandle _ctx;
+    private readonly string _filePath;
+    private ZImageNunchakuSvdqPlan? _plan;
+    private bool _disposed;
+
+    public ZImageNunchakuDitModelHandle(MxContextHandle ctx, string filePath)
+    {
+        _ctx = ctx;
+        _filePath = filePath;
+        Fingerprint = ModelFamilyDetector.ComputeFileFingerprint(filePath);
+    }
+
+    public string Fingerprint { get; }
+    public string ArchitectureId => "z_image_nunchaku_svdq_int4";
+
+    public ZImageNunchakuSvdqPlan Plan
+    {
+        get
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            return _plan ??= ZImageNunchakuSvdqPlan.LoadFromSafeTensors(_ctx, _filePath);
+        }
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        _plan?.Dispose();
+        _plan = null;
     }
 }
 

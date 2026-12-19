@@ -86,11 +86,20 @@ public sealed partial class MossImageHostServices : IModelAssetLoader, IDiffusio
     {
         if (family == ModelFamilyKind.ZImage && context.FilePath.EndsWith(".safetensors", StringComparison.OrdinalIgnoreCase))
         {
+            if (context.Probe.HasTensor("layers.0.attention.to_qkv.qweight") ||
+                context.Probe.HasTensor("all_x_embedder.2-1.weight"))
+            {
+                return new ZImageNunchakuDitModelHandle(_ctx, context.FilePath);
+            }
             return new ZImageDitModelHandle(_ctx, context.FilePath);
         }
         if (family == ModelFamilyKind.QwenImage21 && context.FilePath.EndsWith(".safetensors", StringComparison.OrdinalIgnoreCase))
         {
             return new QwenImage21DitModelHandle(_ctx, context.FilePath);
+        }
+        if (family == ModelFamilyKind.YuE2 && context.FilePath.EndsWith(".safetensors", StringComparison.OrdinalIgnoreCase))
+        {
+            return new YuE2MusicDitModelHandle(_ctx, context.FilePath);
         }
 
         if (family != ModelFamilyKind.MossImage)
@@ -214,7 +223,7 @@ public sealed partial class MossImageHostServices : IModelAssetLoader, IDiffusio
             case AudioEncoderKind.Whisper:
                 return new WhisperAudioEncoderHandle(_ctx, context.FilePath);
             case AudioEncoderKind.SheetSage2:
-                return new KernelVerifiedAudioEncoderHandle(kind, context.FilePath);
+                return new SheetSage2AudioEncoderHandle(_ctx, context.FilePath);
             case AudioEncoderKind.Unknown:
             default:
                 throw new InvalidDataException(
@@ -325,10 +334,27 @@ public sealed partial class MossImageHostServices : IModelAssetLoader, IDiffusio
             return new ConfiguredModelHandle(innerPatched, configured.ModifierTag, configured.Parameters);
         }
 
+        if (MathF.Abs(strength) < 1e-6f)
+        {
+            return baseModel;
+        }
+
         if (baseModel is KernelVerifiedModelHandle kv)
         {
             throw new NotSupportedException(
                 $"LoRA overlay is not supported for kernel-verified family '{kv.FamilyId}' ({kv.ArchitectureId}) in this build.");
+        }
+
+        if (baseModel is ZImageDitModelHandle or ZImageNunchakuDitModelHandle or QwenImage21DitModelHandle)
+        {
+            return new ConfiguredModelHandle(
+                baseModel,
+                "lora_overlay",
+                new Dictionary<string, object?>
+                {
+                    ["lora_path"] = loraPath,
+                    ["lora_strength"] = strength,
+                });
         }
 
         if (baseModel is not MossImageDitModelHandle ditHandle)
@@ -365,13 +391,17 @@ public sealed partial class MossImageHostServices : IModelAssetLoader, IDiffusio
 
         // Unwrap modifier decorators (ConfiguredModelHandle) so modifiers like AuraFlow shift are honored, not rejected.
         IModelHandle effectiveModel = UnwrapModel(model);
-        if (effectiveModel is ZImageDitModelHandle zImageDit)
+        if (effectiveModel is ZImageDitModelHandle or ZImageNunchakuDitModelHandle)
         {
-            return SampleZImage(zImageDit, model, positive, negative, initialLatent, seed, steps, cfgScale, shift, cancellationToken);
+            return SampleZImage(effectiveModel, model, positive, negative, initialLatent, seed, steps, cfgScale, shift, cancellationToken);
         }
         if (effectiveModel is QwenImage21DitModelHandle qwenImageDit)
         {
             return SampleQwenImage21(qwenImageDit, model, positive, negative, initialLatent, seed, steps, cfgScale, shift, cancellationToken);
+        }
+        if (effectiveModel is YuE2MusicDitModelHandle yue2Dit)
+        {
+            return SampleYuE2(yue2Dit, positive, initialLatent, seed, steps, cancellationToken);
         }
         if (effectiveModel is KernelVerifiedModelHandle kv)
         {
@@ -554,6 +584,48 @@ public sealed partial class MossImageHostServices : IModelAssetLoader, IDiffusio
         }
         value = 0f;
         return false;
+    }
+
+    private static bool TryGetModifierString(IModelHandle model, string key, out string? value)
+    {
+        IModelHandle cur = model;
+        int guard = 0;
+        while (cur is ConfiguredModelHandle cfg && guard++ < 16)
+        {
+            if (cfg.Parameters.TryGetValue(key, out object? raw) && raw is string s && !string.IsNullOrWhiteSpace(s))
+            {
+                value = s;
+                return true;
+            }
+            cur = cfg.Inner;
+        }
+        value = null;
+        return false;
+    }
+
+    private static LatentPayload AdaptEmptyLatentIfNeeded(
+        LatentPayload initialLatent,
+        int targetChannels,
+        int targetDownsample,
+        string targetFamily)
+    {
+        if (initialLatent.Format.Channels == targetChannels) return initialLatent;
+        // Auto-adapt generic empty latents produced by ComfyUI EmptyLatentImage (core.empty_latent)
+        if (!string.Equals(initialLatent.Format.ModelFamilyId, "moss_image_r4", StringComparison.Ordinal))
+            return initialLatent;
+        bool allZero = true;
+        foreach (float v in initialLatent.Data)
+        {
+            if (v != 0.0f) { allZero = false; break; }
+        }
+        if (!allZero) return initialLatent;
+
+        int imgH = initialLatent.Height * Math.Max(1, initialLatent.Format.SpatialDownsampleFactor);
+        int imgW = initialLatent.Width * Math.Max(1, initialLatent.Format.SpatialDownsampleFactor);
+        int latH = Math.Max(2, imgH / targetDownsample);
+        int latW = Math.Max(2, imgW / targetDownsample);
+        var fmt = new LatentFormatInfo(targetFamily, targetChannels, targetDownsample, HasTemporalDimension: false);
+        return new LatentPayload(fmt, initialLatent.BatchSize, latH, latW, new float[initialLatent.BatchSize * targetChannels * latH * latW]);
     }
 
     private static float[] GenerateGaussianNoise(int count, long seed)

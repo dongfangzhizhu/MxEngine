@@ -23,18 +23,27 @@
   "comfyMappings": {
     "UNETLoader": {
       "type_id": "qwen_image.unet_loader",
+      "outputs": ["model"],
       "when": { "unet_name": "*qwen_image*" }
+    },
+    "UnetLoaderGGUF": {
+      "type_id": "qwen_image.unet_loader",
+      "outputs": ["model"],
+      "when": { "unet_name": ["*Qwen-Image*", "*qwen_image*"] }
     },
     "CLIPLoader": {
       "type_id": "qwen_image.clip_loader",
+      "outputs": ["text_encoder"],
       "when": { "type": "qwen_image" }
     },
     "VAELoader": {
       "type_id": "qwen_image.vae_loader",
+      "outputs": ["vae"],
       "when": { "vae_name": "*qwen_image*" }
     },
     "TextEncodeQwenImage21": {
-      "type_id": "qwen_image.text_encode"
+      "type_id": "qwen_image.text_encode",
+      "outputs": ["positive", "negative"]
     }
   }
 }

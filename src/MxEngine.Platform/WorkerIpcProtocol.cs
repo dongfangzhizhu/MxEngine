@@ -115,7 +115,8 @@ public sealed record ComfyNodeMappingDto(
     IReadOnlyDictionary<string, string>? WidgetMap = null,
     IReadOnlyDictionary<string, string>? PortMap = null,
     IReadOnlyList<string>? Outputs = null,
-    IReadOnlyDictionary<string, IReadOnlyList<string>>? When = null);
+    IReadOnlyDictionary<string, IReadOnlyList<string>>? When = null,
+    string? ClassType = null);
 
 /// <summary>Artifact produced by a workflow execution (image/audio/video file on disk).</summary>
 public sealed record ArtifactInfo(string Path, string Kind);

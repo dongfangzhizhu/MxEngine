@@ -322,6 +322,7 @@
           "MxEngine.Models.LongCatAvatar": "[0.1.0-dev, )",
           "MxEngine.Models.MossImage": "[0.1.0-dev, )",
           "MxEngine.Models.QwenImage": "[0.1.0-dev, )",
+          "MxEngine.Models.YuE2": "[0.1.0-dev, )",
           "MxEngine.Models.ZImage": "[0.1.0-dev, )",
           "MxEngine.Nodes.Core": "[0.1.0-dev, )",
           "MxEngine.Nodes.LongCatAvatar": "[0.1.0-dev, )",

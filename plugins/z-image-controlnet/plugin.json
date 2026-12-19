@@ -20,13 +20,20 @@
   "comfyMappings": {
     "ModelPatchLoader": {
       "type_id": "z_image_controlnet.patch_loader",
-      "when": { "name": "*Controlnet*" }
+      "outputs": ["model_patch"],
+      "when": { "name": ["*Controlnet*", "*controlnet*"] }
     },
     "QwenImageDiffsynthControlnet": {
-      "type_id": "z_image_controlnet.apply_diffsynth"
+      "type_id": "z_image_controlnet.apply_diffsynth",
+      "outputs": ["model"]
     },
     "CannyEdgePreprocessor": {
-      "type_id": "z_image_controlnet.canny_preprocessor"
+      "type_id": "z_image_controlnet.canny_preprocessor",
+      "outputs": ["image"]
+    },
+    "AIO_Preprocessor": {
+      "type_id": "z_image_controlnet.canny_preprocessor",
+      "outputs": ["image"]
     }
   }
 }

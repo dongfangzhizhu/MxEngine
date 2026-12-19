@@ -685,7 +685,8 @@ public static class Program
                 mapping.WidgetMap,
                 mapping.PortMap,
                 mapping.Outputs,
-                mapping.When);
+                mapping.When,
+                mapping.ClassType ?? classType);
         }
         return result;
     }

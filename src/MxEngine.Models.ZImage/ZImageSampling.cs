@@ -46,7 +46,8 @@ public static class ZImageSampling
     }
 
     /// <summary>
-    /// Executes Z-Image Euler sampling (<c>v_pred = -model_out</c>, <c>x += (sigma_next - sigma) * v_pred</c>).
+    /// Executes Z-Image Euler sampling (<c>v_pred = -model_out</c>, <c>x += (sigma_next - sigma) * v_pred</c>)
+    /// using an Int8-ConvRot <see cref="ZImageFullDitPlan"/>.
     /// </summary>
     public static float[] SampleEuler(
         ZImageFullDitPlan dit,
@@ -67,6 +68,63 @@ public static class ZImageSampling
         bool enableCudaGraph = true)
     {
         ArgumentNullException.ThrowIfNull(dit);
+        return SampleEulerCore(
+            (x, h, w, sigma, cap, capLen, graph) => dit.Forward(x, h, w, sigma, cap, capLen, graph),
+            initialLatent, latentH, latentW, posCapBf16, posCapLen, negCapBf16, negCapLen,
+            steps, cfgScale, shift, seed, addNoise, startStep, endStep, enableCudaGraph);
+    }
+
+    /// <summary>
+    /// Executes Z-Image Euler sampling (<c>v_pred = -model_out</c>, <c>x += (sigma_next - sigma) * v_pred</c>)
+    /// using a Nunchaku SVDQuant INT4 <see cref="ZImageNunchakuSvdqPlan"/>.
+    /// </summary>
+    public static float[] SampleEuler(
+        ZImageNunchakuSvdqPlan dit,
+        ReadOnlySpan<float> initialLatent,
+        int latentH,
+        int latentW,
+        ReadOnlySpan<ushort> posCapBf16,
+        int posCapLen,
+        ReadOnlySpan<ushort> negCapBf16,
+        int negCapLen,
+        int steps,
+        float cfgScale,
+        float shift,
+        long seed,
+        bool addNoise = true,
+        int startStep = 0,
+        int endStep = -1,
+        bool enableCudaGraph = true)
+    {
+        ArgumentNullException.ThrowIfNull(dit);
+        return SampleEulerCore(
+            (x, h, w, sigma, cap, capLen, graph) => dit.Forward(x, h, w, sigma, cap, capLen, graph),
+            initialLatent, latentH, latentW, posCapBf16, posCapLen, negCapBf16, negCapLen,
+            steps, cfgScale, shift, seed, addNoise, startStep, endStep, enableCudaGraph);
+    }
+
+    private delegate float[] ZImageForwardFunc(
+        ReadOnlySpan<float> latent, int latentH, int latentW, float sigma,
+        ReadOnlySpan<ushort> capBf16, int capLen, bool enableCudaGraph);
+
+    private static float[] SampleEulerCore(
+        ZImageForwardFunc forward,
+        ReadOnlySpan<float> initialLatent,
+        int latentH,
+        int latentW,
+        ReadOnlySpan<ushort> posCapBf16,
+        int posCapLen,
+        ReadOnlySpan<ushort> negCapBf16,
+        int negCapLen,
+        int steps,
+        float cfgScale,
+        float shift,
+        long seed,
+        bool addNoise,
+        int startStep,
+        int endStep,
+        bool enableCudaGraph)
+    {
         int actualEnd = endStep < 0 ? steps : Math.Min(endStep, steps);
         float[] sigmas = BuildAuraFlowSigmas(steps, shift);
         float[] x = new float[initialLatent.Length];
@@ -91,10 +149,10 @@ public static class ZImageSampling
             float sigmaNext = sigmas[step + 1];
             float dt = sigmaNext - sigma;
 
-            float[] posOut = dit.Forward(x, latentH, latentW, sigma, posCapBf16, posCapLen, enableCudaGraph);
+            float[] posOut = forward(x, latentH, latentW, sigma, posCapBf16, posCapLen, enableCudaGraph);
             if (useCfg)
             {
-                float[] negOut = dit.Forward(x, latentH, latentW, sigma, negCapBf16, negCapLen, enableCudaGraph);
+                float[] negOut = forward(x, latentH, latentW, sigma, negCapBf16, negCapLen, enableCudaGraph);
                 for (int i = 0; i < x.Length; i++)
                 {
                     float pred = negOut[i] + cfgScale * (posOut[i] - negOut[i]);

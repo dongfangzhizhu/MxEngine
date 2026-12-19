@@ -98,8 +98,8 @@ public static class ModelFamilyCapabilities
                 "minimax_h3", "minimax_h3_hyperflow_v8", false,
                 "GPU kernel-verified only; end-to-end sampling pipeline not wired."),
             [ModelFamilyKind.YuE2] = new(
-                "yue2", "yue2_3b_music", false,
-                "GPU kernel-verified only; end-to-end sampling pipeline not wired."),
+                "yue2", "yue2_3b_music", true,
+                "Production end-to-end: 28L Int8-ConvRot Music DiT + Oobleck 1D Snake Audio VAE (48 kHz stereo) + SheetSage2 BF16."),
         };
 
     /// <summary>Gets the architecture identifier for a family.</summary>

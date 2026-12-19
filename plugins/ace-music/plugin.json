@@ -29,26 +29,33 @@
   "comfyMappings": {
     "CheckpointLoaderSimple": {
       "type_id": "ace_music.checkpoint_loader",
+      "outputs": ["model", "clip", "vae"],
       "when": { "ckpt_name": "*ace_music*" }
     },
     "AceMusicFlashGenerateABC": {
-      "type_id": "ace_music.generate_abc"
+      "type_id": "ace_music.generate_abc",
+      "outputs": ["abc", "plan"]
     },
     "TextEncodeAceMusicFlash": {
-      "type_id": "ace_music.text_encode"
+      "type_id": "ace_music.text_encode",
+      "outputs": ["conditioning", "seconds"]
     },
     "EmptyAceMusicFlashLatentAudio": {
-      "type_id": "ace_music.empty_latent_audio"
+      "type_id": "ace_music.empty_latent_audio",
+      "outputs": ["latent"]
     },
     "KSampler": {
       "type_id": "ace_music.ksampler",
+      "outputs": ["latent"],
       "when": { "sampler_name": "ab3" }
     },
     "VAEDecodeAudio": {
-      "type_id": "ace_music.vae_decode_audio"
+      "type_id": "ace_music.vae_decode_audio",
+      "outputs": ["audio"]
     },
     "SaveAudioAdvanced": {
       "type_id": "ace_music.save_audio",
+      "outputs": ["saved_path", "audio"],
       "when": { "format": ["mp3", "flac", "opus"] }
     }
   }

@@ -23,21 +23,31 @@
   "comfyMappings": {
     "UNETLoader": {
       "type_id": "z_image.unet_loader",
-      "when": { "unet_name": "*nitrofusion2*" }
+      "outputs": ["model"],
+      "when": { "unet_name": ["*nitrofusion2*", "*z_image*", "*z-image*"] }
+    },
+    "UnetLoaderGGUF": {
+      "type_id": "z_image.unet_loader",
+      "outputs": ["model"],
+      "when": { "unet_name": ["*nf2*", "*z_image*", "*z-image*"] }
     },
     "CLIPLoader": {
       "type_id": "z_image.clip_loader",
+      "outputs": ["text_encoder"],
       "when": { "type": "lumina2" }
     },
     "VAELoader": {
       "type_id": "z_image.vae_loader",
+      "outputs": ["vae"],
       "when": { "vae_name": "ae.safetensors" }
     },
     "ModelSamplingAuraFlow": {
-      "type_id": "z_image.aura_flow_shift"
+      "type_id": "z_image.aura_flow_shift",
+      "outputs": ["model"]
     },
     "EmptySD3LatentImage": {
-      "type_id": "z_image.empty_latent"
+      "type_id": "z_image.empty_latent",
+      "outputs": ["latent"]
     }
   }
 }

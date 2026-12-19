@@ -18,10 +18,12 @@
   "license": "Apache-2.0",
   "comfyMappings": {
     "NunchakuZImageDiTLoader": {
-      "type_id": "z_image_nunchaku.dit_loader"
+      "type_id": "z_image_nunchaku.dit_loader",
+      "outputs": ["model"]
     },
     "NunchakuZImageLoraLoader": {
-      "type_id": "z_image_nunchaku.lora_loader"
+      "type_id": "z_image_nunchaku.lora_loader",
+      "outputs": ["model"]
     }
   }
 }

@@ -403,8 +403,6 @@ export class MxMiniMaxH3ReferenceToVideoNode extends MxNodeBase {
 
 export class MxModelSamplingAuraFlowNode extends MxNodeBase {
     static typeId = 'zimage.sampling_auraflow';
-    static experimental = true;
-    static experimentalNote = 'Z-Image is GPU kernel-verified only; end-to-end sampling is not wired yet.';
     static title = 'Model Sampling AuraFlow';
     static category = 'Z-Image';
     static headerColor = '#0284c7';
@@ -437,8 +435,6 @@ export class MxLegacyConditioningZeroOutNode extends MxNodeBase {
 
 export class MxZImageControlNetApplyNode extends MxNodeBase {
     static typeId = 'zimage.controlnet_apply';
-    static experimental = true;
-    static experimentalNote = 'Z-Image is GPU kernel-verified only; end-to-end sampling is not wired yet.';
     static title = 'Z-Image ControlNet Apply';
     static category = 'Z-Image';
     static headerColor = '#0284c7';
@@ -456,8 +452,6 @@ export class MxZImageControlNetApplyNode extends MxNodeBase {
 
 export class MxNunchakuZImageDiTLoaderNode extends MxNodeBase {
     static typeId = 'zimage.nunchaku_dit_loader';
-    static experimental = true;
-    static experimentalNote = 'Z-Image is GPU kernel-verified only; end-to-end sampling is not wired yet.';
     static title = 'Nunchaku Z-Image DiT Loader';
     static category = 'Z-Image';
     static headerColor = '#0284c7';
@@ -471,8 +465,6 @@ export class MxNunchakuZImageDiTLoaderNode extends MxNodeBase {
 
 export class MxNunchakuZImageLoraLoaderNode extends MxNodeBase {
     static typeId = 'zimage.nunchaku_lora_loader';
-    static experimental = true;
-    static experimentalNote = 'Z-Image is GPU kernel-verified only; end-to-end sampling is not wired yet.';
     static title = 'Nunchaku Z-Image LoRA Loader';
     static category = 'Z-Image';
     static headerColor = '#0284c7';
@@ -486,8 +478,6 @@ export class MxNunchakuZImageLoraLoaderNode extends MxNodeBase {
 
 export class MxTextEncodeQwenImage21Node extends MxNodeBase {
     static typeId = 'qwen_image.text_encode_21';
-    static experimental = true;
-    static experimentalNote = 'Qwen-Image 2.1 is GPU kernel-verified only; end-to-end sampling is not wired yet.';
     static title = 'Text Encode Qwen-Image 2.1';
     static category = 'Qwen-Image';
     static headerColor = '#d97706';
@@ -502,8 +492,6 @@ export class MxTextEncodeQwenImage21Node extends MxNodeBase {
 
 export class MxQwenImage21CacheNode extends MxNodeBase {
     static typeId = 'qwen_image.cache_21';
-    static experimental = true;
-    static experimentalNote = 'Qwen-Image 2.1 is GPU kernel-verified only; end-to-end sampling is not wired yet.';
     static title = 'Qwen-Image 2.1 Cache';
     static category = 'Qwen-Image';
     static headerColor = '#d97706';
@@ -514,8 +502,6 @@ export class MxQwenImage21CacheNode extends MxNodeBase {
 
 export class MxEmptyYuE2LatentAudioNode extends MxNodeBase {
     static typeId = 'yue2.empty_latent_audio';
-    static experimental = true;
-    static experimentalNote = 'YuE2 is GPU kernel-verified only; end-to-end music generation is not wired yet.';
     static title = 'Empty YuE2 Latent Audio';
     static category = 'YuE2 Music';
     static headerColor = '#059669';
@@ -526,8 +512,6 @@ export class MxEmptyYuE2LatentAudioNode extends MxNodeBase {
 
 export class MxSheetSage2AudioToAbcNode extends MxNodeBase {
     static typeId = 'yue2.sheetsage2_audio_to_abc';
-    static experimental = true;
-    static experimentalNote = 'YuE2/SheetSage2 is GPU kernel-verified only; end-to-end ABC transcription is not wired yet.';
     static title = 'SheetSage2 Audio To ABC';
     static category = 'YuE2 Music';
     static headerColor = '#059669';
@@ -541,8 +525,6 @@ export class MxSheetSage2AudioToAbcNode extends MxNodeBase {
 
 export class MxYuE2GenerateAbcNode extends MxNodeBase {
     static typeId = 'yue2.generate_abc';
-    static experimental = true;
-    static experimentalNote = 'YuE2 is GPU kernel-verified only; end-to-end ABC generation is not wired yet.';
     static title = 'YuE2 Generate ABC';
     static category = 'YuE2 Music';
     static headerColor = '#059669';
@@ -556,8 +538,6 @@ export class MxYuE2GenerateAbcNode extends MxNodeBase {
 
 export class MxYuE2GenerateMusicNode extends MxNodeBase {
     static typeId = 'yue2.generate_music';
-    static experimental = true;
-    static experimentalNote = 'YuE2 is GPU kernel-verified only; end-to-end music conditioning is not wired yet.';
     static title = 'YuE2 Generate Music';
     static category = 'YuE2 Music';
     static headerColor = '#059669';

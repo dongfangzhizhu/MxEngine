@@ -49,7 +49,7 @@ public sealed class WorkflowVerificationRegressionTests
         Assert.True(ModelFamilyCapabilities.All[ModelFamilyKind.MossImage].EndToEndWorkflowExecutable);
         foreach (ModelFamilyKind kind in Enum.GetValues<ModelFamilyKind>())
         {
-            if (kind is ModelFamilyKind.Unknown or ModelFamilyKind.MossImage or ModelFamilyKind.ZImage or ModelFamilyKind.QwenImage21) continue;
+            if (kind is ModelFamilyKind.Unknown or ModelFamilyKind.MossImage or ModelFamilyKind.ZImage or ModelFamilyKind.QwenImage21 or ModelFamilyKind.YuE2) continue;
             Assert.True(ModelFamilyCapabilities.All.ContainsKey(kind), $"Missing capability entry for {kind}");
             Assert.False(ModelFamilyCapabilities.All[kind].EndToEndWorkflowExecutable, $"{kind} must not claim E2E executability");
             Assert.False(string.IsNullOrWhiteSpace(ModelFamilyCapabilities.GetArchitectureId(kind)));
@@ -98,7 +98,7 @@ public sealed class WorkflowVerificationRegressionTests
             string longCatPath = WriteSyntheticSafetensors(temp, "longcat_synthetic.safetensors", "patch_embedding.weight");
             string qwenVaePath = WriteSyntheticSafetensors(temp, "qwen_image_2.1_vae.safetensors", "decoder.mid.attn_1.weight", "decoder.conv_in.weight");
             string qwen3VlPath = WriteSyntheticSafetensors(temp, "qwen3vl_8b.safetensors", "model.layers.0.mlp.gate_proj.weight");
-            string sheetSagePath = WriteSyntheticSafetensors(temp, "sheetsage2_bf16.safetensors", "encoder.feature_extractor.mel_mean");
+            string unknownAudioPath = WriteSyntheticSafetensors(temp, "minimax_audio_vae.safetensors", "dec_in_proj.weight");
             string unknownPath = WriteSyntheticSafetensors(temp, "mystery.safetensors", "foo.bar");
 
             using var host = new MossImageHostServices(new MxContextHandle());
@@ -122,8 +122,8 @@ public sealed class WorkflowVerificationRegressionTests
             ITextEncoderHandle te = host.LoadTextEncoder(qwen3VlPath);
             Assert.Throws<NotSupportedException>(() => te.Encode("hello"));
 
-            IAudioEncoderHandle ae = host.LoadAudioEncoder(sheetSagePath);
-            Assert.Throws<NotSupportedException>(() => ae.Encode(new AudioPayload(16000, 1, new float[1600])));
+            IVaeHandle mmAudioVae = host.LoadVae(unknownAudioPath);
+            Assert.Throws<NotSupportedException>(() => mmAudioVae.Decode(latent));
 
             Assert.Throws<InvalidDataException>(() => host.LoadDiffusionModel(unknownPath));
         }

@@ -44,7 +44,7 @@ public sealed class YuE2EmptyLatentAudioNode : NodeBase
     private static readonly LatentFormatInfo s_format = new("yue2_oobleck_audio", 64, 1920, true, 1.0f, 0.0f);
 
     /// <inheritdoc />
-    public override string TypeId => "yue2.empty_latent_audio";
+    public override string TypeId => "yue2.audio_latent";
     /// <inheritdoc />
     public override string DisplayName => "Empty YuE2 Latent Audio";
     /// <inheritdoc />

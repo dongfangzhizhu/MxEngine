@@ -12,7 +12,8 @@ public sealed record ComfyNodeMapping(
     IReadOnlyDictionary<string, string>? WidgetMap = null,
     IReadOnlyDictionary<string, string>? PortMap = null,
     IReadOnlyList<string>? Outputs = null,
-    IReadOnlyDictionary<string, IReadOnlyList<string>>? When = null);
+    IReadOnlyDictionary<string, IReadOnlyList<string>>? When = null,
+    string? ClassType = null);
 
 /// <summary>Versioned plugin manifest schema (<c>plugin.json</c>, AGENTS.md C-21, A-56).</summary>
 public sealed record PluginManifest(
@@ -250,7 +251,24 @@ public sealed class PluginHost : IDisposable
                 }
                 foreach ((string classType, ComfyNodeMapping mapping) in plugin.ComfyMappings)
                 {
-                    if (!comfyMappings.TryAdd(classType, mapping))
+                    string effectiveClassType = string.IsNullOrWhiteSpace(mapping.ClassType) ? classType : mapping.ClassType;
+                    ComfyNodeMapping normalized = mapping with { ClassType = effectiveClassType };
+                    if (!comfyMappings.TryGetValue(classType, out ComfyNodeMapping? existing))
+                    {
+                        comfyMappings[classType] = normalized;
+                    }
+                    else if (existing.When is { Count: > 0 } && normalized.When is { Count: > 0 })
+                    {
+                        // Conditional 'when' mappings for the same ComfyUI class_type across different model families
+                        // coexist cleanly under a plugin-qualified key while preserving ClassType for importer dispatch.
+                        string disambiguatedKey = $"{effectiveClassType}@{plugin.Manifest.PluginId}";
+                        if (!comfyMappings.TryAdd(disambiguatedKey, normalized))
+                        {
+                            throw new InvalidDataException(
+                                $"Duplicate ComfyUI mapping for '{disambiguatedKey}' in plugin '{plugin.Manifest.PluginId}'.");
+                        }
+                    }
+                    else
                     {
                         throw new InvalidDataException(
                             $"Duplicate ComfyUI mapping for '{classType}' in plugin '{plugin.Manifest.PluginId}'.");
@@ -581,7 +599,8 @@ public static class PluginLoader
                 ParseStringDictionary(m, "widget_map", "widgetMap"),
                 ParseStringDictionary(m, "port_map", "portMap"),
                 GetStringArray(m, "outputs"),
-                ParseWhenDictionary(m));
+                ParseWhenDictionary(m),
+                GetString(m, "class_type", "classType") ?? kv.Key);
         }
         return result;
     }
