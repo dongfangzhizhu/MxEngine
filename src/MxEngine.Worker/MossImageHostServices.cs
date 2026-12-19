@@ -101,6 +101,10 @@ public sealed partial class MossImageHostServices : IModelAssetLoader, IDiffusio
         {
             return new YuE2MusicDitModelHandle(_ctx, context.FilePath);
         }
+        if (family == ModelFamilyKind.LongCatAvatar && context.FilePath.EndsWith(".safetensors", StringComparison.OrdinalIgnoreCase))
+        {
+            return new LongCatAvatarDitModelHandle(context.FilePath);
+        }
 
         if (family != ModelFamilyKind.MossImage)
         {
@@ -345,7 +349,7 @@ public sealed partial class MossImageHostServices : IModelAssetLoader, IDiffusio
                 $"LoRA overlay is not supported for kernel-verified family '{kv.FamilyId}' ({kv.ArchitectureId}) in this build.");
         }
 
-        if (baseModel is ZImageDitModelHandle or ZImageNunchakuDitModelHandle or QwenImage21DitModelHandle)
+        if (baseModel is ZImageDitModelHandle or ZImageNunchakuDitModelHandle or QwenImage21DitModelHandle or LongCatAvatarDitModelHandle)
         {
             return new ConfiguredModelHandle(
                 baseModel,
@@ -402,6 +406,10 @@ public sealed partial class MossImageHostServices : IModelAssetLoader, IDiffusio
         if (effectiveModel is YuE2MusicDitModelHandle yue2Dit)
         {
             return SampleYuE2(yue2Dit, positive, initialLatent, seed, steps, cancellationToken);
+        }
+        if (effectiveModel is LongCatAvatarDitModelHandle longCatDit)
+        {
+            return SampleLongCatAvatar(longCatDit, positive, initialLatent, seed, steps, cancellationToken);
         }
         if (effectiveModel is KernelVerifiedModelHandle kv)
         {

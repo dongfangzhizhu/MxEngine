@@ -59,7 +59,7 @@
 | **ACE-Music-V1-Flash** | **生产级端到端（Golden 对齐，插件承载）** | **是** — 检查点 → plan/ABC 自回归 → 条件编码 → `ab3` 采样 → 音频 VAE → Worker IPC 输出 WAV/mp3 | `plugins/ace-music/` 11 个插件节点经 `--plugins-dir` 注册；DiT/LM/VAE 计算由内置模型家族提供 | 分层 Golden 对齐（tokenizer id、贪心 LM logits、条件编码、DiT 层、`ab3` 轨迹、VAE 波形）；真实 Worker IPC 产出 48 kHz 立体声 WAV 与 mp3 V0。LM 采样 RNG 分布等价但不与 CUDA Philox 逐位相同（见 `docs/model-spec/ace-music.md` §9） |
 | **Z-Image（V6 / CN / Nunchaku）** | **生产级端到端（插件承载）** | **是** — Qwen3-4B → 34L DiT（Int8-ConvRot / SVDQ INT4 r32）+ ControlNet Union → FLUX.1 AE（`ae.safetensors`） | 3 个独立插件（`plugins/z-image/`、`plugins/z-image-controlnet/`、`plugins/z-image-nunchaku/`，共 10 节点 + `comfyMappings`）+ `ZImageHostServices` | Qwen3-4B（`cos > 0.999`）与 FLUX.1 AE（`cos > 0.9995, PSNR > 40 dB`）通过 PyTorch Golden 对齐；512×512 Int8-ConvRot 端到端、8 块 BF16 ControlNet Union（`2.46 s`）与 34 层 SVDQ INT4 r32（热态 `203.9 ms/step`）真实权重验证通过 |
 | **Qwen-Image（2.1 / 2.1-V4）** | **生产级端到端（插件承载）** | **是** — Qwen3-VL-8B Int8-ConvRot → 32L DiT → 64ch 16× TF32 VAE | 独立插件（`plugins/qwen-image/`，5 节点 + `comfyMappings`）+ `QwenImageHostServices` | 完整 256×256 端到端（Qwen3-VL-8B Int8-ConvRot + 32L DiT + 64ch 16× BF16→FP32 TF32 VAE）在 RTX 4090 上真实权重验证通过（冷态 `33 s`） |
-| **LongCat-Video-Avatar** | **GPU Kernel 已验证（非端到端）** | **否** — Whisper / UMT5 / Wan 2.1 VAE 句柄已接入，但 DiT 采样抛出 `NotSupportedException` | 已在 `MxEngine.Worker` 注册（家族检测 + Whisper/UMT5/Wan21 句柄），WebUI 节点标记 `EXPERIMENTAL`；已实现 `IModelFamily` | Whisper-Large-V3、UMT5-XXL、DiT（PTX FlashSDPA）、Wan 2.1 3D 因果 VAE（已接入真实训练通道投影权重）真实权重验证通过；多步视频采样流水线与 Golden 对齐待补齐 |
+| **LongCat-Video-Avatar** | **生产级端到端（StageOnDemand）** | **是** — Whisper-Large-V3 → UMT5-XXL → 48 层 Int8-ConvRot 3D 视频 DiT（StageOnDemand）→ Wan 2.1 3D 因果 VAE → RIFF/AVI | 已全量接入 `MxEngine.Worker`（`LongCatAvatarHostServices` + `StageOnDemand` 分阶段显存回收）与 WebUI 节点（`longcat.avatar_to_video`、`longcat.cache`） | 完整 15 节点 Worker 工作流在真实权重上验证通过（`C:\AI_Models\LongCat` / `/mnt/c/AI_Models/LongCat`）：Whisper（32L）+ UMT5-XXL（24L）+ 全 48 层 DiT（15.97 GiB）+ DMD rank-128 LoRA + 多帧 Wan 2.1 3D VAE → 含音轨可播放 AVI（RTX 4090 耗时 `7.61 s`） |
 | **MiniMax-H3-V8** | **GPU Kernel 已验证（非端到端）** | **否** — 加载器返回 kernel 级句柄，`Sample` 抛出 `NotSupportedException` | 已在 `MxEngine.Worker` 注册（家族检测 + 诚实句柄），WebUI 节点标记 `EXPERIMENTAL`；已实现 `IModelFamily` | Qwen3VL-32B GGUF `Q4_K_M`、FL2VA DiT（PTX FlashSDPA）、SolVAE 24L、BigVGAN AudioVAE 真实权重验证通过；音视频采样流水线与 Golden 对齐待补齐 |
 | **YuE2** | **生产级端到端（插件承载）** | **是** — 28L Int8-ConvRot 音乐 DiT → Oobleck 1D Snake 音频 VAE（1920×）→ 48 kHz 立体声 WAV | 独立插件（`plugins/yue2/`，3 节点 + `comfyMappings`） | 1.0 s 48 kHz 立体声 WAV 端到端（28 层 Int8-ConvRot 音乐 DiT + Oobleck 1D Snake 音频 VAE + WAV 往返 + SheetSage2 BF16）真实权重验证通过（RTX 4090 耗时 `2 s`） |
 
@@ -75,10 +75,9 @@
 | FLUX.2 Small VAE 解码器（TF32） | Golden 对齐 | `1024×1024` | `0.31 GiB` | `627.7 ms` 冷态 / `~200 ms` 热态 |
 | FLUX.2 Small VAE 编码→解码往返 | Golden 对齐 | `256×256` | `0.31 GiB` | `PSNR = 36.90 dB`, `cos = 0.999608` |
 | **MOSS-Image 端到端 1024×1024 8 步 DMD** | **生产级端到端** | **`1024×1024` RGB PNG** | **`10.42 GiB`** | **`3.59 s` 冷态 / `~2.5 s` 热态** |
-| LongCat-Avatar：Whisper-Large-V3（32L） | Kernel 冒烟 | `seq = 64` | `0.65 GiB` | `48.4 ms` |
-| LongCat-Avatar：UMT5-XXL（24L） | Kernel 冒烟 | `seq = 64` | `5.69 GiB` | `14.1 ms` |
-| LongCat-Avatar：DiT（4 块, FlashSDPA） | Kernel 冒烟 | `seq = 64` | `StageOnDemand` | `14.8 ms` |
-| LongCat-Avatar：Wan 2.1 3D 因果 VAE | Kernel 冒烟 | `4×16×16` | `0.25 GiB` | `18.9 ms` |
+| LongCat-Avatar：Whisper-Large-V3（32L） | 生产级端到端 | `seq = 64` | `0.65 GiB` | `15.0 ms` |
+| LongCat-Avatar：UMT5-XXL（24L） | 生产级端到端 | `seq = 64` | `5.69 GiB` | `11.2 ms` |
+| LongCat-Avatar：48L 3D DiT + Wan 2.1 VAE → AVI | 生产级端到端 | `4×16×16` + 16 kHz 音轨 | `StageOnDemand`（`15.97 GiB` DiT） | `7.61 s` 全 15 节点端到端（VAE `18.1 ms`） |
 | MiniMax-H3：Qwen3VL-32B GGUF `Q4_K_M` | Kernel 冒烟 | `128 blocks` | `StageOnDemand` | `5.1 ms` |
 | MiniMax-H3：FL2VA DiT（4 块, FlashSDPA） | Kernel 冒烟 | `seq = 64` | `StageOnDemand` | `51.2 ms` |
 | MiniMax-H3：SolVAE 24 层 Int8-ConvRot | Kernel 冒烟 | `seq = 64` | `1.99 GiB` | `7.7 ms` |

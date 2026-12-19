@@ -297,8 +297,6 @@ export class MxSplitSigmasNode extends MxNodeBase {
 export class MxLongCatAvatarToVideoNode extends MxNodeBase {
     static typeId = 'longcat.avatar_to_video';
     static title = 'LongCat Avatar Conditioning + Empty Latent';
-    static experimental = true;
-    static experimentalNote = 'LongCat-Avatar is GPU kernel-verified only; end-to-end video sampling is not wired yet.';
     static category = 'LongCat Avatar';
     static headerColor = '#0369a1';
     static inputPorts = [
@@ -325,8 +323,6 @@ export class MxLongCatAvatarToVideoNode extends MxNodeBase {
 
 export class MxLongCatCacheNode extends MxNodeBase {
     static typeId = 'longcat.cache';
-    static experimental = true;
-    static experimentalNote = 'LongCat-Avatar is GPU kernel-verified only; end-to-end video sampling is not wired yet.';
     static title = 'LongCat Cache';
     static category = 'LongCat Avatar';
     static headerColor = '#0369a1';

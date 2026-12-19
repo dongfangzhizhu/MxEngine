@@ -43,6 +43,8 @@ internal static class GpuTestSupport
         }
 
         roots.Add(OperatingSystem.IsWindows() ? @"E:\baskup" : "/mnt/e/baskup");
+        roots.Add(OperatingSystem.IsWindows() ? @"C:\AI_Models\LongCat" : "/mnt/c/AI_Models/LongCat");
+        roots.Add(OperatingSystem.IsWindows() ? @"C:\AI_Models" : "/mnt/c/AI_Models");
         return roots.Where(Directory.Exists).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
     }
 

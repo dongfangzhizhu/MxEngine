@@ -92,8 +92,8 @@ public static class ModelFamilyCapabilities
                 "qwen_image_21", "qwen_image_2_1", true,
                 "Production end-to-end: Qwen3-VL-8B Int8-ConvRot TE + 32L Qwen-Image 2.1 DiT + 64ch 16x Qwen-Image 2.1 VAE."),
             [ModelFamilyKind.LongCatAvatar] = new(
-                "longcat_avatar", "longcat_avatar_1_6", false,
-                "GPU kernel-verified only; end-to-end sampling pipeline not wired."),
+                "longcat_avatar", "longcat_avatar_1_6", true,
+                "Production end-to-end (StageOnDemand): Whisper-Large-V3 + UMT5-XXL + 48L Int8-ConvRot 3D Video DiT + Wan 2.1 3D Causal VAE + RIFF/AVI."),
             [ModelFamilyKind.MiniMaxH3] = new(
                 "minimax_h3", "minimax_h3_hyperflow_v8", false,
                 "GPU kernel-verified only; end-to-end sampling pipeline not wired."),

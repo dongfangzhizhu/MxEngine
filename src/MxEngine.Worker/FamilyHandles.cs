@@ -131,6 +131,7 @@ internal sealed class Wan21VaeHandle : IVaeHandle, IDisposable
         Wan21VaePlan plan = _decoderCache.GetOrAdd(key, k =>
             Wan21VaePlan.CreateDecoder(_ctx, _path, tLat: k.T, hLat: k.H, wLat: k.W, enableCudaGraph: true));
 
+        int tFrames = Math.Max(1, latent.BatchSize);
         float[] framesNhwc = plan.DecodeLatent(latent.Data);
         int frameStride = latent.Height * latent.Width * 3;
         if (framesNhwc.Length < frameStride)
@@ -139,8 +140,8 @@ internal sealed class Wan21VaeHandle : IVaeHandle, IDisposable
                 $"Wan21 VAE decoder returned {framesNhwc.Length} values, expected at least {frameStride} for one frame.");
         }
 
-        float[] firstFrame = frameStride == framesNhwc.Length ? framesNhwc : framesNhwc.AsSpan(0, frameStride).ToArray();
-        return new ImagePayload(BatchSize: 1, Height: latent.Height, Width: latent.Width, DataNhwc: firstFrame);
+        int actualFrames = Math.Max(1, framesNhwc.Length / frameStride);
+        return new ImagePayload(BatchSize: Math.Min(tFrames, actualFrames), Height: latent.Height, Width: latent.Width, DataNhwc: framesNhwc);
     }
 
     public void Dispose()
@@ -177,6 +178,12 @@ internal sealed class Umt5TextEncoderHandle : ITextEncoderHandle, IDisposable
             Umt5TextEncoderPlan.Create(_ctx, _path, seqLen: len, enableCudaGraph: true));
         (ushort[] hidden, byte[] mask) = plan.EncodePrompt(prompt ?? string.Empty);
         return new ConditioningPayload(plan.SeqLen, Umt5TextEncoderPlan.HiddenDim, hidden, mask);
+    }
+
+    public void ReleaseGpuStage()
+    {
+        if (_disposed) return;
+        _planCache.Dispose();
     }
 
     public void Dispose()
@@ -222,6 +229,16 @@ internal sealed class WhisperAudioEncoderHandle : IAudioEncoderHandle, IDisposab
         float[] features = plan.EncodeAudio(audio.SamplesInterleaved, audio.Channels, audio.SampleRate);
         int frameCount = features.Length / WhisperAudioEncoderPlan.HiddenDim;
         return new AudioConditioningPayload(frameCount, WhisperAudioEncoderPlan.HiddenDim, features);
+    }
+
+    public void ReleaseGpuStage()
+    {
+        if (_disposed) return;
+        lock (_gate)
+        {
+            _plan?.Dispose();
+            _plan = null;
+        }
     }
 
     public void Dispose()
