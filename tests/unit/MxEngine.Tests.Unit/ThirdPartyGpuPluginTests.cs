@@ -401,4 +401,384 @@ public sealed class ThirdPartyGpuPluginTests
             }
         }
     }
+
+    private static string WriteBf16Safetensors(string path, Dictionary<string, (int[] Shape, float[] Data)> tensors)
+    {
+        var headerObj = new Dictionary<string, object>(StringComparer.Ordinal);
+        var encoded = new List<byte[]>();
+        long offset = 0;
+        foreach ((string name, (int[] shape, float[] data)) in tensors)
+        {
+            byte[] bytes = new byte[data.Length * 2];
+            for (int i = 0; i < data.Length; i++)
+            {
+                ushort bf16 = (ushort)(BitConverter.SingleToUInt32Bits(data[i]) >> 16);
+                BinaryPrimitives.WriteUInt16LittleEndian(bytes.AsSpan(i * 2, 2), bf16);
+            }
+            encoded.Add(bytes);
+            headerObj[name] = new { dtype = "BF16", shape, data_offsets = new[] { offset, offset + bytes.Length } };
+            offset += bytes.Length;
+        }
+        byte[] json = JsonSerializer.SerializeToUtf8Bytes(headerObj);
+        int padded = (json.Length + 7) & ~7;
+        byte[] header = new byte[padded];
+        Array.Fill(header, (byte)' ');
+        Array.Copy(json, header, json.Length);
+
+        using FileStream fs = File.Create(path);
+        Span<byte> lenBuf = stackalloc byte[8];
+        BinaryPrimitives.WriteUInt64LittleEndian(lenBuf, (ulong)header.Length);
+        fs.Write(lenBuf);
+        fs.Write(header);
+        foreach (byte[] bytes in encoded) fs.Write(bytes);
+        return path;
+    }
+
+    private static string WriteMinimalGgufV3(string path, string tensorName, ulong[] dims, float[] data)
+    {
+        using FileStream fs = File.Create(path);
+        using BinaryWriter bw = new(fs, Encoding.UTF8, leaveOpen: true);
+        bw.Write(0x46554747u); // "GGUF"
+        bw.Write(3u);          // version 3
+        bw.Write(1UL);         // 1 tensor
+        bw.Write(1UL);         // 1 metadata KV
+
+        static void WriteGgufStr(BinaryWriter w, string s)
+        {
+            byte[] utf8 = Encoding.UTF8.GetBytes(s);
+            w.Write((ulong)utf8.Length);
+            w.Write(utf8);
+        }
+
+        WriteGgufStr(bw, "general.architecture");
+        bw.Write(8u); // GGUF_TYPE_STRING
+        WriteGgufStr(bw, "test_arch");
+
+        WriteGgufStr(bw, tensorName);
+        bw.Write((uint)dims.Length);
+        foreach (ulong d in dims) bw.Write(d);
+        bw.Write(0u);  // GGML_TYPE_F32
+        bw.Write(0UL); // offset 0
+
+        bw.Flush();
+        long pos = fs.Position;
+        long aligned = (pos + 31L) & ~31L;
+        if (aligned > pos) fs.Write(new byte[aligned - pos]);
+        fs.Write(MemoryMarshal.AsBytes(data.AsSpan()));
+        return path;
+    }
+
+    [Fact]
+    public void GpuComputeService_VramHeadroomAndHostLruEviction_CoordinatesBudgetCleanly()
+    {
+        // Audit E05: verify GetVramStatus() reports real pool accounting and RequestVramHeadroom()
+        // actively evicts host LRU caches when headroom is needed!
+        string tmp = Path.Combine(Path.GetTempPath(), $"mx_vram_e05_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            string fakeCkpt = WriteFloatSafetensors(Path.Combine(tmp, "nitrofusion2_int8_convrot.safetensors"),
+                new() { ["x_embedder.weight"] = ([4, 4], new float[16]) });
+
+            MxNativeMethods.SetNativeLibrarySearchPath(GpuTestSupport.ResolveNativeLib());
+            const ulong budget = 512UL * 1024UL * 1024UL;
+            var ctxOpts = new MxCtxOptions
+            {
+                StructSize = (uint)Marshal.SizeOf<MxCtxOptions>(),
+                AbiVersion = MxNativeMethods.ExpectedAbiVersion,
+                DeviceIndex = 0,
+                VramBudgetBytes = budget,
+            };
+            Assert.Equal(MxStatus.Ok, MxNativeMethods.ContextCreate(in ctxOpts, out MxContextHandle ctx));
+            using (ctx)
+            using (var host = new MossImageHostServices(ctx))
+            {
+                _ = host.LoadDiffusionModel(fakeCkpt);
+                Assert.Equal(1, host.CacheStats.ActiveDiffusionCount);
+
+                GpuVramStatus before = host.GpuCompute.GetVramStatus();
+                Assert.Equal(budget, before.TotalBudgetBytes);
+                Assert.True(before.AvailableBytes <= budget);
+
+                // Allocate a chunk so requesting > remaining triggers host cache eviction!
+                using IGpuBuffer hold = host.GpuCompute.Alloc(GpuMemoryPool.Activation, 64UL * 1024UL * 1024UL);
+                GpuVramStatus mid = host.GpuCompute.GetVramStatus();
+                Assert.True(mid.ActivationPoolBytes >= 64UL * 1024UL * 1024UL);
+
+                // Requesting full budget forces EvictCachesForVramHeadroom to clear host caches
+                ulong availAfterBig = host.GpuCompute.RequestVramHeadroom(budget);
+                Assert.True(availAfterBig < budget); // 64 MiB is held by caller
+                Assert.Equal(0, host.CacheStats.ActiveDiffusionCount); // Host LRU cache WAS evicted!
+
+                ulong availAfterSmall = host.GpuCompute.RequestVramHeadroom(64UL * 1024UL * 1024UL);
+                Assert.True(availAfterSmall >= 64UL * 1024UL * 1024UL);
+            }
+        }
+        finally
+        {
+            try { Directory.Delete(tmp, recursive: true); } catch (IOException) { }
+        }
+    }
+
+    [Fact]
+    public void GpuComputeService_RealModelSdkOps_LoraBypass_GgufV3_AndTokenizer_WorkOnRealGpu()
+    {
+        // Audit E04 & E12: verify first-class LoadLoraPatch + AddLoraLinearBypass, LoadGguf (GGUF v3),
+        // and LoadTokenizer work end-to-end on real GPU via IGpuComputeService!
+        string tmp = Path.Combine(Path.GetTempPath(), $"mx_sdk_e04_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            // 1. Minimal HuggingFace tokenizer.json
+            string tokPath = Path.Combine(tmp, "tokenizer.json");
+            File.WriteAllText(tokPath, """
+                {
+                  "version": "1.0",
+                  "added_tokens": [],
+                  "normalizer": null,
+                  "pre_tokenizer": { "type": "ByteLevel", "add_prefix_space": false, "use_regex": false },
+                  "model": {
+                    "type": "BPE",
+                    "vocab": { "h": 0, "e": 1, "l": 2, "o": 3, "he": 4, "ll": 5, "hello": 6 },
+                    "merges": ["h e", "l l", "he ll", "hell o"]
+                  }
+                }
+                """);
+
+            // 2. Minimal GGUF v3 checkpoint
+            float[] ggufData = Enumerable.Range(0, 16).Select(static i => i * 0.25f + 1.0f).ToArray();
+            string ggufPath = WriteMinimalGgufV3(Path.Combine(tmp, "mini.gguf"), "blk.0.attn_q.weight", [4UL, 4UL], ggufData);
+
+            // 3. Minimal BF16 LoRA checkpoint: down[4,8]=I_4|0, up[8,4]=I_4/0, alpha=4 -> scale = 4/4 * 1.5 = 1.5
+            const int rows = 2, k = 8, n = 8, rank = 4;
+            float[] wBase = new float[n * k];
+            for (int i = 0; i < n; i++) wBase[i * k + i] = 2.0f; // 2*I
+            float[] down = new float[rank * k];
+            float[] up = new float[n * rank];
+            for (int r = 0; r < rank; r++) { down[r * k + r] = 1.0f; up[r * rank + r] = 1.0f; }
+
+            string loraPath = WriteBf16Safetensors(Path.Combine(tmp, "mini_lora.safetensors"), new()
+            {
+                ["diffusion_model.proj.lora_down.weight"] = ([rank, k], down),
+                ["diffusion_model.proj.lora_up.weight"] = ([n, rank], up),
+                ["diffusion_model.proj.alpha"] = ([1], [4.0f]),
+            });
+
+            MxNativeMethods.SetNativeLibrarySearchPath(GpuTestSupport.ResolveNativeLib());
+            var ctxOpts = new MxCtxOptions
+            {
+                StructSize = (uint)Marshal.SizeOf<MxCtxOptions>(),
+                AbiVersion = MxNativeMethods.ExpectedAbiVersion,
+                DeviceIndex = 0,
+                VramBudgetBytes = 2UL * 1024UL * 1024UL * 1024UL,
+            };
+            Assert.Equal(MxStatus.Ok, MxNativeMethods.ContextCreate(in ctxOpts, out MxContextHandle ctx));
+            using (ctx)
+            using (var host = new MossImageHostServices(ctx))
+            {
+                IGpuComputeService gpu = host.GpuCompute;
+
+                // Tokenizer check
+                ITokenizerService tok = gpu.LoadTokenizer(tokPath);
+                IReadOnlyList<int> ids = tok.Encode("hello");
+                Assert.NotEmpty(ids);
+                Assert.Equal("hello", tok.Decode(ids));
+
+                // GGUF v3 check
+                using (IGpuWeightStore gguf = gpu.LoadGguf(ggufPath))
+                {
+                    Assert.True(gguf.HasWeight("blk.0.attn_q.weight"));
+                    GpuTensorInfo info = gguf.GetTensorInfo("blk.0.attn_q.weight");
+                    Assert.Equal(GpuDType.F32, info.DType);
+                    float[] readBack = new float[16];
+                    gpu.CopyD2H<float>(readBack, gguf.GetWeight("blk.0.attn_q.weight"));
+                    for (int i = 0; i < 16; i++) Assert.Equal(ggufData[i], readBack[i]);
+                }
+
+                // LoRA first-class GPU bypass check: y = 2*x + 1.5*diag(1,1,1,1,0,0,0,0)*x
+                using IGpuWeightPatch lora = gpu.LoadLoraPatch(loraPath, strength: 1.5f);
+                Assert.True(lora.HasLayer("proj"));
+                Assert.Equal(rank, lora.MaxRank);
+
+                ushort[] xBf16 = new ushort[rows * k];
+                float[] xF32 = new float[rows * k];
+                for (int i = 0; i < xF32.Length; i++)
+                {
+                    xF32[i] = (i + 1) * 0.5f;
+                    xBf16[i] = (ushort)(BitConverter.SingleToUInt32Bits(xF32[i]) >> 16);
+                }
+                ushort[] wBf16 = wBase.Select(static f => (ushort)(BitConverter.SingleToUInt32Bits(f) >> 16)).ToArray();
+
+                using IGpuBuffer dX = gpu.Alloc(GpuMemoryPool.Activation, (ulong)xBf16.Length * 2);
+                using IGpuBuffer dW = gpu.Alloc(GpuMemoryPool.Weight, (ulong)wBf16.Length * 2);
+                using IGpuBuffer dMid = gpu.Alloc(GpuMemoryPool.Activation, (ulong)rows * rank * 2);
+                using IGpuBuffer dY = gpu.Alloc(GpuMemoryPool.Activation, (ulong)rows * n * 2);
+                gpu.CopyH2D<ushort>(dX, xBf16);
+                gpu.CopyH2D<ushort>(dW, wBf16);
+
+                using IGpuPlanBuilder pb = gpu.CreatePlanBuilder();
+                pb.AddGemm(dX, dW, dY, rows, n, k);
+                pb.AddLoraLinearBypass(lora, "proj", dX, dY, dMid, rows);
+                using IGpuPlan plan = pb.Compile(enableCudaGraph: true);
+                plan.Run();
+
+                ushort[] yBf16 = new ushort[rows * n];
+                gpu.CopyD2H<ushort>(yBf16, dY);
+                float maxErr = 0f;
+                for (int r = 0; r < rows; r++)
+                {
+                    for (int c = 0; c < n; c++)
+                    {
+                        float actual = BitConverter.UInt32BitsToSingle((uint)yBf16[r * n + c] << 16);
+                        float expected = xF32[r * k + c] * (c < rank ? 3.5f : 2.0f);
+                        maxErr = MathF.Max(maxErr, MathF.Abs(actual - expected));
+                    }
+                }
+                _output.WriteLine($"[SDK E04/E12 LoRA+GGUF+Tokenizer GPU] max_abs_err={maxErr:E3}");
+                Assert.True(maxErr < 0.05f, $"LoRA GPU bypass mismatch: maxErr={maxErr:E3}");
+            }
+        }
+        finally
+        {
+            try { Directory.Delete(tmp, recursive: true); } catch (IOException) { }
+        }
+    }
+
+    [Fact]
+    public void OfficialPlugin_Flux1AeVae_ExecutesEncodeDecodeOnRealGpuViaSdkOnly()
+    {
+        // Audit E03, E04, E05: load the REAL official plugins/z-image plugin, verify host.LoadVae(ae.safetensors)
+        // routes to Flux1AePluginVaeHandle (running 100% via MxEngine.Nodes.Sdk IGpuComputeService),
+        // and execute a real RTX 4090 Encode->Decode round-trip!
+        string? aePath = GpuTestSupport.ResolveModelFile("ComfyUI_Z-Image-V6/ComfyUI/models/vae", "ae.safetensors");
+        if (aePath is null)
+        {
+            if (GpuTestSupport.RequireWeights) Assert.Fail("ae.safetensors missing.");
+            _output.WriteLine("Skipping OfficialPlugin_Flux1AeVae test: ae.safetensors not present.");
+            return;
+        }
+
+        string repoRoot = GpuTestSupport.FindRepoRoot()!;
+        string zPluginDir = Path.Combine(repoRoot, "plugins", "z-image");
+        using PluginHost pluginHost = PluginHost.LoadFromDirectories([zPluginDir]);
+        Assert.Contains(pluginHost.ModelFamilyProviders, static p => p.FamilyId == "z_image_flux1_ae_plugin");
+
+        MxNativeMethods.SetNativeLibrarySearchPath(GpuTestSupport.ResolveNativeLib());
+        var ctxOpts = new MxCtxOptions
+        {
+            StructSize = (uint)Marshal.SizeOf<MxCtxOptions>(),
+            AbiVersion = MxNativeMethods.ExpectedAbiVersion,
+            DeviceIndex = 0,
+            VramBudgetBytes = 8UL * 1024UL * 1024UL * 1024UL,
+        };
+        Assert.Equal(MxStatus.Ok, MxNativeMethods.ContextCreate(in ctxOpts, out MxContextHandle ctx));
+        using (ctx)
+        using (var host = new MossImageHostServices(ctx, pluginHost: pluginHost))
+        {
+            IVaeHandle vae = host.LoadVae(aePath);
+            Assert.Equal("MxEngine.Plugins.ZImage.Flux1AePluginVaeHandle", vae.GetType().FullName);
+
+            const int h = 64, w = 64;
+            float[] img = new float[h * w * 3];
+            for (int y = 0; y < h; y++)
+            {
+                for (int x = 0; x < w; x++)
+                {
+                    int idx = (y * w + x) * 3;
+                    img[idx] = (float)x / (w - 1);
+                    img[idx + 1] = (float)y / (h - 1);
+                    img[idx + 2] = 0.5f + 0.35f * MathF.Sin((x + y) * 0.15f);
+                }
+            }
+
+            LatentPayload lat = vae.Encode(new ImagePayload(1, h, w, img));
+            Assert.Equal(16, lat.Format.Channels);
+            Assert.Equal(h / 8, lat.Height);
+            Assert.Equal(w / 8, lat.Width);
+
+            ImagePayload recon = vae.Decode(lat);
+            Assert.Equal(h, recon.Height);
+            Assert.Equal(w, recon.Width);
+
+            double mse = 0, dot = 0, n1 = 0, n2 = 0;
+            for (int i = 0; i < img.Length; i++)
+            {
+                float a = img[i], b = recon.DataNhwc[i];
+                Assert.True(float.IsFinite(b));
+                double d = a - b;
+                mse += d * d;
+                dot += a * b;
+                n1 += a * a;
+                n2 += b * b;
+            }
+            mse /= img.Length;
+            double psnr = 10.0 * Math.Log10(1.0 / Math.Max(mse, 1e-12));
+            double cos = dot / Math.Sqrt(n1 * n2);
+            _output.WriteLine($"[Official Plugin FLUX.1 AE via IGpuComputeService ONLY] PSNR={psnr:F2} dB, cos={cos:F5}");
+            Assert.True(psnr >= 25.0, $"Official plugin FLUX.1 AE PSNR too low: {psnr:F2} dB");
+            Assert.True(cos >= 0.99, $"Official plugin FLUX.1 AE cosine too low: {cos:F5}");
+        }
+    }
+
+    [Fact]
+    public void OfficialPlugin_ZImageControlNetUnion_2_88GB_ExecutesRealDitBlocksViaSdkOnly()
+    {
+        // Audit E03, E04, E05: load the REAL official plugins/z-image-controlnet assembly and execute
+        // the real 2.88 GB 8-block BF16 DiT strictly through IGpuComputeService!
+        string? cnPath = GpuTestSupport.ResolveModelFile(
+            "ComfyUI_Z-Image-Controlnet/ComfyUI/models/model_patches",
+            "Z-Image-Turbo-Fun-Controlnet-Union.safetensors");
+        if (cnPath is null)
+        {
+            if (GpuTestSupport.RequireWeights) Assert.Fail("Z-Image-Turbo-Fun-Controlnet-Union.safetensors missing.");
+            _output.WriteLine("Skipping OfficialPlugin_ZImageControlNetUnion test: checkpoint not present.");
+            return;
+        }
+
+        string repoRoot = GpuTestSupport.FindRepoRoot()!;
+        string cnPluginDir = Path.Combine(repoRoot, "plugins", "z-image-controlnet");
+        using PluginHost pluginHost = PluginHost.LoadFromDirectories([cnPluginDir]);
+        LoadedPlugin cnPlugin = Assert.Single(pluginHost.Plugins);
+        Type? modelType = cnPlugin.Assembly.GetType("MxEngine.Plugins.ZImageControlNet.ZImageControlNetPluginModel");
+        Assert.NotNull(modelType);
+
+        MxNativeMethods.SetNativeLibrarySearchPath(GpuTestSupport.ResolveNativeLib());
+        var ctxOpts = new MxCtxOptions
+        {
+            StructSize = (uint)Marshal.SizeOf<MxCtxOptions>(),
+            AbiVersion = MxNativeMethods.ExpectedAbiVersion,
+            DeviceIndex = 0,
+            VramBudgetBytes = 12UL * 1024UL * 1024UL * 1024UL,
+        };
+        Assert.Equal(MxStatus.Ok, MxNativeMethods.ContextCreate(in ctxOpts, out MxContextHandle ctx));
+        using (ctx)
+        using (var host = new MossImageHostServices(ctx, pluginHost: pluginHost))
+        {
+            System.Reflection.MethodInfo loadMethod = modelType!.GetMethod("LoadAndCompile")!;
+            object instance = loadMethod.Invoke(null, [host.GpuCompute, cnPath, 8, 8, 64, true])!;
+            using ((IDisposable)instance)
+            {
+                ushort[] patches = new ushort[64 * 64];
+                ushort[] adaIn = new ushort[256];
+                for (int i = 0; i < patches.Length; i++)
+                    patches[i] = (ushort)(BitConverter.SingleToUInt32Bits(0.1f * MathF.Sin(i * 0.03f)) >> 16);
+                for (int i = 0; i < adaIn.Length; i++)
+                    adaIn[i] = (ushort)(BitConverter.SingleToUInt32Bits(0.05f * MathF.Cos(i * 0.1f)) >> 16);
+
+                ushort[] hints = (ushort[])modelType.GetMethod("ForwardHints")!.Invoke(instance, [patches, adaIn, 1.0f])!;
+                Assert.Equal(64 * 3840, hints.Length);
+
+                double energy = 0;
+                foreach (ushort b in hints)
+                {
+                    float f = BitConverter.UInt32BitsToSingle((uint)b << 16);
+                    Assert.True(float.IsFinite(f), "ControlNet plugin emitted NaN/Inf.");
+                    energy += f * f;
+                }
+                double rms = Math.Sqrt(energy / hints.Length);
+                _output.WriteLine($"[Official Plugin 2.88GB ControlNet Union via IGpuComputeService ONLY] rms={rms:F5}");
+                Assert.True(rms > 1e-4, $"Expected non-trivial ControlNet hints, got rms={rms:E3}");
+            }
+        }
+    }
 }

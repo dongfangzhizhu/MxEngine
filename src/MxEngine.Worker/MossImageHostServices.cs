@@ -82,7 +82,7 @@ public sealed class MossImageHostServices
         _textEncoderCache = new BoundedLruCache<string, ITextEncoderHandle>(textEncoderCacheCapacity, StringComparer.Ordinal);
         _audioEncoderCache = new BoundedLruCache<string, IAudioEncoderHandle>(audioEncoderCacheCapacity, StringComparer.Ordinal);
         _bundleCache = new BoundedLruCache<string, CompositeModelBundle>(capacity: 1, StringComparer.Ordinal);
-        _gpuCompute = new CudaGpuComputeService(_ctx);
+        _gpuCompute = new CudaGpuComputeService(_ctx, EvictCachesForVramHeadroom);
         PluginHost.PluginExecutionScope? aggScope = _pluginHost?.GetAggregateVerifiedScope();
         _defaultScopedGpuCompute = _gpuCompute.CreateScoped(
             aggScope?.PluginId ?? "sandbox",
@@ -124,6 +124,35 @@ public sealed class MossImageHostServices
             return _gpuCompute.CreateScoped(scope.PluginId, scope.GrantedPermissions, scope.AllowedPtxModules);
         }
         return _defaultScopedGpuCompute;
+    }
+
+    /// <summary>
+    /// Actively evicts idle host LRU model caches in priority order to free VRAM headroom when a plugin
+    /// calls <see cref="IGpuComputeService.RequestVramHeadroom"/> (Audit E05).
+    /// </summary>
+    private ulong EvictCachesForVramHeadroom(ulong requiredBytes)
+    {
+        if (_disposed) return 0UL;
+        ulong Avail() => _gpuCompute.GetVramStatus().AvailableBytes;
+        if (Avail() >= requiredBytes) return Avail();
+
+        _loraCache.Clear();
+        if (Avail() >= requiredBytes) return Avail();
+
+        _diffusionCache.Clear();
+        if (Avail() >= requiredBytes) return Avail();
+
+        _textEncoderCache.Clear();
+        if (Avail() >= requiredBytes) return Avail();
+
+        _audioEncoderCache.Clear();
+        if (Avail() >= requiredBytes) return Avail();
+
+        _bundleCache.Clear();
+        if (Avail() >= requiredBytes) return Avail();
+
+        _vaeCache.Clear();
+        return Avail();
     }
 
     /// <summary>Gets current GPU handle cache residency and eviction counters (Audit P0-05).</summary>
