@@ -1,0 +1,54 @@
+# Adversarial Code Audit Remediation Log (`2fc741f` → `E01..E12`)
+
+- **Audit Target Commit**: `2fc741f` (`mxengine_adversarial_code_audit_2fc741f.md`)
+- **Remediation Commits**: `ba393a8` (`E01`, `E02`), `458e6ae` (`E03`, `E04`, `E05`, `E12`), `0def440` (`E06`, `E07`), `0adbed0` (`E09`, `E10`), `9e127e8` (`E08`, `E11`), plus this documentation commit.
+- **Verification Platforms (AGENTS.md C-22)**:
+  - **Windows 11 x64 + NVIDIA RTX 4090 (`sm_89`)**: MSVC `14.44` + CUDA `13.3` + `.NET 8.0` LTS
+  - **WSL2 Debian 12 x64 + NVIDIA RTX 4090 (`sm_89`)**: GCC 12 + CUDA `13.0` (`sm_80;86;89;90` multi-arch fatbin) + `.NET` Release
+
+---
+
+## Executive Summary of All 12 Findings (`E01`–`E12`)
+
+| ID | Severity | Audit Finding | Resolution & Verification Proof | Commit |
+|---|---|---|---|---|
+| **E01** | **P0** | `IGpuComputeService` exposed `LoadNativeOpLibrary`/`LoadPtxModule*`, letting any low-privilege plugin bypass `PluginLoader` whole-directory signing & `AllowedPermissions` at runtime | Removed all 3 methods from `IGpuComputeService`; moved them onto host-only `IHostNativeExtensionLoader` (explicitly implemented on `CudaGpuComputeService`, never registered in DI, never castable from `host.GpuCompute`); added `ScopedPluginGpuComputeService` & `PluginHost.GetScopeForProvider` enforcing per-plugin `native.ptx`/`native.ops` and declared `moduleId` allow-lists inside `CudaGpuPlanBuilder`. Verified by `GpuComputeSecurity_BlocksRuntimeDlopenAndPtxInjection_EnforcesPerPluginPermissions`. | `ba393a8` |
+| **E02** | **P0** | Header-Only `--api-key` auth broke browser `WebSocket` (`/ws`) and `EventSource` (`/api/v1/events`) and the built-in WebUI whenever API key protection was enabled | Added `ServerRateLimiter.StreamTicketStore` (256-bit CSPRNG Base64Url, 30 s TTL, bounded 1,024 entries, atomic single-use consumption), `POST /api/v1/auth/stream-ticket` (Header-Only API key protected), `?ticket=` acceptance on `/ws` & `/api/v1/events` (while still rejecting `?api_key=` with `401`), and automatic ticket exchange in `src/MxEngine.Server/wwwroot/js/app.js`. Verified end-to-end in `ServerApiAndIpcTests`. | `ba393a8` |
+| **E03** | **P0** | All 6 official plugins in `plugins/` had 0 calls to `IGpuComputeService`; only a 1-layer GEMM unit-test demo used it | Migrated **two real production official plugins** onto 100% SDK-only `IGpuComputeService` + `IGpuPlanBuilder` (referencing **ONLY** `MxEngine.Nodes.Sdk`, verified by `Rule_A03_AllPluginsOnlyReferenceNodesSdk`): (1) `plugins/z-image/Flux1AePluginVae.cs` (`Flux1AePluginVaeProvider` priority `25` + `Flux1AePluginVaeHandle` full real FLUX.1 AE Encoder+Decoder on `ae.safetensors`: **`PSNR = 30.58 dB, cos = 0.99895`** on RTX 4090); (2) `plugins/z-image-controlnet/ZImageControlNetPluginModel.cs` (real 2.88 GB 8-block BF16 DiT `Z-Image-Turbo-Fun-Controlnet-Union.safetensors` running in CUDA Graph: **`rms = 0.51367`** on RTX 4090). | `458e6ae` |
+| **E04** | **P0** | `IGpuPlanBuilder`/`IGpuComputeService` missed 5 essential real-model op families (Tokenizer/Embedding, 2D/3D/1D CNN/VAE, community quant, tensor transforms/3D mRoPE/KV-Cache, first-class LoRA `WeightPatch`) | Expanded `IGpuComputeService` & `IGpuPlanBuilder` (`GpuComputeContracts.cs` + `CudaGpuComputeService.cs`) with `Slice`, `LoadGguf`, `LoadLoraPatch` (`IGpuWeightPatch`), `LoadTokenizer` (`ITokenizerService`), `AddEmbedBf16/I8`, `AddRopeInterleaved`, `AddGqaAttnCache`, `AddLogitsGemvBf16`, `AddGroupNorm`, `AddConv2d`, `AddConv2dStride2`, `AddUpsample2x`, `AddVaeAttn`, `AddNchwToNhwc/NhwcToNchw`, `AddConv1d`, `AddConv3dCausal`, `AddSnake`, `AddConcatSeq`, `AddCopySubmatrix`, `AddResidualGate`, `AddTanh`, `AddSwigluPair/GegluPair`, `AddLoraLinearBypass`. Verified on real RTX 4090 (`max_abs_err = 0.000E+000`). | `458e6ae` |
+| **E05** | **P1** | `IGpuComputeService` had zero VRAM budget query or host LRU cache eviction coordination | Added `GpuVramStatus`, `GetVramStatus()`, and `RequestVramHeadroom(ulong requiredBytes)` wired directly to `MossImageHostServices.EvictCachesForVramHeadroom` (evicting `_loraCache → _diffusionCache → _textEncoderCache → _audioEncoderCache → _bundleCache → _vaeCache`). Called by both official plugins (`Flux1AePluginVaeHandle`, `ZImageControlNetPluginModel`) and verified by `GpuComputeService_VramHeadroomAndHostLruEviction_CoordinatesBudgetCleanly`. | `458e6ae` |
+| **E06** | **P1** | `Wan21VaePlan` had 0× spatiotemporal upsampling (`[T, H_lat, W_lat]`), and `LongCat`/`YuE2`/`MiniMax` remained `KernelVerifiedOnly` | Added native BF16 `launch_upsample_2x_nchw_bf16` CUDA kernel (`vae_ops.cu`) and upgraded `Wan21VaePlan` to execute **all 15 learned 3D causal ResBlocks (`upsamples.0..14`), `upsamples.4.shortcut`, and all 3 real 2× spatial upsampling stages (`H→2H→4H→8H`, `W→2W→4W→8W`)**, decoding `4×16×16 → 4×128×128` RGB frames in **`24.6 ms`** on RTX 4090 (`ImplementsSpatial8xUpsampling = true`; `ImplementsFullSpatiotemporalUpsampling = false` kept honest until 4× temporal `time_conv` expansion is wired). `LongCat`/`YuE2`/`MiniMax` maturity ratings remain transparently documented as Tier 3 `KernelVerifiedOnly`. | `0def440` |
+| **E07** | **P1** | Built-in Z-Image & Qwen-Image 2.1 threw `NotSupportedException` on `ApplyLora` | Added single-source-of-truth `ConvRotPlanOps.AddLoraBypass`, zero-duplication `CreateWithLora(WeightPatch)` on `ZImageFullDitPlan` & `QwenImage21FullDitPlan`, and implemented `ILoraCapableModelHandle` on `ZImageDitModelHandle` & `QwenImage21DitModelHandle`. Verified on real RTX 4090 weights: **Z-Image real 6B DiT LoRA `RMSE = 5.8543E-002`**, **Qwen-Image 2.1 real 20B DiT LoRA `RMSE = 1.7284E-002`**; unsupported handles (`LongCat`) still honestly throw `NotSupportedException`. | `0def440` |
+| **E08** | **P1** | Windows CI only compiled `mx_platform.cpp` with `cl /c` (0 `.cu` kernels compiled on Windows) | Replaced `native-windows-cpp-check` in `.github/workflows/ci.yml` with `native-cuda-multiarch-windows`, installing Ninja + NVIDIA CUDA Toolkit 12.4.1 (`nvcc`, `cudart`, `cublas_dev`, `nvtx`) and compiling **100% of all `.cpp` and `.cu` kernels via `cmake --preset win-release-multiarch`** (`sm_80;86;89;90`) on Windows MSVC+NVCC. | `9e127e8` |
+| **E09** | **P1** | Plugin ecosystem lacked commercial offline licensing/entitlements/CRL and explicit isolation documentation | Added `PluginLicenseToken` (`license.json`), `RequireValidLicense`, `TrustedLicenseIssuerKeysPem`, `RevokedKeyIds`, `RevokedLicenseIds`, `HostMachineFingerprint`, and `EvaluationTimeUtc` to `PluginLoader` (ECDSA/RSA-PSS signature, expiry, version range, machine binding, offline CRL revocation enforced before assembly load), forwarded all 5 CLI flags from `Server` to `Worker`, verified all 6 cases in `PluginSecurity_CommercialOfflineLicense_ExpiryMachineBindingAndCrlRevocation`, and documented the honest `AssemblyLoadContext` vs OS-process isolation boundary in `docs/plugin-security-and-multiarch.md`. | `0adbed0`, `9e127e8` |
+| **E10** | **P2** | `native/src/plan/mx_plan.cpp` grew to 2,570 lines in a single monolith | Split `mx_plan.cpp` into 6 cohesive, warning-free (`-Wall -Wextra -Werror` / `/W4 /WX`) files: `mx_plan_internal.hpp` (266 lines), `mx_plan_core.cpp` (430 lines), `mx_plan_execute.cpp` (817 lines), `mx_plan_ops_core.cpp` (452 lines), `mx_plan_ops_media.cpp` (461 lines), and `mx_plan_extensions.cpp` (187 lines). Compiled & smoke-tested on BOTH Windows MSVC+NVCC and WSL2 Linux GCC+NVCC (`sm_80;86;89;90`). | `0adbed0` |
+| **E11** | **P2** | Multi-arch CI only verified offline compilation (`sm_80;86;89;90`) without runtime regression hooks or honest verification matrix | Added `workflow_dispatch` job `gpu-multiarch-runtime-regression` (`runs-on: [self-hosted, gpu]`) in `.github/workflows/ci.yml` and published the explicit build-vs-runtime verification matrix in `docs/plugin-security-and-multiarch.md`. | `9e127e8` |
+| **E12** | **P2** | Plugin quantization was locked to private `ConvRot` with no GGUF / Q4_K_M / SVDQ INT4 / W4A8 / FP8 SDK APIs | Added `GpuDType.Fp8E4M3/Fp8E5M2/Fp4E2M1/BlockQuant`, `IGpuComputeService.LoadGguf`, and `IGpuPlanBuilder.AddDequantQ4KM`, `AddSvdqInt4DequantBf16`, `AddDequantI8`, `AddDequantW4A8` to `MxEngine.Nodes.Sdk` + `CudaGpuComputeService`, verified end-to-end with a real GGUF v3 checkpoint upload/readback on RTX 4090. | `458e6ae` |
+
+---
+
+## Dual-Platform Verification Results (Windows 11 + WSL2 Debian 12, RTX 4090)
+
+### 1. Windows 11 x64 (MSVC `14.44` + CUDA `13.3` + `.NET 8.0`)
+- **Native L0 Build (`win-release`, `/W4 /WX`)**: 100% clean, 0 warnings, 0 errors.
+- **`mxengine_native_smoke.exe`**: **7/7 PASSED** (`GEMM rel_l2=3.625e-07`, `CrossAttn max_abs=1.176e-04`, `Conv3d max_abs=3.879e-03`, `CustomOp PASSED`, `PTX max_abs=0.000e+00`, `Masked FlashAttention-2 max_diff=0.000e+00`).
+- **`mxengine_dit_block_test.exe`**: **5/5 PASSED** (`DiT block cos=1.00000000`, `FlashAttention-2 cos=0.99998054`).
+- **`MxEngine.Tests.Arch`**: **11/11 PASSED** (confirming `A-01..A-05`, `A-38`, `C-10`, `C-23`, including `Rule_A03_AllPluginsOnlyReferenceNodesSdk` for the new GPU-executing official plugins).
+- **CI CPU + Security + Licensing + IPC + HTTP/WS/SSE + Workflow Regression Suite**: **75/75 PASSED, 0 failed, 0 skipped**.
+- **Real-Weight RTX 4090 Suite (`ThirdPartyGpuPluginTests` + `LongCatAvatarGpuTests`)**: **12/12 PASSED**:
+  - Official `plugins/z-image` (`Flux1AePluginVaeHandle` via `IGpuComputeService` ONLY): **`PSNR = 30.58 dB, cos = 0.99895`** (`401 ms`)
+  - Official `plugins/z-image-controlnet` (`ZImageControlNetPluginModel` 2.88 GB via `IGpuComputeService` ONLY): **`rms = 0.51367`** (`2 s`)
+  - Z-Image 6B DiT Real GPU LoRA (`E07`): **`RMSE = 5.8543E-002`**
+  - Qwen-Image 2.1 20B DiT Real GPU LoRA (`E07`): **`RMSE = 1.7284E-002`**
+  - Wan 2.1 3D Causal VAE 8× Spatial Upsampling (`4×16×16 → 4×128×128`, `E06`): **`24.6 ms`**, RIFF/AVI `229,062` bytes
+  - SDK LoRA + GGUF v3 + HuggingFace Tokenizer (`E04`, `E12`): **`max_abs_err = 0.000E+000`**
+  - VRAM Headroom + Active Host LRU Cache Eviction (`E05`): **PASSED**
+  - E01 Security Bypass Block & E09 Commercial Offline License / CRL: **PASSED**
+
+### 2. WSL2 Debian 12 x64 (GCC 12 + CUDA `13.0` Multi-Arch `sm_80;86;89;90`)
+- **Native L0 Multi-Arch Build (`linux-release-multiarch`, `-Wall -Wextra -Werror`)**: **18/18 targets built cleanly**, 0 warnings, 0 errors.
+- **`mxengine_native_smoke`**: **7/7 PASSED** (`GEMM rel_l2=3.574e-07`, `PTX max_abs=0.000e+00`, `Masked FlashAttention-2 max_diff=0.000e+00`).
+- **`mxengine_dit_block_test`**: **5/5 PASSED** (`DiT block cos=1.00000000`, `FlashAttention-2 cos=0.99998054`).
+- **`.NET` Release Build**: **0 Warning(s), 0 Error(s)**.
+- **`MxEngine.Tests.Arch`**: **11/11 PASSED**.
+- **CI CPU + Security + Licensing + IPC + HTTP/WS/SSE + Real GPU Plugin SDK/PTX/LoRA/GGUF/VRAM Suite**: **79/79 PASSED, 0 failed, 0 skipped** (`3 s`).

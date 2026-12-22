@@ -18,10 +18,11 @@
   - **Qwen-Image 2.1**：纯 GPU Euler 采样 + **全 32 层位精确 Key-Padding Mask FlashAttention-2（`cos = 1.00000000, maxAbsDiff = 0.000`）** + 真实 3D mRoPE（`[16, 56, 56]`），`256×256` 2 步冷态端到端 **`19.11 s`**（DiT `8.04 s` + 64ch 16× TF32 VAE `1.46 s`）。
 - **生产级 HTTP 服务、全双工多路复用 IPC 与 ComfyUI 兼容 API**
   - 独立 `MxEngine.Worker` 进程通过**全双工多路复用 NDJSON IPC** 通信，支持**协作式任务取消**（取消运行中任务时不杀进程、不丢失常驻显存、保持 Worker PID 不变）。
-  - 多任务 FIFO 队列（`GET /api/v1/queue`、`POST /api/v1/queue/{id}/cancel`、`GET /api/v1/jobs/{id}`）、实时 **SSE（`GET /api/v1/events`）+ 标准 ComfyUI WebSocket（`GET /ws`）** 进度推送、真实 **ComfyUI HTTP API**（**按 Worker PID 缓存** `GET /object_info`、`POST /prompt`、**磁盘持久化** `GET /history`、`GET /queue`）、仅请求头 `--api-key` 认证（`401`）、有界防泄漏按 IP 限流（`429`，可选 `--trust-proxy-headers`）、4 MiB 请求体上限（`413`）、可选 `--cors-origin` 以及 64 KiB `FileStream` HTTP `Range`（`206 Partial Content`）流式媒体传输。
-- **真正可用的第三方 GPU 插件 SDK 与整目录签名安全沙箱（`NodeBase` / `MxNodeBase`）**
-  - 外部第三方插件**仅需引用 `MxEngine.Nodes.Sdk`**（零宿主代码修改，已由 `MxEngine.GpuModelTestPlugin` 实卡端到端验证）即可通过 **`IGpuComputeService`** 加载 `.safetensors` 权重、编译融合 cuBLASLt GEMM + 插件自带 **`.ptx` CUDA 核函数** + 原生 C++/CUDA 算子库的 CUDA Graph，并通过多态 `ISampleableModelHandle` / `ILoraCapableModelHandle` 无缝接入 `KSamplerNode` 与 `LoraLoaderNode`。
-  - 隔离 `AssemblyLoadContext` 插件加载器在加载前强制校验**整目录递归 SHA-256（`fileHashes`）**与覆盖所有 `.dll`/`.so`/`.ptx`/`.js`/`.css`/`.html` 文件的 **ECDSA P-256/P-384 与 RSA-PSS 加密签名**及**权限白名单**，并由 `MxEngine.Server` 自动向 `MxEngine.Worker` 透传全部安全参数。
+  - 多任务 FIFO 队列（`GET /api/v1/queue`、`POST /api/v1/queue/{id}/cancel`、`GET /api/v1/jobs/{id}`）、实时 **SSE（`GET /api/v1/events`）+ 标准 ComfyUI WebSocket（`GET /ws`）** 进度推送、真实 **ComfyUI HTTP API**（**按 Worker PID 缓存** `GET /object_info`、`POST /prompt`、**磁盘持久化** `GET /history`、`GET /queue`）、仅请求头 `--api-key` 认证（`401`）配合 **30 秒单次有效 CSPRNG 流票据（`POST /api/v1/auth/stream-ticket`）**（确保开启 `--api-key` 时浏览器 WebUI `/ws` 与 SSE 完全可用且不在 URL 中暴露密钥）、有界防泄漏按 IP 限流（`429`，可选 `--trust-proxy-headers`）、4 MiB 请求体上限（`413`）、可选 `--cors-origin` 以及 64 KiB `FileStream` HTTP `Range`（`206 Partial Content`）流式媒体传输。
+- **真正可用于生产模型的 GPU 插件 SDK、官方 GPU 插件与商业级安全沙箱（`NodeBase` / `MxNodeBase`）**
+  - 插件**仅需引用 `MxEngine.Nodes.Sdk`**（`AGENTS.md A-03`，已由官方 **`plugins/z-image`（`Flux1AePluginVaeHandle`，完整 FLUX.1 AE 编解码 `PSNR=30.58 dB, cos=0.99895`）**、官方 **`plugins/z-image-controlnet`（`ZImageControlNetPluginModel`，真实 2.88 GB 8-block BF16 DiT）** 以及外部 `MxEngine.GpuModelTestPlugin` 在 RTX 4090 实卡验证），通过 **`IGpuComputeService` + `IGpuPlanBuilder`** 完整支持 SafeTensors / **GGUF v2/v3** 权重加载、**一等 LoRA `WeightPatch` 低秩旁路（`LoadLoraPatch`、`AddLoraLinearBypass`）**、**HuggingFace/BPE 分词器**、**2D/3D/1D CNN/VAE/音频算子**、**3D mRoPE 与 KV-Cache GQA**、**社区量化（Q4_K_M / SVDQ INT4 / W4A8 / INT8）**、**显存预算查询与宿主 LRU 缓存主动回收（`GetVramStatus`、`RequestVramHeadroom`）**，以及按插件权限隔离的 `.ptx` / 原生算子执行。
+  - **严格插件安全体系**：`IGpuComputeService` 彻底移除运行期 `dlopen`/PTX 注入入口（仅宿主内部 `IHostNativeExtensionLoader` 可加载）；`PluginLoader` 在加载前强制校验**整目录递归 SHA-256（`fileHashes`）**、**ECDSA/RSA-PSS 签名**、**权限白名单**、**离线商业许可令牌（`license.json`：过期时间、版本范围、机器指纹绑定、权益声明）**与**离线 CRL 吊销列表**（`--require-plugin-license`、`--trusted-license-keys`、`--revoked-plugin-keys`、`--revoked-license-ids`、`--machine-fingerprint`），全部由 Server 自动透传至 Worker。
+  - **真实 GPU LoRA 低秩旁路（`WeightPatch`）**已覆盖 **MOSS-Image**、**Z-Image / NitroFusion2** 与 **Qwen-Image 2.1**（共享不可变基础权重，零显存冗余复制）。
 
 ---
 
@@ -57,7 +58,7 @@
 | **ACE-Music-V1-Flash** | **Tier 1：`ProductionGoldenAligned`** | **是** — 检查点 → FlashLM → 条件编码 → `ab3` → 48 kHz 音频 VAE | 独立 `AceMusicHostService` + `plugins/ace-music/`（11 节点） | 分层 PyTorch Golden 对齐（分词器、贪心 LM logits、条件编码、24L DiT、`ab3` 轨迹、Worker IPC 产出 48 kHz 立体声 WAV/mp3） |
 | **Z-Image（V6 / ControlNet / Nunchaku）** | **Tier 1：`ProductionGoldenAligned`** | **是** — Qwen3-4B → 34L DiT（Int8-ConvRot / SVDQ INT4）+ ControlNet Union → FLUX.1 AE | 独立 `ZImageHostService` + 3 插件（`z-image`、`z-image-controlnet`、`z-image-nunchaku`，10 节点） | Qwen3-4B（`cos > 0.999`）与 FLUX.1 AE（`cos > 0.9995, PSNR > 40 dB`）Golden 对齐；纯 GPU Euler 采样 + 真实 ControlNet Union 残差注入验证通过（与无引导输出 `RMSE=0.54439`） |
 | **Qwen-Image 2.1** | **Tier 2：`RealWeightEndToEnd`** | **是** — Qwen3-VL-8B → 32L DiT（3D mRoPE、纯 GPU Euler）→ 64ch 16× TF32 VAE | 独立 `QwenImageHostService` + `plugins/qwen-image/`（5 节点） | 真实权重 `256×256` 完整端到端通过（冷态 `19.11 s`，DiT `8.04 s`，VAE `1.46 s`）；完整 diffusers Golden 夹具推进中 |
-| **LongCat-Video-Avatar** | **Tier 3：`KernelVerifiedOnly`** | **否** — 采样抛出 `NotSupportedException` | `LongCatAvatarHostService` + `EXPERIMENTAL` WebUI 节点 | Whisper-Large-V3（32L）、UMT5-XXL（24L）、48L DiT 分块与 Wan 2.1 通道投影已在真实权重 GPU 验证；完整 3D RoPE/AdaLN 去噪与 Wan 2.1 8×/4× 时空上采样待补齐 |
+| **LongCat-Video-Avatar** | **Tier 3：`KernelVerifiedOnly`** | **否** — 采样抛出 `NotSupportedException` | `LongCatAvatarHostService` + `EXPERIMENTAL` WebUI 节点 | Whisper-Large-V3（32L）、UMT5-XXL（24L）、48L DiT 分块与 **完整 8× 空间上采样 15-ResBlock3d Wan 2.1 3D 因果 VAE（`4×16×16 → 4×128×128` RGB 耗时 `24.6 ms`）** 已在真实权重 GPU 验证；完整 3D RoPE/AdaLN 去噪与 4× 时间上采样待补齐 |
 | **YuE2** | **Tier 3：`KernelVerifiedOnly`** | **否** — 采样抛出 `NotSupportedException` | `YuE2HostService`（暴露真实 1920× Oobleck 音频 VAE 与 SheetSage2）+ `plugins/yue2/` + `EXPERIMENTAL` WebUI 节点 | 真实 GPU 28L 音乐 DiT 前向、1920× Oobleck 1D Snake 音频 VAE（48 kHz 立体声 WAV）与 SheetSage2 BF16 已验证；自回归 ABC/歌词 LM 与完整流匹配调度器待补齐 |
 | **MiniMax-H3-V8** | **Tier 3：`KernelVerifiedOnly`** | **否** — 采样抛出 `NotSupportedException` | 内置家族检测 + `EXPERIMENTAL` WebUI 节点 | Qwen3VL-32B GGUF `Q4_K_M`、FL2VA DiT（FlashSDPA）、SolVAE 24L、BigVGAN AudioVAE 真实权重核函数验证通过；音视频采样流水线待补齐 |
 
@@ -124,7 +125,10 @@ dotnet run --project src/MxEngine.Server/MxEngine.Server.csproj -c Release -- `
 ## 文档与治理
 
 - [AGENTS.md](AGENTS.md) — 开发约束与架构规范（由 `tests/arch/MxEngine.Tests.Arch` 自动守卫）
+- [docs/audit/remediation-log-2fc741f.md](docs/audit/remediation-log-2fc741f.md) — 12 项对抗性审计问题完整修复记录（`E01..E12`）
+- [docs/audit/remediation-log-3f10044.md](docs/audit/remediation-log-3f10044.md) — 16 项对抗性审计问题完整修复记录（`D01..D16`）
 - [docs/audit/remediation-log-b3fb7df.md](docs/audit/remediation-log-b3fb7df.md) — 20 项对抗性审计问题完整修复记录
+- [docs/plugin-security-and-multiarch.md](docs/plugin-security-and-multiarch.md) — 插件隔离/商业许可安全模型与多架构 CUDA 验证矩阵
 - [docs/audit/golden-acceptance-criteria.md](docs/audit/golden-acceptance-criteria.md) — 三级模型成熟度与 Golden 数值验收标准
 - [docs/model-spec/moss-image.md](docs/model-spec/moss-image.md) — 已核实的 MOSS-Image 模型规格（`V-01..V-15`）
 - [docs/toolchain.lock.md](docs/toolchain.lock.md) — 钉死的 SDK、CUDA 与编译器版本
