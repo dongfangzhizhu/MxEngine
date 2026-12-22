@@ -34,6 +34,13 @@ public static class Program
     /// <summary>Worker entry point supporting <c>--ipc</c>, <c>--self-check</c>, and <c>--plugins-dir</c>.</summary>
     public static int Main(string[] args)
     {
+        // Audit F03: Out-of-process OS sandbox mode for untrusted third-party plugins!
+        string? sandboxPluginDir = FindArgValue(args, "--plugin-sandbox");
+        if (!string.IsNullOrWhiteSpace(sandboxPluginDir))
+        {
+            return RunPluginSandboxMode(sandboxPluginDir, args);
+        }
+
         bool ipcMode = args.Contains("--ipc", StringComparer.OrdinalIgnoreCase);
         bool skipGpuInit = args.Contains("--no-gpu", StringComparer.OrdinalIgnoreCase);
 
@@ -938,5 +945,136 @@ public static class Program
             }
         }
         return null;
+    }
+
+    /// <summary>
+    /// Dedicated OS child process sandbox loop (<c>--plugin-sandbox &lt;pluginDir&gt;</c>, Audit F03).
+    /// Runs ONLY the single target plugin in its own address space with zero host secrets.
+    /// </summary>
+    private static int RunPluginSandboxMode(string pluginDir, string[] args)
+    {
+        PluginHost? sandboxHost = null;
+        try
+        {
+            PluginLoadOptions opts = BuildPluginLoadOptions(args);
+            sandboxHost = PluginHost.LoadFromDirectories([pluginDir], opts);
+            string pluginId = sandboxHost.Plugins.Count > 0
+                ? sandboxHost.Plugins[0].Manifest.PluginId
+                : Path.GetFileName(pluginDir);
+
+            string? line;
+            while ((line = Console.ReadLine()) is not null)
+            {
+                if (string.IsNullOrWhiteSpace(line)) continue;
+                JsonObject resp = new();
+                try
+                {
+                    JsonObject req = JsonNode.Parse(line)?.AsObject()
+                        ?? throw new InvalidDataException("Invalid JSON command.");
+                    string cmd = req["cmd"]?.GetValue<string>() ?? string.Empty;
+                    switch (cmd)
+                    {
+                        case "ping":
+                            resp["ok"] = true;
+                            resp["pid"] = Environment.ProcessId;
+                            resp["plugin_id"] = pluginId;
+                            break;
+                        case "list_nodes":
+                        {
+                            var arr = new JsonArray();
+                            foreach (string id in sandboxHost.NodeFactories.Keys.OrderBy(static k => k, StringComparer.Ordinal))
+                            {
+                                arr.Add(id);
+                            }
+                            resp["ok"] = true;
+                            resp["nodes"] = arr;
+                            break;
+                        }
+                        case "check_env":
+                        {
+                            string varName = req["name"]?.GetValue<string>() ?? string.Empty;
+                            resp["ok"] = true;
+                            resp["present"] = !string.IsNullOrEmpty(Environment.GetEnvironmentVariable(varName));
+                            break;
+                        }
+                        case "execute_node":
+                        {
+                            string typeId = req["type_id"]?.GetValue<string>() ?? string.Empty;
+                            if (!sandboxHost.NodeFactories.TryGetValue(typeId, out Func<NodeBase>? factory))
+                            {
+                                throw new KeyNotFoundException($"Node '{typeId}' not found in sandboxed plugin '{pluginId}'.");
+                            }
+                            var inputs = new Dictionary<string, object?>(StringComparer.Ordinal);
+                            if (req["inputs"] is JsonObject inObj)
+                            {
+                                foreach (KeyValuePair<string, JsonNode?> kv in inObj)
+                                {
+                                    if (kv.Value is JsonValue jv)
+                                    {
+                                        if (jv.TryGetValue(out int iv)) inputs[kv.Key] = iv;
+                                        else if (jv.TryGetValue(out float fv)) inputs[kv.Key] = fv;
+                                        else if (jv.TryGetValue(out bool bv)) inputs[kv.Key] = bv;
+                                        else if (jv.TryGetValue(out string? sv)) inputs[kv.Key] = sv;
+                                    }
+                                }
+                            }
+                            NodeBase node = factory();
+                            IReadOnlyDictionary<string, object?> outputs = node.Execute(new NodeExecutionContext(inputs));
+                            var outObj = new JsonObject();
+                            foreach (KeyValuePair<string, object?> kv in outputs)
+                            {
+                                outObj[kv.Key] = kv.Value switch
+                                {
+                                    null => null,
+                                    string s => JsonValue.Create(s),
+                                    int i => JsonValue.Create(i),
+                                    float f => JsonValue.Create(f),
+                                    bool b => JsonValue.Create(b),
+                                    LatentPayload lp => new JsonObject
+                                    {
+                                        ["kind"] = "latent",
+                                        ["family"] = lp.Format.ModelFamilyId,
+                                        ["channels"] = lp.Format.Channels,
+                                        ["height"] = lp.Height,
+                                        ["width"] = lp.Width,
+                                        ["length"] = lp.Data.Length,
+                                    },
+                                    _ => JsonValue.Create(kv.Value.ToString()),
+                                };
+                            }
+                            resp["ok"] = true;
+                            resp["outputs"] = outObj;
+                            break;
+                        }
+                        case "shutdown":
+                            resp["ok"] = true;
+                            Console.WriteLine(resp.ToJsonString());
+                            Console.Out.Flush();
+                            return 0;
+                        default:
+                            resp["ok"] = false;
+                            resp["error"] = $"Unknown sandbox command '{cmd}'.";
+                            break;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    resp["ok"] = false;
+                    resp["error"] = ex.Message;
+                }
+                Console.WriteLine(resp.ToJsonString());
+                Console.Out.Flush();
+            }
+            return 0;
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"[PluginSandbox] Startup failed: {ex.Message}");
+            return PluginLoadFailedExitCode;
+        }
+        finally
+        {
+            sandboxHost?.Dispose();
+        }
     }
 }

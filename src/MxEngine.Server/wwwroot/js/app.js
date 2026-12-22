@@ -44,21 +44,72 @@ function registerDynamicNodes(entries) {
     }
 }
 
-function getAuthHeaders(extra = {}) {
-    const key = (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('mxengine_api_key'))
+function getStoredApiKey() {
+    return (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('mxengine_api_key'))
         || (typeof localStorage !== 'undefined' && localStorage.getItem('mxengine_api_key'))
         || '';
+}
+
+function getAuthHeaders(extra = {}) {
+    const key = getStoredApiKey();
     return key ? { ...extra, 'X-API-Key': key } : { ...extra };
+}
+
+function updateApiKeyButtonState(state = null) {
+    const btn = document.getElementById('btn-api-key');
+    if (!btn) return;
+    btn.classList.remove('authed', 'auth-needed');
+    if (state === 'needed') {
+        btn.classList.add('auth-needed');
+        btn.textContent = '⚠ Auth Required';
+    } else if (getStoredApiKey()) {
+        btn.classList.add('authed');
+        btn.textContent = '🔒 API Key';
+    } else {
+        btn.textContent = '🔑 API Key';
+    }
+}
+
+function openAuthModal(reason = '') {
+    const modal = document.getElementById('auth-modal');
+    const input = document.getElementById('auth-api-key-input');
+    const errEl = document.getElementById('auth-modal-error');
+    if (!modal || !input) return;
+    input.value = getStoredApiKey();
+    if (errEl) {
+        errEl.textContent = reason;
+        errEl.style.display = reason ? 'block' : 'none';
+    }
+    modal.style.display = 'flex';
+    setTimeout(() => input.focus(), 10);
+}
+
+function closeAuthModal() {
+    const modal = document.getElementById('auth-modal');
+    if (modal) modal.style.display = 'none';
+}
+
+// Audit F07: centralized authenticated fetch that injects X-API-Key on EVERY API call and opens
+// the login modal automatically if the server returns 401 Unauthorized.
+async function apiFetch(url, options = {}) {
+    const opts = { ...options, headers: getAuthHeaders(options.headers || {}) };
+    const resp = await fetch(url, opts);
+    if (resp.status === 401) {
+        updateApiKeyButtonState('needed');
+        openAuthModal('Authentication required (HTTP 401). Please enter the server --api-key.');
+    }
+    return resp;
 }
 
 async function loadNodeCatalog() {
     try {
-        const r = await fetch('/api/v1/nodes', { headers: getAuthHeaders() });
+        const r = await apiFetch('/api/v1/nodes');
         if (!r.ok) return;
         const data = await r.json();
         nodeCatalog = data.nodes || [];
         comfyMappings = data.comfy_mappings || {};
         registerDynamicNodes(nodeCatalog);
+        updateApiKeyButtonState();
     } catch {
         // offline server: built-in WebUI nodes still work
     }
@@ -451,7 +502,8 @@ function renderPresets() {
 async function refreshSavedWorkflows() {
     const el = document.getElementById('saved-wf-list');
     try {
-        const r = await fetch('/api/v1/workflows');
+        const r = await apiFetch('/api/v1/workflows');
+        if (!r.ok) return;
         const data = await r.json();
         const names = data.workflows || [];
         el.innerHTML = '';
@@ -471,13 +523,13 @@ async function refreshSavedWorkflows() {
             del.title = 'Delete workflow';
             del.addEventListener('click', async (e) => {
                 e.stopPropagation();
-                await fetch(`/api/v1/workflows/${encodeURIComponent(name)}`, { method: 'DELETE' });
+                await apiFetch(`/api/v1/workflows/${encodeURIComponent(name)}`, { method: 'DELETE' });
                 log(`Deleted workflow '${name}'.`);
                 refreshSavedWorkflows();
             });
             row.append(span, del);
             row.addEventListener('click', async () => {
-                const res = await fetch(`/api/v1/workflows/${encodeURIComponent(name)}`);
+                const res = await apiFetch(`/api/v1/workflows/${encodeURIComponent(name)}`);
                 if (res.ok) {
                     await importWorkflowFromText(await res.text(), name);
                 }
@@ -491,7 +543,7 @@ async function refreshSavedWorkflows() {
 
 async function saveWorkflowToServer(name) {
     const wf = canvas.serializeWorkflow();
-    const r = await fetch(`/api/v1/workflows/${encodeURIComponent(name)}`, {
+    const r = await apiFetch(`/api/v1/workflows/${encodeURIComponent(name)}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(wf, null, 2),
@@ -635,10 +687,58 @@ document.getElementById('file-import').addEventListener('change', async (e) => {
     e.target.value = '';
 });
 
+document.getElementById('btn-api-key')?.addEventListener('click', () => openAuthModal());
+document.getElementById('btn-auth-cancel')?.addEventListener('click', () => closeAuthModal());
+document.getElementById('btn-auth-clear')?.addEventListener('click', () => {
+    try { sessionStorage.removeItem('mxengine_api_key'); } catch {}
+    try { localStorage.removeItem('mxengine_api_key'); } catch {}
+    const input = document.getElementById('auth-api-key-input');
+    if (input) input.value = '';
+    updateApiKeyButtonState();
+    log('Cleared stored API key.');
+    closeAuthModal();
+});
+document.getElementById('btn-auth-submit')?.addEventListener('click', async () => {
+    const input = document.getElementById('auth-api-key-input');
+    const remember = document.getElementById('auth-remember-key');
+    const errEl = document.getElementById('auth-modal-error');
+    const key = (input?.value || '').trim();
+    if (!key) {
+        if (errEl) { errEl.textContent = 'Please enter a non-empty API key.'; errEl.style.display = 'block'; }
+        return;
+    }
+    try {
+        const probe = await fetch('/api/v1/auth/stream-ticket', {
+            method: 'POST',
+            headers: { 'X-API-Key': key },
+        });
+        if (probe.status === 401) {
+            if (errEl) { errEl.textContent = 'Invalid API key (HTTP 401 Unauthorized).'; errEl.style.display = 'block'; }
+            return;
+        }
+        try { sessionStorage.removeItem('mxengine_api_key'); } catch {}
+        try { localStorage.removeItem('mxengine_api_key'); } catch {}
+        if (remember && remember.checked) {
+            localStorage.setItem('mxengine_api_key', key);
+        } else {
+            sessionStorage.setItem('mxengine_api_key', key);
+        }
+        closeAuthModal();
+        updateApiKeyButtonState();
+        await connectProgressEvents();
+        await loadNodeCatalog();
+        renderPalette();
+        await refreshSavedWorkflows();
+        log('Authenticated with server API key and reconnected live stream.');
+    } catch (err) {
+        if (errEl) { errEl.textContent = `Connection failed: ${err.message}`; errEl.style.display = 'block'; }
+    }
+});
+
 document.getElementById('btn-restart').addEventListener('click', async () => {
     log('Restarting isolated GPU Worker...');
     try {
-        const r = await fetch('/api/v1/worker/restart', { method: 'POST' });
+        const r = await apiFetch('/api/v1/worker/restart', { method: 'POST' });
         const data = await r.json();
         log(`Worker restarted (PID=${data.worker_pid}).`);
         pollHealth();
@@ -660,7 +760,7 @@ runBtn.addEventListener('click', async () => {
     log('Executing workflow on isolated GPU Worker...');
 
     try {
-        const resp = await fetch('/api/v1/workflow', {
+        const resp = await apiFetch('/api/v1/workflow', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(wf),

@@ -87,6 +87,7 @@ public static class Program
         AppendValueFlag("--revoked-plugin-keys");
         AppendValueFlag("--revoked-license-ids");
         AppendValueFlag("--machine-fingerprint");
+        AppendSwitchFlag("--isolated-plugins");
         return workerArgs;
     }
 

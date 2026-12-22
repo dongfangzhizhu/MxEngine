@@ -302,6 +302,18 @@ public sealed class ServerApiAndIpcTests
             JsonObject persistedHistory = JsonNode.Parse(await http2.GetStringAsync($"/history/{promptId}"))!.AsObject();
             Assert.NotNull(persistedHistory[promptId]);
             Assert.Equal("success", persistedHistory[promptId]!["status"]!["status_str"]!.GetValue<string>());
+
+            // Audit F07: verify WebUI static assets include the built-in API key authentication modal,
+            // toolbar button, and centralized apiFetch() helper (no F12 console hack required!).
+            string repoRoot = GpuTestSupport.FindRepoRoot()!;
+            string webIndex = File.ReadAllText(Path.Combine(repoRoot, "src", "MxEngine.Server", "wwwroot", "index.html"));
+            string webAppJs = File.ReadAllText(Path.Combine(repoRoot, "src", "MxEngine.Server", "wwwroot", "js", "app.js"));
+            Assert.Contains("id=\"btn-api-key\"", webIndex, StringComparison.Ordinal);
+            Assert.Contains("id=\"auth-modal\"", webIndex, StringComparison.Ordinal);
+            Assert.Contains("id=\"auth-api-key-input\"", webIndex, StringComparison.Ordinal);
+            Assert.Contains("id=\"btn-auth-submit\"", webIndex, StringComparison.Ordinal);
+            Assert.Contains("async function apiFetch(", webAppJs, StringComparison.Ordinal);
+            Assert.Contains("/api/v1/auth/stream-ticket", webAppJs, StringComparison.Ordinal);
         }
         finally
         {

@@ -24,9 +24,14 @@ MxEngine enforces defense-in-depth across three distinct boundaries:
    - Each plugin receives its own `ScopedPluginGpuComputeService` scoped to that plugin's verified permissions and declared `moduleId` allow-list.
    - `GetVramStatus()` and `RequestVramHeadroom(ulong requiredBytes)` coordinate VRAM allocation with host LRU model caches (`MossImageHostServices.EvictCachesForVramHeadroom`).
 
-### Honest Isolation Boundary Notice (Audit E09)
-- Collectible `AssemblyLoadContext` provides assembly/type isolation and unloadability, **not** an adversarial OS memory sandbox. Managed code (or `native.ops` shared libraries) loaded into the same `MxEngine.Worker` process shares virtual address space with other plugins in that worker.
-- For **untrusted multi-tenant deployments**, run separate `MxEngine.Worker` OS processes (or containers) per tenant with `--require-signed-plugins`, `--require-plugin-license`, and `--allowed-plugin-permissions nodes.register,model_family.register` (disallowing `native.ops` and `native.ptx`).
+### Two-Tier Plugin Isolation Model (Audit E09, F03)
+1. **Tier A — Cooperative In-Process Isolation (`AssemblyLoadContext` + `ScopedPluginGpuComputeService`)**:
+   - Designed for **signed first-party and verified partner plugins**.
+   - Provides assembly/type isolation, unloadability, whole-directory SHA-256/ECDSA/RSA-PSS signing, offline commercial `license.json` + CRL verification, and per-node/per-provider DI GPU permission scoping (`INodeGpuComputeScopeResolver`, Audit F04) with zero direct `_inner` reference to `IHostNativeExtensionLoader`.
+   - Note: managed/native code inside the same `MxEngine.Worker` OS process shares virtual address space.
+2. **Tier B — Out-of-Process OS Sandbox (`IsolatedPluginProcess` / `MxEngine.Worker --plugin-sandbox <pluginDir>`, Audit F03)**:
+   - Designed for **untrusted third-party or multi-tenant plugins**.
+   - Spawns a **dedicated child OS process** per plugin (separate virtual address space and distinct OS PID) with host secrets (`MXENGINE_API_KEY`, `MXENGINE_TRUSTED_PLUGIN_KEYS`, `MXENGINE_TRUSTED_LICENSE_KEYS`, `MXENGINE_CORS_ORIGIN`) scrubbed from the child environment, communicating strictly over NDJSON stdin/stdout IPC. Reflection or `NativeLibrary.Load` inside the child sandbox cannot access host memory, host signing keys, or sibling plugins.
 
 ---
 

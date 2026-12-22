@@ -191,6 +191,7 @@ public sealed class ThirdPartyGpuPluginTests
                     [typeof(IModelAssetLoader)] = host,
                     [typeof(IDiffusionSamplerService)] = host,
                     [typeof(IGpuComputeService)] = host.GpuCompute,
+                    [typeof(INodeGpuComputeScopeResolver)] = host,
                 };
 
                 float[] initData = Enumerable.Range(0, rows * dim).Select(static i => i * 0.1f).ToArray();
@@ -1353,6 +1354,47 @@ public sealed class ThirdPartyGpuPluginTests
             Assert.Equal(w, finalImg.Width);
             Assert.All(finalImg.DataNhwc, v => Assert.True(float.IsFinite(v)));
             _output.WriteLine($"[F01 FULL 10B+ Official Plugin Pipeline (Qwen3-4B TE + 34L Z-Image DiT + 2.88GB ControlNet + FLUX.1 AE) via IGpuComputeService ONLY] {finalImg.Width}x{finalImg.Height} RGB OK!");
+        }
+    }
+
+    [Fact]
+    public void PluginSecurity_OutOfProcessIsolatedSandbox_RunsInSeparateOsPidWithScrubbedEnvAndExecutesNode()
+    {
+        // Audit F03: prove untrusted plugins can run in a dedicated OS child process with a separate virtual
+        // address space and scrubbed host secrets (MXENGINE_API_KEY), communicating strictly over NDJSON IPC!
+        string repoRoot = GpuTestSupport.FindRepoRoot()!;
+        string workerDll = Path.Combine(AppContext.BaseDirectory, "MxEngine.Worker.dll");
+        string zPluginDir = Path.Combine(repoRoot, "plugins", "z-image");
+        Assert.True(File.Exists(workerDll), $"Expected built MxEngine.Worker.dll at {workerDll}");
+
+        string? prevKey = Environment.GetEnvironmentVariable("MXENGINE_API_KEY");
+        Environment.SetEnvironmentVariable("MXENGINE_API_KEY", "top-secret-host-api-key-f03");
+        try
+        {
+            using IsolatedPluginProcess sandbox = IsolatedPluginProcess.Start("dotnet", workerDll, zPluginDir);
+            Assert.NotEqual(Environment.ProcessId, sandbox.ChildProcessId);
+            Assert.Equal("com.mxengine.z-image", sandbox.PluginId);
+            Assert.False(sandbox.HasEnvironmentVariable("MXENGINE_API_KEY"),
+                "Host MXENGINE_API_KEY MUST be scrubbed from isolated plugin child process environment (Audit F03)!");
+
+            IReadOnlyList<string> nodeTypes = sandbox.ListNodeTypes();
+            Assert.Contains("z_image.empty_latent", nodeTypes);
+
+            var outObj = sandbox.ExecuteNode("z_image.empty_latent", new System.Text.Json.Nodes.JsonObject
+            {
+                ["width"] = 512,
+                ["height"] = 512,
+                ["batch_size"] = 1,
+            });
+            Assert.NotNull(outObj["latent"]);
+            Assert.Equal(64, outObj["latent"]!["height"]!.GetValue<int>());
+            Assert.Equal(64, outObj["latent"]!["width"]!.GetValue<int>());
+            Assert.Equal(16, outObj["latent"]!["channels"]!.GetValue<int>());
+            _output.WriteLine($"[Audit F03 Out-of-Process Plugin Sandbox] hostPid={Environment.ProcessId}, childPid={sandbox.ChildProcessId}, envScrubbed=True, nodeExec=OK");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("MXENGINE_API_KEY", prevKey);
         }
     }
 }

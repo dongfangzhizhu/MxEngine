@@ -182,3 +182,27 @@ button.btn-sm { padding: 4px 9px; font-size: 11.5px; }
 .ctx-item:hover { background: var(--accent); color: #fff; }
 .ctx-sep { height: 1px; background: var(--border); margin: 4px 0; }
 
+/* Audit F07: API Key Authentication Modal & Toolbar Badge */
+#btn-api-key.authed { border-color: #22c55e; color: #86efac; }
+#btn-api-key.auth-needed { border-color: #f59e0b; color: #fde68a; background: rgba(245, 158, 11, 0.14); }
+.modal-backdrop {
+    position: fixed; inset: 0; z-index: 200; background: rgba(2, 6, 23, 0.72);
+    display: flex; align-items: center; justify-content: center; backdrop-filter: blur(3px);
+}
+.modal-card {
+    width: 440px; max-width: 92vw; background: #1e293b; border: 1px solid #475569;
+    border-radius: 10px; padding: 18px 20px; box-shadow: 0 20px 50px rgba(0,0,0,0.65);
+    display: flex; flex-direction: column; gap: 11px;
+}
+.modal-card h3 { margin: 0; font-size: 15px; color: var(--text-main); }
+.modal-desc { margin: 0; font-size: 12px; color: var(--text-muted); line-height: 1.5; }
+.modal-label { font-size: 12px; font-weight: 600; color: var(--text-main); }
+.modal-input {
+    width: 100%; box-sizing: border-box; padding: 8px 10px; border-radius: 6px;
+    border: 1px solid var(--border); background: #0f172a; color: var(--text-main); font-size: 13px;
+}
+.modal-input:focus { outline: none; border-color: var(--accent); }
+.modal-checkbox { display: flex; align-items: flex-start; gap: 8px; font-size: 11.5px; color: var(--text-muted); cursor: pointer; }
+.auth-err { font-size: 12px; color: #fca5a5; background: rgba(239, 68, 68, 0.15); border: 1px solid rgba(239, 68, 68, 0.4); border-radius: 6px; padding: 7px 9px; }
+.modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }
+
