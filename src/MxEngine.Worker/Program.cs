@@ -881,14 +881,51 @@ public static class Program
                 StringComparer.Ordinal);
         }
 
+        bool requireLicense = args.Contains("--require-plugin-license", StringComparer.OrdinalIgnoreCase) ||
+            string.Equals(Environment.GetEnvironmentVariable("MXENGINE_REQUIRE_PLUGIN_LICENSE"), "1", StringComparison.Ordinal);
+
+        Dictionary<string, string>? licenseKeys = LoadKeyMap(
+            FindArgValue(args, "--trusted-license-keys") ?? Environment.GetEnvironmentVariable("MXENGINE_TRUSTED_LICENSE_KEYS"));
+        HashSet<string>? revokedKeys = ParseCsvSet(
+            FindArgValue(args, "--revoked-plugin-keys") ?? Environment.GetEnvironmentVariable("MXENGINE_REVOKED_PLUGIN_KEYS"));
+        HashSet<string>? revokedLicenses = ParseCsvSet(
+            FindArgValue(args, "--revoked-license-ids") ?? Environment.GetEnvironmentVariable("MXENGINE_REVOKED_LICENSE_IDS"));
+        string? machineFp = FindArgValue(args, "--machine-fingerprint") ?? Environment.GetEnvironmentVariable("MXENGINE_MACHINE_FINGERPRINT");
+
         return new PluginLoadOptions
         {
             RequireIntegrityHash = requireHashes,
             RequireSignedPlugins = requireSigned,
             TrustedPublicKeysPem = trustedKeys,
             AllowedPermissions = allowedPermissions,
+            RequireValidLicense = requireLicense,
+            TrustedLicenseIssuerKeysPem = licenseKeys,
+            RevokedKeyIds = revokedKeys,
+            RevokedLicenseIds = revokedLicenses,
+            HostMachineFingerprint = machineFp,
         };
     }
+
+    private static Dictionary<string, string>? LoadKeyMap(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return null;
+        if (File.Exists(path)) return JsonSerializer.Deserialize<Dictionary<string, string>>(File.ReadAllText(path));
+        if (Directory.Exists(path))
+        {
+            var map = new Dictionary<string, string>(StringComparer.Ordinal);
+            foreach (string pemFile in Directory.EnumerateFiles(path, "*.pem"))
+            {
+                map[Path.GetFileNameWithoutExtension(pemFile)] = File.ReadAllText(pemFile);
+            }
+            return map;
+        }
+        throw new FileNotFoundException($"Key store path not found: '{path}'.", path);
+    }
+
+    private static HashSet<string>? ParseCsvSet(string? raw) =>
+        string.IsNullOrWhiteSpace(raw)
+            ? null
+            : new HashSet<string>(raw.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries), StringComparer.Ordinal);
 
     private static string? FindArgValue(string[] args, string flag)
     {

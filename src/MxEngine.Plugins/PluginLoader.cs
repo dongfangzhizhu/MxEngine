@@ -20,7 +20,24 @@ public sealed record ComfyNodeMapping(
 /// <summary>Resolved PTX module file declared in <c>plugin.json</c> <c>ptxModules</c> (Audit D04).</summary>
 public sealed record PluginPtxModule(string PluginId, string ModuleId, string FullPath);
 
-/// <summary>Versioned plugin manifest schema (<c>plugin.json</c>, AGENTS.md C-21, A-56, Audit P0-06, D03, D04, D06).</summary>
+/// <summary>
+/// Offline commercial plugin license &amp; entitlement token (<c>license.json</c>, AGENTS.md C-06, C-21, Audit E09).
+/// Supports cryptographic issuer verification, expiration, version ranges, machine-fingerprint binding,
+/// and offline CRL revocation without any runtime network access.
+/// </summary>
+public sealed record PluginLicenseToken(
+    int LicenseVersion,
+    string LicenseId,
+    string PluginId,
+    string IssuerKeyId,
+    DateTimeOffset IssuedUtc,
+    DateTimeOffset ExpiresUtc,
+    string Signature,
+    string? VersionRange = null,
+    string? MachineFingerprint = null,
+    IReadOnlyList<string>? Entitlements = null);
+
+/// <summary>Versioned plugin manifest schema (<c>plugin.json</c>, AGENTS.md C-21, A-56, Audit P0-06, D03, D04, D06, E09).</summary>
 public sealed record PluginManifest(
     int ManifestVersion,
     string PluginId,
@@ -42,7 +59,8 @@ public sealed record PluginManifest(
     string? SignerKeyId = null,
     IReadOnlyList<string>? Permissions = null,
     IReadOnlyList<string>? NativeOpLibraries = null,
-    IReadOnlyDictionary<string, string>? FileHashes = null);
+    IReadOnlyDictionary<string, string>? FileHashes = null,
+    string? LicenseFile = null);
 
 /// <summary>Host capabilities and security policy supplied to <see cref="PluginLoader"/> (Audit P0-06).</summary>
 public sealed class PluginLoadOptions
@@ -82,6 +100,30 @@ public sealed class PluginLoadOptions
     /// are declared) must be present in this allow-list or loading is rejected before assembly execution.
     /// </summary>
     public IReadOnlySet<string>? AllowedPermissions { get; init; }
+
+    /// <summary>
+    /// Gets or sets whether every plugin MUST carry a valid, unexpired, non-revoked offline commercial license token
+    /// (<c>license.json</c> or <c>manifest.LicenseFile</c>, Audit E09).
+    /// </summary>
+    public bool RequireValidLicense { get; init; }
+
+    /// <summary>
+    /// Trusted license-issuer public keys (ECDSA/RSA-PSS SPKI PEM) keyed by <c>issuerKeyId</c> (Audit E09).
+    /// When null, falls back to <see cref="TrustedPublicKeysPem"/>.
+    /// </summary>
+    public IReadOnlyDictionary<string, string>? TrustedLicenseIssuerKeysPem { get; init; }
+
+    /// <summary>Offline CRL of revoked plugin <c>signerKeyId</c> and license <c>issuerKeyId</c> values (Audit E09).</summary>
+    public IReadOnlySet<string>? RevokedKeyIds { get; init; }
+
+    /// <summary>Offline CRL of revoked commercial <c>licenseId</c> values (Audit E09).</summary>
+    public IReadOnlySet<string>? RevokedLicenseIds { get; init; }
+
+    /// <summary>Optional host machine fingerprint used to validate machine-bound offline licenses (Audit E09).</summary>
+    public string? HostMachineFingerprint { get; init; }
+
+    /// <summary>Optional deterministic UTC timestamp for license validity checks (defaults to <see cref="DateTimeOffset.UtcNow"/>).</summary>
+    public DateTimeOffset? EvaluationTimeUtc { get; init; }
 }
 
 /// <summary>Service lookup exposed to plugin service factories so plugins can compose over host services.</summary>
@@ -142,7 +184,8 @@ public sealed class LoadedPlugin : IDisposable
         IReadOnlyList<IModelFamilyProvider> modelFamilyProviders,
         IReadOnlyList<PluginPtxModule> resolvedPtxModules,
         IReadOnlyList<string> resolvedNativeOpLibraries,
-        AssemblyLoadContext alc)
+        AssemblyLoadContext alc,
+        PluginLicenseToken? verifiedLicense = null)
     {
         Manifest = manifest;
         Assembly = assembly;
@@ -154,8 +197,12 @@ public sealed class LoadedPlugin : IDisposable
         ModelFamilyProviders = modelFamilyProviders;
         ResolvedPtxModules = resolvedPtxModules;
         ResolvedNativeOpLibraries = resolvedNativeOpLibraries;
+        VerifiedLicense = verifiedLicense;
         _alc = alc;
     }
+
+    /// <summary>Gets the verified offline commercial license token, if present and validated (Audit E09).</summary>
+    public PluginLicenseToken? VerifiedLicense { get; }
 
     /// <summary>Gets the validated plugin manifest.</summary>
     public PluginManifest Manifest { get; }
@@ -587,12 +634,13 @@ public static class PluginLoader
             throw new FileNotFoundException($"Plugin entry assembly not found at '{dllPath}'.", dllPath);
         }
 
-        // Audit P0-06, D03, D04, D06: resolve native/PTX paths, enforce permissions, and verify whole-directory
-        // SHA-256 + cryptographic signature BEFORE loading any assembly or native binary!
+        // Audit P0-06, D03, D04, D06, E09: resolve native/PTX paths, enforce permissions, verify whole-directory
+        // SHA-256 + cryptographic signature + offline commercial license & CRL BEFORE loading any assembly or native binary!
         List<PluginPtxModule> resolvedPtx = ResolvePtxModules(manifest, pluginDirectory, rootDir);
         List<string> resolvedNativeOps = ResolveNativeOpLibraries(manifest, pluginDirectory, rootDir);
         ValidatePermissions(manifest, options);
         VerifyIntegrityAndSignature(manifest, pluginDirectory, rootDir, dllPath, options);
+        PluginLicenseToken? verifiedLicense = VerifyLicenseAndRevocation(manifest, pluginDirectory, rootDir, options);
 
         string dllDir = Path.GetDirectoryName(dllPath)!;
         string entryFileName = Path.GetFileName(dllPath);
@@ -673,7 +721,8 @@ public static class PluginLoader
                 context.ModelFamilyProviders,
                 resolvedPtx,
                 resolvedNativeOps,
-                alc);
+                alc,
+                verifiedLicense);
         }
         catch
         {
@@ -736,7 +785,8 @@ public static class PluginLoader
             SignerKeyId: GetString(obj, "signerKeyId", "signer_key_id"),
             Permissions: GetStringArray(obj, "permissions"),
             NativeOpLibraries: GetStringArray(obj, "nativeOpLibraries", "native_op_libraries"),
-            FileHashes: ParseStringDictionary(obj, "fileHashes", "file_hashes"));
+            FileHashes: ParseStringDictionary(obj, "fileHashes", "file_hashes"),
+            LicenseFile: GetString(obj, "licenseFile", "license_file"));
     }
 
     private static readonly HashSet<string> ExecutableOrAssetExtensions = new(StringComparer.OrdinalIgnoreCase)
@@ -1010,6 +1060,11 @@ public static class PluginLoader
                     $"Plugin '{manifest.PluginId}' requires signature verification, but no trusted public keys are configured.");
             }
             string keyId = manifest.SignerKeyId ?? string.Empty;
+            if (options.RevokedKeyIds is not null && options.RevokedKeyIds.Contains(keyId))
+            {
+                throw new UnauthorizedAccessException(
+                    $"Plugin '{manifest.PluginId}' signerKeyId '{keyId}' has been revoked by the host CRL (Audit E09).");
+            }
             if (!options.TrustedPublicKeysPem.TryGetValue(keyId, out string? pem))
             {
                 throw new UnauthorizedAccessException(
@@ -1024,6 +1079,163 @@ public static class PluginLoader
                     $"Plugin '{manifest.PluginId}' cryptographic signature verification failed for key '{keyId}'.");
             }
         }
+    }
+
+    /// <summary>Builds the canonical UTF-8 payload signed by commercial license issuers (Audit E09).</summary>
+    public static string BuildLicensePayload(PluginLicenseToken token)
+    {
+        ArgumentNullException.ThrowIfNull(token);
+        string entitlements = token.Entitlements is { Count: > 0 }
+            ? string.Join(",", token.Entitlements.OrderBy(static e => e, StringComparer.Ordinal))
+            : string.Empty;
+        return string.Join('\n',
+            "mxengine-license-v1",
+            token.LicenseId,
+            token.PluginId,
+            token.IssuerKeyId,
+            token.IssuedUtc.ToUniversalTime().ToString("O"),
+            token.ExpiresUtc.ToUniversalTime().ToString("O"),
+            token.VersionRange ?? string.Empty,
+            token.MachineFingerprint ?? string.Empty,
+            entitlements);
+    }
+
+    private static PluginLicenseToken? VerifyLicenseAndRevocation(
+        PluginManifest manifest,
+        string pluginDirectory,
+        string rootDirWithSep,
+        PluginLoadOptions? options)
+    {
+        if (!string.IsNullOrWhiteSpace(manifest.SignerKeyId) &&
+            options?.RevokedKeyIds is not null &&
+            options.RevokedKeyIds.Contains(manifest.SignerKeyId))
+        {
+            throw new UnauthorizedAccessException(
+                $"Plugin '{manifest.PluginId}' signerKeyId '{manifest.SignerKeyId}' is revoked (Audit E09).");
+        }
+
+        string relPath = string.IsNullOrWhiteSpace(manifest.LicenseFile) ? "license.json" : manifest.LicenseFile;
+        string fullPath = Path.GetFullPath(Path.Combine(pluginDirectory, relPath));
+        if (!fullPath.StartsWith(rootDirWithSep, PathComparison))
+        {
+            throw new UnauthorizedAccessException(
+                $"Plugin '{manifest.PluginId}' licenseFile '{relPath}' escapes plugin directory.");
+        }
+
+        bool fileExists = File.Exists(fullPath);
+        if (!fileExists)
+        {
+            if (options?.RequireValidLicense == true)
+            {
+                throw new UnauthorizedAccessException(
+                    $"Plugin '{manifest.PluginId}' requires a valid offline license token at '{relPath}' (Audit E09).");
+            }
+            return null;
+        }
+
+        JsonObject obj;
+        try
+        {
+            obj = JsonNode.Parse(File.ReadAllText(fullPath))?.AsObject()
+                ?? throw new UnauthorizedAccessException($"Plugin '{manifest.PluginId}' license file is not a valid JSON object.");
+        }
+        catch (JsonException ex)
+        {
+            throw new UnauthorizedAccessException($"Plugin '{manifest.PluginId}' failed to parse license JSON: {ex.Message}", ex);
+        }
+
+        int licVer = TryGetInt(obj, "licenseVersion", "license_version") ?? 0;
+        if (licVer != 1)
+        {
+            throw new UnauthorizedAccessException($"Plugin '{manifest.PluginId}' unsupported licenseVersion {licVer} (expected 1).");
+        }
+
+        string licenseId = GetString(obj, "licenseId", "license_id") ?? string.Empty;
+        string pluginId = GetString(obj, "pluginId", "plugin_id") ?? string.Empty;
+        string issuerKeyId = GetString(obj, "issuerKeyId", "issuer_key_id") ?? string.Empty;
+        string? issuedRaw = GetString(obj, "issuedUtc", "issued_utc");
+        string? expiresRaw = GetString(obj, "expiresUtc", "expires_utc");
+        string signature = GetString(obj, "signature") ?? string.Empty;
+        string? versionRange = GetString(obj, "versionRange", "version_range");
+        string? machineFp = GetString(obj, "machineFingerprint", "machine_fingerprint");
+        IReadOnlyList<string>? entitlements = GetStringArray(obj, "entitlements");
+
+        if (string.IsNullOrWhiteSpace(licenseId) ||
+            string.IsNullOrWhiteSpace(pluginId) ||
+            string.IsNullOrWhiteSpace(issuerKeyId) ||
+            string.IsNullOrWhiteSpace(signature) ||
+            !DateTimeOffset.TryParse(issuedRaw, out DateTimeOffset issuedUtc) ||
+            !DateTimeOffset.TryParse(expiresRaw, out DateTimeOffset expiresUtc))
+        {
+            throw new UnauthorizedAccessException($"Plugin '{manifest.PluginId}' license token is missing required fields.");
+        }
+
+        if (!string.Equals(pluginId, manifest.PluginId, StringComparison.Ordinal))
+        {
+            throw new UnauthorizedAccessException(
+                $"License '{licenseId}' is scoped to plugin '{pluginId}', not '{manifest.PluginId}'.");
+        }
+
+        if (options?.RevokedLicenseIds is not null && options.RevokedLicenseIds.Contains(licenseId))
+        {
+            throw new UnauthorizedAccessException($"Plugin '{manifest.PluginId}' license '{licenseId}' has been revoked by CRL (Audit E09).");
+        }
+
+        if (options?.RevokedKeyIds is not null && options.RevokedKeyIds.Contains(issuerKeyId))
+        {
+            throw new UnauthorizedAccessException($"Plugin '{manifest.PluginId}' license issuerKeyId '{issuerKeyId}' has been revoked by CRL (Audit E09).");
+        }
+
+        DateTimeOffset now = options?.EvaluationTimeUtc ?? DateTimeOffset.UtcNow;
+        if (now < issuedUtc)
+        {
+            throw new UnauthorizedAccessException($"Plugin '{manifest.PluginId}' license '{licenseId}' is not valid before {issuedUtc:O}.");
+        }
+        if (now > expiresUtc)
+        {
+            throw new UnauthorizedAccessException($"Plugin '{manifest.PluginId}' license '{licenseId}' expired at {expiresUtc:O}.");
+        }
+
+        if (!string.IsNullOrWhiteSpace(versionRange) &&
+            !SatisfiesRange(manifest.Version, versionRange))
+        {
+            throw new UnauthorizedAccessException(
+                $"Plugin '{manifest.PluginId}' version '{manifest.Version}' does not satisfy licensed versionRange '{versionRange}'.");
+        }
+
+        if (!string.IsNullOrWhiteSpace(machineFp))
+        {
+            if (string.IsNullOrWhiteSpace(options?.HostMachineFingerprint) ||
+                !CryptographicOperations.FixedTimeEquals(
+                    Encoding.UTF8.GetBytes(machineFp.Trim().ToLowerInvariant()),
+                    Encoding.UTF8.GetBytes(options.HostMachineFingerprint.Trim().ToLowerInvariant())))
+            {
+                throw new UnauthorizedAccessException(
+                    $"Plugin '{manifest.PluginId}' license '{licenseId}' is bound to a different machine fingerprint (Audit E09).");
+            }
+        }
+
+        IReadOnlyDictionary<string, string>? issuerKeys = options?.TrustedLicenseIssuerKeysPem ?? options?.TrustedPublicKeysPem;
+        bool mustVerifySig = options?.RequireValidLicense == true || issuerKeys is { Count: > 0 };
+        var token = new PluginLicenseToken(
+            licVer, licenseId, pluginId, issuerKeyId, issuedUtc, expiresUtc, signature, versionRange, machineFp, entitlements);
+
+        if (mustVerifySig)
+        {
+            if (issuerKeys is null || !issuerKeys.TryGetValue(issuerKeyId, out string? pem))
+            {
+                throw new UnauthorizedAccessException(
+                    $"Plugin '{manifest.PluginId}' license issuerKeyId '{issuerKeyId}' is not in the trusted license issuer key store.");
+            }
+            string payload = BuildLicensePayload(token);
+            if (!VerifyPluginSignature(payload, token.Signature, pem))
+            {
+                throw new UnauthorizedAccessException(
+                    $"Plugin '{manifest.PluginId}' license '{licenseId}' signature verification failed for issuer '{issuerKeyId}'.");
+            }
+        }
+
+        return token;
     }
 
     private static Dictionary<string, ComfyNodeMapping>? ParseComfyMappings(JsonObject obj)

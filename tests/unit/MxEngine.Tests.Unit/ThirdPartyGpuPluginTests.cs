@@ -314,6 +314,142 @@ public sealed class ThirdPartyGpuPluginTests
             Assert.Contains("--require-signed-plugins", forwarded, StringComparison.Ordinal);
             Assert.Contains("--trusted-plugin-keys \"/etc/mxengine/keys.json\"", forwarded, StringComparison.Ordinal);
             Assert.Contains("--allowed-plugin-permissions \"nodes.register,native.ptx\"", forwarded, StringComparison.Ordinal);
+
+            // 5. Verify E09 commercial license + CRL flags are also forwarded!
+            string forwardedLic = MxEngine.Server.Program.BuildWorkerArguments([
+                "--require-plugin-license",
+                "--trusted-license-keys", "/etc/mxengine/lic-keys.json",
+                "--revoked-plugin-keys", "old-key-1",
+                "--revoked-license-ids", "LIC-999",
+                "--machine-fingerprint", "hw-fp-abc",
+            ]);
+            Assert.Contains("--require-plugin-license", forwardedLic, StringComparison.Ordinal);
+            Assert.Contains("--trusted-license-keys \"/etc/mxengine/lic-keys.json\"", forwardedLic, StringComparison.Ordinal);
+            Assert.Contains("--revoked-plugin-keys \"old-key-1\"", forwardedLic, StringComparison.Ordinal);
+            Assert.Contains("--revoked-license-ids \"LIC-999\"", forwardedLic, StringComparison.Ordinal);
+            Assert.Contains("--machine-fingerprint \"hw-fp-abc\"", forwardedLic, StringComparison.Ordinal);
+        }
+        finally
+        {
+            try { Directory.Delete(dir, recursive: true); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        }
+    }
+
+    [Fact]
+    public void PluginSecurity_CommercialOfflineLicense_ExpiryMachineBindingAndCrlRevocation()
+    {
+        // Audit E09: offline commercial plugin license token + machine binding + expiration + CRL revocation!
+        string sourceDll = Path.Combine(AppContext.BaseDirectory, "MxEngine.GpuModelTestPlugin.dll");
+        Assert.True(File.Exists(sourceDll));
+
+        string dir = Path.Combine(Path.GetTempPath(), $"mx_lic_e09_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(dir);
+        try
+        {
+            string dstDll = Path.Combine(dir, "MxEngine.GpuModelTestPlugin.dll");
+            File.Copy(sourceDll, dstDll);
+            File.WriteAllText(Path.Combine(dir, "plugin.json"), JsonSerializer.Serialize(new Dictionary<string, object?>
+            {
+                ["manifestVersion"] = 1,
+                ["pluginId"] = "com.vendor.commercial-model",
+                ["version"] = "1.2.0",
+                ["entryAssembly"] = "MxEngine.GpuModelTestPlugin.dll",
+            }));
+
+            using ECDsa issuer = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+            string issuerPub = issuer.ExportSubjectPublicKeyInfoPem();
+            var issued = new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
+            var expires = new DateTimeOffset(2027, 1, 1, 0, 0, 0, TimeSpan.Zero);
+            var evalNow = new DateTimeOffset(2026, 6, 1, 0, 0, 0, TimeSpan.Zero);
+
+            var baseOpts = new PluginLoadOptions
+            {
+                RequireValidLicense = true,
+                TrustedLicenseIssuerKeysPem = new Dictionary<string, string>(StringComparer.Ordinal) { ["issuer-1"] = issuerPub },
+                HostMachineFingerprint = "gpu-host-sha256-deadbeef",
+                EvaluationTimeUtc = evalNow,
+            };
+
+            // 1. Missing license.json -> REJECTED
+            Assert.Throws<UnauthorizedAccessException>(() => PluginLoader.LoadFromDirectory(dir, baseOpts));
+
+            // 2. Valid signed license.json -> PASSES with VerifiedLicense populated!
+            var unsignedToken = new PluginLicenseToken(
+                LicenseVersion: 1,
+                LicenseId: "LIC-2026-0001",
+                PluginId: "com.vendor.commercial-model",
+                IssuerKeyId: "issuer-1",
+                IssuedUtc: issued,
+                ExpiresUtc: expires,
+                Signature: string.Empty,
+                VersionRange: ">=1.0.0 <2.0.0",
+                MachineFingerprint: "gpu-host-sha256-deadbeef",
+                Entitlements: ["commercial", "pro_dit"]);
+            string licPayload = PluginLoader.BuildLicensePayload(unsignedToken);
+            string licSig = Convert.ToBase64String(issuer.SignData(Encoding.UTF8.GetBytes(licPayload), HashAlgorithmName.SHA256));
+
+            File.WriteAllText(Path.Combine(dir, "license.json"), JsonSerializer.Serialize(new Dictionary<string, object?>
+            {
+                ["licenseVersion"] = 1,
+                ["licenseId"] = unsignedToken.LicenseId,
+                ["pluginId"] = unsignedToken.PluginId,
+                ["issuerKeyId"] = unsignedToken.IssuerKeyId,
+                ["issuedUtc"] = issued.ToString("O"),
+                ["expiresUtc"] = expires.ToString("O"),
+                ["versionRange"] = unsignedToken.VersionRange,
+                ["machineFingerprint"] = unsignedToken.MachineFingerprint,
+                ["entitlements"] = unsignedToken.Entitlements,
+                ["signature"] = licSig,
+            }));
+
+            using (LoadedPlugin ok = PluginLoader.LoadFromDirectory(dir, baseOpts))
+            {
+                Assert.NotNull(ok.VerifiedLicense);
+                Assert.Equal("LIC-2026-0001", ok.VerifiedLicense!.LicenseId);
+                Assert.Contains("pro_dit", ok.VerifiedLicense.Entitlements!);
+            }
+
+            // 3. Expired license -> REJECTED
+            var expiredOpts = new PluginLoadOptions
+            {
+                RequireValidLicense = true,
+                TrustedLicenseIssuerKeysPem = baseOpts.TrustedLicenseIssuerKeysPem,
+                HostMachineFingerprint = baseOpts.HostMachineFingerprint,
+                EvaluationTimeUtc = new DateTimeOffset(2027, 2, 1, 0, 0, 0, TimeSpan.Zero),
+            };
+            Assert.Throws<UnauthorizedAccessException>(() => PluginLoader.LoadFromDirectory(dir, expiredOpts));
+
+            // 4. Wrong machine fingerprint -> REJECTED
+            var wrongMachineOpts = new PluginLoadOptions
+            {
+                RequireValidLicense = true,
+                TrustedLicenseIssuerKeysPem = baseOpts.TrustedLicenseIssuerKeysPem,
+                HostMachineFingerprint = "other-host-0000",
+                EvaluationTimeUtc = evalNow,
+            };
+            Assert.Throws<UnauthorizedAccessException>(() => PluginLoader.LoadFromDirectory(dir, wrongMachineOpts));
+
+            // 5. Revoked licenseId in CRL -> REJECTED
+            var revokedLicOpts = new PluginLoadOptions
+            {
+                RequireValidLicense = true,
+                TrustedLicenseIssuerKeysPem = baseOpts.TrustedLicenseIssuerKeysPem,
+                HostMachineFingerprint = baseOpts.HostMachineFingerprint,
+                EvaluationTimeUtc = evalNow,
+                RevokedLicenseIds = new HashSet<string>(["LIC-2026-0001"]),
+            };
+            Assert.Throws<UnauthorizedAccessException>(() => PluginLoader.LoadFromDirectory(dir, revokedLicOpts));
+
+            // 6. Revoked issuerKeyId in CRL -> REJECTED
+            var revokedKeyOpts = new PluginLoadOptions
+            {
+                RequireValidLicense = true,
+                TrustedLicenseIssuerKeysPem = baseOpts.TrustedLicenseIssuerKeysPem,
+                HostMachineFingerprint = baseOpts.HostMachineFingerprint,
+                EvaluationTimeUtc = evalNow,
+                RevokedKeyIds = new HashSet<string>(["issuer-1"]),
+            };
+            Assert.Throws<UnauthorizedAccessException>(() => PluginLoader.LoadFromDirectory(dir, revokedKeyOpts));
         }
         finally
         {

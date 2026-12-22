@@ -82,6 +82,11 @@ public static class Program
         AppendSwitchFlag("--require-signed-plugins");
         AppendValueFlag("--trusted-plugin-keys");
         AppendValueFlag("--allowed-plugin-permissions");
+        AppendSwitchFlag("--require-plugin-license");
+        AppendValueFlag("--trusted-license-keys");
+        AppendValueFlag("--revoked-plugin-keys");
+        AppendValueFlag("--revoked-license-ids");
+        AppendValueFlag("--machine-fingerprint");
         return workerArgs;
     }
 

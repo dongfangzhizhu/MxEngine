@@ -23,7 +23,11 @@ find_package(CUDAToolkit REQUIRED)
 add_library(mxengine_native SHARED
   src/core/mx_ctx.cpp
   src/alloc/mx_alloc.cpp
-  src/plan/mx_plan.cpp
+  src/plan/mx_plan_core.cpp
+  src/plan/mx_plan_execute.cpp
+  src/plan/mx_plan_ops_core.cpp
+  src/plan/mx_plan_ops_media.cpp
+  src/plan/mx_plan_extensions.cpp
   src/platform/mx_platform.cpp
   src/kernels/norm/rmsnorm.cu
   src/kernels/act/situ.cu
