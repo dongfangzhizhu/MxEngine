@@ -34,13 +34,10 @@ public sealed class ZImageNunchakuEndToEndTests
         return ctx;
     }
 
-    private static string? ResolveNunchakuPath()
-    {
-        string? root = Environment.GetEnvironmentVariable("MXENGINE_MODELS_ROOT");
-        if (string.IsNullOrWhiteSpace(root)) root = @"E:\baskup";
-        string path = Path.Combine(root, "ComfyUI_Z-Image-Nunchaku", "ComfyUI", "models", "diffusion_models", "svdq-int4_r32-z-image-turbo.safetensors");
-        return File.Exists(path) ? path : null;
-    }
+    private static string? ResolveNunchakuPath() =>
+        GpuTestSupport.ResolveModelFile(
+            "ComfyUI_Z-Image-Nunchaku/ComfyUI/models/diffusion_models",
+            "svdq-int4_r32-z-image-turbo.safetensors");
 
     [Fact]
     public void ZImageNunchakuPlugin_LoadsTwoNodesAndComfyMappings()

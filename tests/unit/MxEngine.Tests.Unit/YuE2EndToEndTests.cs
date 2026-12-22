@@ -38,13 +38,11 @@ public sealed class YuE2EndToEndTests
         return ctx;
     }
 
-    private static string? ResolveYuE2ModelsDir()
-    {
-        string? root = Environment.GetEnvironmentVariable("MXENGINE_MODELS_ROOT");
-        if (string.IsNullOrWhiteSpace(root)) root = @"E:\baskup";
-        string dir = Path.Combine(root, "ComfyUI_YuE2", "ComfyUI", "models");
-        return Directory.Exists(dir) ? dir : null;
-    }
+    private static string? ResolveYuE2ModelsDir() =>
+        GpuTestSupport.ResolveModelsDir(
+            "ComfyUI_YuE2/ComfyUI/models",
+            "checkpoints/yue2_3b_int8_convrot.safetensors",
+            "audio_encoders/sheetsage2_bf16.safetensors");
 
     [Fact]
     public void YuE2Plugin_LoadsThreeNodesAndComfyMappings()

@@ -62,6 +62,9 @@ bench/*.png
 .tmp/
 /output/
 /output_preset_test/
+plugins/*/probe/last-run*.txt
+plugins/*/probe/catalog.json
+plugins/*/probe/importer-result*.json
 
 # Small deterministic ACE golden fixtures required by unit tests
 !tools/golden/ace/*.npz

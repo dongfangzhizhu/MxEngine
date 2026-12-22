@@ -28,12 +28,24 @@ internal static class GpuTestSupport
         return null;
     }
 
-    /// <summary>Candidate model roots: MXENGINE_MODELS_ROOT, repo parent directory, and legacy E:\baskup fallback.</summary>
+    /// <summary>
+    /// Candidate model roots resolved solely from environment variables (<c>MXENGINE_MODELS_ROOT</c>,
+    /// <c>MXENGINE_EXTRA_MODEL_ROOTS</c>) and repository parent directories — zero hardcoded machine paths (Audit P2-05).
+    /// </summary>
     public static IReadOnlyList<string> CandidateModelsRoots()
     {
         var roots = new List<string>();
         string? env = Environment.GetEnvironmentVariable("MXENGINE_MODELS_ROOT");
-        if (!string.IsNullOrWhiteSpace(env)) roots.Add(env);
+        if (!string.IsNullOrWhiteSpace(env)) roots.Add(env.Trim());
+
+        string? extra = Environment.GetEnvironmentVariable("MXENGINE_EXTRA_MODEL_ROOTS");
+        if (!string.IsNullOrWhiteSpace(extra))
+        {
+            foreach (string part in extra.Split([Path.PathSeparator, ';'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            {
+                roots.Add(part);
+            }
+        }
 
         string? repo = FindRepoRoot();
         if (repo is not null)
@@ -42,9 +54,6 @@ internal static class GpuTestSupport
             roots.Add(Path.GetFullPath(Path.Combine(repo, "..", "..")));
         }
 
-        roots.Add(OperatingSystem.IsWindows() ? @"E:\baskup" : "/mnt/e/baskup");
-        roots.Add(OperatingSystem.IsWindows() ? @"C:\AI_Models\LongCat" : "/mnt/c/AI_Models/LongCat");
-        roots.Add(OperatingSystem.IsWindows() ? @"C:\AI_Models" : "/mnt/c/AI_Models");
         return roots.Where(Directory.Exists).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
     }
 

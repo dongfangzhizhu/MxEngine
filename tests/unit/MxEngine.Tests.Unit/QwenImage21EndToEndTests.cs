@@ -37,13 +37,12 @@ public sealed class QwenImage21EndToEndTests
         return ctx;
     }
 
-    private static string? ResolveQwenImageModelsDir()
-    {
-        string? root = Environment.GetEnvironmentVariable("MXENGINE_MODELS_ROOT");
-        if (string.IsNullOrWhiteSpace(root)) root = @"E:\baskup";
-        string dir = Path.Combine(root, "ComfyUI_Qwen-Image-2.1", "ComfyUI", "models");
-        return Directory.Exists(dir) ? dir : null;
-    }
+    private static string? ResolveQwenImageModelsDir() =>
+        GpuTestSupport.ResolveModelsDir(
+            "ComfyUI_Qwen-Image-2.1/ComfyUI/models",
+            "text_encoders/qwen3vl_8b_int8_convrot.safetensors",
+            "diffusion_models/qwen_image_2.1_int8_convrot.safetensors",
+            "vae/qwen_image_2.1_vae_bf16.safetensors");
 
     [Fact]
     public void QwenImagePlugin_LoadsFiveNodesAndComfyMappings()

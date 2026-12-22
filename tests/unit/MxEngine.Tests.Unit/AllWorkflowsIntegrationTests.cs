@@ -117,11 +117,10 @@ public sealed class AllWorkflowsIntegrationTests
     [Fact]
     public void EndToEndWorkerGraph_ZImageNunchakuSvdqInt4_GeneratesRealPngOnGpu()
     {
-        string root = Environment.GetEnvironmentVariable("MXENGINE_MODELS_ROOT") ?? @"E:\baskup";
-        string svdqPath = Path.Combine(root, "ComfyUI_Z-Image-Nunchaku", "ComfyUI", "models", "diffusion_models", "svdq-int4_r32-z-image-turbo.safetensors");
-        string tePath = Path.Combine(root, "ComfyUI_Z-Image-V6", "ComfyUI", "models", "text_encoders", "qwen_3_4b.safetensors");
-        string vaePath = Path.Combine(root, "ComfyUI_Z-Image-V6", "ComfyUI", "models", "vae", "ae.safetensors");
-        if (!File.Exists(svdqPath) || !File.Exists(tePath) || !File.Exists(vaePath))
+        string? svdqPath = GpuTestSupport.ResolveModelFile("ComfyUI_Z-Image-Nunchaku/ComfyUI/models/diffusion_models", "svdq-int4_r32-z-image-turbo.safetensors");
+        string? tePath = GpuTestSupport.ResolveModelFile("ComfyUI_Z-Image-V6/ComfyUI/models/text_encoders", "qwen_3_4b.safetensors");
+        string? vaePath = GpuTestSupport.ResolveModelFile("ComfyUI_Z-Image-V6/ComfyUI/models/vae", "ae.safetensors");
+        if (svdqPath is null || tePath is null || vaePath is null)
         {
             if (GpuTestSupport.RequireWeights) Assert.Fail("Missing Z-Image Nunchaku/TE/VAE weights.");
             _output.WriteLine("Skipping Z-Image Nunchaku E2E Worker graph test: weights not present.");

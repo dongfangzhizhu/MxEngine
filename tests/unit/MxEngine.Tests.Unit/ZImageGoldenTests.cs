@@ -39,16 +39,11 @@ public sealed class ZImageGoldenTests
         return ctx;
     }
 
-    private static string? ResolveZImageModelsDir()
-    {
-        string? root = Environment.GetEnvironmentVariable("MXENGINE_MODELS_ROOT");
-        if (string.IsNullOrWhiteSpace(root))
-        {
-            root = @"E:\baskup";
-        }
-        string dir = Path.Combine(root, "ComfyUI_Z-Image-V6", "ComfyUI", "models");
-        return Directory.Exists(dir) ? dir : null;
-    }
+    private static string? ResolveZImageModelsDir() =>
+        GpuTestSupport.ResolveModelsDir(
+            "ComfyUI_Z-Image-V6/ComfyUI/models",
+            "text_encoders/qwen_3_4b.safetensors",
+            "vae/ae.safetensors");
 
     [Fact]
     public void Qwen3_4B_SharedTextEncoder_MatchesPyTorchGolden()

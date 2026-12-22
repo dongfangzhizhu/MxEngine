@@ -12,7 +12,9 @@ from safetensors.torch import load_file
 from transformers import Qwen3Config, Qwen3Model
 from diffusers import AutoencoderKL
 
-MODELS_ROOT = os.environ.get("MXENGINE_MODELS_ROOT", r"E:\baskup")
+MODELS_ROOT = os.environ.get("MXENGINE_MODELS_ROOT", "")
+if not MODELS_ROOT:
+    raise SystemExit("Set MXENGINE_MODELS_ROOT to the directory containing ComfyUI_Z-Image-V6.")
 ZIMAGE_MODELS = os.path.join(MODELS_ROOT, "ComfyUI_Z-Image-V6", "ComfyUI", "models")
 OUT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "zimage")
 os.makedirs(OUT_DIR, exist_ok=True)

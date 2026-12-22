@@ -37,13 +37,10 @@ public sealed class ZImageControlNetEndToEndTests
         return ctx;
     }
 
-    private static string? ResolveControlNetPath()
-    {
-        string? root = Environment.GetEnvironmentVariable("MXENGINE_MODELS_ROOT");
-        if (string.IsNullOrWhiteSpace(root)) root = @"E:\baskup";
-        string path = Path.Combine(root, "ComfyUI_Z-Image-Controlnet", "ComfyUI", "models", "model_patches", "Z-Image-Turbo-Fun-Controlnet-Union.safetensors");
-        return File.Exists(path) ? path : null;
-    }
+    private static string? ResolveControlNetPath() =>
+        GpuTestSupport.ResolveModelFile(
+            "ComfyUI_Z-Image-Controlnet/ComfyUI/models/model_patches",
+            "Z-Image-Turbo-Fun-Controlnet-Union.safetensors");
 
     [Fact]
     public void ZImageControlNetPlugin_LoadsThreeNodesAndRunsCannyPreprocessor()
@@ -136,10 +133,10 @@ public sealed class ZImageControlNetEndToEndTests
         // residual stream during pure-GPU sampling (not discarded), and that distinct control images produce
         // distinct guided latents.
         string? cnPath = ResolveControlNetPath();
-        string? root = Environment.GetEnvironmentVariable("MXENGINE_MODELS_ROOT");
-        if (string.IsNullOrWhiteSpace(root)) root = @"E:\baskup";
-        string ditPath = Path.Combine(root, "ComfyUI_Z-Image-Nunchaku", "ComfyUI", "models", "diffusion_models", "svdq-int4_r32-z-image-turbo.safetensors");
-        if (cnPath is null || !File.Exists(ditPath))
+        string? ditPath = GpuTestSupport.ResolveModelFile(
+            "ComfyUI_Z-Image-Nunchaku/ComfyUI/models/diffusion_models",
+            "svdq-int4_r32-z-image-turbo.safetensors");
+        if (cnPath is null || ditPath is null)
         {
             if (GpuTestSupport.RequireWeights) Assert.Fail("Z-Image ControlNet or Nunchaku DiT weights missing.");
             _output.WriteLine("Skipping Z-Image ControlNet residual injection GPU test: weights not present.");
