@@ -560,6 +560,19 @@ public sealed class NodeExecutionContext
         return false;
     }
 
+    /// <summary>Resolves an optional host service registered for the current execution.</summary>
+    public bool TryGetService<TService>(out TService? service)
+        where TService : class
+    {
+        if (_services.TryGetValue(typeof(TService), out object? svc) && svc is TService typed)
+        {
+            service = typed;
+            return true;
+        }
+        service = null;
+        return false;
+    }
+
     /// <summary>Resolves a host service registered for the current execution.</summary>
     public TService GetRequiredService<TService>()
         where TService : class

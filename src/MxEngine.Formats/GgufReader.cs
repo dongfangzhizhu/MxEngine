@@ -60,6 +60,7 @@ public sealed record GgufTensorEntry(
     {
         GgmlType.F32 => ElementCount * 4,
         GgmlType.F16 or GgmlType.BF16 => ElementCount * 2,
+        GgmlType.Q40 => (ElementCount / 32) * 18,
         GgmlType.Q4K => (ElementCount / 256) * 144,
         GgmlType.Q6K => (ElementCount / 256) * 210,
         GgmlType.Q5K => (ElementCount / 256) * 176,

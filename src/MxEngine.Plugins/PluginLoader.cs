@@ -337,6 +337,22 @@ public sealed class PluginHost : IDisposable
         return null;
     }
 
+    /// <summary>Returns the verified execution scope for the plugin that owns <paramref name="nodeTypeId"/>, or <c>null</c> for built-in nodes (Audit F04).</summary>
+    public PluginExecutionScope? GetScopeForNodeType(string nodeTypeId)
+    {
+        if (string.IsNullOrWhiteSpace(nodeTypeId)) return null;
+        foreach (LoadedPlugin plugin in _plugins)
+        {
+            if (plugin.NodeFactories.ContainsKey(nodeTypeId))
+            {
+                var perms = new HashSet<string>(plugin.Manifest.Permissions ?? [], StringComparer.Ordinal);
+                var ptxIds = new HashSet<string>(plugin.ResolvedPtxModules.Select(static p => p.ModuleId), StringComparer.Ordinal);
+                return new PluginExecutionScope(plugin.Manifest.PluginId, perms, ptxIds);
+            }
+        }
+        return null;
+    }
+
     /// <summary>Returns the aggregate verified scope across all loaded plugins (Audit E01).</summary>
     public PluginExecutionScope GetAggregateVerifiedScope()
     {

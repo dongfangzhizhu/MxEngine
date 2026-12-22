@@ -57,19 +57,24 @@ public sealed class ZImageApplyDiffsynthControlNetNode : NodeBase
         ImagePayload image = context.GetInput<ImagePayload>("image");
         float strength = context.TryGetInput<float>("strength", out float s) ? s : 0.8f;
 
-        var wrapped = new ConfiguredModelHandle(
-            model,
-            "z_image_controlnet_union",
-            new Dictionary<string, object?>
-            {
-                ["controlnet_patch_path"] = patchPath,
-                ["controlnet_strength"] = strength,
-                ["control_image"] = image,
-                ["control_vae"] = vae,
-                ["control_image_width"] = image.Width,
-                ["control_image_height"] = image.Height,
-                ["control_vae_fingerprint"] = vae.Fingerprint,
-            });
+        IGpuComputeService? gpu = context.TryGetService<IGpuComputeService>(out IGpuComputeService? g) ? g : null;
+        var parameters = new Dictionary<string, object?>
+        {
+            ["controlnet_patch_path"] = patchPath,
+            ["controlnet_strength"] = strength,
+            ["control_image"] = image,
+            ["control_vae"] = vae,
+            ["control_image_width"] = image.Width,
+            ["control_image_height"] = image.Height,
+            ["control_vae_fingerprint"] = vae.Fingerprint,
+        };
+        if (gpu is not null && !string.IsNullOrWhiteSpace(patchPath))
+        {
+            // Audit F01: wire ZImageControlNetPluginModel into live production graph execution via IGpuComputeService!
+            parameters["controlnet_hint_provider"] = new ZImageControlNetPluginHintProvider(gpu, patchPath);
+        }
+
+        var wrapped = new ConfiguredModelHandle(model, "z_image_controlnet_union", parameters);
         return new Dictionary<string, object?>(StringComparer.Ordinal) { ["model"] = wrapped };
     }
 }

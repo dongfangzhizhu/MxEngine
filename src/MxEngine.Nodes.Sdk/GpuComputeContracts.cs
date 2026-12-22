@@ -27,6 +27,21 @@ public enum GpuDType
     BlockQuant = 11,
 }
 
+/// <summary>Community GGUF quantization formats with native CUDA dequantization kernels (Audit F05).</summary>
+public enum GgufQuantType
+{
+    /// <summary>GGML Q4_0 (32 elements / 18 bytes).</summary>
+    Q40 = 2,
+    /// <summary>GGML Q8_0 (32 elements / 34 bytes).</summary>
+    Q80 = 8,
+    /// <summary>GGML Q4_K / Q4_K_M (256 elements / 144 bytes).</summary>
+    Q4K = 12,
+    /// <summary>GGML Q5_K / Q5_K_M (256 elements / 176 bytes).</summary>
+    Q5K = 13,
+    /// <summary>GGML Q6_K (256 elements / 210 bytes).</summary>
+    Q6K = 14,
+}
+
 /// <summary>GPU memory pool selector matching the L0 3-pool allocator (AGENTS.md A-18).</summary>
 public enum GpuMemoryPool
 {
@@ -188,6 +203,9 @@ public interface IGpuPlanBuilder : IDisposable
     /// <summary>Copies a strided BF16 submatrix slice (e.g. splitting fused QKV or gate_up projections).</summary>
     void AddCopySubmatrix(IGpuBuffer src, IGpuBuffer y, int rows, int cols, int srcStrideCols, int srcRowOffset, int srcColOffset, int segmentId = 0);
 
+    /// <summary>Splits a fused <c>[rows, 3 * hiddenDim]</c> BF16 QKV tensor into contiguous Q, K, and V buffers.</summary>
+    void AddSplitQkv(IGpuBuffer qkv, IGpuBuffer q, IGpuBuffer k, IGpuBuffer v, int rows, int hiddenDim, int segmentId = 0);
+
     // --- Embeddings, RoPE, Attention & KV-Cache ---
 
     /// <summary>Appends a BF16 token embedding table lookup.</summary>
@@ -288,6 +306,14 @@ public interface IGpuPlanBuilder : IDisposable
 
     /// <summary>Appends a GGUF <c>Q4_K_M</c> super-block dequantization op to BF16 (Audit E12).</summary>
     void AddDequantQ4KM(IGpuBuffer blocksU8, IGpuBuffer outBf16, long numBlocks, int segmentId = 0);
+
+    /// <summary>Appends a community GGUF (<c>Q4_0</c>/<c>Q8_0</c>/<c>Q4_K</c>/<c>Q5_K</c>/<c>Q6_K</c>) dequantization op to BF16 (Audit F05).</summary>
+    void AddDequantGguf(IGpuBuffer blocksU8, IGpuBuffer outBf16, long numBlocks, GgufQuantType quantType, int segmentId = 0);
+
+    /// <summary>Appends a native OCP FP8 E4M3 or IEEE FP8 E5M2 to BF16 dequantization op with optional scalar/per-row FP32 scale (Audit F02).</summary>
+    void AddDequantFp8(
+        IGpuBuffer srcFp8, IGpuBuffer? scaleF32, IGpuBuffer outBf16,
+        int rows, int cols, GpuDType fp8DType = GpuDType.Fp8E4M3, int scaleMode = 0, int segmentId = 0);
 
     /// <summary>Appends an SVDQuant INT4 group-scaled dequantization op to BF16 (Audit E12).</summary>
     void AddSvdqInt4DequantBf16(
@@ -410,4 +436,32 @@ public interface IGpuComputeService
 
     /// <summary>Scales a BF16 device tensor on GPU (zero host round-trips).</summary>
     void SamplerScaleBf16(IGpuBuffer srcBf16, IGpuBuffer dstBf16, float scale, long count);
+}
+
+/// <summary>
+/// Generic SDK contract for per-node plugin GPU compute permission scoping inside <c>GraphExecutor</c> (Audit F04).
+/// Ensures each plugin's <see cref="NodeBase"/> receives its own granted <c>native.ptx</c>/<c>native.ops</c> scope
+/// without leaking privileges to sibling plugins.
+/// </summary>
+public interface INodeGpuComputeScopeResolver
+{
+    /// <summary>Resolves the permission-scoped <see cref="IGpuComputeService"/> for the plugin owning <paramref name="nodeTypeId"/>.</summary>
+    IGpuComputeService ResolveForNodeType(string nodeTypeId);
+}
+
+/// <summary>
+/// Generic SDK contract for ControlNet / structural hint provider plugins operating purely via
+/// <see cref="IGpuComputeService"/> (AGENTS.md A-02, A-03, Audit F01).
+/// </summary>
+public interface IControlNetHintProvider : IDisposable
+{
+    /// <summary>Gets the model patch file path.</summary>
+    string PatchPath { get; }
+
+    /// <summary>Computes scaled BF16 control hints for a diffusion step at noise level <paramref name="sigma"/>.</summary>
+    ushort[] ComputeHints(
+        LatentPayload controlLatent,
+        int paddedSeqLen,
+        float sigma,
+        float strength);
 }

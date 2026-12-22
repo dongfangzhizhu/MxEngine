@@ -236,3 +236,90 @@ public sealed class ZImageControlNetPluginModel : IDisposable
         _weights.Dispose();
     }
 }
+
+/// <summary>
+/// Production <see cref="IControlNetHintProvider"/> wired directly into <see cref="ZImageApplyDiffsynthControlNetNode"/>
+/// so ControlNet Union runs end-to-end through the official plugin's <see cref="IGpuComputeService"/> (Audit F01).
+/// </summary>
+public sealed class ZImageControlNetPluginHintProvider : IControlNetHintProvider
+{
+    private readonly IGpuComputeService _gpu;
+    private readonly string _patchPath;
+    private ZImageControlNetPluginModel? _cachedModel;
+    private (int HTok, int WTok, int PaddedSeq) _cachedShape;
+    private bool _disposed;
+
+    /// <summary>Creates a production ControlNet Union hint provider backed by <see cref="ZImageControlNetPluginModel"/>.</summary>
+    public ZImageControlNetPluginHintProvider(IGpuComputeService gpu, string patchPath)
+    {
+        _gpu = gpu ?? throw new ArgumentNullException(nameof(gpu));
+        _patchPath = patchPath ?? throw new ArgumentNullException(nameof(patchPath));
+    }
+
+    /// <inheritdoc />
+    public string PatchPath => _patchPath;
+
+    /// <inheritdoc />
+    public ushort[] ComputeHints(LatentPayload controlLatent, int paddedSeqLen, float sigma, float strength)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentNullException.ThrowIfNull(controlLatent);
+
+        int hTok = Math.Max(1, controlLatent.Height / 2);
+        int wTok = Math.Max(1, controlLatent.Width / 2);
+        var shape = (hTok, wTok, paddedSeqLen);
+        if (_cachedModel is null || _cachedShape != shape)
+        {
+            _cachedModel?.Dispose();
+            _cachedModel = ZImageControlNetPluginModel.LoadAndCompile(_gpu, _patchPath, hTok, wTok, paddedSeqLen, enableCudaGraph: true);
+            _cachedShape = shape;
+        }
+
+        ushort[] patches = PatchifyControlLatent(controlLatent.Data, controlLatent.Height, controlLatent.Width, paddedSeqLen);
+        ushort[] adaIn = BuildSinusoidalTimestepBf16((1.0f - sigma) * 1000.0f);
+        return _cachedModel.ForwardHintsScaled(patches, adaIn, strength);
+    }
+
+    private static ushort[] PatchifyControlLatent(ReadOnlySpan<float> nchw, int latH, int latW, int paddedSeqLen)
+    {
+        int hTok = latH / 2, wTok = latW / 2;
+        ushort[] patches = new ushort[paddedSeqLen * ZImageControlNetPluginModel.PatchDim];
+        for (int ht = 0; ht < hTok; ht++)
+            for (int wt = 0; wt < wTok; wt++)
+            {
+                int dstBase = (ht * wTok + wt) * ZImageControlNetPluginModel.PatchDim;
+                int idx = 0;
+                for (int c = 0; c < 16; c++)
+                    for (int dy = 0; dy < 2; dy++)
+                        for (int dx = 0; dx < 2; dx++)
+                        {
+                            float v = nchw[(c * latH + ht * 2 + dy) * latW + wt * 2 + dx];
+                            patches[dstBase + idx++] = (ushort)(BitConverter.SingleToUInt32Bits(v) >> 16);
+                        }
+            }
+        return patches;
+    }
+
+    private static ushort[] BuildSinusoidalTimestepBf16(float t)
+    {
+        const int dim = 256, half = 128;
+        ushort[] dst = new ushort[dim];
+        double logMax = Math.Log(10000.0);
+        for (int i = 0; i < half; i++)
+        {
+            double arg = t * Math.Exp(-logMax * i / half);
+            dst[i] = (ushort)(BitConverter.SingleToUInt32Bits((float)Math.Cos(arg)) >> 16);
+            dst[half + i] = (ushort)(BitConverter.SingleToUInt32Bits((float)Math.Sin(arg)) >> 16);
+        }
+        return dst;
+    }
+
+    /// <inheritdoc />
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        _cachedModel?.Dispose();
+        _cachedModel = null;
+    }
+}

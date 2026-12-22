@@ -92,19 +92,33 @@ internal static class ZImageHostService
                     int imgTok = hTok * wTok;
                     int paddedImgTok = ZImageFullDitPlan.PadToMultiple(imgTok, ZImageFullDitPlan.SeqMultiOf);
 
-                    controlNet = ZImageControlNetPlan.LoadAndCompileForGrid(
-                        ctx, cnPath, hTok, wTok, paddedSeqLen: paddedImgTok, enableCudaGraph: true);
-
-                    ushort[] controlPatches = ZImageControlNetPlan.PatchifyControlLatentToBf16(encodedCtrl.Data, latH, latW);
-                    controlNet.SetControlPatches(controlPatches);
-
-                    ZImageControlNetPlan cnRef = controlNet;
-                    controlHintDeviceWriter = (sigma, dHintDst, dstElems) =>
+                    // Audit F01: prefer the official plugin's SDK-only IControlNetHintProvider when attached!
+                    if (MossImageHostServices.TryGetModifierObject(wrappedModel, "controlnet_hint_provider", out object? rawPluginProv) &&
+                        rawPluginProv is IControlNetHintProvider pluginCn)
                     {
-                        float t = (1.0f - sigma) * 1000.0f;
-                        ushort[] adaln = ConvRotPlanOps.BuildSinusoidalTimestepBf16(t, dim: 256);
-                        cnRef.ForwardHintsToDevice(adaln, strength, dHintDst, dstElems);
-                    };
+                        controlHintDeviceWriter = (sigma, dHintDst, dstElems) =>
+                        {
+                            ushort[] hints = pluginCn.ComputeHints(encodedCtrl, paddedImgTok, sigma, strength);
+                            int copyElems = Math.Min(hints.Length, dstElems);
+                            ConvRotPlanOps.Check(MxNativeMethods.CopySpanH2DAsync<ushort>(ctx, dHintDst, hints.AsSpan(0, copyElems)), "H2D(PluginCtrlHints)");
+                        };
+                    }
+                    else
+                    {
+                        controlNet = ZImageControlNetPlan.LoadAndCompileForGrid(
+                            ctx, cnPath, hTok, wTok, paddedSeqLen: paddedImgTok, enableCudaGraph: true);
+
+                        ushort[] controlPatches = ZImageControlNetPlan.PatchifyControlLatentToBf16(encodedCtrl.Data, latH, latW);
+                        controlNet.SetControlPatches(controlPatches);
+
+                        ZImageControlNetPlan cnRef = controlNet;
+                        controlHintDeviceWriter = (sigma, dHintDst, dstElems) =>
+                        {
+                            float t = (1.0f - sigma) * 1000.0f;
+                            ushort[] adaln = ConvRotPlanOps.BuildSinusoidalTimestepBf16(t, dim: 256);
+                            cnRef.ForwardHintsToDevice(adaln, strength, dHintDst, dstElems);
+                        };
+                    }
                 }
             }
 

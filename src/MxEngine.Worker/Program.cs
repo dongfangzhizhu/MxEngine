@@ -523,6 +523,7 @@ public static class Program
         if (host is not null)
         {
             services[typeof(IGpuComputeService)] = host.GpuCompute;
+            services[typeof(INodeGpuComputeScopeResolver)] = host;
             services[typeof(IModelAssetLoader)] = host;
             services[typeof(IDiffusionSamplerService)] = host;
             services[typeof(IMusicPlanLlmService)] = host;

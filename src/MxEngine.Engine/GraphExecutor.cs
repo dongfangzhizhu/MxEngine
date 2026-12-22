@@ -156,7 +156,16 @@ public sealed class GraphExecutor
             }
 
             onNodeProgress?.Invoke(nodeId, nodeIdx + 1, order.Count, false);
-            var ctx = new NodeExecutionContext(inputs, services, cancellationToken);
+            IReadOnlyDictionary<Type, object>? nodeServices = services;
+            if (services is not null &&
+                services.TryGetValue(typeof(INodeGpuComputeScopeResolver), out object? rawResolver) &&
+                rawResolver is INodeGpuComputeScopeResolver scopeResolver)
+            {
+                var scoped = new Dictionary<Type, object>(services);
+                scoped[typeof(IGpuComputeService)] = scopeResolver.ResolveForNodeType(desc.TypeId);
+                nodeServices = scoped;
+            }
+            var ctx = new NodeExecutionContext(inputs, nodeServices, cancellationToken);
             IReadOnlyDictionary<string, object?> result = inst.Node.Execute(ctx);
             allOutputs[nodeId] = result;
             if (desc.IsDeterministic && !desc.HasSideEffects)

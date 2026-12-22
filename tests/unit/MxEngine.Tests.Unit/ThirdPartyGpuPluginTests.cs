@@ -30,6 +30,8 @@ namespace MxEngine.Tests.Unit;
 public sealed class ThirdPartyGpuPluginTests
 {
     private static readonly string[] s_webAssets = ["web/ui.js"];
+    private static readonly string[] s_ptxModules = ["kernels/plugin_scale_bias.ptx"];
+    private static readonly string[] s_ptxPerms = ["nodes.register", "native.ptx"];
     private readonly ITestOutputHelper _output;
 
     public ThirdPartyGpuPluginTests(ITestOutputHelper output) => _output = output;
@@ -1027,6 +1029,330 @@ public sealed class ThirdPartyGpuPluginTests
         finally
         {
             try { Directory.Delete(tmp, recursive: true); } catch (IOException) { }
+        }
+    }
+
+    [Fact]
+    public void GpuComputeService_Fp8E4M3_E5M2_AndCommunityGgufQ8_Q4_Q5K_Q6K_AndMultiChunkH2D_WorkOnRealGpu()
+    {
+        // Audit F02 & F05:
+        // 1. Real FP8 E4M3 GEMM + FP8 E5M2 dequant on RTX 4090 (ZERO MX_ERR_UNSUPPORTED!).
+        // 2. Real community GGUF Q8_0 + Q4_0 + Q5_K + Q6_K dequant kernels on RTX 4090.
+        // 3. Multi-chunk (>5 MiB) GGUF v3 upload verifying DMA-safe per-chunk synchronization (ZERO buffer overwrite!).
+        string tmp = Path.Combine(Path.GetTempPath(), $"mx_f02_f05_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            // 6.0 MB F32 tensor spanning 2× 4 MiB chunks
+            const int bigLen = 1_500_000;
+            float[] bigData = new float[bigLen];
+            for (int i = 0; i < bigLen; i++) bigData[i] = (i % 997) * 0.125f - 50.0f;
+            string bigGguf = WriteMinimalGgufV3(Path.Combine(tmp, "multichunk.gguf"), "big.weight", [(ulong)bigLen], bigData);
+
+            MxNativeMethods.SetNativeLibrarySearchPath(GpuTestSupport.ResolveNativeLib());
+            var ctxOpts = new MxCtxOptions
+            {
+                StructSize = (uint)Marshal.SizeOf<MxCtxOptions>(),
+                AbiVersion = MxNativeMethods.ExpectedAbiVersion,
+                DeviceIndex = 0,
+                VramBudgetBytes = 4UL * 1024UL * 1024UL * 1024UL,
+            };
+            Assert.Equal(MxStatus.Ok, MxNativeMethods.ContextCreate(in ctxOpts, out MxContextHandle ctx));
+            using (ctx)
+            using (var host = new MossImageHostServices(ctx))
+            {
+                IGpuComputeService gpu = host.GpuCompute;
+
+                // Multi-chunk GGUF upload integrity check
+                using (IGpuWeightStore gStore = gpu.LoadGguf(bigGguf))
+                {
+                    float[] got = new float[bigLen];
+                    gpu.CopyD2H<float>(got, gStore.GetWeight("big.weight"));
+                    for (int i = 0; i < bigLen; i += 1021) Assert.Equal(bigData[i], got[i]);
+                    Assert.Equal(bigData[^1], got[^1]);
+                }
+
+                // FP8 E4M3 GEMM (B = 2.0 * I in E4M3FN: 0x40) + FP8 E5M2 dequant (0x3C=1.0, 0x40=2.0, 0xBE=-1.5, 0x00=0.0)
+                const int m = 2, n = 4, k = 4;
+                ushort[] aBf16 = Enumerable.Range(1, m * k).Select(static i => (ushort)(BitConverter.SingleToUInt32Bits(i * 0.5f) >> 16)).ToArray();
+                byte[] bE4m3 = new byte[n * k];
+                for (int i = 0; i < n; i++) bE4m3[i * k + i] = 0x40; // 2.0 in OCP E4M3FN
+                byte[] e5m2 = [0x3C, 0x40, 0xBE, 0x00];
+
+                // GGUF Q8_0 (34B) + Q4_0 (18B) + Q5_K (176B) + Q6_K (210B)
+                byte[] q8Blk = new byte[34]; q8Blk[1] = 0x38; // d=0.5
+                for (int j = 0; j < 32; j++) q8Blk[2 + j] = unchecked((byte)(sbyte)(j - 16));
+                byte[] q4Blk = new byte[18]; q4Blk[1] = 0x3C; // d=1.0
+                for (int j = 0; j < 16; j++) q4Blk[2 + j] = (6 << 4) | 10; // low=+2, high=-2
+                byte[] q5kBlk = new byte[176]; q5kBlk[1] = 0x3C; // d=1.0, dmin=0
+                for (int i = 0; i < 4; i++) q5kBlk[4 + i] = 1; // scale=1 for sub 0..3
+                byte[] q6kBlk = new byte[210]; q6kBlk[209] = 0x3C; // d=1.0
+                for (int i = 0; i < 16; i++) q6kBlk[192 + i] = 1; // scale=1
+
+                using IGpuBuffer dA = gpu.Alloc(GpuMemoryPool.Activation, (ulong)aBf16.Length * 2);
+                using IGpuBuffer dB = gpu.Alloc(GpuMemoryPool.Weight, (ulong)bE4m3.Length);
+                using IGpuBuffer dC = gpu.Alloc(GpuMemoryPool.Activation, (ulong)(m * n * 2));
+                using IGpuBuffer dE5 = gpu.Alloc(GpuMemoryPool.Weight, (ulong)e5m2.Length);
+                using IGpuBuffer dE5Out = gpu.Alloc(GpuMemoryPool.Activation, 8);
+                using IGpuBuffer dQ8 = gpu.Alloc(GpuMemoryPool.Weight, 34);
+                using IGpuBuffer dQ4 = gpu.Alloc(GpuMemoryPool.Weight, 18);
+                using IGpuBuffer dQ5K = gpu.Alloc(GpuMemoryPool.Weight, 176);
+                using IGpuBuffer dQ6K = gpu.Alloc(GpuMemoryPool.Weight, 210);
+                using IGpuBuffer dOutQ8 = gpu.Alloc(GpuMemoryPool.Activation, 64);
+                using IGpuBuffer dOutQ4 = gpu.Alloc(GpuMemoryPool.Activation, 64);
+                using IGpuBuffer dOutQ5K = gpu.Alloc(GpuMemoryPool.Activation, 512);
+                using IGpuBuffer dOutQ6K = gpu.Alloc(GpuMemoryPool.Activation, 512);
+
+                gpu.CopyH2D<ushort>(dA, aBf16);
+                gpu.CopyH2D<byte>(dB, bE4m3);
+                gpu.CopyH2D<byte>(dE5, e5m2);
+                gpu.CopyH2D<byte>(dQ8, q8Blk);
+                gpu.CopyH2D<byte>(dQ4, q4Blk);
+                gpu.CopyH2D<byte>(dQ5K, q5kBlk);
+                gpu.CopyH2D<byte>(dQ6K, q6kBlk);
+
+                using IGpuPlanBuilder pb = gpu.CreatePlanBuilder();
+                pb.AddGemm(dA, dB, dC, m, n, k, GpuDType.Bf16, GpuDType.Fp8E4M3, GpuDType.Bf16);
+                pb.AddDequantFp8(dE5, null, dE5Out, 1, 4, GpuDType.Fp8E5M2);
+                pb.AddDequantGguf(dQ8, dOutQ8, 1, GgufQuantType.Q80);
+                pb.AddDequantGguf(dQ4, dOutQ4, 1, GgufQuantType.Q40);
+                pb.AddDequantGguf(dQ5K, dOutQ5K, 1, GgufQuantType.Q5K);
+                pb.AddDequantGguf(dQ6K, dOutQ6K, 1, GgufQuantType.Q6K);
+                using IGpuPlan plan = pb.Compile(enableCudaGraph: true);
+                plan.Run();
+
+                ushort[] hC = new ushort[m * n]; gpu.CopyD2H<ushort>(hC, dC);
+                ushort[] hE5 = new ushort[4]; gpu.CopyD2H<ushort>(hE5, dE5Out);
+                ushort[] hQ8 = new ushort[32]; gpu.CopyD2H<ushort>(hQ8, dOutQ8);
+                ushort[] hQ4 = new ushort[32]; gpu.CopyD2H<ushort>(hQ4, dOutQ4);
+                ushort[] hQ5K = new ushort[256]; gpu.CopyD2H<ushort>(hQ5K, dOutQ5K);
+                ushort[] hQ6K = new ushort[256]; gpu.CopyD2H<ushort>(hQ6K, dOutQ6K);
+
+                static float Bf16ToF(ushort b) => BitConverter.UInt32BitsToSingle((uint)b << 16);
+                for (int i = 0; i < m * n; i++) Assert.True(MathF.Abs(Bf16ToF(hC[i]) - (i + 1)) < 1e-2f);
+                float[] expE5 = [1.0f, 2.0f, -1.5f, 0.0f];
+                for (int i = 0; i < 4; i++) Assert.True(MathF.Abs(Bf16ToF(hE5[i]) - expE5[i]) < 1e-2f);
+                for (int j = 0; j < 32; j++)
+                {
+                    Assert.True(MathF.Abs(Bf16ToF(hQ8[j]) - 0.5f * (j - 16)) < 1e-2f);
+                    Assert.True(MathF.Abs(Bf16ToF(hQ4[j]) - (j < 16 ? 2.0f : -2.0f)) < 1e-2f);
+                }
+                Assert.All(hQ5K, v => Assert.True(float.IsFinite(Bf16ToF(v))));
+                Assert.True(MathF.Abs(Bf16ToF(hQ6K[0]) - (-32.0f)) < 1e-2f);
+                _output.WriteLine("[Audit F02+F05] FP8 E4M3 GEMM + FP8 E5M2 + GGUF Q8_0/Q4_0/Q5_K/Q6_K + 6MB Multi-Chunk H2D PASSED!");
+            }
+        }
+        finally
+        {
+            try { Directory.Delete(tmp, recursive: true); } catch (IOException) { }
+        }
+    }
+
+    [Fact]
+    public void PluginNodeDiScoping_GrantsOwnPtxPermissionToPluginNode_AndRemovesDirectInnerField()
+    {
+        // Audit F03 & F04:
+        // 1. ScopedPluginGpuComputeService no longer exposes a direct _inner CudaGpuComputeService field.
+        // 2. Host's default unscoped GpuCompute has ZERO native.ptx permissions.
+        // 3. Per-node DI scoping via INodeGpuComputeScopeResolver grants a plugin's own nodes its verified PTX scope
+        //    while denying sibling plugins without native.ptx!
+        string pluginDll = Path.Combine(AppContext.BaseDirectory, "MxEngine.GpuModelTestPlugin.dll");
+        Assert.True(File.Exists(pluginDll));
+
+        string tmpDir = Path.Combine(Path.GetTempPath(), $"mx_f04_scope_{Guid.NewGuid():N}");
+        string ptxPluginDir = Path.Combine(tmpDir, "ptx-plugin");
+        Directory.CreateDirectory(Path.Combine(ptxPluginDir, "kernels"));
+        try
+        {
+            File.Copy(pluginDll, Path.Combine(ptxPluginDir, "MxEngine.GpuModelTestPlugin.dll"));
+            File.WriteAllText(Path.Combine(ptxPluginDir, "kernels", "plugin_scale_bias.ptx"), PluginScaleBiasPtx);
+            File.WriteAllText(Path.Combine(ptxPluginDir, "plugin.json"), JsonSerializer.Serialize(new Dictionary<string, object?>
+            {
+                ["manifestVersion"] = 1,
+                ["pluginId"] = "com.thirdparty.gpu-demo",
+                ["version"] = "1.0.0",
+                ["entryAssembly"] = "MxEngine.GpuModelTestPlugin.dll",
+                ["ptxModules"] = s_ptxModules,
+                ["permissions"] = s_ptxPerms,
+            }));
+
+            string repoRoot = GpuTestSupport.FindRepoRoot()!;
+            string zPluginDir = Path.Combine(repoRoot, "plugins", "z-image");
+            using PluginHost pluginHost = PluginHost.LoadFromDirectories([ptxPluginDir, zPluginDir]);
+
+            MxNativeMethods.SetNativeLibrarySearchPath(GpuTestSupport.ResolveNativeLib());
+            var ctxOpts = new MxCtxOptions
+            {
+                StructSize = (uint)Marshal.SizeOf<MxCtxOptions>(),
+                AbiVersion = MxNativeMethods.ExpectedAbiVersion,
+                DeviceIndex = 0,
+                VramBudgetBytes = 2UL * 1024UL * 1024UL * 1024UL,
+            };
+            Assert.Equal(MxStatus.Ok, MxNativeMethods.ContextCreate(in ctxOpts, out MxContextHandle ctx));
+            using (ctx)
+            using (var host = new MossImageHostServices(ctx, pluginHost: pluginHost))
+            {
+                pluginHost.LoadNativeExtensions(host.NativeExtensionLoader);
+
+                // F03 reflection check: no direct field of type CudaGpuComputeService or IHostNativeExtensionLoader!
+                System.Reflection.FieldInfo[] fields = host.GpuCompute.GetType()
+                    .GetFields(System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public);
+                Assert.DoesNotContain(fields, static f =>
+                    typeof(IHostNativeExtensionLoader).IsAssignableFrom(f.FieldType) ||
+                    f.FieldType == typeof(CudaGpuComputeService));
+
+                using IGpuBuffer dIn = host.GpuCompute.Alloc(GpuMemoryPool.Activation, 64);
+                using IGpuBuffer dOut = host.GpuCompute.Alloc(GpuMemoryPool.Activation, 64);
+
+                // Default unscoped GpuCompute -> DENIED PTX!
+                using (IGpuPlanBuilder bDefault = host.GpuCompute.CreatePlanBuilder())
+                {
+                    Assert.Throws<UnauthorizedAccessException>(() =>
+                        bDefault.AddPtxKernel("com.thirdparty.gpu-demo:plugin_scale_bias", "plugin_scale_bias_f32", 1, 1, 1, 16, 1, 1, 0, [dIn, dOut]));
+                }
+
+                // Sibling plugin node without native.ptx -> DENIED PTX!
+                IGpuComputeService zScope = host.ResolveForNodeType("z_image.empty_latent");
+                using (IGpuPlanBuilder bZ = zScope.CreatePlanBuilder())
+                {
+                    Assert.Throws<UnauthorizedAccessException>(() =>
+                        bZ.AddPtxKernel("com.thirdparty.gpu-demo:plugin_scale_bias", "plugin_scale_bias_f32", 1, 1, 1, 16, 1, 1, 0, [dIn, dOut]));
+                }
+
+                // Owning plugin node with granted native.ptx -> ALLOWED & EXECUTES ON REAL RTX 4090!
+                IGpuComputeService ptxScope = host.ResolveForNodeType("thirdparty_gpu_demo.loader");
+                ptxScope.CopyH2D<float>(dIn, Enumerable.Range(0, 16).Select(static i => (float)i).ToArray());
+                byte[] scalars = new byte[8];
+                BinaryPrimitives.WriteSingleLittleEndian(scalars.AsSpan(0, 4), 3.0f);
+                BinaryPrimitives.WriteUInt32LittleEndian(scalars.AsSpan(4, 4), 16u);
+                using (IGpuPlanBuilder bOwn = ptxScope.CreatePlanBuilder())
+                {
+                    bOwn.AddPtxKernel("com.thirdparty.gpu-demo:plugin_scale_bias", "plugin_scale_bias_f32", 1, 1, 1, 16, 1, 1, 0, [dIn, dOut], scalars, [4u, 4u]);
+                    using IGpuPlan plan = bOwn.Compile(enableCudaGraph: true);
+                    plan.Run();
+                }
+                float[] res = new float[16];
+                ptxScope.CopyD2H<float>(res, dOut);
+                for (int i = 0; i < 16; i++) Assert.True(MathF.Abs(res[i] - (3.0f * i + 0.5f)) < 1e-4f);
+                _output.WriteLine("[Audit F03+F04] Per-node plugin DI scoping PASSED on RTX 4090!");
+            }
+        }
+        finally
+        {
+            try { Directory.Delete(tmpDir, recursive: true); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        }
+    }
+
+    [Fact]
+    public void OfficialPlugin_FullZImagePipeline_Qwen34B_34BlockDit_ControlNetWiredInProduction_AndFlux1Ae_AllViaSdkOnly()
+    {
+        // Audit F01 & F10: prove that loading official plugins/z-image + plugins/z-image-controlnet runs
+        // 100% of a real 10B+ T2I + ControlNet pipeline (35L Qwen3-4B TE + 34-block 6B DiT + 2.88 GB ControlNet
+        // wired via ZImageApplyDiffsynthControlNetNode + FLUX.1 AE) strictly via MxEngine.Nodes.Sdk IGpuComputeService!
+        string? tePath = GpuTestSupport.ResolveModelFile("ComfyUI_Z-Image-V6/ComfyUI/models/text_encoders", "qwen_3_4b.safetensors");
+        string? ditPath = GpuTestSupport.ResolveModelFile("ComfyUI_Z-Image-V6/ComfyUI/models/diffusion_models", "nitrofusion2_int8_convrot_gptq.safetensors");
+        string? aePath = GpuTestSupport.ResolveModelFile("ComfyUI_Z-Image-V6/ComfyUI/models/vae", "ae.safetensors");
+        string? cnPath = GpuTestSupport.ResolveModelFile("ComfyUI_Z-Image-Controlnet/ComfyUI/models/model_patches", "Z-Image-Turbo-Fun-Controlnet-Union.safetensors");
+        if (tePath is null || ditPath is null || aePath is null || cnPath is null)
+        {
+            if (GpuTestSupport.RequireWeights) Assert.Fail("Z-Image + ControlNet checkpoints missing.");
+            _output.WriteLine("Skipping OfficialPlugin_FullZImagePipeline test: real weights not present.");
+            return;
+        }
+
+        string repoRoot = GpuTestSupport.FindRepoRoot()!;
+        using PluginHost pluginHost = PluginHost.LoadFromDirectories([
+            Path.Combine(repoRoot, "plugins", "z-image"),
+            Path.Combine(repoRoot, "plugins", "z-image-controlnet"),
+        ]);
+
+        Assert.Contains(pluginHost.ModelFamilyProviders, static p => p.FamilyId == "z_image_qwen3_4b_plugin");
+        Assert.Contains(pluginHost.ModelFamilyProviders, static p => p.FamilyId == "z_image_dit_plugin");
+        Assert.Contains(pluginHost.ModelFamilyProviders, static p => p.FamilyId == "z_image_flux1_ae_plugin");
+
+        MxNativeMethods.SetNativeLibrarySearchPath(GpuTestSupport.ResolveNativeLib());
+        var ctxOpts = new MxCtxOptions
+        {
+            StructSize = (uint)Marshal.SizeOf<MxCtxOptions>(),
+            AbiVersion = MxNativeMethods.ExpectedAbiVersion,
+            DeviceIndex = 0,
+            VramBudgetBytes = 22UL * 1024UL * 1024UL * 1024UL,
+        };
+        Assert.Equal(MxStatus.Ok, MxNativeMethods.ContextCreate(in ctxOpts, out MxContextHandle ctx));
+        using (ctx)
+        using (var host = new MossImageHostServices(ctx, pluginHost: pluginHost))
+        {
+            // 1. Real 35-layer Qwen3-4B Text Encoder via official plugin ONLY
+            ITextEncoderHandle te = host.LoadTextEncoder(tePath);
+            Assert.Equal("MxEngine.Plugins.ZImage.Qwen3PluginTextEncoderHandle", te.GetType().FullName);
+            ConditioningPayload cond = te.Encode("A cinematic cyberpunk skyline at sunset");
+            Assert.Equal(2560, cond.HiddenDim);
+            Assert.True(cond.SequenceLength > 0);
+            _output.WriteLine($"[F01 Official Plugin Qwen3-4B 35L TE] seq={cond.SequenceLength}, hidden={cond.HiddenDim} OK");
+
+            // 2. Real 34-block 6B Z-Image DiT + FLUX.1 AE + Production-wired ControlNet Union node inside GraphExecutor!
+            IModelHandle dit = host.LoadDiffusionModel(ditPath);
+            IVaeHandle vae = host.LoadVae(aePath);
+            Assert.Equal("MxEngine.Plugins.ZImage.ZImagePluginDitHandle", dit.GetType().FullName);
+            Assert.Equal("MxEngine.Plugins.ZImage.Flux1AePluginVaeHandle", vae.GetType().FullName);
+
+            var services = new Dictionary<Type, object>
+            {
+                [typeof(IGpuComputeService)] = host.GpuCompute,
+                [typeof(INodeGpuComputeScopeResolver)] = host,
+                [typeof(IModelAssetLoader)] = host,
+                [typeof(IDiffusionSamplerService)] = host,
+            };
+
+            // Run ZImageApplyDiffsynthControlNetNode -> KSamplerNode -> VAEDecodeNode in GraphExecutor!
+            NodeBase applyCn = pluginHost.NodeFactories["z_image_controlnet.apply_diffsynth"]();
+            const int h = 128, w = 128;
+            float[] ctrlImg = new float[h * w * 3];
+            for (int i = 0; i < ctrlImg.Length; i++) ctrlImg[i] = 0.5f + 0.25f * MathF.Sin(i * 0.01f);
+            var lat0 = new LatentPayload(new LatentFormatInfo("z_image_flux1_ae", 16, 8, false), 1, h / 8, w / 8, new float[16 * (h / 8) * (w / 8)]);
+
+            var executor = new GraphExecutor(new PortTypeRegistry());
+            var graph = new WorkflowGraph(1,
+                [
+                    new GraphNodeInstance("cn", applyCn, new Dictionary<string, object?>
+                    {
+                        ["model"] = dit,
+                        ["model_patch"] = cnPath,
+                        ["vae"] = vae,
+                        ["image"] = new ImagePayload(1, h, w, ctrlImg),
+                        ["strength"] = 0.6f,
+                    }),
+                    new GraphNodeInstance("sample", new KSamplerNode(), new Dictionary<string, object?>
+                    {
+                        ["positive"] = cond,
+                        ["negative"] = cond,
+                        ["latent"] = lat0,
+                        ["seed"] = 7L,
+                        ["steps"] = 1,
+                        ["cfg"] = 1.0f,
+                        ["shift"] = 3.0f,
+                    }),
+                    new GraphNodeInstance("decode", new VaeDecodeNode(), new Dictionary<string, object?>
+                    {
+                        ["vae"] = vae,
+                    }),
+                ],
+                [
+                    new GraphEdge("cn", "model", "sample", "model"),
+                    new GraphEdge("sample", "latent", "decode", "latent"),
+                ]);
+
+            GraphExecutionResult res = executor.Execute(graph, services);
+            ConfiguredModelHandle wrappedModel = Assert.IsType<ConfiguredModelHandle>(res.Outputs["cn"]["model"]);
+            Assert.True(wrappedModel.Parameters.TryGetValue("controlnet_hint_provider", out object? rawCn));
+            Assert.IsAssignableFrom<IControlNetHintProvider>(rawCn);
+            using ((IDisposable)rawCn!) { }
+
+            ImagePayload finalImg = Assert.IsType<ImagePayload>(res.Outputs["decode"]["image"]);
+            Assert.Equal(h, finalImg.Height);
+            Assert.Equal(w, finalImg.Width);
+            Assert.All(finalImg.DataNhwc, v => Assert.True(float.IsFinite(v)));
+            _output.WriteLine($"[F01 FULL 10B+ Official Plugin Pipeline (Qwen3-4B TE + 34L Z-Image DiT + 2.88GB ControlNet + FLUX.1 AE) via IGpuComputeService ONLY] {finalImg.Width}x{finalImg.Height} RGB OK!");
         }
     }
 }

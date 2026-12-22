@@ -29,6 +29,7 @@ public readonly record struct HostHandleCacheStats(
 public sealed class MossImageHostServices
     : IModelAssetLoader,
       IDiffusionSamplerService,
+      INodeGpuComputeScopeResolver,
       IMusicPlanLlmService,
       IMusicConditioningService,
       IMusicAudioSamplerService,
@@ -83,11 +84,9 @@ public sealed class MossImageHostServices
         _audioEncoderCache = new BoundedLruCache<string, IAudioEncoderHandle>(audioEncoderCacheCapacity, StringComparer.Ordinal);
         _bundleCache = new BoundedLruCache<string, CompositeModelBundle>(capacity: 1, StringComparer.Ordinal);
         _gpuCompute = new CudaGpuComputeService(_ctx, EvictCachesForVramHeadroom);
-        PluginHost.PluginExecutionScope? aggScope = _pluginHost?.GetAggregateVerifiedScope();
-        _defaultScopedGpuCompute = _gpuCompute.CreateScoped(
-            aggScope?.PluginId ?? "sandbox",
-            aggScope?.GrantedPermissions,
-            aggScope?.AllowedPtxModules);
+        // Audit E01, F04: default unscoped IGpuComputeService has ZERO native.ops / native.ptx privileges;
+        // per-plugin providers & nodes get their exact verified scope via ResolveGpuComputeForProvider / ResolveForNodeType!
+        _defaultScopedGpuCompute = _gpuCompute.CreateScoped("sandbox", grantedPermissions: null, allowedPtxModules: null);
         _aceMusic = new AceMusicHostService(this);
         _registry = BuiltInModelFamilies.CreateRegistry(this);
         if (pluginProviders is not null)
@@ -119,6 +118,17 @@ public sealed class MossImageHostServices
     private IGpuComputeService ResolveGpuComputeForProvider(IModelFamilyProvider provider)
     {
         PluginHost.PluginExecutionScope? scope = _pluginHost?.GetScopeForProvider(provider);
+        if (scope is not null)
+        {
+            return _gpuCompute.CreateScoped(scope.PluginId, scope.GrantedPermissions, scope.AllowedPtxModules);
+        }
+        return _defaultScopedGpuCompute;
+    }
+
+    /// <inheritdoc />
+    public IGpuComputeService ResolveForNodeType(string nodeTypeId)
+    {
+        PluginHost.PluginExecutionScope? scope = _pluginHost?.GetScopeForNodeType(nodeTypeId);
         if (scope is not null)
         {
             return _gpuCompute.CreateScoped(scope.PluginId, scope.GrantedPermissions, scope.AllowedPtxModules);
