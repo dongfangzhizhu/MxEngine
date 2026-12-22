@@ -67,7 +67,7 @@ public sealed class AceMusicEndToEndTests
         }
 
         CheckpointProbe probe = CheckpointProbeFactory.Create(checkpoint);
-        Assert.True(MossImageHostServices.IsAceMusicCheckpoint(probe));
+        Assert.True(AceMusicHostService.IsAceMusicCheckpoint(probe));
 
         ModelFamilyRegistry registry = BuiltInModelFamilies.CreateRegistry(host: null);
         Assert.Equal("ace_music", registry.DetectDiffusionModel(probe)?.FamilyId);

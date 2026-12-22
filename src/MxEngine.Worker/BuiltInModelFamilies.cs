@@ -173,17 +173,17 @@ public static class BuiltInModelFamilies
             "ace_music_v1_flash",
             endToEnd: true,
             statusNote: "End-to-end ACE-Music-V1-Flash (Golden-aligned): FlashLM + prompt/lyrics encoders + 24L DiT + ab3 sampler + audio VAE.",
-            detect: static probe => MossImageHostServices.IsAceMusicCheckpoint(probe),
+            detect: static probe => AceMusicHostService.IsAceMusicCheckpoint(probe),
             create: context => RequireHost(host).CreateAceDiffusionHandle(context)));
         registry.Register(new BuiltInTextEncoderProvider(
             "ace_music_text_encoder",
             "ace_music_v1_flash",
-            detect: static probe => MossImageHostServices.IsAceMusicCheckpoint(probe),
+            detect: static probe => AceMusicHostService.IsAceMusicCheckpoint(probe),
             create: context => RequireHost(host).CreateAceTextEncoderHandle(context)));
         registry.Register(new BuiltInVaeProvider(
             "ace_music_audio_vae",
             "ace_music_v1_flash",
-            detect: static probe => MossImageHostServices.IsAceMusicCheckpoint(probe),
+            detect: static probe => AceMusicHostService.IsAceMusicCheckpoint(probe),
             create: context => RequireHost(host).CreateAceVaeHandle(context)));
 
         // YuE2 3B combined checkpoint: expose real 1920x Oobleck 1D Snake Audio VAE; unimplemented text/LM encoder

@@ -7,20 +7,67 @@ using MxEngine.Tokenizers;
 
 namespace MxEngine.Worker;
 
+/// <summary>Snapshot of bounded GPU handle cache residency and eviction counts (Audit P0-05).</summary>
+public readonly record struct HostHandleCacheStats(
+    int ActiveDiffusionCount,
+    long DiffusionEvictions,
+    int ActiveVaeCount,
+    long VaeEvictions,
+    int ActiveTextEncoderCount,
+    long TextEncoderEvictions,
+    int ActiveAudioEncoderCount,
+    long AudioEncoderEvictions,
+    int ActiveBundleCount,
+    long BundleEvictions);
+
+/// <summary>
+/// Internal polymorphic sampling contract implemented by each standalone model-family diffusion handle
+/// (Audit P2-03), eliminating per-family <c>if/switch</c> dispatch chains from <see cref="MossImageHostServices"/>.
+/// </summary>
+internal interface IExecutableDiffusionHandle : IModelHandle
+{
+    LatentPayload Sample(
+        IModelHandle wrappedModel,
+        ConditioningPayload positive,
+        ConditioningPayload negative,
+        LatentPayload initialLatent,
+        long seed,
+        int steps,
+        float cfgScale,
+        float shift,
+        float denoise,
+        string? uncondSkipLayers,
+        CancellationToken cancellationToken);
+}
+
 /// <summary>
 /// Composition-root multi-family host runtime services bridging <c>MxEngine.Nodes.Sdk</c> contracts
-/// (<see cref="IModelAssetLoader"/>, <see cref="IDiffusionSamplerService"/>) to GPU-native model plans
-/// (AGENTS.md A-01..A-03, A-40, A-44). Detects the model family from checkpoint headers and returns typed handles:
-/// MOSS-Image runs the full production end-to-end GPU hot path; the five kernel-verified families return honest
-/// family-specific handles and explicitly reject end-to-end sampling instead of being mis-parsed as MOSS (Audit P0-01).
+/// (<see cref="IModelAssetLoader"/>, <see cref="IDiffusionSamplerService"/>) to standalone family services
+/// (AGENTS.md A-01..A-03, A-40, A-44, Audit P0-05, P2-03). Detects the model family from checkpoint headers
+/// and manages GPU handles through bounded LRU pools so switching checkpoints deterministically evicts and
+/// disposes prior VRAM allocations.
 /// </summary>
-public sealed partial class MossImageHostServices : IModelAssetLoader, IDiffusionSamplerService, IDisposable
+public sealed class MossImageHostServices
+    : IModelAssetLoader,
+      IDiffusionSamplerService,
+      IAceMusicCheckpointLoader,
+      IAceMusicLlmService,
+      IAceMusicConditioningService,
+      IAceMusicSamplerService,
+      IDisposable
 {
     private readonly MxContextHandle _ctx;
     private readonly BpeTokenizer? _tokenizer;
-    private readonly List<IDisposable> _ownedResources = new();
     private readonly ModelFamilyRegistry _registry;
-    // Audit P0-02: bounded LRU cache for LoRA overlays so tweaking strength evicts & disposes prior 567 MiB weights
+    private readonly AceMusicHostService _aceMusic;
+    // Audit P0-05: bounded fingerprint-keyed LRU caches replace the unbounded _ownedResources list
+    // so switching checkpoints deterministically evicts & disposes prior VRAM handles before loading new ones.
+    private readonly BoundedLruCache<string, IModelHandle> _diffusionCache;
+    private readonly BoundedLruCache<string, IVaeHandle> _vaeCache;
+    private readonly BoundedLruCache<string, ITextEncoderHandle> _textEncoderCache;
+    private readonly BoundedLruCache<string, IAudioEncoderHandle> _audioEncoderCache;
+    private readonly BoundedLruCache<string, CompositeModelBundle> _bundleCache;
+    // Bounded LRU cache for LoRA overlays so tweaking strength evicts & disposes prior weights
     private readonly BoundedLruCache<string, LoraOverlayEntry> _loraCache = new(capacity: 1, StringComparer.Ordinal);
     private bool _disposed;
 
@@ -39,10 +86,20 @@ public sealed partial class MossImageHostServices : IModelAssetLoader, IDiffusio
     public MossImageHostServices(
         MxContextHandle ctx,
         BpeTokenizer? tokenizer = null,
-        IEnumerable<IModelFamilyProvider>? pluginProviders = null)
+        IEnumerable<IModelFamilyProvider>? pluginProviders = null,
+        int diffusionCacheCapacity = 1,
+        int vaeCacheCapacity = 2,
+        int textEncoderCacheCapacity = 1,
+        int audioEncoderCacheCapacity = 1)
     {
         _ctx = ctx ?? throw new ArgumentNullException(nameof(ctx));
         _tokenizer = tokenizer;
+        _diffusionCache = new BoundedLruCache<string, IModelHandle>(diffusionCacheCapacity, StringComparer.Ordinal);
+        _vaeCache = new BoundedLruCache<string, IVaeHandle>(vaeCacheCapacity, StringComparer.Ordinal);
+        _textEncoderCache = new BoundedLruCache<string, ITextEncoderHandle>(textEncoderCacheCapacity, StringComparer.Ordinal);
+        _audioEncoderCache = new BoundedLruCache<string, IAudioEncoderHandle>(audioEncoderCacheCapacity, StringComparer.Ordinal);
+        _bundleCache = new BoundedLruCache<string, CompositeModelBundle>(capacity: 1, StringComparer.Ordinal);
+        _aceMusic = new AceMusicHostService(this);
         _registry = BuiltInModelFamilies.CreateRegistry(this);
         if (pluginProviders is not null)
         {
@@ -53,21 +110,33 @@ public sealed partial class MossImageHostServices : IModelAssetLoader, IDiffusio
     /// <summary>Gets the model family registry (built-in providers plus any registered plugin providers, E-06).</summary>
     public ModelFamilyRegistry ModelFamilies => _registry;
 
-    private T Track<T>(T handle)
-        where T : class
-    {
-        if (handle is IDisposable disposable)
-        {
-            _ownedResources.Add(disposable);
-        }
-        return handle;
-    }
+    /// <summary>Gets current GPU handle cache residency and eviction counters (Audit P0-05).</summary>
+    public HostHandleCacheStats CacheStats => new(
+        _diffusionCache.Count,
+        _diffusionCache.EvictionCount,
+        _vaeCache.Count,
+        _vaeCache.EvictionCount,
+        _textEncoderCache.Count,
+        _textEncoderCache.EvictionCount,
+        _audioEncoderCache.Count,
+        _audioEncoderCache.EvictionCount,
+        _bundleCache.Count,
+        _bundleCache.EvictionCount);
+
+    private static string BuildCacheKey(string filePath) =>
+        $"{Path.GetFullPath(filePath)}|{ModelFamilyDetector.ComputeFileFingerprint(filePath)}";
 
     /// <inheritdoc />
     public IModelHandle LoadDiffusionModel(string filePath)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentException.ThrowIfNullOrWhiteSpace(filePath);
+
+        string cacheKey = BuildCacheKey(filePath);
+        if (_diffusionCache.TryGet(cacheKey, out IModelHandle cached))
+        {
+            return cached;
+        }
 
         CheckpointProbe probe = CheckpointProbeFactory.Create(filePath);
         IDiffusionModelFamilyProvider? provider = _registry.DetectDiffusionModel(probe);
@@ -78,7 +147,12 @@ public sealed partial class MossImageHostServices : IModelAssetLoader, IDiffusio
                 "Supported families: MOSS-Image, Z-Image, Qwen-Image 2.1, LongCat-Video-Avatar, MiniMax-H3-V8, YuE2, plus any plugin-registered family.");
         }
 
-        return Track(provider.CreateHandle(new ModelFamilyLoadContext(filePath, probe)));
+        // Clear any LoRA overlays referencing a soon-to-be-evicted base model before evicting the diffusion cache.
+        if (_diffusionCache.Count >= _diffusionCache.Capacity)
+        {
+            _loraCache.Clear();
+        }
+        return _diffusionCache.GetOrAdd(cacheKey, _ => provider.CreateHandle(new ModelFamilyLoadContext(filePath, probe)));
     }
 
     /// <summary>Materializes the built-in diffusion family handle selected by the registry (E-06).</summary>
@@ -118,6 +192,12 @@ public sealed partial class MossImageHostServices : IModelAssetLoader, IDiffusio
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentException.ThrowIfNullOrWhiteSpace(filePath);
 
+        string cacheKey = BuildCacheKey(filePath);
+        if (_vaeCache.TryGet(cacheKey, out IVaeHandle cached))
+        {
+            return cached;
+        }
+
         CheckpointProbe probe = CheckpointProbeFactory.Create(filePath);
         IVaeFamilyProvider? provider = _registry.DetectVae(probe);
         if (provider is null)
@@ -126,7 +206,7 @@ public sealed partial class MossImageHostServices : IModelAssetLoader, IDiffusio
                 $"Unrecognized VAE checkpoint '{Path.GetFileName(filePath)}' (expected FLUX.2, Wan 2.1, MiniMax Sol/Audio VAE, or Flux-style image VAE).");
         }
 
-        return Track(provider.CreateHandle(new ModelFamilyLoadContext(filePath, probe)));
+        return _vaeCache.GetOrAdd(cacheKey, _ => provider.CreateHandle(new ModelFamilyLoadContext(filePath, probe)));
     }
 
     /// <summary>Materializes the built-in VAE handle selected by the registry (E-06).</summary>
@@ -159,6 +239,12 @@ public sealed partial class MossImageHostServices : IModelAssetLoader, IDiffusio
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentException.ThrowIfNullOrWhiteSpace(filePath);
 
+        string cacheKey = BuildCacheKey(filePath);
+        if (_textEncoderCache.TryGet(cacheKey, out ITextEncoderHandle cached))
+        {
+            return cached;
+        }
+
         CheckpointProbe probe = CheckpointProbeFactory.Create(filePath);
         ITextEncoderFamilyProvider? provider = _registry.DetectTextEncoder(probe);
         if (provider is null)
@@ -167,7 +253,7 @@ public sealed partial class MossImageHostServices : IModelAssetLoader, IDiffusio
                 $"Unrecognized text encoder checkpoint '{Path.GetFileName(filePath)}' (expected Qwen3.5, UMT5-XXL, or Qwen3-VL).");
         }
 
-        return Track(provider.CreateHandle(new ModelFamilyLoadContext(filePath, probe)));
+        return _textEncoderCache.GetOrAdd(cacheKey, _ => provider.CreateHandle(new ModelFamilyLoadContext(filePath, probe)));
     }
 
     /// <summary>Materializes the built-in text encoder handle selected by the registry (E-06).</summary>
@@ -204,6 +290,12 @@ public sealed partial class MossImageHostServices : IModelAssetLoader, IDiffusio
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentException.ThrowIfNullOrWhiteSpace(filePath);
 
+        string cacheKey = BuildCacheKey(filePath);
+        if (_audioEncoderCache.TryGet(cacheKey, out IAudioEncoderHandle cached))
+        {
+            return cached;
+        }
+
         CheckpointProbe probe = CheckpointProbeFactory.Create(filePath);
         IAudioEncoderFamilyProvider? provider = _registry.DetectAudioEncoder(probe);
         if (provider is null)
@@ -212,7 +304,7 @@ public sealed partial class MossImageHostServices : IModelAssetLoader, IDiffusio
                 $"Unrecognized audio encoder checkpoint '{Path.GetFileName(filePath)}' (expected Whisper-Large-V3 or SheetSage2).");
         }
 
-        return Track(provider.CreateHandle(new ModelFamilyLoadContext(filePath, probe)));
+        return _audioEncoderCache.GetOrAdd(cacheKey, _ => provider.CreateHandle(new ModelFamilyLoadContext(filePath, probe)));
     }
 
     /// <summary>Materializes the built-in audio encoder handle selected by the registry (E-06).</summary>
@@ -235,11 +327,51 @@ public sealed partial class MossImageHostServices : IModelAssetLoader, IDiffusio
     internal IVaeHandle CreateYuE2VaeHandle(ModelFamilyLoadContext context) =>
         YuE2HostService.CreateAudioVaeHandle(_ctx, context);
 
+    /// <summary>Materializes standalone ACE-Music handles via <see cref="AceMusicHostService"/> (Audit P2-03).</summary>
+    internal IModelHandle CreateAceDiffusionHandle(ModelFamilyLoadContext context) =>
+        AceMusicHostService.CreateDiffusionHandle(_ctx, context);
+
+    internal ITextEncoderHandle CreateAceTextEncoderHandle(ModelFamilyLoadContext context) =>
+        AceMusicHostService.CreateTextEncoderHandle(_ctx, context);
+
+    internal IVaeHandle CreateAceVaeHandle(ModelFamilyLoadContext context) =>
+        AceMusicHostService.CreateVaeHandle(_ctx, context);
+
+    /// <inheritdoc />
+    public IAceMusicCheckpointHandle LoadCheckpoint(string checkpointPath) => _aceMusic.LoadCheckpoint(checkpointPath);
+
+    /// <inheritdoc />
+    public (string Abc, string Plan) GenerateScore(ITextEncoderHandle clip, AceMusicScoreRequest request) => _aceMusic.GenerateScore(clip, request);
+
+    /// <inheritdoc />
+    public (ConditioningPayload Conditioning, float Seconds) Encode(ITextEncoderHandle clip, AceMusicConditioningRequest request) => _aceMusic.Encode(clip, request);
+
+    /// <inheritdoc />
+    public LatentPayload Sample(
+        IModelHandle model,
+        ConditioningPayload positive,
+        ConditioningPayload negative,
+        LatentPayload latent,
+        long seed,
+        int steps,
+        float cfg,
+        string samplerName,
+        string scheduler,
+        float denoise,
+        CancellationToken cancellationToken) =>
+        _aceMusic.Sample(model, positive, negative, latent, seed, steps, cfg, samplerName, scheduler, denoise, cancellationToken);
+
     /// <inheritdoc />
     public IModelBundle LoadBundle(string filePath)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentException.ThrowIfNullOrWhiteSpace(filePath);
+
+        string cacheKey = BuildCacheKey(filePath);
+        if (_bundleCache.TryGet(cacheKey, out CompositeModelBundle? cached) && !cached.IsDisposed)
+        {
+            return cached;
+        }
 
         CheckpointProbe probe = CheckpointProbeFactory.Create(filePath);
         var components = new Dictionary<string, object>(StringComparer.Ordinal);
@@ -292,8 +424,10 @@ public sealed partial class MossImageHostServices : IModelAssetLoader, IDiffusio
                 }
             }
 
-            return new CompositeModelBundle(
+            var bundle = new CompositeModelBundle(
                 ModelFamilyDetector.ComputeFileFingerprint(filePath), components, metadata, owned);
+            _bundleCache.Set(cacheKey, bundle);
+            return bundle;
         }
         catch
         {
@@ -311,6 +445,7 @@ public sealed partial class MossImageHostServices : IModelAssetLoader, IDiffusio
     {
         private bool _disposed;
 
+        public bool IsDisposed => _disposed;
         public string Fingerprint => fingerprint;
         public IReadOnlyDictionary<string, object> Components => components;
         public IReadOnlyDictionary<string, object?> Metadata => metadata;
@@ -393,15 +528,11 @@ public sealed partial class MossImageHostServices : IModelAssetLoader, IDiffusio
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentNullException.ThrowIfNull(model);
 
-        // Unwrap modifier decorators (ConfiguredModelHandle) so modifiers like AuraFlow shift are honored, not rejected.
+        // Audit P2-03: polymorphic dispatch via IExecutableDiffusionHandle; no per-family if/switch chain.
         IModelHandle effectiveModel = UnwrapModel(model);
-        if (effectiveModel is ZImageDitModelHandle or ZImageNunchakuDitModelHandle)
+        if (effectiveModel is IExecutableDiffusionHandle executable)
         {
-            return ZImageHostService.Sample(_ctx, effectiveModel, model, positive, negative, initialLatent, seed, steps, cfgScale, shift, cancellationToken);
-        }
-        if (effectiveModel is QwenImage21DitModelHandle qwenImageDit)
-        {
-            return SampleQwenImage21(qwenImageDit, model, positive, negative, initialLatent, seed, steps, cfgScale, shift, cancellationToken);
+            return executable.Sample(model, positive, negative, initialLatent, seed, steps, cfgScale, shift, denoise, uncondSkipLayers, cancellationToken);
         }
         if (effectiveModel is KernelVerifiedModelHandle kv)
         {
@@ -554,7 +685,7 @@ public sealed partial class MossImageHostServices : IModelAssetLoader, IDiffusio
             options.UncondSkipLayers);
     }
 
-    private static IModelHandle UnwrapModel(IModelHandle model)
+    internal static IModelHandle UnwrapModel(IModelHandle model)
     {
         IModelHandle cur = model;
         int guard = 0;
@@ -685,12 +816,13 @@ public sealed partial class MossImageHostServices : IModelAssetLoader, IDiffusio
     {
         if (_disposed) return;
         _disposed = true;
+        _aceMusic.Dispose();
         _loraCache.Dispose();
-        for (int i = _ownedResources.Count - 1; i >= 0; i--)
-        {
-            _ownedResources[i].Dispose();
-        }
-        _ownedResources.Clear();
+        _bundleCache.Dispose();
+        _diffusionCache.Dispose();
+        _vaeCache.Dispose();
+        _textEncoderCache.Dispose();
+        _audioEncoderCache.Dispose();
     }
 
     private sealed class MossImageDitModelHandle : IModelHandle, IDisposable

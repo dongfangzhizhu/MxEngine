@@ -47,13 +47,14 @@ public static class Program
 
         try
         {
-            // A-56..A-59: load plugins before readiness; failures refuse startup (C-20, no "sick" startup).
+            // A-56..A-59, Audit P0-06: load plugins with optional integrity/signature/permission enforcement; failures refuse startup (C-20).
             string? pluginsDirArg = FindArgValue(args, "--plugins-dir");
             if (!string.IsNullOrWhiteSpace(pluginsDirArg))
             {
                 try
                 {
-                    pluginHost = PluginHost.LoadFromDirectories(SplitPluginDirs(pluginsDirArg));
+                    PluginLoadOptions pluginOptions = BuildPluginLoadOptions(args);
+                    pluginHost = PluginHost.LoadFromDirectories(SplitPluginDirs(pluginsDirArg), pluginOptions);
                     s_nodeFactory = MergeNodeFactories(pluginHost);
                     if (pluginHost.ModelFamilyProviders.Count > 0)
                     {
@@ -724,6 +725,56 @@ public static class Program
         }
 
         return 20UL * 1024UL * 1024UL * 1024UL;
+    }
+
+    /// <summary>Builds <see cref="PluginLoadOptions"/> from CLI flags and environment variables (Audit P0-06).</summary>
+    internal static PluginLoadOptions BuildPluginLoadOptions(string[] args)
+    {
+        bool requireHashes = args.Contains("--require-plugin-hashes", StringComparer.OrdinalIgnoreCase) ||
+            string.Equals(Environment.GetEnvironmentVariable("MXENGINE_REQUIRE_PLUGIN_HASHES"), "1", StringComparison.Ordinal);
+        bool requireSigned = args.Contains("--require-signed-plugins", StringComparer.OrdinalIgnoreCase) ||
+            string.Equals(Environment.GetEnvironmentVariable("MXENGINE_REQUIRE_SIGNED_PLUGINS"), "1", StringComparison.Ordinal);
+
+        Dictionary<string, string>? trustedKeys = null;
+        string? keysPath = FindArgValue(args, "--trusted-plugin-keys") ??
+            Environment.GetEnvironmentVariable("MXENGINE_TRUSTED_PLUGIN_KEYS");
+        if (!string.IsNullOrWhiteSpace(keysPath))
+        {
+            if (File.Exists(keysPath))
+            {
+                trustedKeys = JsonSerializer.Deserialize<Dictionary<string, string>>(File.ReadAllText(keysPath));
+            }
+            else if (Directory.Exists(keysPath))
+            {
+                trustedKeys = new Dictionary<string, string>(StringComparer.Ordinal);
+                foreach (string pemFile in Directory.EnumerateFiles(keysPath, "*.pem"))
+                {
+                    trustedKeys[Path.GetFileNameWithoutExtension(pemFile)] = File.ReadAllText(pemFile);
+                }
+            }
+            else
+            {
+                throw new FileNotFoundException($"Trusted plugin keys path not found: '{keysPath}'.", keysPath);
+            }
+        }
+
+        HashSet<string>? allowedPermissions = null;
+        string? permsArg = FindArgValue(args, "--allowed-plugin-permissions") ??
+            Environment.GetEnvironmentVariable("MXENGINE_ALLOWED_PLUGIN_PERMISSIONS");
+        if (!string.IsNullOrWhiteSpace(permsArg))
+        {
+            allowedPermissions = new HashSet<string>(
+                permsArg.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries),
+                StringComparer.Ordinal);
+        }
+
+        return new PluginLoadOptions
+        {
+            RequireIntegrityHash = requireHashes,
+            RequireSignedPlugins = requireSigned,
+            TrustedPublicKeysPem = trustedKeys,
+            AllowedPermissions = allowedPermissions,
+        };
     }
 
     private static string? FindArgValue(string[] args, string flag)

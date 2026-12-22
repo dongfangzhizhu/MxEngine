@@ -7,14 +7,19 @@ using MxEngine.Tokenizers;
 namespace MxEngine.Worker;
 
 /// <summary>
-/// ACE-Music-V1-Flash host services (ADR-0005, docs/model-spec/ace-music.md): combined checkpoint loading,
-/// autoregressive plan/ABC generation, text conditioning, ab3 sampling and audio VAE decoding.
-/// Implements the model-family capability contracts declared in <c>MxEngine.Nodes.Sdk</c> so the
-/// ACE-Music plugin nodes remain decoupled from L0/L1 (AGENTS.md A-03).
+/// Standalone ACE-Music-V1-Flash host service (ADR-0005, Audit P0-05, P2-03): combined checkpoint loading
+/// (bounded LRU cache), autoregressive plan/ABC generation, text conditioning, ab3 sampling and audio VAE decoding.
+/// Decoupled from <see cref="MossImageHostServices"/> so ACE-Music is a self-contained family service.
 /// </summary>
-public sealed partial class MossImageHostServices : IAceMusicCheckpointLoader, IAceMusicLlmService, IAceMusicConditioningService, IAceMusicSamplerService
+public sealed class AceMusicHostService : IAceMusicCheckpointLoader, IAceMusicLlmService, IAceMusicConditioningService, IAceMusicSamplerService, IDisposable
 {
-    private readonly Dictionary<string, AceMusicCheckpointHandle> _aceCheckpoints = new(StringComparer.Ordinal);
+    private readonly IModelAssetLoader _bundleLoader;
+    private readonly BoundedLruCache<string, AceMusicCheckpointHandle> _aceCheckpoints = new(capacity: 1, StringComparer.Ordinal);
+    private bool _disposed;
+
+    /// <summary>Creates a standalone ACE-Music host service backed by <paramref name="bundleLoader"/>.</summary>
+    public AceMusicHostService(IModelAssetLoader bundleLoader) =>
+        _bundleLoader = bundleLoader ?? throw new ArgumentNullException(nameof(bundleLoader));
 
     /// <summary>Detects the ACE-Music combined checkpoint layout (DiT + LM + prompt/lyrics towers + audio VAE).</summary>
     public static bool IsAceMusicCheckpoint(CheckpointProbe probe)
@@ -27,26 +32,17 @@ public sealed partial class MossImageHostServices : IAceMusicCheckpointLoader, I
                probe.HasPrefix("vae.");
     }
 
-    /// <summary>Materializes the ACE-Music DiT handle (option C: built-in model family, plugin workflow).</summary>
-    internal IModelHandle CreateAceDiffusionHandle(ModelFamilyLoadContext context)
-    {
-        ObjectDisposedException.ThrowIf(_disposed, this);
-        return new AceMusicDiTHandle(_ctx, context.FilePath);
-    }
+    /// <summary>Materializes the ACE-Music DiT handle.</summary>
+    internal static IModelHandle CreateDiffusionHandle(MxContextHandle ctx, ModelFamilyLoadContext context) =>
+        new AceMusicDiTHandle(ctx, context.FilePath);
 
     /// <summary>Materializes the ACE-Music text encoder bundle handle (LM + prompt/lyrics towers + tokenizers).</summary>
-    internal ITextEncoderHandle CreateAceTextEncoderHandle(ModelFamilyLoadContext context)
-    {
-        ObjectDisposedException.ThrowIf(_disposed, this);
-        return new AceMusicClipHandle(_ctx, context.FilePath);
-    }
+    internal static ITextEncoderHandle CreateTextEncoderHandle(MxContextHandle ctx, ModelFamilyLoadContext context) =>
+        new AceMusicClipHandle(ctx, context.FilePath);
 
     /// <summary>Materializes the ACE-Music audio VAE handle.</summary>
-    internal IVaeHandle CreateAceVaeHandle(ModelFamilyLoadContext context)
-    {
-        ObjectDisposedException.ThrowIf(_disposed, this);
-        return new AceMusicAudioVaeHandle(_ctx, context.FilePath);
-    }
+    internal static IVaeHandle CreateVaeHandle(MxContextHandle ctx, ModelFamilyLoadContext context) =>
+        new AceMusicAudioVaeHandle(ctx, context.FilePath);
 
     /// <inheritdoc />
     public IAceMusicCheckpointHandle LoadCheckpoint(string checkpointPath)
@@ -55,40 +51,40 @@ public sealed partial class MossImageHostServices : IAceMusicCheckpointLoader, I
         ArgumentException.ThrowIfNullOrWhiteSpace(checkpointPath);
 
         string key = Path.GetFullPath(checkpointPath);
-        if (_aceCheckpoints.TryGetValue(key, out AceMusicCheckpointHandle? cached))
+        if (_aceCheckpoints.TryGet(key, out AceMusicCheckpointHandle? cached))
         {
             return cached;
         }
 
-        IModelBundle bundle = LoadBundle(key);
-        try
+        return _aceCheckpoints.GetOrAdd(key, fullPath =>
         {
-            if (!bundle.Components.TryGetValue(ModelBundleRoles.DiffusionModel, out object? modelObj) ||
-                modelObj is not IModelHandle model)
+            IModelBundle bundle = _bundleLoader.LoadBundle(fullPath);
+            try
             {
-                throw new InvalidDataException("ACE-Music checkpoint bundle is missing the diffusion_model component.");
-            }
-            if (!bundle.Components.TryGetValue(ModelBundleRoles.TextEncoder, out object? clipObj) ||
-                clipObj is not ITextEncoderHandle clip)
-            {
-                throw new InvalidDataException("ACE-Music checkpoint bundle is missing the text_encoder component.");
-            }
-            if (!bundle.Components.TryGetValue(ModelBundleRoles.Vae, out object? vaeObj) ||
-                vaeObj is not IVaeHandle vae)
-            {
-                throw new InvalidDataException("ACE-Music checkpoint bundle is missing the vae component.");
-            }
+                if (!bundle.Components.TryGetValue(ModelBundleRoles.DiffusionModel, out object? modelObj) ||
+                    modelObj is not IModelHandle model)
+                {
+                    throw new InvalidDataException("ACE-Music checkpoint bundle is missing the diffusion_model component.");
+                }
+                if (!bundle.Components.TryGetValue(ModelBundleRoles.TextEncoder, out object? clipObj) ||
+                    clipObj is not ITextEncoderHandle clip)
+                {
+                    throw new InvalidDataException("ACE-Music checkpoint bundle is missing the text_encoder component.");
+                }
+                if (!bundle.Components.TryGetValue(ModelBundleRoles.Vae, out object? vaeObj) ||
+                    vaeObj is not IVaeHandle vae)
+                {
+                    throw new InvalidDataException("ACE-Music checkpoint bundle is missing the vae component.");
+                }
 
-            var handle = new AceMusicCheckpointHandle(bundle.Fingerprint, model, clip, vae);
-            _ownedResources.Add(bundle);
-            _aceCheckpoints[key] = handle;
-            return handle;
-        }
-        catch
-        {
-            bundle.Dispose();
-            throw;
-        }
+                return new AceMusicCheckpointHandle(bundle, model, clip, vae);
+            }
+            catch
+            {
+                bundle.Dispose();
+                throw;
+            }
+        });
     }
 
     /// <inheritdoc />
@@ -129,7 +125,7 @@ public sealed partial class MossImageHostServices : IAceMusicCheckpointLoader, I
         ArgumentNullException.ThrowIfNull(negative);
         ArgumentNullException.ThrowIfNull(latent);
 
-        IModelHandle effectiveModel = UnwrapModel(model);
+        IModelHandle effectiveModel = MossImageHostServices.UnwrapModel(model);
         if (effectiveModel is not AceMusicDiTHandle dit)
         {
             throw new InvalidOperationException(
@@ -291,16 +287,26 @@ public sealed partial class MossImageHostServices : IAceMusicCheckpointLoader, I
         return handle;
     }
 
+    /// <inheritdoc />
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        _aceCheckpoints.Dispose();
+    }
+
     private sealed class AceMusicCheckpointHandle(
-        string fingerprint,
+        IModelBundle bundle,
         IModelHandle model,
         ITextEncoderHandle clip,
-        IVaeHandle vae) : IAceMusicCheckpointHandle
+        IVaeHandle vae) : IAceMusicCheckpointHandle, IDisposable
     {
-        public string Fingerprint => fingerprint;
+        public string Fingerprint => bundle.Fingerprint;
         public IModelHandle Model => model;
         public ITextEncoderHandle Clip => clip;
         public IVaeHandle Vae => vae;
+        /// <inheritdoc />
+    public void Dispose() => bundle.Dispose();
     }
 
     private sealed class AceMusicDiTHandle : IModelHandle, IDisposable
@@ -326,7 +332,8 @@ public sealed partial class MossImageHostServices : IAceMusicCheckpointLoader, I
                 AceDiTPlan.Compile(_ctx, _weights, key.Frames, key.PromptLen, key.LyricLen, enableCudaGraph: true));
         }
 
-        public void Dispose()
+        /// <inheritdoc />
+    public void Dispose()
         {
             if (_disposed) return;
             _disposed = true;
@@ -392,7 +399,8 @@ public sealed partial class MossImageHostServices : IAceMusicCheckpointLoader, I
             return new AudioPayload(AceMusicVaeDecoder.SampleRate, 2, interleaved);
         }
 
-        public void Dispose()
+        /// <inheritdoc />
+    public void Dispose()
         {
             if (_disposed) return;
             _disposed = true;
@@ -530,7 +538,8 @@ public sealed partial class MossImageHostServices : IAceMusicCheckpointLoader, I
             }
         }
 
-        public void Dispose()
+        /// <inheritdoc />
+    public void Dispose()
         {
             if (_disposed) return;
             _disposed = true;

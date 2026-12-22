@@ -1,5 +1,7 @@
 using System.Reflection;
 using System.Runtime.Loader;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using MxEngine.Nodes.Sdk;
@@ -15,7 +17,7 @@ public sealed record ComfyNodeMapping(
     IReadOnlyDictionary<string, IReadOnlyList<string>>? When = null,
     string? ClassType = null);
 
-/// <summary>Versioned plugin manifest schema (<c>plugin.json</c>, AGENTS.md C-21, A-56).</summary>
+/// <summary>Versioned plugin manifest schema (<c>plugin.json</c>, AGENTS.md C-21, A-56, Audit P0-06).</summary>
 public sealed record PluginManifest(
     int ManifestVersion,
     string PluginId,
@@ -31,9 +33,13 @@ public sealed record PluginManifest(
     IReadOnlyList<string>? PtxModules = null,
     string? License = null,
     IReadOnlyList<string>? WebAssets = null,
-    IReadOnlyDictionary<string, ComfyNodeMapping>? ComfyMappings = null);
+    IReadOnlyDictionary<string, ComfyNodeMapping>? ComfyMappings = null,
+    string? Sha256 = null,
+    string? Signature = null,
+    string? SignerKeyId = null,
+    IReadOnlyList<string>? Permissions = null);
 
-/// <summary>Host capabilities supplied to <see cref="PluginLoader"/> for manifest capability validation.</summary>
+/// <summary>Host capabilities and security policy supplied to <see cref="PluginLoader"/> (Audit P0-06).</summary>
 public sealed class PluginLoadOptions
 {
     /// <summary>
@@ -47,6 +53,30 @@ public sealed class PluginLoadOptions
     /// Defaults to <c>false</c>: duplicate shared assemblies are rejected (AGENTS.md A-57).
     /// </summary>
     public bool AllowSharedAssemblyCopies { get; init; }
+
+    /// <summary>
+    /// Gets or sets whether every plugin manifest MUST declare a valid <c>sha256</c> digest matching its entry DLL.
+    /// Even when <c>false</c>, any manifest that declares <c>sha256</c> is unconditionally verified before assembly load.
+    /// </summary>
+    public bool RequireIntegrityHash { get; init; }
+
+    /// <summary>
+    /// Gets or sets whether every plugin MUST carry a valid cryptographic signature (<c>signature</c> + <c>signerKeyId</c>)
+    /// verified against <see cref="TrustedPublicKeysPem"/> before its assembly is loaded (Audit P0-06).
+    /// </summary>
+    public bool RequireSignedPlugins { get; init; }
+
+    /// <summary>
+    /// Trusted public keys (ECDSA P-256/P-384 or RSA-PSS SHA-256 SubjectPublicKeyInfo PEM) keyed by <c>signerKeyId</c>.
+    /// </summary>
+    public IReadOnlyDictionary<string, string>? TrustedPublicKeysPem { get; init; }
+
+    /// <summary>
+    /// Optional permission allow-list (e.g. <c>nodes.register</c>, <c>model_family.register</c>, <c>native.ptx</c>).
+    /// When non-null, every permission declared in <c>manifest.Permissions</c> (plus <c>native.ptx</c> if PTX modules
+    /// are declared) must be present in this allow-list or loading is rejected before assembly execution.
+    /// </summary>
+    public IReadOnlySet<string>? AllowedPermissions { get; init; }
 }
 
 /// <summary>Service lookup exposed to plugin service factories so plugins can compose over host services.</summary>
@@ -458,6 +488,10 @@ public static class PluginLoader
             throw new FileNotFoundException($"Plugin entry assembly not found at '{dllPath}'.", dllPath);
         }
 
+        // Audit P0-06: enforce permission allow-list, SHA-256 integrity, and cryptographic signature BEFORE loading DLL.
+        ValidatePermissions(manifest, options);
+        VerifyIntegrityAndSignature(manifest, dllPath, options);
+
         string dllDir = Path.GetDirectoryName(dllPath)!;
         string entryFileName = Path.GetFileName(dllPath);
         if (options?.AllowSharedAssemblyCopies != true)
@@ -579,7 +613,149 @@ public static class PluginLoader
             PtxModules: GetStringArray(obj, "ptxModules", "ptx_modules"),
             License: GetString(obj, "license"),
             WebAssets: GetStringArray(obj, "webAssets", "web_assets"),
-            ComfyMappings: ParseComfyMappings(obj));
+            ComfyMappings: ParseComfyMappings(obj),
+            Sha256: GetString(obj, "sha256", "entry_sha256", "entrySha256"),
+            Signature: GetString(obj, "signature"),
+            SignerKeyId: GetString(obj, "signerKeyId", "signer_key_id"),
+            Permissions: GetStringArray(obj, "permissions"));
+    }
+
+    /// <summary>Computes the lowercase hex SHA-256 digest of <paramref name="filePath"/> (Audit P0-06).</summary>
+    public static string ComputeFileSha256Hex(string filePath)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(filePath);
+        using FileStream fs = File.OpenRead(filePath);
+        byte[] hash = SHA256.HashData(fs);
+        return Convert.ToHexString(hash).ToLowerInvariant();
+    }
+
+    /// <summary>Builds the canonical UTF-8 payload signed by plugin publishers (Audit P0-06).</summary>
+    public static string BuildSignaturePayload(string pluginId, string version, string sha256Hex) =>
+        $"mxengine-plugin-v1\n{pluginId}\n{version}\n{sha256Hex.Trim().ToLowerInvariant()}";
+
+    /// <summary>
+    /// Verifies a Base64 plugin signature against an ECDSA (P-256/P-384) or RSA-PSS (SHA-256) SubjectPublicKeyInfo PEM.
+    /// </summary>
+    public static bool VerifyPluginSignature(string payload, string base64Signature, string publicKeyPem)
+    {
+        if (string.IsNullOrWhiteSpace(payload) ||
+            string.IsNullOrWhiteSpace(base64Signature) ||
+            string.IsNullOrWhiteSpace(publicKeyPem))
+        {
+            return false;
+        }
+
+        byte[] sigBytes;
+        try
+        {
+            sigBytes = Convert.FromBase64String(base64Signature.Trim());
+        }
+        catch (FormatException)
+        {
+            return false;
+        }
+
+        byte[] data = Encoding.UTF8.GetBytes(payload);
+        try
+        {
+            using var ecdsa = ECDsa.Create();
+            ecdsa.ImportFromPem(publicKeyPem);
+            return ecdsa.VerifyData(data, sigBytes, HashAlgorithmName.SHA256);
+        }
+        catch (CryptographicException)
+        {
+            // Fall through to RSA-PSS PEM verification.
+        }
+
+        try
+        {
+            using var rsa = RSA.Create();
+            rsa.ImportFromPem(publicKeyPem);
+            return rsa.VerifyData(data, sigBytes, HashAlgorithmName.SHA256, RSASignaturePadding.Pss);
+        }
+        catch (CryptographicException)
+        {
+            return false;
+        }
+    }
+
+    private static void ValidatePermissions(PluginManifest manifest, PluginLoadOptions? options)
+    {
+        if (options?.AllowedPermissions is null) return;
+
+        if (manifest.Permissions is { Count: > 0 })
+        {
+            foreach (string perm in manifest.Permissions)
+            {
+                if (!options.AllowedPermissions.Contains(perm))
+                {
+                    throw new UnauthorizedAccessException(
+                        $"Plugin '{manifest.PluginId}' requests disallowed permission '{perm}'.");
+                }
+            }
+        }
+
+        if (manifest.PtxModules is { Count: > 0 } && !options.AllowedPermissions.Contains("native.ptx"))
+        {
+            throw new UnauthorizedAccessException(
+                $"Plugin '{manifest.PluginId}' declares PTX modules but 'native.ptx' permission is not allowed.");
+        }
+    }
+
+    private static void VerifyIntegrityAndSignature(PluginManifest manifest, string dllPath, PluginLoadOptions? options)
+    {
+        bool requireHash = options?.RequireIntegrityHash == true || options?.RequireSignedPlugins == true;
+        bool hasDeclaredHash = !string.IsNullOrWhiteSpace(manifest.Sha256);
+        if (requireHash && !hasDeclaredHash)
+        {
+            throw new UnauthorizedAccessException(
+                $"Plugin '{manifest.PluginId}' is missing required 'sha256' integrity digest in plugin.json.");
+        }
+
+        string? actualSha256 = null;
+        if (hasDeclaredHash)
+        {
+            actualSha256 = ComputeFileSha256Hex(dllPath);
+            string expected = manifest.Sha256!.Trim().ToLowerInvariant();
+            if (!CryptographicOperations.FixedTimeEquals(
+                Encoding.ASCII.GetBytes(actualSha256),
+                Encoding.ASCII.GetBytes(expected)))
+            {
+                throw new UnauthorizedAccessException(
+                    $"Plugin '{manifest.PluginId}' SHA-256 integrity mismatch for '{Path.GetFileName(dllPath)}' (expected {expected}, actual {actualSha256}).");
+            }
+        }
+
+        bool requireSig = options?.RequireSignedPlugins == true;
+        bool hasSig = !string.IsNullOrWhiteSpace(manifest.Signature);
+        if (requireSig && !hasSig)
+        {
+            throw new UnauthorizedAccessException(
+                $"Plugin '{manifest.PluginId}' is missing required cryptographic 'signature' in plugin.json.");
+        }
+
+        if (requireSig || (hasSig && options?.TrustedPublicKeysPem is { Count: > 0 }))
+        {
+            if (options?.TrustedPublicKeysPem is null || options.TrustedPublicKeysPem.Count == 0)
+            {
+                throw new UnauthorizedAccessException(
+                    $"Plugin '{manifest.PluginId}' requires signature verification, but no trusted public keys are configured.");
+            }
+            string keyId = manifest.SignerKeyId ?? string.Empty;
+            if (!options.TrustedPublicKeysPem.TryGetValue(keyId, out string? pem))
+            {
+                throw new UnauthorizedAccessException(
+                    $"Plugin '{manifest.PluginId}' signerKeyId '{keyId}' is not in the trusted public key store.");
+            }
+
+            actualSha256 ??= ComputeFileSha256Hex(dllPath);
+            string payload = BuildSignaturePayload(manifest.PluginId, manifest.Version, actualSha256);
+            if (!VerifyPluginSignature(payload, manifest.Signature!, pem))
+            {
+                throw new UnauthorizedAccessException(
+                    $"Plugin '{manifest.PluginId}' cryptographic signature verification failed for key '{keyId}'.");
+            }
+        }
     }
 
     private static Dictionary<string, ComfyNodeMapping>? ParseComfyMappings(JsonObject obj)

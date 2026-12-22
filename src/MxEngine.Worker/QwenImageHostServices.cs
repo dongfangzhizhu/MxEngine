@@ -6,9 +6,10 @@ using MxEngine.Tokenizers;
 
 namespace MxEngine.Worker;
 
-public sealed partial class MossImageHostServices
+/// <summary>Standalone Qwen-Image 2.1 host service (Audit P2-03).</summary>
+internal static class QwenImageHostService
 {
-    private static LatentPayload SampleQwenImage21(
+    public static LatentPayload Sample(
         QwenImage21DitModelHandle ditHandle,
         IModelHandle wrappedModel,
         ConditioningPayload positive,
@@ -21,11 +22,11 @@ public sealed partial class MossImageHostServices
         CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        if (TryGetModifierFloat(wrappedModel, "sampling_shift", out float modShift) && modShift > 0f)
+        if (MossImageHostServices.TryGetModifierFloat(wrappedModel, "sampling_shift", out float modShift) && modShift > 0f)
         {
             shift = modShift;
         }
-        LatentPayload targetLatent = AdaptEmptyLatentIfNeeded(
+        LatentPayload targetLatent = MossImageHostServices.AdaptEmptyLatentIfNeeded(
             initialLatent, targetChannels: QwenImage21FullDitPlan.LatentChannels, targetDownsample: 16, targetFamily: "qwen_image_2_1");
         if (targetLatent.Format.Channels != QwenImage21FullDitPlan.LatentChannels)
         {
@@ -53,7 +54,7 @@ public sealed partial class MossImageHostServices
 }
 
 /// <summary>Production GPU-backed Qwen-Image 2.1 DiT handle wrapping <see cref="QwenImage21FullDitPlan"/>.</summary>
-internal sealed class QwenImage21DitModelHandle : IModelHandle, IDisposable
+internal sealed class QwenImage21DitModelHandle : IExecutableDiffusionHandle, IDisposable
 {
     private readonly MxContextHandle _ctx;
     private readonly string _filePath;
@@ -69,6 +70,20 @@ internal sealed class QwenImage21DitModelHandle : IModelHandle, IDisposable
 
     public string Fingerprint { get; }
     public string ArchitectureId => "qwen_image_2_1";
+
+    public LatentPayload Sample(
+        IModelHandle wrappedModel,
+        ConditioningPayload positive,
+        ConditioningPayload negative,
+        LatentPayload initialLatent,
+        long seed,
+        int steps,
+        float cfgScale,
+        float shift,
+        float denoise,
+        string? uncondSkipLayers,
+        CancellationToken cancellationToken) =>
+        QwenImageHostService.Sample(this, wrappedModel, positive, negative, initialLatent, seed, steps, cfgScale, shift, cancellationToken);
 
     public QwenImage21FullDitPlan Plan
     {
