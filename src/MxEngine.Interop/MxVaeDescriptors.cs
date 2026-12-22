@@ -217,3 +217,101 @@ public struct MxNchwToNhwcDesc
     /// <summary>Reserved padding.</summary>
     public ulong Reserved3;
 }
+
+/// <summary>Native FP8 E4M3 / E5M2 dequantization descriptor matching <c>mx_dequant_fp8_desc</c> (Audit F02).</summary>
+[StructLayout(LayoutKind.Sequential)]
+public struct MxDequantFp8Desc
+{
+    /// <summary>Size of this struct in bytes.</summary>
+    public uint StructSize;
+    /// <summary>Expected ABI version.</summary>
+    public uint AbiVersion;
+    /// <summary>Source FP8 dtype (<see cref="MxDType.Fp8E4M3"/> or <see cref="MxDType.Fp8E5M2"/>).</summary>
+    public MxDType Fp8DType;
+    /// <summary>Scale mode: 0 = none, 1 = scalar F32[1], 2 = per-row F32[rows].</summary>
+    public int ScaleMode;
+    /// <summary>Number of rows.</summary>
+    public int Rows;
+    /// <summary>Number of columns.</summary>
+    public int Cols;
+    /// <summary>Plan segment index.</summary>
+    public int SegmentId;
+    /// <summary>Reserved alignment padding.</summary>
+    public int ReservedI32;
+    /// <summary>Input FP8 device buffer.</summary>
+    public IntPtr SrcFp8;
+    /// <summary>Optional FP32 scale device buffer.</summary>
+    public IntPtr ScaleF32;
+    /// <summary>Output BF16 device buffer.</summary>
+    public IntPtr OutBf16;
+    /// <summary>Reserved padding.</summary>
+    public ulong Reserved0;
+    /// <summary>Reserved padding.</summary>
+    public ulong Reserved1;
+    /// <summary>Reserved padding.</summary>
+    public ulong Reserved2;
+    /// <summary>Reserved padding.</summary>
+    public ulong Reserved3;
+}
+
+/// <summary>Unified GGUF community dequantization descriptor matching <c>mx_dequant_gguf_desc</c> (Audit F05).</summary>
+[StructLayout(LayoutKind.Sequential)]
+public struct MxDequantGgufDesc
+{
+    /// <summary>Size of this struct in bytes.</summary>
+    public uint StructSize;
+    /// <summary>Expected ABI version.</summary>
+    public uint AbiVersion;
+    /// <summary>GGML quant type id (2=Q4_0, 8=Q8_0, 12=Q4_K, 13=Q5_K, 14=Q6_K).</summary>
+    public int GgmlType;
+    /// <summary>Plan segment index.</summary>
+    public int SegmentId;
+    /// <summary>Number of quantized blocks / super-blocks.</summary>
+    public long NumBlocks;
+    /// <summary>Input raw quantized bytes device buffer.</summary>
+    public IntPtr Blocks;
+    /// <summary>Output BF16 device buffer.</summary>
+    public IntPtr OutBf16;
+    /// <summary>Reserved padding.</summary>
+    public ulong Reserved0;
+    /// <summary>Reserved padding.</summary>
+    public ulong Reserved1;
+    /// <summary>Reserved padding.</summary>
+    public ulong Reserved2;
+    /// <summary>Reserved padding.</summary>
+    public ulong Reserved3;
+}
+
+/// <summary>Wan 2.1 causal 2× temporal pixel-unshuffle descriptor matching <c>mx_time_unshuffle_2x_desc</c> (Audit F06).</summary>
+[StructLayout(LayoutKind.Sequential)]
+public struct MxTimeUnshuffle2xDesc
+{
+    /// <summary>Size of this struct in bytes.</summary>
+    public uint StructSize;
+    /// <summary>Expected ABI version.</summary>
+    public uint AbiVersion;
+    /// <summary>Output channel count C (input has 2*C channels).</summary>
+    public int COut;
+    /// <summary>Input temporal frame count T_in (output has 2*T_in - 1 frames).</summary>
+    public int TIn;
+    /// <summary>Spatial height H.</summary>
+    public int H;
+    /// <summary>Spatial width W.</summary>
+    public int W;
+    /// <summary>Plan segment index.</summary>
+    public int SegmentId;
+    /// <summary>Reserved alignment padding.</summary>
+    public int ReservedI32;
+    /// <summary>Input BF16 buffer [2*C, T_in, H, W].</summary>
+    public IntPtr X;
+    /// <summary>Output BF16 buffer [C, 2*T_in - 1, H, W].</summary>
+    public IntPtr Y;
+    /// <summary>Reserved padding.</summary>
+    public ulong Reserved0;
+    /// <summary>Reserved padding.</summary>
+    public ulong Reserved1;
+    /// <summary>Reserved padding.</summary>
+    public ulong Reserved2;
+    /// <summary>Reserved padding.</summary>
+    public ulong Reserved3;
+}

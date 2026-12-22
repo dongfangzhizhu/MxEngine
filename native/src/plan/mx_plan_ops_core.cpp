@@ -449,4 +449,40 @@ MX_API mx_status mx_sampler_scale_bf16(mx_ctx ctx, mx_buf src_bf16, mx_buf dst_b
     return mx::kernels::launch_scale_bf16(ctx->compute_stream, src_bf16->ptr, dst_bf16->ptr, scale, count);
 }
 
+MX_API mx_status mx_plan_add_dequant_fp8(mx_plan plan, const mx_dequant_fp8_desc* desc) {
+    mx_status st = validate_plan_add(plan, desc, "mx_dequant_fp8_desc ABI mismatch");
+    if (st != MX_STATUS_OK) return st;
+    if (!desc->src_fp8 || !desc->out_bf16 || desc->rows <= 0 || desc->cols <= 0 ||
+        (desc->fp8_dtype != MX_DTYPE_FP8_E4M3 && desc->fp8_dtype != MX_DTYPE_FP8_E5M2)) {
+        mx::detail::set_last_error("invalid dequant_fp8 args");
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    CompiledPlanOp op{};
+    op.kind = PlanOpKind::DequantFp8;
+    op.segment_id = desc->segment_id;
+    op.dequant_fp8 = *desc;
+    plan->ops.push_back(op);
+    return MX_STATUS_OK;
+}
+
+MX_API mx_status mx_plan_add_dequant_gguf(mx_plan plan, const mx_dequant_gguf_desc* desc) {
+    mx_status st = validate_plan_add(plan, desc, "mx_dequant_gguf_desc ABI mismatch");
+    if (st != MX_STATUS_OK) return st;
+    if (!desc->blocks || !desc->out_bf16 || desc->num_blocks <= 0) {
+        mx::detail::set_last_error("invalid dequant_gguf args");
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    if (desc->ggml_type != 2 && desc->ggml_type != 8 && desc->ggml_type != 12 &&
+        desc->ggml_type != 13 && desc->ggml_type != 14) {
+        mx::detail::set_last_error("unsupported ggml_type for mx_plan_add_dequant_gguf");
+        return MX_ERR_UNSUPPORTED;
+    }
+    CompiledPlanOp op{};
+    op.kind = PlanOpKind::DequantGguf;
+    op.segment_id = desc->segment_id;
+    op.dequant_gguf = *desc;
+    plan->ops.push_back(op);
+    return MX_STATUS_OK;
+}
+
 } // extern "C"

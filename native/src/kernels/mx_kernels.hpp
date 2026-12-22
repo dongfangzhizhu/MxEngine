@@ -620,6 +620,32 @@ mx_status launch_add_bias_bf16_chw(
     int32_t c_out,
     int32_t hw) noexcept;
 
+mx_status launch_dequant_fp8_to_bf16(
+    cudaStream_t stream,
+    int32_t fp8_dtype,
+    const void* src_fp8,
+    const float* scale_f32,
+    void* out_bf16,
+    int32_t rows,
+    int32_t cols,
+    int32_t scale_mode) noexcept;
+
+mx_status launch_dequant_gguf_bf16(
+    cudaStream_t stream,
+    int32_t ggml_type,
+    const uint8_t* blocks,
+    void* out_bf16,
+    int64_t num_blocks) noexcept;
+
+mx_status launch_wan_time_unshuffle_2x_bf16(
+    cudaStream_t stream,
+    const void* x_bf16,
+    void* y_bf16,
+    int32_t c_out,
+    int32_t t_in,
+    int32_t h,
+    int32_t w) noexcept;
+
 mx_status launch_scale_bf16(
     cudaStream_t stream,
     const void* src_bf16,

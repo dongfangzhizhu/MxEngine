@@ -614,6 +614,18 @@ public static partial class MxNativeMethods
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
     private static partial MxStatus NativePlanAddConv3dCausal(MxPlanHandle plan, in MxConv3dCausalDesc desc);
 
+    [LibraryImport(LibraryName, EntryPoint = "mx_plan_add_dequant_fp8")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativePlanAddDequantFp8(MxPlanHandle plan, in MxDequantFp8Desc desc);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_plan_add_dequant_gguf")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativePlanAddDequantGguf(MxPlanHandle plan, in MxDequantGgufDesc desc);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_plan_add_time_unshuffle_2x")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativePlanAddTimeUnshuffle2x(MxPlanHandle plan, in MxTimeUnshuffle2xDesc desc);
+
     [LibraryImport(LibraryName, EntryPoint = "mx_sampler_f32_to_bf16")]
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
     private static partial MxStatus NativeSamplerF32ToBf16(MxContextHandle context, IntPtr srcF32, IntPtr dstBf16, long count);
@@ -935,6 +947,18 @@ public static partial class MxNativeMethods
     /// <summary>Appends a dynamic key-padding-masked FlashAttention-2 SDPA op (Audit D13).</summary>
     public static MxStatus PlanAddSdpaMasked(MxPlanHandle plan, in MxSdpaMaskedDesc desc) =>
         NativePlanAddSdpaMasked(plan, in desc);
+
+    /// <summary>Appends a native FP8 E4M3 / E5M2 to BF16 dequantization op (Audit F02).</summary>
+    public static MxStatus PlanAddDequantFp8(MxPlanHandle plan, in MxDequantFp8Desc desc) =>
+        NativePlanAddDequantFp8(plan, in desc);
+
+    /// <summary>Appends a community GGUF (Q4_0 / Q8_0 / Q4_K / Q5_K / Q6_K) dequantization op (Audit F05).</summary>
+    public static MxStatus PlanAddDequantGguf(MxPlanHandle plan, in MxDequantGgufDesc desc) =>
+        NativePlanAddDequantGguf(plan, in desc);
+
+    /// <summary>Appends a Wan 2.1 causal 2× temporal pixel-unshuffle op (Audit F06).</summary>
+    public static MxStatus PlanAddTimeUnshuffle2x(MxPlanHandle plan, in MxTimeUnshuffle2xDesc desc) =>
+        NativePlanAddTimeUnshuffle2x(plan, in desc);
 
     /// <summary>Dynamically loads a plugin native C++/CUDA op library and invokes <c>mx_plugin_register_ops</c> (Audit D03).</summary>
     public static MxStatus LoadNativeOpLibrary(string libraryPath)

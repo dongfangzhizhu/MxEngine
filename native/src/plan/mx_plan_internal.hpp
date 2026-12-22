@@ -92,6 +92,9 @@ enum class PlanOpKind : int32_t {
     CustomOp = 60,
     PtxKernel = 61,
     SdpaMasked = 62,
+    DequantFp8 = 63,
+    DequantGguf = 64,
+    TimeUnshuffle2x = 65,
 };
 
 struct CompiledPlanOp {
@@ -169,6 +172,12 @@ struct CompiledPlanOp {
 
     // Audit D13: dynamic key-padding-masked SDPA
     mx_sdpa_masked_desc sdpa_masked{};
+
+    // Audit F02, F05, F06: native FP8, community GGUF (Q8_0/Q6_K/Q5_K/Q4_0/Q4_K), and Wan 2.1 temporal unshuffle
+    mx_dequant_fp8_desc dequant_fp8{};
+    mx_dequant_gguf_desc dequant_gguf{};
+    mx_time_unshuffle_2x_desc time_unshuffle_2x{};
+    bool gemm_b_fp8_dequant = false;
 
     cublasLtMatmulDesc_t op_desc = nullptr;
     cublasLtMatrixLayout_t layout_a = nullptr;

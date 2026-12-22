@@ -1106,6 +1106,53 @@ MX_API mx_status mx_plan_add_sdpa_masked(mx_plan plan, const mx_sdpa_masked_desc
 MX_API mx_status mx_buf_copy_d2d_async(mx_ctx ctx, mx_buf dst_device, mx_buf src_device, uint64_t bytes);
 MX_API mx_status mx_sampler_scale_bf16(mx_ctx ctx, mx_buf src_bf16, mx_buf dst_bf16, float scale, int64_t count);
 
+/* Native FP8 E4M3 / E5M2 dequantization to BF16 (Audit F02, strictly additive A-08) */
+typedef struct mx_dequant_fp8_desc {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int32_t  fp8_dtype;           /* MX_DTYPE_FP8_E4M3 or MX_DTYPE_FP8_E5M2 */
+    int32_t  scale_mode;          /* 0=none, 1=scalar F32[1], 2=per-row F32[rows] */
+    int32_t  rows;
+    int32_t  cols;
+    int32_t  segment_id;
+    int32_t  reserved_i32;
+    mx_buf   src_fp8;             /* U8 [rows, cols] */
+    mx_buf   scale_f32;           /* nullable F32 */
+    mx_buf   out_bf16;            /* BF16 [rows, cols] */
+    uint64_t reserved[4];
+} mx_dequant_fp8_desc;
+
+/* Unified GGUF community dequantization (Q4_0=2, Q8_0=8, Q4_K=12, Q5_K=13, Q6_K=14, Audit F05) */
+typedef struct mx_dequant_gguf_desc {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int32_t  ggml_type;
+    int32_t  segment_id;
+    int64_t  num_blocks;
+    mx_buf   blocks;              /* U8 quantized super-blocks */
+    mx_buf   out_bf16;            /* BF16 dequantized weights */
+    uint64_t reserved[4];
+} mx_dequant_gguf_desc;
+
+/* Wan 2.1 causal 2x temporal pixel-unshuffle: [2*C, T_in, H, W] -> [C, 2*T_in - 1, H, W] BF16 (Audit F06) */
+typedef struct mx_time_unshuffle_2x_desc {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int32_t  c_out;
+    int32_t  t_in;
+    int32_t  h;
+    int32_t  w;
+    int32_t  segment_id;
+    int32_t  reserved_i32;
+    mx_buf   x;                   /* BF16 [2*c_out, t_in, h, w] */
+    mx_buf   y;                   /* BF16 [c_out, 2*t_in - 1, h, w] */
+    uint64_t reserved[4];
+} mx_time_unshuffle_2x_desc;
+
+MX_API mx_status mx_plan_add_dequant_fp8(mx_plan plan, const mx_dequant_fp8_desc* desc);
+MX_API mx_status mx_plan_add_dequant_gguf(mx_plan plan, const mx_dequant_gguf_desc* desc);
+MX_API mx_status mx_plan_add_time_unshuffle_2x(mx_plan plan, const mx_time_unshuffle_2x_desc* desc);
+
 #ifdef __cplusplus
 }
 #endif

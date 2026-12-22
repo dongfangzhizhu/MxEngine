@@ -458,4 +458,17 @@ MX_API mx_status mx_plan_add_conv3d_causal(mx_plan plan, const mx_conv3d_causal_
     return MX_STATUS_OK;
 }
 
+MX_API mx_status mx_plan_add_time_unshuffle_2x(mx_plan plan, const mx_time_unshuffle_2x_desc* desc) {
+    mx_status st = validate_plan_add(plan, desc, "mx_time_unshuffle_2x_desc abi mismatch");
+    if (st != MX_STATUS_OK) return st;
+    if (!desc->x || !desc->y || desc->c_out <= 0 || desc->t_in <= 0 || desc->h <= 0 || desc->w <= 0)
+        return MX_ERR_INVALID_ARGUMENT;
+    CompiledPlanOp op{};
+    op.kind = PlanOpKind::TimeUnshuffle2x;
+    op.segment_id = desc->segment_id;
+    op.time_unshuffle_2x = *desc;
+    plan->ops.push_back(op);
+    return MX_STATUS_OK;
+}
+
 } // extern "C"

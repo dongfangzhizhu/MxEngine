@@ -35,6 +35,7 @@ add_library(mxengine_native SHARED
   src/kernels/rope/rope4d.cu
   src/kernels/attn/sdpa.cu
   src/kernels/quant/convrot_int8.cu
+  src/kernels/quant/fp8_gguf_ops.cu
   src/kernels/vae/vae_ops.cu
   src/kernels/llm/qwen35_ops.cu
   src/kernels/llm/ace_ops.cu

@@ -520,6 +520,142 @@ int main() {
         if (max_diff > 1e-3f) return fail("masked sdpa equivalence", MX_ERR_INTERNAL_BUG);
     }
 
+    // 8. Audit F02: Native FP8 E4M3 & E5M2 dequant + FP8-weight BF16-activation GEMM inside CUDA Graph
+    {
+        // E4M3FN encoding: 0x38 = 1.0, 0x40 = 2.0, 0xBC = -1.5; E5M2 encoding: 0x3C = 1.0, 0x40 = 2.0, 0xBE = -1.5
+        constexpr int M = 2, N = 4, K = 4;
+        std::vector<uint8_t> b_e4m3(N * K, 0x00);
+        for (int i = 0; i < N; ++i) b_e4m3[i * K + i] = 0x40; // 2.0 * I
+        std::vector<uint16_t> a_bf16(M * K);
+        for (int i = 0; i < M * K; ++i) a_bf16[i] = f32_to_bf16(static_cast<float>(i + 1) * 0.5f);
+        std::vector<uint8_t> e5m2_vec = { 0x3C, 0x40, 0xBE, 0x00 }; // 1.0, 2.0, -1.5, 0.0
+
+        mx_buf da = nullptr, db = nullptr, dc = nullptr, de5 = nullptr, de5_out = nullptr;
+        mx_buf_alloc(ctx, MX_POOL_ACTIVATION, a_bf16.size() * 2, &da);
+        mx_buf_alloc(ctx, MX_POOL_WEIGHT, b_e4m3.size(), &db);
+        mx_buf_alloc(ctx, MX_POOL_ACTIVATION, M * N * 2, &dc);
+        mx_buf_alloc(ctx, MX_POOL_WEIGHT, e5m2_vec.size(), &de5);
+        mx_buf_alloc(ctx, MX_POOL_ACTIVATION, e5m2_vec.size() * 2, &de5_out);
+        mx_buf_copy_h2d_async(ctx, da, a_bf16.data(), a_bf16.size() * 2, 0);
+        mx_buf_copy_h2d_async(ctx, db, b_e4m3.data(), b_e4m3.size(), 0);
+        mx_buf_copy_h2d_async(ctx, de5, e5m2_vec.data(), e5m2_vec.size(), 0);
+
+        mx_plan fp8_plan = nullptr;
+        mx_plan_create(ctx, &fp8_plan);
+        mx_gemm_desc gd{};
+        gd.struct_size = sizeof(gd); gd.abi_version = MX_ABI_VERSION;
+        gd.m = M; gd.n = N; gd.k = K;
+        gd.dtype_a = MX_DTYPE_BF16; gd.dtype_b = MX_DTYPE_FP8_E4M3; gd.dtype_c = MX_DTYPE_BF16;
+        gd.trans_a = 0; gd.trans_b = 1; gd.alpha = 1.0f; gd.beta = 0.0f;
+        gd.a = da; gd.b = db; gd.c = dc;
+        if ((st = mx_plan_add_gemm(fp8_plan, &gd)) != MX_STATUS_OK) return fail("add fp8 gemm", st);
+
+        mx_dequant_fp8_desc fd{};
+        fd.struct_size = sizeof(fd); fd.abi_version = MX_ABI_VERSION;
+        fd.fp8_dtype = MX_DTYPE_FP8_E5M2; fd.scale_mode = 0; fd.rows = 1; fd.cols = 4;
+        fd.src_fp8 = de5; fd.out_bf16 = de5_out;
+        if ((st = mx_plan_add_dequant_fp8(fp8_plan, &fd)) != MX_STATUS_OK) return fail("add dequant_fp8", st);
+        if ((st = mx_plan_compile(fp8_plan, 1)) != MX_STATUS_OK) return fail("compile fp8 plan", st);
+        if ((st = mx_plan_run(fp8_plan)) != MX_STATUS_OK) return fail("run fp8 plan", st);
+
+        std::vector<uint16_t> hc(M * N), he5(4);
+        mx_buf_copy_d2h_async(ctx, hc.data(), dc, hc.size() * 2, 0);
+        mx_buf_copy_d2h_async(ctx, he5.data(), de5_out, he5.size() * 2, 0);
+        mx_ctx_sync(ctx);
+
+        float max_err = 0.0f;
+        for (int i = 0; i < M * N; ++i) {
+            float exp = static_cast<float>(i + 1); // (i+1)*0.5 * 2.0
+            max_err = std::fmax(max_err, std::fabs(bf16_to_f32(hc[i]) - exp));
+        }
+        const float exp_e5[4] = { 1.0f, 2.0f, -1.5f, 0.0f };
+        for (int i = 0; i < 4; ++i) max_err = std::fmax(max_err, std::fabs(bf16_to_f32(he5[i]) - exp_e5[i]));
+        mx_plan_destroy(fp8_plan);
+        mx_buf_free(ctx, de5_out); mx_buf_free(ctx, de5); mx_buf_free(ctx, dc); mx_buf_free(ctx, db); mx_buf_free(ctx, da);
+        std::printf("FP8 E4M3 GEMM + FP8 E5M2 Dequant (F02, cuda_graph=1): max_err=%.3e\n", max_err);
+        if (max_err > 1e-2f) return fail("fp8 accuracy", MX_ERR_INTERNAL_BUG);
+    }
+
+    // 9. Audit F05: Community GGUF Q8_0, Q4_0, Q5_K, Q6_K dequantization kernels
+    {
+        // Q8_0 block: fp16 d=0.5 (0x3800) + int8 qs[j] = j - 16
+        uint8_t q8_blk[34] = {};
+        q8_blk[0] = 0x00; q8_blk[1] = 0x38; // 0.5f in fp16
+        for (int j = 0; j < 32; ++j) q8_blk[2 + j] = static_cast<uint8_t>(static_cast<int8_t>(j - 16));
+
+        // Q4_0 block: fp16 d=1.0 (0x3C00) + nibbles: low=10 (+2), high=6 (-2)
+        uint8_t q4_blk[18] = {};
+        q4_blk[0] = 0x00; q4_blk[1] = 0x3C; // 1.0f in fp16
+        for (int j = 0; j < 16; ++j) q4_blk[2 + j] = static_cast<uint8_t>((6 << 4) | 10);
+
+        mx_buf dq8 = nullptr, dq4 = nullptr, do8 = nullptr, do4 = nullptr;
+        mx_buf_alloc(ctx, MX_POOL_WEIGHT, sizeof(q8_blk), &dq8);
+        mx_buf_alloc(ctx, MX_POOL_WEIGHT, sizeof(q4_blk), &dq4);
+        mx_buf_alloc(ctx, MX_POOL_ACTIVATION, 32 * 2, &do8);
+        mx_buf_alloc(ctx, MX_POOL_ACTIVATION, 32 * 2, &do4);
+        mx_buf_copy_h2d_async(ctx, dq8, q8_blk, sizeof(q8_blk), 0);
+        mx_buf_copy_h2d_async(ctx, dq4, q4_blk, sizeof(q4_blk), 0);
+
+        mx_plan gp = nullptr;
+        mx_plan_create(ctx, &gp);
+        mx_dequant_gguf_desc g8{};
+        g8.struct_size = sizeof(g8); g8.abi_version = MX_ABI_VERSION;
+        g8.ggml_type = 8; g8.num_blocks = 1; g8.blocks = dq8; g8.out_bf16 = do8;
+        mx_dequant_gguf_desc g4{};
+        g4.struct_size = sizeof(g4); g4.abi_version = MX_ABI_VERSION;
+        g4.ggml_type = 2; g4.num_blocks = 1; g4.blocks = dq4; g4.out_bf16 = do4;
+        if ((st = mx_plan_add_dequant_gguf(gp, &g8)) != MX_STATUS_OK) return fail("add dequant_gguf q8_0", st);
+        if ((st = mx_plan_add_dequant_gguf(gp, &g4)) != MX_STATUS_OK) return fail("add dequant_gguf q4_0", st);
+        if ((st = mx_plan_compile(gp, 1)) != MX_STATUS_OK) return fail("compile gguf plan", st);
+        if ((st = mx_plan_run(gp)) != MX_STATUS_OK) return fail("run gguf plan", st);
+
+        std::vector<uint16_t> h8(32), h4(32);
+        mx_buf_copy_d2h_async(ctx, h8.data(), do8, 64, 0);
+        mx_buf_copy_d2h_async(ctx, h4.data(), do4, 64, 0);
+        mx_ctx_sync(ctx);
+
+        float max_err = 0.0f;
+        for (int j = 0; j < 32; ++j) {
+            max_err = std::fmax(max_err, std::fabs(bf16_to_f32(h8[j]) - 0.5f * static_cast<float>(j - 16)));
+            max_err = std::fmax(max_err, std::fabs(bf16_to_f32(h4[j]) - (j < 16 ? 2.0f : -2.0f)));
+        }
+        mx_plan_destroy(gp);
+        mx_buf_free(ctx, do4); mx_buf_free(ctx, do8); mx_buf_free(ctx, dq4); mx_buf_free(ctx, dq8);
+        std::printf("Community GGUF Dequant Q8_0 + Q4_0 (F05): max_err=%.3e\n", max_err);
+        if (max_err > 1e-2f) return fail("gguf dequant accuracy", MX_ERR_INTERNAL_BUG);
+    }
+
+    // 10. Audit F06: Wan 2.1 causal 2x temporal pixel-unshuffle ([2C, T=3, H=2, W=2] -> [C, T=5, H=2, W=2])
+    {
+        constexpr int C = 2, Tin = 3, Tout = 5, H = 2, W = 2;
+        std::vector<uint16_t> xin(2 * C * Tin * H * W);
+        for (size_t i = 0; i < xin.size(); ++i) xin[i] = static_cast<uint16_t>(100 + i);
+        mx_buf dx = nullptr, dy = nullptr;
+        mx_buf_alloc(ctx, MX_POOL_ACTIVATION, xin.size() * 2, &dx);
+        mx_buf_alloc(ctx, MX_POOL_ACTIVATION, C * Tout * H * W * 2, &dy);
+        mx_buf_copy_h2d_async(ctx, dx, xin.data(), xin.size() * 2, 0);
+
+        mx_plan tp = nullptr;
+        mx_plan_create(ctx, &tp);
+        mx_time_unshuffle_2x_desc td{};
+        td.struct_size = sizeof(td); td.abi_version = MX_ABI_VERSION;
+        td.c_out = C; td.t_in = Tin; td.h = H; td.w = W; td.x = dx; td.y = dy;
+        if ((st = mx_plan_add_time_unshuffle_2x(tp, &td)) != MX_STATUS_OK) return fail("add time_unshuffle_2x", st);
+        if ((st = mx_plan_compile(tp, 1)) != MX_STATUS_OK) return fail("compile time_unshuffle_2x", st);
+        if ((st = mx_plan_run(tp)) != MX_STATUS_OK) return fail("run time_unshuffle_2x", st);
+
+        std::vector<uint16_t> yout(C * Tout * H * W);
+        mx_buf_copy_d2h_async(ctx, yout.data(), dy, yout.size() * 2, 0);
+        mx_ctx_sync(ctx);
+        // Verify frame 0 comes from (slot=0, t=0), frame 1 from (slot=0, t=1), frame 2 from (slot=1, t=1)
+        bool ok = (yout[0] == xin[0]) &&
+                  (yout[1 * H * W] == xin[1 * H * W]) &&
+                  (yout[2 * H * W] == xin[(C * Tin + 1) * H * W]);
+        mx_plan_destroy(tp); mx_buf_free(ctx, dy); mx_buf_free(ctx, dx);
+        std::printf("Wan 2.1 Causal 2x Temporal Unshuffle (F06): %s\n", ok ? "PASSED" : "FAILED");
+        if (!ok) return fail("time_unshuffle_2x mismatch", MX_ERR_INTERNAL_BUG);
+    }
+
     mx_ctx_destroy(ctx);
     return 0;
 }

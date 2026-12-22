@@ -44,6 +44,11 @@ MX_API mx_status mx_plan_compile(mx_plan plan, int32_t enable_cuda_graph) {
     for (auto& op : plan->ops) {
         if (op.kind == PlanOpKind::Gemm) {
             has_gemm = true;
+            if (op.gemm.dtype_b == MX_DTYPE_FP8_E4M3 || op.gemm.dtype_b == MX_DTYPE_FP8_E5M2) {
+                op.gemm_b_fp8_dequant = true;
+                const uint64_t needed = static_cast<uint64_t>(op.gemm.n) * static_cast<uint64_t>(op.gemm.k) * 2ULL;
+                if (needed > max_im2col_bytes) max_im2col_bytes = needed;
+            }
         } else if (op.kind == PlanOpKind::Conv2d && op.conv2d.ksize > 0 && op.conv2d.pad >= 0) {
             has_gemm = true;
             if (op.conv2d.ksize == 1 && op.conv2d.pad == 0) {
@@ -289,8 +294,9 @@ MX_API mx_status mx_plan_compile(mx_plan plan, int32_t enable_cuda_graph) {
         if (op.kind != PlanOpKind::Gemm) continue;
 
         cudaDataType_t dt_a{}, dt_b{}, dt_c{};
+        const int32_t eff_dt_b = op.gemm_b_fp8_dequant ? MX_DTYPE_BF16 : op.gemm.dtype_b;
         if (!map_cuda_dtype(op.gemm.dtype_a, &dt_a) ||
-            !map_cuda_dtype(op.gemm.dtype_b, &dt_b) ||
+            !map_cuda_dtype(eff_dt_b, &dt_b) ||
             !map_cuda_dtype(op.gemm.dtype_c, &dt_c)) {
             mx::detail::set_last_error("unsupported GEMM dtype");
             return MX_ERR_UNSUPPORTED;

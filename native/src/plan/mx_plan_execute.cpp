@@ -11,7 +11,15 @@ mx_status execute_ops_eager(mx_plan_t* plan) noexcept {
         switch (op.kind) {
             case PlanOpKind::Gemm: {
                 const bool is_i8_gemm = (op.gemm.dtype_a == MX_DTYPE_I8 && op.gemm.dtype_b == MX_DTYPE_I8 && op.gemm.dtype_c == MX_DTYPE_I32);
-                nvtxRangePushA(is_i8_gemm ? "blas.gemm.cublaslt_int8" : "blas.gemm.cublaslt");
+                const void* b_ptr = op.gemm.b->ptr;
+                if (op.gemm_b_fp8_dequant) {
+                    st = mx::kernels::launch_dequant_fp8_to_bf16(
+                        stream, op.gemm.dtype_b, op.gemm.b->ptr, nullptr, plan->conv_im2col_buf->ptr,
+                        op.gemm.n, op.gemm.k, 0);
+                    if (st != MX_STATUS_OK) break;
+                    b_ptr = plan->conv_im2col_buf->ptr;
+                }
+                nvtxRangePushA(is_i8_gemm ? "blas.gemm.cublaslt_int8" : (op.gemm_b_fp8_dequant ? "blas.gemm.fp8_dequant_bf16" : "blas.gemm.cublaslt"));
                 const float alpha_f = op.gemm.alpha;
                 const float beta_f = op.gemm.beta;
                 const int32_t alpha_i = static_cast<int32_t>(op.gemm.alpha);
@@ -22,7 +30,7 @@ mx_status execute_ops_eager(mx_plan_t* plan) noexcept {
                     plan->ctx->cublas_lt,
                     op.op_desc,
                     alpha_ptr,
-                    op.gemm.b->ptr, op.layout_b,
+                    b_ptr, op.layout_b,
                     op.gemm.a->ptr, op.layout_a,
                     beta_ptr,
                     op.gemm.c->ptr, op.layout_c,
@@ -791,6 +799,35 @@ mx_status execute_ops_eager(mx_plan_t* plan) noexcept {
                         ? static_cast<const int32_t*>(op.sdpa_masked.valid_seq_len_i32->ptr)
                         : nullptr);
                 nvtxRangePop();
+                break;
+            case PlanOpKind::DequantFp8:
+                st = mx::kernels::launch_dequant_fp8_to_bf16(
+                    stream,
+                    op.dequant_fp8.fp8_dtype,
+                    op.dequant_fp8.src_fp8->ptr,
+                    op.dequant_fp8.scale_f32 ? static_cast<const float*>(op.dequant_fp8.scale_f32->ptr) : nullptr,
+                    op.dequant_fp8.out_bf16->ptr,
+                    op.dequant_fp8.rows,
+                    op.dequant_fp8.cols,
+                    op.dequant_fp8.scale_mode);
+                break;
+            case PlanOpKind::DequantGguf:
+                st = mx::kernels::launch_dequant_gguf_bf16(
+                    stream,
+                    op.dequant_gguf.ggml_type,
+                    static_cast<const uint8_t*>(op.dequant_gguf.blocks->ptr),
+                    op.dequant_gguf.out_bf16->ptr,
+                    op.dequant_gguf.num_blocks);
+                break;
+            case PlanOpKind::TimeUnshuffle2x:
+                st = mx::kernels::launch_wan_time_unshuffle_2x_bf16(
+                    stream,
+                    op.time_unshuffle_2x.x->ptr,
+                    op.time_unshuffle_2x.y->ptr,
+                    op.time_unshuffle_2x.c_out,
+                    op.time_unshuffle_2x.t_in,
+                    op.time_unshuffle_2x.h,
+                    op.time_unshuffle_2x.w);
                 break;
         }
         if (st != MX_STATUS_OK) {
