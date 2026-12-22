@@ -183,11 +183,52 @@ public sealed class ServerApiAndIpcTests
             string? firstSseLine = await sseReader.ReadLineAsync(sseCts.Token);
             Assert.Equal("event: connected", firstSseLine);
 
-            // 5b. D15: Connect real ComfyUI WebSocket (/ws?clientId=test-ws) alongside SSE!
+            // 5b. D15 & E02: Prove browser-style WebSocket (/ws) and SSE (/api/v1/events) work WITH --api-key
+            //     via short-lived single-use stream tickets (ZERO custom headers on WS/EventSource, ?api_key= rejected!)
+            using var noAuthHttp = new HttpClient(new SocketsHttpHandler { UseProxy = false }) { BaseAddress = new Uri(baseUrl) };
+            using (HttpResponseMessage sseNoAuth = await noAuthHttp.GetAsync("/api/v1/events"))
+            {
+                Assert.Equal(HttpStatusCode.Unauthorized, sseNoAuth.StatusCode);
+            }
+            using (HttpResponseMessage sseQueryKeyRejected = await noAuthHttp.GetAsync($"/api/v1/events?api_key={apiKey}"))
+            {
+                Assert.Equal(HttpStatusCode.Unauthorized, sseQueryKeyRejected.StatusCode);
+            }
+
+            // Exchange header-authenticated API key for two single-use stream tickets (one for /ws, one for /api/v1/events)
+            string wsTicket;
+            using (HttpResponseMessage tResp = await http.PostAsync("/api/v1/auth/stream-ticket", new StringContent("")))
+            {
+                Assert.Equal(HttpStatusCode.OK, tResp.StatusCode);
+                JsonObject tj = JsonNode.Parse(await tResp.Content.ReadAsStringAsync())!.AsObject();
+                wsTicket = tj["ticket"]!.GetValue<string>();
+                Assert.False(string.IsNullOrWhiteSpace(wsTicket));
+                Assert.True(tj["expires_in_seconds"]!.GetValue<int>() > 0);
+            }
+            string sseTicket;
+            using (HttpResponseMessage tResp2 = await http.PostAsync("/api/v1/auth/stream-ticket", new StringContent("")))
+            {
+                Assert.Equal(HttpStatusCode.OK, tResp2.StatusCode);
+                sseTicket = JsonNode.Parse(await tResp2.Content.ReadAsStringAsync())!.AsObject()["ticket"]!.GetValue<string>();
+            }
+
+            // Browser-style SSE (ZERO Authorization/X-API-Key headers!) succeeds with ?ticket=
+            using (var ticketSseReq = new HttpRequestMessage(HttpMethod.Get, $"/api/v1/events?ticket={Uri.EscapeDataString(sseTicket)}"))
+            using (HttpResponseMessage ticketSseResp = await noAuthHttp.SendAsync(ticketSseReq, HttpCompletionOption.ResponseHeadersRead, sseCts.Token))
+            {
+                Assert.Equal(HttpStatusCode.OK, ticketSseResp.StatusCode);
+                Assert.Equal("text/event-stream", ticketSseResp.Content.Headers.ContentType?.MediaType);
+            }
+            // Replaying the same single-use ticket MUST return 401 Unauthorized!
+            using (HttpResponseMessage replayRejected = await noAuthHttp.GetAsync($"/api/v1/events?ticket={Uri.EscapeDataString(sseTicket)}"))
+            {
+                Assert.Equal(HttpStatusCode.Unauthorized, replayRejected.StatusCode);
+            }
+
+            // Browser-style ComfyUI WebSocket (/ws?clientId=test-ws&ticket=...) with ZERO custom headers!
             using var ws = new ClientWebSocket();
             ws.Options.Proxy = null;
-            ws.Options.SetRequestHeader("Authorization", $"Bearer {apiKey}");
-            await ws.ConnectAsync(new Uri($"ws://127.0.0.1:{port}/ws?clientId=test-ws"), sseCts.Token);
+            await ws.ConnectAsync(new Uri($"ws://127.0.0.1:{port}/ws?clientId=test-ws&ticket={Uri.EscapeDataString(wsTicket)}"), sseCts.Token);
             byte[] wsBuf = new byte[4096];
             WebSocketReceiveResult firstWs = await ws.ReceiveAsync(wsBuf, sseCts.Token);
             string firstWsMsg = Encoding.UTF8.GetString(wsBuf, 0, firstWs.Count);

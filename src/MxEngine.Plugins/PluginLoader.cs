@@ -250,20 +250,60 @@ public sealed class PluginHost : IDisposable
     public IReadOnlyList<string> ResolvedNativeOpLibraries => _nativeOpLibraries;
 
     /// <summary>
-    /// Loads every plugin-declared native C++/CUDA op library and PTX kernel module into <paramref name="gpuCompute"/>
-    /// (Audit D03, D04).
+    /// Per-plugin verified permission and PTX-module scope used to sandbox <see cref="IGpuComputeService"/> (Audit E01).
     /// </summary>
-    public void LoadNativeExtensions(IGpuComputeService gpuCompute)
+    public sealed record PluginExecutionScope(
+        string PluginId,
+        IReadOnlySet<string> GrantedPermissions,
+        IReadOnlySet<string> AllowedPtxModules);
+
+    /// <summary>
+    /// Loads all verified plugin native op libraries (<c>.dll</c>/<c>.so</c>) and PTX kernel modules into the
+    /// active GPU runtime through the trusted host-only <see cref="IHostNativeExtensionLoader"/> (Audit D03, D04, E01).
+    /// </summary>
+    public void LoadNativeExtensions(IHostNativeExtensionLoader extensionLoader)
     {
-        ArgumentNullException.ThrowIfNull(gpuCompute);
+        ArgumentNullException.ThrowIfNull(extensionLoader);
         foreach (string libPath in _nativeOpLibraries)
         {
-            gpuCompute.LoadNativeOpLibrary(libPath);
+            extensionLoader.LoadNativeOpLibrary(libPath);
         }
         foreach (PluginPtxModule ptx in _ptxModules)
         {
-            gpuCompute.LoadPtxModule(ptx.ModuleId, ptx.FullPath);
+            extensionLoader.LoadPtxModule(ptx.ModuleId, ptx.FullPath);
         }
+    }
+
+    /// <summary>Returns the verified execution scope for the plugin that owns <paramref name="provider"/>, or <c>null</c> for built-in providers (Audit E01).</summary>
+    public PluginExecutionScope? GetScopeForProvider(IModelFamilyProvider provider)
+    {
+        ArgumentNullException.ThrowIfNull(provider);
+        foreach (LoadedPlugin plugin in _plugins)
+        {
+            if (plugin.ModelFamilyProviders.Contains(provider))
+            {
+                var perms = new HashSet<string>(plugin.Manifest.Permissions ?? [], StringComparer.Ordinal);
+                var ptxIds = new HashSet<string>(plugin.ResolvedPtxModules.Select(static p => p.ModuleId), StringComparer.Ordinal);
+                return new PluginExecutionScope(plugin.Manifest.PluginId, perms, ptxIds);
+            }
+        }
+        return null;
+    }
+
+    /// <summary>Returns the aggregate verified scope across all loaded plugins (Audit E01).</summary>
+    public PluginExecutionScope GetAggregateVerifiedScope()
+    {
+        var perms = new HashSet<string>(StringComparer.Ordinal);
+        var ptxIds = new HashSet<string>(StringComparer.Ordinal);
+        foreach (LoadedPlugin plugin in _plugins)
+        {
+            if (plugin.Manifest.Permissions is not null)
+            {
+                foreach (string p in plugin.Manifest.Permissions) perms.Add(p);
+            }
+            foreach (PluginPtxModule ptx in plugin.ResolvedPtxModules) ptxIds.Add(ptx.ModuleId);
+        }
+        return new PluginExecutionScope("plugins", perms, ptxIds);
     }
 
     /// <summary>

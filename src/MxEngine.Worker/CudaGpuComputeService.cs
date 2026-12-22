@@ -11,13 +11,24 @@ namespace MxEngine.Worker;
 /// (<c>MxEngine.Nodes.Sdk</c>) to the L0 C ABI (<c>mxengine_native</c>) without exposing <c>unsafe</c> code
 /// or raw pointers to plugins (Audit D01, D03, D04, AGENTS.md A-01, C-10).
 /// </summary>
-public sealed class CudaGpuComputeService : IGpuComputeService
+public sealed class CudaGpuComputeService : IGpuComputeService, IHostNativeExtensionLoader
 {
     private readonly MxContextHandle _ctx;
 
     /// <summary>Creates a GPU compute service bound to an active <see cref="MxContextHandle"/>.</summary>
     public CudaGpuComputeService(MxContextHandle ctx) =>
         _ctx = ctx ?? throw new ArgumentNullException(nameof(ctx));
+
+    /// <summary>
+    /// Creates a strictly sandboxed <see cref="IGpuComputeService"/> wrapper for a plugin (Audit E01).
+    /// The returned wrapper does NOT implement <see cref="IHostNativeExtensionLoader"/> and enforces
+    /// per-plugin <c>native.ptx</c>/<c>native.ops</c> permissions and signed PTX module allow-lists.
+    /// </summary>
+    public IGpuComputeService CreateScoped(
+        string scopeId,
+        IReadOnlySet<string>? grantedPermissions,
+        IReadOnlySet<string>? allowedPtxModules) =>
+        new ScopedPluginGpuComputeService(this, scopeId, grantedPermissions, allowedPtxModules);
 
     /// <inheritdoc />
     public IGpuBuffer Alloc(GpuMemoryPool pool, ulong sizeBytes)
@@ -62,11 +73,22 @@ public sealed class CudaGpuComputeService : IGpuComputeService
         return new CudaGpuWeightStore(_ctx, store);
     }
 
+    /// <summary>Creates a new plan builder with optional plugin permission/PTX-module enforcement (Audit E01).</summary>
+    internal IGpuPlanBuilder CreateScopedPlanBuilder(
+        string scopeId,
+        bool allowNativeOps,
+        bool allowNativePtx,
+        IReadOnlySet<string>? allowedPtxModules)
+    {
+        Check(MxNativeMethods.PlanCreate(_ctx, out MxPlanHandle plan), "PlanCreate");
+        return new CudaGpuPlanBuilder(plan, scopeId, allowNativeOps, allowNativePtx, allowedPtxModules);
+    }
+
     /// <inheritdoc />
     public IGpuPlanBuilder CreatePlanBuilder()
     {
         Check(MxNativeMethods.PlanCreate(_ctx, out MxPlanHandle plan), "PlanCreate");
-        return new CudaGpuPlanBuilder(plan);
+        return new CudaGpuPlanBuilder(plan, scopeId: "host", allowNativeOps: true, allowNativePtx: true, allowedPtxModules: null);
     }
 
     /// <inheritdoc />
@@ -87,7 +109,7 @@ public sealed class CudaGpuComputeService : IGpuComputeService
         Check(MxNativeMethods.SamplerScaleBf16(_ctx, Unwrap(srcBf16).NativeHandle, Unwrap(dstBf16).NativeHandle, scale, count), "SamplerScaleBf16");
 
     /// <inheritdoc />
-    public void LoadNativeOpLibrary(string nativeLibraryPath)
+    void IHostNativeExtensionLoader.LoadNativeOpLibrary(string nativeLibraryPath)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(nativeLibraryPath);
         if (!File.Exists(nativeLibraryPath))
@@ -98,7 +120,7 @@ public sealed class CudaGpuComputeService : IGpuComputeService
     }
 
     /// <inheritdoc />
-    public void LoadPtxModule(string moduleId, string ptxFilePath)
+    void IHostNativeExtensionLoader.LoadPtxModule(string moduleId, string ptxFilePath)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(moduleId);
         ArgumentException.ThrowIfNullOrWhiteSpace(ptxFilePath);
@@ -107,12 +129,48 @@ public sealed class CudaGpuComputeService : IGpuComputeService
             throw new FileNotFoundException($"PTX module file not found: '{ptxFilePath}'.", ptxFilePath);
         }
         byte[] bytes = File.ReadAllBytes(ptxFilePath);
-        LoadPtxModuleBytes(moduleId, bytes);
+        ((IHostNativeExtensionLoader)this).LoadPtxModuleBytes(moduleId, bytes);
     }
 
     /// <inheritdoc />
-    public void LoadPtxModuleBytes(string moduleId, ReadOnlySpan<byte> ptxBytes) =>
+    void IHostNativeExtensionLoader.LoadPtxModuleBytes(string moduleId, ReadOnlySpan<byte> ptxBytes) =>
         Check(MxNativeMethods.PtxModuleLoad(_ctx, moduleId, ptxBytes), $"PtxModuleLoad({moduleId})");
+
+    private sealed class ScopedPluginGpuComputeService : IGpuComputeService
+    {
+        private readonly CudaGpuComputeService _inner;
+        private readonly string _scopeId;
+        private readonly bool _allowNativeOps;
+        private readonly bool _allowNativePtx;
+        private readonly HashSet<string> _allowedPtxModules;
+
+        public ScopedPluginGpuComputeService(
+            CudaGpuComputeService inner,
+            string scopeId,
+            IReadOnlySet<string>? grantedPermissions,
+            IReadOnlySet<string>? allowedPtxModules)
+        {
+            _inner = inner;
+            _scopeId = string.IsNullOrWhiteSpace(scopeId) ? "plugin" : scopeId;
+            _allowNativeOps = grantedPermissions is not null && grantedPermissions.Contains("native.ops");
+            _allowNativePtx = grantedPermissions is not null && grantedPermissions.Contains("native.ptx");
+            _allowedPtxModules = allowedPtxModules is not null
+                ? new HashSet<string>(allowedPtxModules, StringComparer.Ordinal)
+                : new HashSet<string>(StringComparer.Ordinal);
+        }
+
+        public IGpuBuffer Alloc(GpuMemoryPool pool, ulong sizeBytes) => _inner.Alloc(pool, sizeBytes);
+        public void CopyH2D<T>(IGpuBuffer dst, ReadOnlySpan<T> src, ulong dstOffsetBytes = 0) where T : unmanaged => _inner.CopyH2D(dst, src, dstOffsetBytes);
+        public void CopyD2H<T>(Span<T> dst, IGpuBuffer src, ulong srcOffsetBytes = 0) where T : unmanaged => _inner.CopyD2H(dst, src, srcOffsetBytes);
+        public void CopyD2D(IGpuBuffer dst, IGpuBuffer src, ulong sizeBytes) => _inner.CopyD2D(dst, src, sizeBytes);
+        public void Sync() => _inner.Sync();
+        public IGpuWeightStore LoadSafeTensors(string filePath, Func<string, bool>? tensorFilter = null) => _inner.LoadSafeTensors(filePath, tensorFilter);
+        public IGpuPlanBuilder CreatePlanBuilder() => _inner.CreateScopedPlanBuilder(_scopeId, _allowNativeOps, _allowNativePtx, _allowedPtxModules);
+        public void SamplerF32ToBf16(IGpuBuffer srcF32, IGpuBuffer dstBf16, long count) => _inner.SamplerF32ToBf16(srcF32, dstBf16, count);
+        public void SamplerEulerStep(IGpuBuffer xF32, IGpuBuffer vCondBf16, IGpuBuffer? vUncondBf16, float cfgScale, float dt, long count) =>
+            _inner.SamplerEulerStep(xF32, vCondBf16, vUncondBf16, cfgScale, dt, count);
+        public void SamplerScaleBf16(IGpuBuffer srcBf16, IGpuBuffer dstBf16, float scale, long count) => _inner.SamplerScaleBf16(srcBf16, dstBf16, scale, count);
+    }
 
     internal static CudaGpuBuffer Unwrap(IGpuBuffer buffer)
     {
@@ -281,8 +339,24 @@ public sealed class CudaGpuComputeService : IGpuComputeService
     private sealed class CudaGpuPlanBuilder : IGpuPlanBuilder
     {
         private MxPlanHandle? _plan;
+        private readonly string _scopeId;
+        private readonly bool _allowNativeOps;
+        private readonly bool _allowNativePtx;
+        private readonly IReadOnlySet<string>? _allowedPtxModules;
 
-        public CudaGpuPlanBuilder(MxPlanHandle plan) => _plan = plan;
+        public CudaGpuPlanBuilder(
+            MxPlanHandle plan,
+            string scopeId,
+            bool allowNativeOps,
+            bool allowNativePtx,
+            IReadOnlySet<string>? allowedPtxModules)
+        {
+            _plan = plan;
+            _scopeId = scopeId;
+            _allowNativeOps = allowNativeOps;
+            _allowNativePtx = allowNativePtx;
+            _allowedPtxModules = allowedPtxModules;
+        }
 
         private MxPlanHandle Plan => _plan ?? throw new ObjectDisposedException(nameof(CudaGpuPlanBuilder));
 
@@ -522,6 +596,11 @@ public sealed class CudaGpuComputeService : IGpuComputeService
             ReadOnlySpan<byte> userData = default,
             int segmentId = 0)
         {
+            if (!_allowNativeOps)
+            {
+                throw new UnauthorizedAccessException(
+                    $"Scope '{_scopeId}' is not permitted to invoke native custom op '{opName}' (requires 'native.ops' permission, Audit E01).");
+            }
             ArgumentNullException.ThrowIfNull(buffers);
             Span<IntPtr> ptrs = stackalloc IntPtr[buffers.Count];
             for (int i = 0; i < buffers.Count; i++) ptrs[i] = Unwrap(buffers[i]).NativeHandle;
@@ -539,6 +618,16 @@ public sealed class CudaGpuComputeService : IGpuComputeService
             ReadOnlySpan<uint> scalarArgSizes = default,
             int segmentId = 0)
         {
+            if (!_allowNativePtx)
+            {
+                throw new UnauthorizedAccessException(
+                    $"Scope '{_scopeId}' is not permitted to launch PTX kernel '{moduleId}:{kernelName}' (requires 'native.ptx' permission, Audit E01).");
+            }
+            if (_allowedPtxModules is not null && !_allowedPtxModules.Contains(moduleId))
+            {
+                throw new UnauthorizedAccessException(
+                    $"Scope '{_scopeId}' is not authorized to launch undeclared PTX module '{moduleId}' (Audit E01).");
+            }
             ArgumentNullException.ThrowIfNull(buffers);
             Span<IntPtr> ptrs = stackalloc IntPtr[buffers.Count];
             for (int i = 0; i < buffers.Count; i++) ptrs[i] = Unwrap(buffers[i]).NativeHandle;

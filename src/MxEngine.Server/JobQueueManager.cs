@@ -137,6 +137,66 @@ public sealed class ServerRateLimiter
         }
     }
 
+    /// <summary>
+    /// Short-lived, cryptographically random, single-use stream tickets enabling browser <c>EventSource</c> and
+    /// <c>WebSocket</c> clients to authenticate with <c>--api-key</c> enabled without exposing the long-lived API key
+    /// in URL query strings (Audit E02).
+    /// </summary>
+    public sealed class StreamTicketStore
+    {
+        private readonly ConcurrentDictionary<string, long> _tickets = new(StringComparer.Ordinal);
+        private readonly int _maxTickets;
+        private readonly TimeSpan _defaultTtl;
+
+        /// <summary>Initializes a bounded single-use stream ticket store.</summary>
+        public StreamTicketStore(int maxTickets = 1024, TimeSpan? defaultTtl = null)
+        {
+            _maxTickets = Math.Max(16, maxTickets);
+            _defaultTtl = defaultTtl ?? TimeSpan.FromSeconds(30);
+        }
+
+        /// <summary>Gets the current number of unconsumed tickets.</summary>
+        public int ActiveCount => _tickets.Count;
+
+        /// <summary>Issues a new opaque single-use ticket valid for <paramref name="ttl"/> (default 30 seconds).</summary>
+        public (string Ticket, int ExpiresInSeconds) IssueTicket(TimeSpan? ttl = null)
+        {
+            TimeSpan actualTtl = ttl ?? _defaultTtl;
+            long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            SweepExpired(nowMs);
+            if (_tickets.Count >= _maxTickets)
+            {
+                foreach (string oldest in _tickets.OrderBy(static kv => kv.Value).Take(_tickets.Count - _maxTickets + 1).Select(static kv => kv.Key).ToArray())
+                {
+                    _tickets.TryRemove(oldest, out _);
+                }
+            }
+
+            Span<byte> randomBytes = stackalloc byte[32];
+            RandomNumberGenerator.Fill(randomBytes);
+            string token = Convert.ToBase64String(randomBytes).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+            long expiresAtMs = nowMs + Math.Max(1_000L, (long)actualTtl.TotalMilliseconds);
+            _tickets[token] = expiresAtMs;
+            return (token, Math.Max(1, (int)Math.Ceiling(actualTtl.TotalSeconds)));
+        }
+
+        /// <summary>Atomically consumes <paramref name="ticket"/> and returns <c>true</c> iff it was valid and unexpired.</summary>
+        public bool TryConsumeTicket(string? ticket)
+        {
+            if (string.IsNullOrWhiteSpace(ticket)) return false;
+            if (!_tickets.TryRemove(ticket.Trim(), out long expiresAtMs)) return false;
+            return DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() <= expiresAtMs;
+        }
+
+        private void SweepExpired(long nowMs)
+        {
+            foreach (KeyValuePair<string, long> kv in _tickets)
+            {
+                if (kv.Value < nowMs) _tickets.TryRemove(kv.Key, out _);
+            }
+        }
+    }
+
     /// <summary>Constant-time API key check supporting Bearer token or X-API-Key header.</summary>
     public static bool IsAuthorized(string? expectedApiKey, string? authorizationHeader, string? apiKeyHeader)
     {

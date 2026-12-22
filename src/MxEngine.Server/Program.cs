@@ -110,6 +110,7 @@ public sealed class MxHttpServer : IDisposable
     private readonly string _outputsDir;
     private readonly ServerSecurityOptions _security;
     private readonly ServerRateLimiter _rateLimiter;
+    private readonly ServerRateLimiter.StreamTicketStore _streamTickets = new();
     private readonly HttpListener _listener = new();
     private readonly CancellationTokenSource _cts = new();
     private readonly SemaphoreSlim _catalogCacheLock = new(1, 1);
@@ -239,18 +240,45 @@ public sealed class MxHttpServer : IDisposable
                 return;
             }
 
-            // Audit P1-05, D14: header-only API key auth (Authorization: Bearer or X-API-Key ONLY; URL query ?api_key= rejected!)
+            // Audit P1-05, D14, E02:
+            // - Standard API routes require Header-Only API key (Authorization: Bearer or X-API-Key; ?api_key= ALWAYS rejected!)
+            // - Browser streaming endpoints (/ws, /api/v1/events) ALSO accept a short-lived single-use ?ticket=
+            //   issued by POST /api/v1/auth/stream-ticket so browser WebSocket/EventSource work with --api-key enabled!
+            bool isStreamingRoute = method == "GET" && path is "/ws" or "/api/v1/events";
             bool isProtectedRoute = path.StartsWith("/api/", StringComparison.Ordinal) ||
                 path is "/prompt" or "/queue" or "/history" or "/object_info" or "/ws" ||
                 path.StartsWith("/history/", StringComparison.Ordinal) ||
                 path.StartsWith("/object_info/", StringComparison.Ordinal);
 
-            if (isProtectedRoute && !ServerRateLimiter.IsAuthorized(
-                _security.ApiKey,
-                ctx.Request.Headers["Authorization"],
-                ctx.Request.Headers["X-API-Key"]))
+            if (isProtectedRoute)
             {
-                await WriteJsonAsync(ctx.Response, 401, new { error = "Unauthorized: valid API key required via Authorization or X-API-Key header." }, ct).ConfigureAwait(false);
+                bool headerAuthed = ServerRateLimiter.IsAuthorized(
+                    _security.ApiKey,
+                    ctx.Request.Headers["Authorization"],
+                    ctx.Request.Headers["X-API-Key"]);
+                bool ticketAuthed = !headerAuthed && isStreamingRoute &&
+                    _streamTickets.TryConsumeTicket(ctx.Request.QueryString["ticket"]);
+                if (!headerAuthed && !ticketAuthed)
+                {
+                    await WriteJsonAsync(
+                        ctx.Response,
+                        401,
+                        new
+                        {
+                            error = isStreamingRoute
+                                ? "Unauthorized: provide Authorization/X-API-Key header or a single-use ?ticket= from POST /api/v1/auth/stream-ticket."
+                                : "Unauthorized: valid API key required via Authorization or X-API-Key header.",
+                        },
+                        ct).ConfigureAwait(false);
+                    return;
+                }
+            }
+
+            // Audit E02: short-lived single-use stream ticket exchange for browser WebSocket (/ws) & SSE (/api/v1/events)
+            if (method == "POST" && path == "/api/v1/auth/stream-ticket")
+            {
+                (string ticket, int expiresInSeconds) = _streamTickets.IssueTicket();
+                await WriteJsonAsync(ctx.Response, 200, new { ticket, expires_in_seconds = expiresInSeconds }, ct).ConfigureAwait(false);
                 return;
             }
 

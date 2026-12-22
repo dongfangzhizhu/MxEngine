@@ -191,8 +191,8 @@ public static class Program
                                     : null;
                                 if (host is null)
                                 {
-                                    host = new MossImageHostServices(ctx, tok, pluginHost?.ModelFamilyProviders);
-                                    pluginHost?.LoadNativeExtensions(host.GpuCompute);
+                                    host = new MossImageHostServices(ctx, tok, pluginHost: pluginHost);
+                                    pluginHost?.LoadNativeExtensions(host.NativeExtensionLoader);
                                 }
                                 jobResp = ExecuteT2I(ctx, host, executor, pluginHost, jobReq.RequestId, jobReq.T2I, progressCallback, jobCts.Token);
                             }
@@ -215,8 +215,8 @@ public static class Program
                                     : null;
                                 if (ctx is not null && host is null)
                                 {
-                                    host = new MossImageHostServices(ctx, tok, pluginHost?.ModelFamilyProviders);
-                                    pluginHost?.LoadNativeExtensions(host.GpuCompute);
+                                    host = new MossImageHostServices(ctx, tok, pluginHost: pluginHost);
+                                    pluginHost?.LoadNativeExtensions(host.NativeExtensionLoader);
                                 }
                                 jobResp = ExecuteDynamicWorkflow(ctx, host, executor, pluginHost, jobReq.RequestId, jobReq.WorkflowJson, modelsDir, progressCallback, jobCts.Token);
                             }

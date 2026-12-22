@@ -44,9 +44,16 @@ function registerDynamicNodes(entries) {
     }
 }
 
+function getAuthHeaders(extra = {}) {
+    const key = (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('mxengine_api_key'))
+        || (typeof localStorage !== 'undefined' && localStorage.getItem('mxengine_api_key'))
+        || '';
+    return key ? { ...extra, 'X-API-Key': key } : { ...extra };
+}
+
 async function loadNodeCatalog() {
     try {
-        const r = await fetch('/api/v1/nodes');
+        const r = await fetch('/api/v1/nodes', { headers: getAuthHeaders() });
         if (!r.ok) return;
         const data = await r.json();
         nodeCatalog = data.nodes || [];
@@ -67,13 +74,24 @@ const runBtn = document.getElementById('btn-run');
 let activeWorkflowName = 'moss_8step_dmd';
 const runHistory = [];
 
-// Audit P3-01: real-time SSE progress stream from MxEngine.Server (/api/v1/events)
+// Audit P3-01, E02: real-time SSE progress stream using single-use short-TTL stream ticket when --api-key is enabled
 let activeEventSource = null;
-function connectProgressEvents() {
+async function connectProgressEvents() {
     if (typeof EventSource === 'undefined') return;
     try {
         activeEventSource?.close();
-        activeEventSource = new EventSource('/api/v1/events');
+        let eventsUrl = '/api/v1/events';
+        const authHeaders = getAuthHeaders();
+        if (authHeaders['X-API-Key']) {
+            const tr = await fetch('/api/v1/auth/stream-ticket', { method: 'POST', headers: authHeaders });
+            if (tr.ok) {
+                const td = await tr.json();
+                if (td && td.ticket) {
+                    eventsUrl = `/api/v1/events?ticket=${encodeURIComponent(td.ticket)}`;
+                }
+            }
+        }
+        activeEventSource = new EventSource(eventsUrl);
         activeEventSource.addEventListener('progress', (e) => {
             try {
                 const evt = JSON.parse(e.data);

@@ -1,6 +1,7 @@
 using MxEngine.Interop;
 using MxEngine.Models.MossImage;
 using MxEngine.Nodes.Sdk;
+using MxEngine.Plugins;
 using MxEngine.Runtime;
 using MxEngine.Sampling;
 using MxEngine.Tokenizers;
@@ -38,6 +39,8 @@ public sealed class MossImageHostServices
     private readonly ModelFamilyRegistry _registry;
     private readonly AceMusicHostService _aceMusic;
     private readonly CudaGpuComputeService _gpuCompute;
+    private readonly PluginHost? _pluginHost;
+    private readonly IGpuComputeService _defaultScopedGpuCompute;
     // Audit P0-05: bounded fingerprint-keyed LRU caches replace the unbounded _ownedResources list
     // so switching checkpoints deterministically evicts & disposes prior VRAM handles before loading new ones.
     private readonly BoundedLruCache<string, IModelHandle> _diffusionCache;
@@ -68,29 +71,60 @@ public sealed class MossImageHostServices
         int diffusionCacheCapacity = 1,
         int vaeCacheCapacity = 2,
         int textEncoderCacheCapacity = 1,
-        int audioEncoderCacheCapacity = 1)
+        int audioEncoderCacheCapacity = 1,
+        PluginHost? pluginHost = null)
     {
         _ctx = ctx ?? throw new ArgumentNullException(nameof(ctx));
         _tokenizer = tokenizer;
+        _pluginHost = pluginHost;
         _diffusionCache = new BoundedLruCache<string, IModelHandle>(diffusionCacheCapacity, StringComparer.Ordinal);
         _vaeCache = new BoundedLruCache<string, IVaeHandle>(vaeCacheCapacity, StringComparer.Ordinal);
         _textEncoderCache = new BoundedLruCache<string, ITextEncoderHandle>(textEncoderCacheCapacity, StringComparer.Ordinal);
         _audioEncoderCache = new BoundedLruCache<string, IAudioEncoderHandle>(audioEncoderCacheCapacity, StringComparer.Ordinal);
         _bundleCache = new BoundedLruCache<string, CompositeModelBundle>(capacity: 1, StringComparer.Ordinal);
         _gpuCompute = new CudaGpuComputeService(_ctx);
+        PluginHost.PluginExecutionScope? aggScope = _pluginHost?.GetAggregateVerifiedScope();
+        _defaultScopedGpuCompute = _gpuCompute.CreateScoped(
+            aggScope?.PluginId ?? "sandbox",
+            aggScope?.GrantedPermissions,
+            aggScope?.AllowedPtxModules);
         _aceMusic = new AceMusicHostService(this);
         _registry = BuiltInModelFamilies.CreateRegistry(this);
         if (pluginProviders is not null)
         {
             _registry.RegisterRange(pluginProviders);
         }
+        else if (_pluginHost is not null)
+        {
+            _registry.RegisterRange(_pluginHost.ModelFamilyProviders);
+        }
     }
 
     /// <summary>Gets the model family registry (built-in providers plus any registered plugin providers, E-06).</summary>
     public ModelFamilyRegistry ModelFamilies => _registry;
 
-    /// <summary>Gets the host GPU compute service exposed to third-party plugins (Audit D01, D03, D04).</summary>
-    public IGpuComputeService GpuCompute => _gpuCompute;
+    /// <summary>
+    /// Gets the sandboxed <see cref="IGpuComputeService"/> exposed to plugins via DI (Audit D01, E01).
+    /// Guaranteed NOT to implement <see cref="IHostNativeExtensionLoader"/>.
+    /// </summary>
+    public IGpuComputeService GpuCompute => _defaultScopedGpuCompute;
+
+    /// <summary>
+    /// Trusted host-only native extension loader strictly for <see cref="PluginHost.LoadNativeExtensions"/> (Audit E01).
+    /// Never exposed to plugins.
+    /// </summary>
+    public IHostNativeExtensionLoader NativeExtensionLoader => _gpuCompute;
+
+    /// <summary>Creates a per-plugin permission-scoped <see cref="IGpuComputeService"/> for <paramref name="provider"/> (Audit E01).</summary>
+    private IGpuComputeService ResolveGpuComputeForProvider(IModelFamilyProvider provider)
+    {
+        PluginHost.PluginExecutionScope? scope = _pluginHost?.GetScopeForProvider(provider);
+        if (scope is not null)
+        {
+            return _gpuCompute.CreateScoped(scope.PluginId, scope.GrantedPermissions, scope.AllowedPtxModules);
+        }
+        return _defaultScopedGpuCompute;
+    }
 
     /// <summary>Gets current GPU handle cache residency and eviction counters (Audit P0-05).</summary>
     public HostHandleCacheStats CacheStats => new(
@@ -134,7 +168,7 @@ public sealed class MossImageHostServices
         {
             _loraCache.Clear();
         }
-        return _diffusionCache.GetOrAdd(cacheKey, _ => provider.CreateHandle(new ModelFamilyLoadContext(filePath, probe, _gpuCompute)));
+        return _diffusionCache.GetOrAdd(cacheKey, _ => provider.CreateHandle(new ModelFamilyLoadContext(filePath, probe, ResolveGpuComputeForProvider(provider))));
     }
 
     /// <summary>Materializes the built-in diffusion family handle selected by the registry (E-06).</summary>
@@ -188,7 +222,7 @@ public sealed class MossImageHostServices
                 $"Unrecognized VAE checkpoint '{Path.GetFileName(filePath)}' (expected FLUX.2, Wan 2.1, MiniMax Sol/Audio VAE, or Flux-style image VAE).");
         }
 
-        return _vaeCache.GetOrAdd(cacheKey, _ => provider.CreateHandle(new ModelFamilyLoadContext(filePath, probe, _gpuCompute)));
+        return _vaeCache.GetOrAdd(cacheKey, _ => provider.CreateHandle(new ModelFamilyLoadContext(filePath, probe, ResolveGpuComputeForProvider(provider))));
     }
 
     /// <summary>Materializes the built-in VAE handle selected by the registry (E-06).</summary>
@@ -235,7 +269,7 @@ public sealed class MossImageHostServices
                 $"Unrecognized text encoder checkpoint '{Path.GetFileName(filePath)}' (expected Qwen3.5, UMT5-XXL, or Qwen3-VL).");
         }
 
-        return _textEncoderCache.GetOrAdd(cacheKey, _ => provider.CreateHandle(new ModelFamilyLoadContext(filePath, probe, _gpuCompute)));
+        return _textEncoderCache.GetOrAdd(cacheKey, _ => provider.CreateHandle(new ModelFamilyLoadContext(filePath, probe, ResolveGpuComputeForProvider(provider))));
     }
 
     /// <summary>Materializes the built-in text encoder handle selected by the registry (E-06).</summary>
@@ -286,7 +320,7 @@ public sealed class MossImageHostServices
                 $"Unrecognized audio encoder checkpoint '{Path.GetFileName(filePath)}' (expected Whisper-Large-V3 or SheetSage2).");
         }
 
-        return _audioEncoderCache.GetOrAdd(cacheKey, _ => provider.CreateHandle(new ModelFamilyLoadContext(filePath, probe, _gpuCompute)));
+        return _audioEncoderCache.GetOrAdd(cacheKey, _ => provider.CreateHandle(new ModelFamilyLoadContext(filePath, probe, ResolveGpuComputeForProvider(provider))));
     }
 
     /// <summary>Materializes the built-in audio encoder handle selected by the registry (E-06).</summary>
@@ -357,28 +391,27 @@ public sealed class MossImageHostServices
         var owned = new List<IDisposable>();
         try
         {
-            var context = new ModelFamilyLoadContext(filePath, probe, _gpuCompute);
             if (_registry.DetectDiffusionModel(probe) is { } diffusion)
             {
-                IModelHandle handle = diffusion.CreateHandle(context);
+                IModelHandle handle = diffusion.CreateHandle(new ModelFamilyLoadContext(filePath, probe, ResolveGpuComputeForProvider(diffusion)));
                 components[ModelBundleRoles.DiffusionModel] = handle;
                 if (handle is IDisposable d) owned.Add(d);
             }
             if (_registry.DetectTextEncoder(probe) is { } textEncoder)
             {
-                ITextEncoderHandle handle = textEncoder.CreateHandle(context);
+                ITextEncoderHandle handle = textEncoder.CreateHandle(new ModelFamilyLoadContext(filePath, probe, ResolveGpuComputeForProvider(textEncoder)));
                 components[ModelBundleRoles.TextEncoder] = handle;
                 if (handle is IDisposable d) owned.Add(d);
             }
             if (_registry.DetectVae(probe) is { } vae)
             {
-                IVaeHandle handle = vae.CreateHandle(context);
+                IVaeHandle handle = vae.CreateHandle(new ModelFamilyLoadContext(filePath, probe, ResolveGpuComputeForProvider(vae)));
                 components[ModelBundleRoles.Vae] = handle;
                 if (handle is IDisposable d) owned.Add(d);
             }
             if (_registry.DetectAudioEncoder(probe) is { } audioEncoder)
             {
-                IAudioEncoderHandle handle = audioEncoder.CreateHandle(context);
+                IAudioEncoderHandle handle = audioEncoder.CreateHandle(new ModelFamilyLoadContext(filePath, probe, ResolveGpuComputeForProvider(audioEncoder)));
                 components[ModelBundleRoles.AudioEncoder] = handle;
                 if (handle is IDisposable d) owned.Add(d);
             }

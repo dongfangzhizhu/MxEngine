@@ -164,14 +164,14 @@ public interface IGpuPlanBuilder : IDisposable
         int rows, int inDim, int outDim,
         int segmentId = 0, bool hasBias = true);
 
-    /// <summary>Appends a custom native C++/CUDA op previously registered via <see cref="IGpuComputeService.LoadNativeOpLibrary"/> (Audit D03).</summary>
+    /// <summary>Appends a custom native C++/CUDA op previously registered by a signed plugin declaring <c>nativeOpLibraries</c> + <c>native.ops</c> permission (Audit D03, E01).</summary>
     void AddCustomOp(
         string opName,
         IReadOnlyList<IGpuBuffer> buffers,
         ReadOnlySpan<byte> userData = default,
         int segmentId = 0);
 
-    /// <summary>Appends a PTX kernel launch loaded via <see cref="IGpuComputeService.LoadPtxModule"/> or <c>plugin.json</c> <c>ptxModules</c> (Audit D04).</summary>
+    /// <summary>Appends a PTX kernel launch previously loaded from a signed plugin's <c>ptxModules</c> with <c>native.ptx</c> permission (Audit D04, E01).</summary>
     void AddPtxKernel(
         string moduleId,
         string kernelName,
@@ -188,10 +188,26 @@ public interface IGpuPlanBuilder : IDisposable
 }
 
 /// <summary>
-/// Host-provided GPU compute service exposed to all plugins via <c>NodeExecutionContext</c> and
-/// <see cref="ModelFamilyLoadContext.GpuCompute"/> (Audit D01, D03, D04).
-/// Enables external third-party plugins referencing ONLY <c>MxEngine.Nodes.Sdk</c> to load checkpoints,
-/// allocate GPU memory, build CUDA Graph Plans, run custom native ops, and launch PTX kernels.
+/// Trusted host-only native extension loader invoked exclusively by <c>PluginHost.LoadNativeExtensions</c>
+/// AFTER whole-directory SHA-256, ECDSA/RSA signature, and permission allow-list validation pass (Audit E01).
+/// Never registered in plugin DI or exposed through <see cref="IGpuComputeService"/>.
+/// </summary>
+public interface IHostNativeExtensionLoader
+{
+    /// <summary>Loads a verified plugin's native C++/CUDA op shared library (<c>.dll</c>/<c>.so</c>) into L0.</summary>
+    void LoadNativeOpLibrary(string nativeLibraryPath);
+
+    /// <summary>Loads a verified plugin's PTX module file into the active GPU context under <paramref name="moduleId"/>.</summary>
+    void LoadPtxModule(string moduleId, string ptxFilePath);
+
+    /// <summary>Loads verified PTX source bytes into the active GPU context under <paramref name="moduleId"/>.</summary>
+    void LoadPtxModuleBytes(string moduleId, ReadOnlySpan<byte> ptxBytes);
+}
+
+/// <summary>
+/// Host-provided GPU compute service exposed to plugins via <c>NodeExecutionContext</c> and
+/// <see cref="ModelFamilyLoadContext.GpuCompute"/> (Audit D01, E01).
+/// Scoped per plugin so untrusted plugins CANNOT load arbitrary native libraries or unsigned PTX bytes at runtime.
 /// </summary>
 public interface IGpuComputeService
 {
@@ -213,7 +229,7 @@ public interface IGpuComputeService
     /// <summary>Loads a <c>.safetensors</c> checkpoint directly into GPU weight memory.</summary>
     IGpuWeightStore LoadSafeTensors(string filePath, Func<string, bool>? tensorFilter = null);
 
-    /// <summary>Creates a new <see cref="IGpuPlanBuilder"/> bound to the active GPU context.</summary>
+    /// <summary>Creates a new <see cref="IGpuPlanBuilder"/> bound to the active GPU context and plugin permission scope.</summary>
     IGpuPlanBuilder CreatePlanBuilder();
 
     /// <summary>Converts FP32 device latent values to BF16 on GPU.</summary>
@@ -224,13 +240,4 @@ public interface IGpuComputeService
 
     /// <summary>Scales a BF16 device tensor on GPU (zero host round-trips).</summary>
     void SamplerScaleBf16(IGpuBuffer srcBf16, IGpuBuffer dstBf16, float scale, long count);
-
-    /// <summary>Loads a plugin's native C++/CUDA op shared library (<c>.dll</c>/<c>.so</c>) and registers its ops into L0 (Audit D03).</summary>
-    void LoadNativeOpLibrary(string nativeLibraryPath);
-
-    /// <summary>Loads a PTX kernel module file into the active GPU context under <paramref name="moduleId"/> (Audit D04).</summary>
-    void LoadPtxModule(string moduleId, string ptxFilePath);
-
-    /// <summary>Loads raw PTX source bytes into the active GPU context under <paramref name="moduleId"/> (Audit D04).</summary>
-    void LoadPtxModuleBytes(string moduleId, ReadOnlySpan<byte> ptxBytes);
 }

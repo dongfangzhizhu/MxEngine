@@ -179,10 +179,10 @@ public sealed class ThirdPartyGpuPluginTests
             };
             Assert.Equal(MxStatus.Ok, MxNativeMethods.ContextCreate(in ctxOpts, out MxContextHandle ctx));
             using (ctx)
-            using (var host = new MossImageHostServices(ctx, pluginProviders: pluginHost.ModelFamilyProviders))
+            using (var host = new MossImageHostServices(ctx, pluginHost: pluginHost))
             {
-                // Auto-load plugin-declared PTX module into active CUDA context (Audit D04)
-                pluginHost.LoadNativeExtensions(host.GpuCompute);
+                // Auto-load plugin-declared PTX module through host-only loader (Audit D04, E01)
+                pluginHost.LoadNativeExtensions(host.NativeExtensionLoader);
 
                 var services = new Dictionary<Type, object>
                 {
@@ -347,6 +347,58 @@ public sealed class ThirdPartyGpuPluginTests
         finally
         {
             try { Directory.Delete(tmp, recursive: true); } catch (IOException) { }
+        }
+    }
+
+    [Fact]
+    public void GpuComputeSecurity_BlocksRuntimeDlopenAndPtxInjection_EnforcesPerPluginPermissions()
+    {
+        // Audit E01 regression test:
+        // 1. IGpuComputeService MUST NOT expose LoadNativeOpLibrary / LoadPtxModule / LoadPtxModuleBytes!
+        Assert.Null(typeof(IGpuComputeService).GetMethod("LoadNativeOpLibrary"));
+        Assert.Null(typeof(IGpuComputeService).GetMethod("LoadPtxModule"));
+        Assert.Null(typeof(IGpuComputeService).GetMethod("LoadPtxModuleBytes"));
+
+        // 2. Scoped GPU compute service handed to plugins CANNOT be cast to IHostNativeExtensionLoader,
+        //    and blocks AddPtxKernel / AddCustomOp when permission or declared moduleId is missing!
+        MxNativeMethods.SetNativeLibrarySearchPath(GpuTestSupport.ResolveNativeLib());
+        var ctxOpts = new MxCtxOptions
+        {
+            StructSize = (uint)Marshal.SizeOf<MxCtxOptions>(),
+            AbiVersion = MxNativeMethods.ExpectedAbiVersion,
+            DeviceIndex = 0,
+            VramBudgetBytes = 1UL * 1024UL * 1024UL * 1024UL,
+        };
+        Assert.Equal(MxStatus.Ok, MxNativeMethods.ContextCreate(in ctxOpts, out MxContextHandle ctx));
+        using (ctx)
+        using (var host = new MossImageHostServices(ctx))
+        {
+            Assert.False(host.GpuCompute is IHostNativeExtensionLoader,
+                "Plugin-facing IGpuComputeService must NEVER be castable to IHostNativeExtensionLoader (Audit E01).");
+
+            var rawSvc = new CudaGpuComputeService(ctx);
+            using IGpuBuffer dBuf = rawSvc.Alloc(GpuMemoryPool.Activation, 64);
+
+            // Low-privilege plugin (nodes.register ONLY): blocked from BOTH PTX and CustomOp!
+            IGpuComputeService lowPriv = rawSvc.CreateScoped("low-priv-plugin", new HashSet<string>(["nodes.register"]), new HashSet<string>());
+            Assert.False(lowPriv is IHostNativeExtensionLoader);
+            using (IGpuPlanBuilder b = lowPriv.CreatePlanBuilder())
+            {
+                Assert.Throws<UnauthorizedAccessException>(() => b.AddCustomOp("evil_op", [dBuf]));
+                Assert.Throws<UnauthorizedAccessException>(() => b.AddPtxKernel("any:mod", "k", 1, 1, 1, 1, 1, 1, 0, [dBuf]));
+            }
+
+            // Plugin with native.ptx ONLY for "plugin-a:mod1": blocked from launching another plugin's "plugin-b:mod2"
+            // AND still blocked from AddCustomOp!
+            IGpuComputeService ptxOnly = rawSvc.CreateScoped(
+                "plugin-a",
+                new HashSet<string>(["nodes.register", "native.ptx"]),
+                new HashSet<string>(["plugin-a:mod1"]));
+            using (IGpuPlanBuilder b = ptxOnly.CreatePlanBuilder())
+            {
+                Assert.Throws<UnauthorizedAccessException>(() => b.AddCustomOp("evil_op", [dBuf]));
+                Assert.Throws<UnauthorizedAccessException>(() => b.AddPtxKernel("plugin-b:mod2", "k", 1, 1, 1, 1, 1, 1, 0, [dBuf]));
+            }
         }
     }
 }
