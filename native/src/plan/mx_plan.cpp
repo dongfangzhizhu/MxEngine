@@ -1,12 +1,16 @@
 #include "core/mx_internal.hpp"
 #include "kernels/mx_kernels.hpp"
+#include "plan/mx_op_registry.hpp"
 
 #include <nvtx3/nvToolsExt.h>
 
+#include <array>
 #include <cstdio>
+#include <cstring>
 #include <new>
 #include <cmath>
 #include <set>
+#include <string>
 #include <vector>
 
 namespace {
@@ -83,6 +87,7 @@ enum class PlanOpKind : int32_t {
     RopeInterleaved = 57,
     GqaSdpa = 58,
     SvdqInt4DequantBf16 = 59,
+    CustomOp = 60,
 };
 
 struct CompiledPlanOp {
@@ -139,6 +144,13 @@ struct CompiledPlanOp {
     mx_copy_submatrix_desc copy_submatrix{};
     mx_split_transpose_desc split_transpose{};
     mx_phase_scatter_desc phase_scatter{};
+
+    // Audit P2-02: extensible custom op payload bound at plan-build time
+    std::string custom_op_name;
+    mx_custom_op_fn custom_op_fn = nullptr;
+    uint32_t custom_num_buffers = 0;
+    std::array<void*, 16> custom_device_ptrs{};
+    std::vector<uint8_t> custom_user_data;
 
     cublasLtMatmulDesc_t op_desc = nullptr;
     cublasLtMatrixLayout_t layout_a = nullptr;
@@ -879,6 +891,19 @@ mx_status execute_ops_eager(mx_plan_t* plan) noexcept {
                     op.conv3d_causal.t_len, op.conv3d_causal.h, op.conv3d_causal.w,
                     op.conv3d_causal.kt, op.conv3d_causal.kh, op.conv3d_causal.kw,
                     op.conv3d_causal.pad_h, op.conv3d_causal.pad_w);
+                nvtxRangePop();
+                break;
+            case PlanOpKind::CustomOp:
+                nvtxRangePushA("plan.custom_op");
+                if (op.custom_op_fn == nullptr) {
+                    st = MX_ERR_UNSUPPORTED;
+                } else {
+                    st = op.custom_op_fn(
+                        static_cast<void*>(stream),
+                        op.custom_user_data.empty() ? nullptr : op.custom_user_data.data(),
+                        op.custom_num_buffers,
+                        op.custom_device_ptrs.data());
+                }
                 nvtxRangePop();
                 break;
         }
@@ -2152,6 +2177,44 @@ MX_API mx_status mx_plan_run(mx_plan plan) {
         return mx::detail::map_cuda_error(err, "cudaGraphLaunch");
     }
     return execute_ops_eager(plan);
+}
+
+MX_API mx_status mx_register_custom_op(const char* op_name, mx_custom_op_fn fn) {
+    mx::detail::set_last_error("");
+    mx_status st = mx::plan::CustomOpRegistry::instance().register_op(op_name, fn);
+    if (st != MX_STATUS_OK) {
+        mx::detail::set_last_error("mx_register_custom_op failed: invalid op_name or callback");
+    }
+    return st;
+}
+
+MX_API mx_status mx_plan_add_custom_op(mx_plan plan, const mx_custom_op_desc* desc) {
+    mx_status st = validate_plan_add(plan, desc, "mx_custom_op_desc ABI mismatch");
+    if (st != MX_STATUS_OK) return st;
+    if (desc->op_name == nullptr || desc->op_name[0] == '\0' || desc->num_buffers > 16) {
+        mx::detail::set_last_error("invalid custom_op_desc op_name or num_buffers > 16");
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    mx_custom_op_fn fn = mx::plan::CustomOpRegistry::instance().lookup(desc->op_name);
+    if (fn == nullptr) {
+        mx::detail::set_last_error("custom op is not registered");
+        return MX_ERR_UNSUPPORTED;
+    }
+    CompiledPlanOp op{};
+    op.kind = PlanOpKind::CustomOp;
+    op.segment_id = desc->segment_id;
+    op.custom_op_name = desc->op_name;
+    op.custom_op_fn = fn;
+    op.custom_num_buffers = desc->num_buffers;
+    for (uint32_t i = 0; i < desc->num_buffers; ++i) {
+        op.custom_device_ptrs[i] = desc->buffers[i] ? desc->buffers[i]->ptr : nullptr;
+    }
+    if (desc->user_data != nullptr && desc->user_data_size > 0) {
+        const auto* bytes = static_cast<const uint8_t*>(desc->user_data);
+        op.custom_user_data.assign(bytes, bytes + desc->user_data_size);
+    }
+    plan->ops.push_back(std::move(op));
+    return MX_STATUS_OK;
 }
 
 MX_API mx_status mx_plan_destroy(mx_plan plan) {

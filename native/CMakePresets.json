@@ -69,12 +69,28 @@
         "lhs": "${hostSystemName}",
         "rhs": "Linux"
       }
+    },
+    {
+      "name": "win-release-multiarch",
+      "inherits": "win-release",
+      "cacheVariables": {
+        "MX_CUDA_ARCHITECTURES": "80;86;89;90"
+      }
+    },
+    {
+      "name": "linux-release-multiarch",
+      "inherits": "linux-release",
+      "cacheVariables": {
+        "MX_CUDA_ARCHITECTURES": "80;86;89;90"
+      }
     }
   ],
   "buildPresets": [
     { "name": "win-release", "configurePreset": "win-release" },
     { "name": "win-debug", "configurePreset": "win-debug" },
+    { "name": "win-release-multiarch", "configurePreset": "win-release-multiarch" },
     { "name": "linux-release", "configurePreset": "linux-release" },
-    { "name": "linux-debug", "configurePreset": "linux-debug" }
+    { "name": "linux-debug", "configurePreset": "linux-debug" },
+    { "name": "linux-release-multiarch", "configurePreset": "linux-release-multiarch" }
   ]
 }

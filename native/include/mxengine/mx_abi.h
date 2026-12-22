@@ -1028,6 +1028,28 @@ MX_API mx_status mx_sampler_euler_step(
     mx_ctx ctx, mx_buf x_f32, mx_buf v_cond_bf16, mx_buf v_uncond_bf16,
     float cfg_scale, float dt, int64_t count);
 
+/* Extensible Custom Op Registry C ABI (Audit P2-02, strictly additive per AGENTS.md A-08) */
+typedef mx_status (*mx_custom_op_fn)(
+    void* cuda_stream,
+    const void* user_data,
+    uint32_t num_buffers,
+    void* const* device_ptrs);
+
+typedef struct mx_custom_op_desc {
+    uint32_t    struct_size;
+    uint32_t    abi_version;
+    const char* op_name;
+    int32_t     segment_id;
+    uint32_t    num_buffers;      /* up to 16 device buffer bindings */
+    mx_buf      buffers[16];
+    const void* user_data;        /* optional host payload copied into the compiled plan */
+    uint64_t    user_data_size;
+    uint64_t    reserved[4];
+} mx_custom_op_desc;
+
+MX_API mx_status mx_register_custom_op(const char* op_name, mx_custom_op_fn fn);
+MX_API mx_status mx_plan_add_custom_op(mx_plan plan, const mx_custom_op_desc* desc);
+
 #ifdef __cplusplus
 }
 #endif

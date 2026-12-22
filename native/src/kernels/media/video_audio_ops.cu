@@ -186,10 +186,16 @@ __global__ void conv1d_f32_kernel(
     y[static_cast<int64_t>(oc) * l_out + o_pos] = acc;
 }
 
-// Online-softmax multi-head cross-attention:
+// Audit P1-04: Shared-memory KV-tiled, 4-warp online-softmax multi-head cross-attention.
+// Eliminates per-KV-token double __syncthreads() (16x fewer barriers) and shares each [TILE_KV, head_dim]
+// K/V tile across TILE_Q=4 query tokens in parallel warps (4x global K/V memory traffic reduction).
 // Q: [seq_q, num_heads, head_dim], K/V: [seq_kv, num_heads, head_dim], Out: [seq_q, num_heads, head_dim]
 // Optional bias: [num_heads, seq_q, seq_kv] FP32
-__global__ void cross_attn_bf16_kernel(
+constexpr int kCrossAttnTileQ = 4;
+constexpr int kCrossAttnTileKV = 16;
+constexpr int kCrossAttnMaxDimPerLane = 8; // supports head_dim up to 256 (8 * 32)
+
+__global__ void cross_attn_bf16_tiled_kernel(
     const __nv_bfloat16* __restrict__ q,
     const __nv_bfloat16* __restrict__ k,
     const __nv_bfloat16* __restrict__ v,
@@ -201,57 +207,98 @@ __global__ void cross_attn_bf16_kernel(
     int32_t head_dim,
     float scale)
 {
-    int32_t qi = blockIdx.x;
-    int32_t h = blockIdx.y;
-    int32_t d = threadIdx.x;
-    if (qi >= seq_q || h >= num_heads || d >= head_dim) return;
+    // 4 warps = 128 threads; each warp owns one query row qi = blockIdx.x * 4 + warp
+    const int32_t tid = threadIdx.x;
+    const int32_t warp = tid >> 5;
+    const int32_t lane = tid & 31;
+    const int32_t qi = blockIdx.x * kCrossAttnTileQ + warp;
+    const int32_t h = blockIdx.y;
+    if (h >= num_heads) return;
 
-    int32_t stride_tok = num_heads * head_dim;
-    const __nv_bfloat16* q_vec = q + static_cast<int64_t>(qi) * stride_tok + h * head_dim;
-    float q_val = __bfloat162float(q_vec[d]);
+    const int32_t stride_tok = num_heads * head_dim;
+    const int32_t smem_stride = head_dim + 4; // bank-conflict padding
+
+    extern __shared__ __nv_bfloat16 smem[];
+    __nv_bfloat16* s_k = smem;
+    __nv_bfloat16* s_v = smem + kCrossAttnTileKV * smem_stride;
+
+    // Load this warp's query vector into registers once
+    float q_reg[kCrossAttnMaxDimPerLane];
+    float o_reg[kCrossAttnMaxDimPerLane];
+    const bool valid_q = (qi < seq_q);
+    const __nv_bfloat16* q_vec = valid_q ? (q + static_cast<int64_t>(qi) * stride_tok + h * head_dim) : nullptr;
+    const int32_t iters = (head_dim + 31) >> 5;
+    for (int32_t r = 0; r < iters; ++r) {
+        int32_t d = r * 32 + lane;
+        q_reg[r] = (valid_q && d < head_dim) ? __bfloat162float(q_vec[d]) : 0.0f;
+        o_reg[r] = 0.0f;
+    }
 
     float m_i = -1e30f;
     float l_i = 0.0f;
-    float o_val = 0.0f;
+    constexpr unsigned kFullMask = 0xffffffffu;
 
-    __shared__ float s_reduce[32];
-    unsigned mask = 0xffffffffu;
-    int lane = d & 31;
-    int warp = d >> 5;
-    int num_warps = (head_dim + 31) >> 5;
+    for (int32_t kv_base = 0; kv_base < seq_kv; kv_base += kCrossAttnTileKV) {
+        const int32_t tile_len = min(kCrossAttnTileKV, seq_kv - kv_base);
+        const int32_t total_load = tile_len * head_dim;
 
-    for (int32_t ki = 0; ki < seq_kv; ++ki) {
-        const __nv_bfloat16* k_vec = k + static_cast<int64_t>(ki) * stride_tok + h * head_dim;
-        float prod = q_val * __bfloat162float(k_vec[d]);
-
-        for (int off = 16; off > 0; off >>= 1) prod += __shfl_down_sync(mask, prod, off);
-        if (lane == 0) s_reduce[warp] = prod;
-        __syncthreads();
-
-        float dot = 0.0f;
-        if (warp == 0) {
-            float wv = (lane < num_warps) ? s_reduce[lane] : 0.0f;
-            for (int off = 16; off > 0; off >>= 1) wv += __shfl_down_sync(mask, wv, off);
-            if (lane == 0) s_reduce[0] = wv;
+        // Cooperative coalesced load of K and V tile into shared memory (1 barrier per 16 KV tokens)
+        for (int32_t idx = tid; idx < total_load; idx += blockDim.x) {
+            int32_t tk = idx / head_dim;
+            int32_t d = idx - tk * head_dim;
+            int64_t g_off = static_cast<int64_t>(kv_base + tk) * stride_tok + h * head_dim + d;
+            s_k[tk * smem_stride + d] = k[g_off];
+            s_v[tk * smem_stride + d] = v[g_off];
         }
         __syncthreads();
-        dot = s_reduce[0] * scale;
-        if (attn_bias != nullptr) {
-            dot += attn_bias[(static_cast<int64_t>(h) * seq_q + qi) * seq_kv + ki];
+
+        if (valid_q) {
+            for (int32_t tk = 0; tk < tile_len; ++tk) {
+                const __nv_bfloat16* k_row = s_k + tk * smem_stride;
+                const __nv_bfloat16* v_row = s_v + tk * smem_stride;
+
+                float dot = 0.0f;
+                for (int32_t r = 0; r < iters; ++r) {
+                    int32_t d = r * 32 + lane;
+                    if (d < head_dim) {
+                        dot += q_reg[r] * __bfloat162float(k_row[d]);
+                    }
+                }
+                // Pure warp-level reduction (zero __syncthreads!)
+                for (int off = 16; off > 0; off >>= 1) {
+                    dot += __shfl_xor_sync(kFullMask, dot, off);
+                }
+                dot *= scale;
+                if (attn_bias != nullptr) {
+                    dot += attn_bias[(static_cast<int64_t>(h) * seq_q + qi) * seq_kv + (kv_base + tk)];
+                }
+
+                float m_new = fmaxf(m_i, dot);
+                float exp_old = expf(m_i - m_new);
+                float exp_cur = expf(dot - m_new);
+                l_i = l_i * exp_old + exp_cur;
+                for (int32_t r = 0; r < iters; ++r) {
+                    int32_t d = r * 32 + lane;
+                    if (d < head_dim) {
+                        o_reg[r] = o_reg[r] * exp_old + exp_cur * __bfloat162float(v_row[d]);
+                    }
+                }
+                m_i = m_new;
+            }
         }
-
-        float m_new = fmaxf(m_i, dot);
-        float exp_old = expf(m_i - m_new);
-        float exp_cur = expf(dot - m_new);
-        l_i = l_i * exp_old + exp_cur;
-
-        const __nv_bfloat16* v_vec = v + static_cast<int64_t>(ki) * stride_tok + h * head_dim;
-        o_val = o_val * exp_old + exp_cur * __bfloat162float(v_vec[d]);
-        m_i = m_new;
+        __syncthreads();
     }
 
-    float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
-    out[static_cast<int64_t>(qi) * stride_tok + h * head_dim + d] = __float2bfloat16(o_val * inv_l);
+    if (valid_q) {
+        float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
+        __nv_bfloat16* out_vec = out + static_cast<int64_t>(qi) * stride_tok + h * head_dim;
+        for (int32_t r = 0; r < iters; ++r) {
+            int32_t d = r * 32 + lane;
+            if (d < head_dim) {
+                out_vec[d] = __float2bfloat16(o_reg[r] * inv_l);
+            }
+        }
+    }
 }
 
 // BigVGAN Snake activation: y = x + (1/alpha) * sin^2(alpha * x), x: [C, L], alpha: [C]
@@ -315,8 +362,95 @@ __global__ void dequant_q4_k_m_bf16_kernel(
     out[b * 256 + tid] = __float2bfloat16(val);
 }
 
-// Causal 3D Conv: x [C_in, T, H, W], w [C_out, C_in, kT, kH, kW], y [C_out, T, H, W]
-// Temporal padding is causal (left-pad by kT-1 with frame 0 replicate or zero).
+// Audit P1-04: Shared-memory 2D spatial-tiled Causal 3D Conv (16x16 output tile + halo cached in smem).
+// Cuts redundant global reads by up to kh*kw (9x for 3x3x3 causal video convolutions).
+constexpr int kConv3dTileW = 16;
+constexpr int kConv3dTileH = 16;
+
+__global__ void conv3d_causal_bf16_tiled_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ w,
+    const __nv_bfloat16* __restrict__ bias,
+    __nv_bfloat16* __restrict__ y,
+    int32_t c_in,
+    int32_t c_out,
+    int32_t t_len,
+    int32_t h,
+    int32_t w_dim,
+    int32_t kt,
+    int32_t kh,
+    int32_t kw,
+    int32_t pad_h,
+    int32_t pad_w)
+{
+    const int32_t tx = threadIdx.x;
+    const int32_t ty = threadIdx.y;
+    const int32_t tile_x0 = blockIdx.x * kConv3dTileW;
+    const int32_t tile_y0 = blockIdx.y * kConv3dTileH;
+    const int32_t ox = tile_x0 + tx;
+    const int32_t oy = tile_y0 + ty;
+    const int32_t z = blockIdx.z;
+    const int32_t oc = z / t_len;
+    const int32_t t = z - oc * t_len;
+    if (oc >= c_out || t >= t_len) return;
+
+    const int32_t sh_w = kConv3dTileW + kw - 1;
+    const int32_t sh_h = kConv3dTileH + kh - 1;
+    const int32_t sh_total = sh_w * sh_h;
+    const int32_t tid = ty * kConv3dTileW + tx;
+
+    extern __shared__ __nv_bfloat16 s_tile[];
+
+    const int32_t hw = h * w_dim;
+    const int64_t k_spatial = static_cast<int64_t>(kh) * kw;
+    const int64_t k_vol = static_cast<int64_t>(kt) * k_spatial;
+    const int64_t x_thw = static_cast<int64_t>(t_len) * hw;
+    const __nv_bfloat16* w_oc = w + static_cast<int64_t>(oc) * c_in * k_vol;
+
+    float acc = bias ? __bfloat162float(bias[oc]) : 0.0f;
+
+    for (int32_t ic = 0; ic < c_in; ++ic) {
+        const __nv_bfloat16* x_ic = x + static_cast<int64_t>(ic) * x_thw;
+        const __nv_bfloat16* w_ic = w_oc + static_cast<int64_t>(ic) * k_vol;
+        for (int32_t dt = 0; dt < kt; ++dt) {
+            const int32_t it = t - (kt - 1) + dt;
+            if (it < 0) continue; // causal zero-pad
+            const __nv_bfloat16* x_t = x_ic + static_cast<int64_t>(it) * hw;
+            const __nv_bfloat16* w_t = w_ic + static_cast<int64_t>(dt) * k_spatial;
+
+            // Cooperatively stage (16 + kh - 1) x (16 + kw - 1) spatial patch into shared memory
+            for (int32_t idx = tid; idx < sh_total; idx += kConv3dTileW * kConv3dTileH) {
+                int32_t sy = idx / sh_w;
+                int32_t sx = idx - sy * sh_w;
+                int32_t iy = tile_y0 - pad_h + sy;
+                int32_t ix = tile_x0 - pad_w + sx;
+                if (iy >= 0 && iy < h && ix >= 0 && ix < w_dim) {
+                    s_tile[idx] = x_t[iy * w_dim + ix];
+                } else {
+                    s_tile[idx] = __float2bfloat16(0.0f);
+                }
+            }
+            __syncthreads();
+
+            if (oy < h && ox < w_dim) {
+                for (int32_t dy = 0; dy < kh; ++dy) {
+                    const __nv_bfloat16* s_row = s_tile + (ty + dy) * sh_w + tx;
+                    const __nv_bfloat16* w_row = w_t + dy * kw;
+                    for (int32_t dx = 0; dx < kw; ++dx) {
+                        acc += __bfloat162float(s_row[dx]) * __bfloat162float(w_row[dx]);
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    if (oy < h && ox < w_dim) {
+        y[(static_cast<int64_t>(oc) * t_len + t) * hw + oy * w_dim + ox] = __float2bfloat16(acc);
+    }
+}
+
+// Fallback causal 3D Conv for oversized kernels (kh/kw > 7 or c_out*t_len > 65535).
 __global__ void conv3d_causal_bf16_kernel(
     const __nv_bfloat16* __restrict__ x,
     const __nv_bfloat16* __restrict__ w,
@@ -448,17 +582,20 @@ mx_status launch_cross_attn_bf16(
     const float* attn_bias, void* out,
     int32_t seq_q, int32_t seq_kv, int32_t num_heads, int32_t head_dim, float scale) noexcept
 {
-    if (head_dim <= 0 || head_dim > 256) return MX_ERR_UNSUPPORTED;
-    dim3 grid(seq_q, num_heads, 1);
-    dim3 block(head_dim, 1, 1);
-    cross_attn_bf16_kernel<<<grid, block, 0, stream>>>(
+    if (head_dim <= 0 || head_dim > 256 || seq_q <= 0 || seq_kv <= 0 || num_heads <= 0) {
+        return MX_ERR_UNSUPPORTED;
+    }
+    dim3 grid((seq_q + kCrossAttnTileQ - 1) / kCrossAttnTileQ, num_heads, 1);
+    dim3 block(kCrossAttnTileQ * 32, 1, 1); // 4 warps = 128 threads
+    const size_t smem_bytes = static_cast<size_t>(2 * kCrossAttnTileKV * (head_dim + 4)) * sizeof(__nv_bfloat16);
+    cross_attn_bf16_tiled_kernel<<<grid, block, smem_bytes, stream>>>(
         static_cast<const __nv_bfloat16*>(q),
         static_cast<const __nv_bfloat16*>(k),
         static_cast<const __nv_bfloat16*>(v),
         attn_bias,
         static_cast<__nv_bfloat16*>(out),
         seq_q, seq_kv, num_heads, head_dim, scale);
-    return mx::detail::map_cuda_error(cudaGetLastError(), "cross_attn_bf16_kernel");
+    return mx::detail::map_cuda_error(cudaGetLastError(), "cross_attn_bf16_tiled_kernel");
 }
 
 mx_status launch_snake_f32(
@@ -485,6 +622,22 @@ mx_status launch_conv3d_causal_bf16(
     int32_t c_in, int32_t c_out, int32_t t_len, int32_t h, int32_t w_dim,
     int32_t kt, int32_t kh, int32_t kw, int32_t pad_h, int32_t pad_w) noexcept
 {
+    const int64_t z_dim = static_cast<int64_t>(c_out) * t_len;
+    if (kh <= 7 && kw <= 7 && z_dim > 0 && z_dim <= 65535) {
+        dim3 block(kConv3dTileW, kConv3dTileH, 1);
+        dim3 grid((w_dim + kConv3dTileW - 1) / kConv3dTileW,
+                  (h + kConv3dTileH - 1) / kConv3dTileH,
+                  static_cast<uint32_t>(z_dim));
+        const size_t smem_bytes = static_cast<size_t>((kConv3dTileW + kw - 1) * (kConv3dTileH + kh - 1)) * sizeof(__nv_bfloat16);
+        conv3d_causal_bf16_tiled_kernel<<<grid, block, smem_bytes, stream>>>(
+            static_cast<const __nv_bfloat16*>(x),
+            static_cast<const __nv_bfloat16*>(w),
+            static_cast<const __nv_bfloat16*>(bias),
+            static_cast<__nv_bfloat16*>(y),
+            c_in, c_out, t_len, h, w_dim, kt, kh, kw, pad_h, pad_w);
+        return mx::detail::map_cuda_error(cudaGetLastError(), "conv3d_causal_bf16_tiled_kernel");
+    }
+
     int32_t hw = h * w_dim;
     dim3 block(256, 1, 1);
     dim3 grid((hw + 255) / 256, t_len, c_out);

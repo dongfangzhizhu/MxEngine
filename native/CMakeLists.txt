@@ -13,8 +13,9 @@ set(CMAKE_CUDA_STANDARD 17)
 set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 set(CMAKE_CUDA_EXTENSIONS OFF)
 
-# Configurable target GPU architectures (AGENTS.md §1.2, §12.1)
-set(MX_CUDA_ARCHITECTURES "89" CACHE STRING "Target CUDA SM architectures (semicolon-separated)")
+# Configurable target GPU architectures (AGENTS.md §1.2, §12.1, Audit P1-06):
+# Defaults to multi-arch fatbin covering Ampere (80/86), Ada (89), and Hopper (90).
+set(MX_CUDA_ARCHITECTURES "80;86;89;90" CACHE STRING "Target CUDA SM architectures (semicolon-separated)")
 set(CMAKE_CUDA_ARCHITECTURES "${MX_CUDA_ARCHITECTURES}")
 
 find_package(CUDAToolkit REQUIRED)
