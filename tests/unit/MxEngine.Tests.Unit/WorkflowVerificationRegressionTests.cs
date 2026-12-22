@@ -44,14 +44,23 @@ public sealed class WorkflowVerificationRegressionTests
     }
 
     [Fact]
-    public void ModelFamilyCapabilities_OnlyMossImageIsEndToEndExecutable()
+    public void ModelFamilyCapabilities_ClassifyHonestThreeTierMaturity()
     {
+        // Audit P0-01..P0-03 & P3-03: only genuine end-to-end families may advertise EndToEndWorkflowExecutable=true.
         Assert.True(ModelFamilyCapabilities.All[ModelFamilyKind.MossImage].EndToEndWorkflowExecutable);
-        foreach (ModelFamilyKind kind in Enum.GetValues<ModelFamilyKind>())
+        Assert.Equal(ModelMaturityLevel.ProductionGoldenAligned, ModelFamilyCapabilities.All[ModelFamilyKind.MossImage].Maturity);
+
+        Assert.True(ModelFamilyCapabilities.All[ModelFamilyKind.ZImage].EndToEndWorkflowExecutable);
+        Assert.Equal(ModelMaturityLevel.ProductionGoldenAligned, ModelFamilyCapabilities.All[ModelFamilyKind.ZImage].Maturity);
+
+        Assert.True(ModelFamilyCapabilities.All[ModelFamilyKind.QwenImage21].EndToEndWorkflowExecutable);
+        Assert.Equal(ModelMaturityLevel.RealWeightEndToEnd, ModelFamilyCapabilities.All[ModelFamilyKind.QwenImage21].Maturity);
+
+        foreach (ModelFamilyKind kind in new[] { ModelFamilyKind.LongCatAvatar, ModelFamilyKind.MiniMaxH3, ModelFamilyKind.YuE2 })
         {
-            if (kind is ModelFamilyKind.Unknown or ModelFamilyKind.MossImage or ModelFamilyKind.ZImage or ModelFamilyKind.QwenImage21 or ModelFamilyKind.YuE2 or ModelFamilyKind.LongCatAvatar) continue;
             Assert.True(ModelFamilyCapabilities.All.ContainsKey(kind), $"Missing capability entry for {kind}");
             Assert.False(ModelFamilyCapabilities.All[kind].EndToEndWorkflowExecutable, $"{kind} must not claim E2E executability");
+            Assert.Equal(ModelMaturityLevel.KernelVerifiedOnly, ModelFamilyCapabilities.All[kind].Maturity);
             Assert.False(string.IsNullOrWhiteSpace(ModelFamilyCapabilities.GetArchitectureId(kind)));
             Assert.False(string.IsNullOrWhiteSpace(ModelFamilyCapabilities.GetFamilyId(kind)));
         }

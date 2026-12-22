@@ -183,65 +183,34 @@ public sealed class AllWorkflowsIntegrationTests
     }
 
     [Fact]
-    public void EndToEndWorkerGraph_YuE2Music_GeneratesRealStereoWavOnGpu()
+    public void YuE2_HonestMaturity_RejectsFakeSamplingWhileExposingRealAudioVae()
     {
-        string root = Environment.GetEnvironmentVariable("MXENGINE_MODELS_ROOT") ?? @"E:\baskup";
-        string ckptPath = Path.Combine(root, "ComfyUI_YuE2", "ComfyUI", "models", "checkpoints", "yue2_3b_int8_convrot.safetensors");
-        if (!File.Exists(ckptPath))
-        {
-            if (GpuTestSupport.RequireWeights) Assert.Fail("Missing yue2_3b_int8_convrot.safetensors.");
-            _output.WriteLine("Skipping YuE2 E2E Worker graph test: weights not present.");
-            return;
-        }
+        // Audit P0-03: YuE2's 3B LM + flow-matching scheduler is not yet implemented end-to-end;
+        // Worker must honestly reject YuE2 diffusion sampling rather than returning fake 2-bar ABC / modulo audio.
+        Assert.False(ModelFamilyCapabilities.All[ModelFamilyKind.YuE2].EndToEndWorkflowExecutable);
+        Assert.Equal(ModelMaturityLevel.KernelVerifiedOnly, ModelFamilyCapabilities.All[ModelFamilyKind.YuE2].Maturity);
 
-        string outWav = Path.Combine(Path.GetTempPath(), $"mx_e2e_yue2_{Guid.NewGuid():N}.wav");
+        string tempDir = Path.Combine(Path.GetTempPath(), $"mx_yue2_honest_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
         try
         {
-            using MxContextHandle ctx = CreateContext();
-            using var host = new MossImageHostServices(ctx);
-            var services = new Dictionary<Type, object>
-            {
-                [typeof(IModelAssetLoader)] = host,
-                [typeof(IDiffusionSamplerService)] = host,
-                [typeof(IMediaCodecService)] = new DefaultMediaCodecService(),
-            };
+            string synthPath = Path.Combine(tempDir, "yue2_3b_int8_convrot.safetensors");
+            File.WriteAllBytes(synthPath, [0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, (byte)'{', (byte)'}']);
 
-            Stopwatch sw = Stopwatch.StartNew();
-            var executor = new GraphExecutor(new PortTypeRegistry());
-            var graph = new WorkflowGraph(1,
-                [
-                    new GraphNodeInstance("ckpt", new YuE2CheckpointLoaderNode(), new Dictionary<string, object?> { ["ckpt_name"] = ckptPath }),
-                    new GraphNodeInstance("abc", new YuE2GenerateAbcNode(), new Dictionary<string, object?> { ["tags"] = "pop, acoustic guitar", ["lyrics"] = "[Verse] Moonlight over the lake" }),
-                    new GraphNodeInstance("cond", new YuE2GenerateMusicNode(), new Dictionary<string, object?> { ["tags"] = "pop, acoustic guitar", ["lyrics"] = "[Verse] Moonlight over the lake" }),
-                    new GraphNodeInstance("lat", new YuE2EmptyLatentAudioNode(), new Dictionary<string, object?> { ["seconds"] = 1.0f, ["batch_size"] = 1 }),
-                    new GraphNodeInstance("sample", new KSamplerNode(), new Dictionary<string, object?> { ["seed"] = 7L, ["steps"] = 2, ["cfg"] = 1.0f, ["shift"] = 3.0f }),
-                    new GraphNodeInstance("dec", new YuE2VaeDecodeAudioTiledNode(), new Dictionary<string, object?> { ["tile_size"] = 1920, ["overlap"] = 128 }),
-                    new GraphNodeInstance("save", new SaveAudioNode(), new Dictionary<string, object?> { ["output_path"] = outWav }),
-                ],
-                [
-                    new GraphEdge("ckpt", "model", "abc", "model"),
-                    new GraphEdge("ckpt", "model", "cond", "model"),
-                    new GraphEdge("abc", "abc_notation", "cond", "abc_notation"),
-                    new GraphEdge("ckpt", "model", "sample", "model"),
-                    new GraphEdge("cond", "positive", "sample", "positive"),
-                    new GraphEdge("cond", "negative", "sample", "negative"),
-                    new GraphEdge("lat", "latent", "sample", "latent"),
-                    new GraphEdge("sample", "latent", "dec", "samples"),
-                    new GraphEdge("ckpt", "vae", "dec", "vae"),
-                    new GraphEdge("dec", "audio", "save", "audio"),
-                ]);
+            using var host = new MossImageHostServices(new MxContextHandle());
+            IModelHandle handle = host.LoadDiffusionModel(synthPath);
+            Assert.Equal("yue2_3b_music", handle.ArchitectureId);
+            Assert.IsNotAssignableFrom<IMusicNotationEncoder>(handle);
 
-            _ = executor.Execute(graph, services);
-            sw.Stop();
-
-            Assert.True(File.Exists(outWav), "Expected output WAV file from YuE2 E2E workflow.");
-            long bytes = new FileInfo(outWav).Length;
-            Assert.True(bytes > 100_000, $"Expected >=100 KB 48kHz stereo WAV, got {bytes} bytes.");
-            _output.WriteLine($"[E2E YuE2 3B Music Worker Graph] 1.0s 48kHz stereo WAV -> {bytes} bytes in {sw.Elapsed.TotalSeconds:F2}s");
+            var lat = new LatentPayload(new LatentFormatInfo("yue2_audio", 64, 1920, true), 1, 1, 25, new float[64 * 25]);
+            var cond = new ConditioningPayload(8, 256, new ushort[8 * 256], new byte[8]);
+            var ex = Assert.Throws<NotSupportedException>(() =>
+                host.Sample(handle, cond, cond, lat, seed: 7, steps: 2, cfgScale: 1.0f, shift: 3.0f, CancellationToken.None));
+            Assert.Contains("yue2", ex.Message, StringComparison.OrdinalIgnoreCase);
         }
         finally
         {
-            try { if (File.Exists(outWav)) File.Delete(outWav); } catch (IOException) { }
+            try { Directory.Delete(tempDir, recursive: true); } catch (IOException) { }
         }
     }
 }

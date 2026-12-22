@@ -46,8 +46,8 @@ public static class ZImageSampling
     }
 
     /// <summary>
-    /// Executes Z-Image Euler sampling (<c>v_pred = -model_out</c>, <c>x += (sigma_next - sigma) * v_pred</c>)
-    /// using an Int8-ConvRot <see cref="ZImageFullDitPlan"/>.
+    /// Executes pure-GPU Z-Image Euler sampling (<c>v_pred = -model_out</c>, <c>x += (sigma_next - sigma) * v_pred</c>)
+    /// using an Int8-ConvRot <see cref="ZImageFullDitPlan"/> with optional per-step ControlNet Union hints.
     /// </summary>
     public static float[] SampleEuler(
         ZImageFullDitPlan dit,
@@ -65,18 +65,21 @@ public static class ZImageSampling
         bool addNoise = true,
         int startStep = 0,
         int endStep = -1,
-        bool enableCudaGraph = true)
+        bool enableCudaGraph = true,
+        Func<float, ushort[]?>? controlHintProvider = null,
+        Action<int, int>? onStepProgress = null,
+        CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(dit);
-        return SampleEulerCore(
-            (x, h, w, sigma, cap, capLen, graph) => dit.Forward(x, h, w, sigma, cap, capLen, graph),
+        return dit.SampleEulerOnGpu(
             initialLatent, latentH, latentW, posCapBf16, posCapLen, negCapBf16, negCapLen,
-            steps, cfgScale, shift, seed, addNoise, startStep, endStep, enableCudaGraph);
+            steps, cfgScale, shift, seed, addNoise, startStep, endStep, enableCudaGraph,
+            controlHintProvider, onStepProgress, cancellationToken);
     }
 
     /// <summary>
-    /// Executes Z-Image Euler sampling (<c>v_pred = -model_out</c>, <c>x += (sigma_next - sigma) * v_pred</c>)
-    /// using a Nunchaku SVDQuant INT4 <see cref="ZImageNunchakuSvdqPlan"/>.
+    /// Executes pure-GPU Z-Image Euler sampling (<c>v_pred = -model_out</c>, <c>x += (sigma_next - sigma) * v_pred</c>)
+    /// using a Nunchaku SVDQuant INT4 <see cref="ZImageNunchakuSvdqPlan"/> with optional per-step ControlNet Union hints.
     /// </summary>
     public static float[] SampleEuler(
         ZImageNunchakuSvdqPlan dit,
@@ -94,81 +97,15 @@ public static class ZImageSampling
         bool addNoise = true,
         int startStep = 0,
         int endStep = -1,
-        bool enableCudaGraph = true)
+        bool enableCudaGraph = true,
+        Func<float, ushort[]?>? controlHintProvider = null,
+        Action<int, int>? onStepProgress = null,
+        CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(dit);
-        return SampleEulerCore(
-            (x, h, w, sigma, cap, capLen, graph) => dit.Forward(x, h, w, sigma, cap, capLen, graph),
+        return dit.SampleEulerOnGpu(
             initialLatent, latentH, latentW, posCapBf16, posCapLen, negCapBf16, negCapLen,
-            steps, cfgScale, shift, seed, addNoise, startStep, endStep, enableCudaGraph);
-    }
-
-    private delegate float[] ZImageForwardFunc(
-        ReadOnlySpan<float> latent, int latentH, int latentW, float sigma,
-        ReadOnlySpan<ushort> capBf16, int capLen, bool enableCudaGraph);
-
-    private static float[] SampleEulerCore(
-        ZImageForwardFunc forward,
-        ReadOnlySpan<float> initialLatent,
-        int latentH,
-        int latentW,
-        ReadOnlySpan<ushort> posCapBf16,
-        int posCapLen,
-        ReadOnlySpan<ushort> negCapBf16,
-        int negCapLen,
-        int steps,
-        float cfgScale,
-        float shift,
-        long seed,
-        bool addNoise,
-        int startStep,
-        int endStep,
-        bool enableCudaGraph)
-    {
-        int actualEnd = endStep < 0 ? steps : Math.Min(endStep, steps);
-        float[] sigmas = BuildAuraFlowSigmas(steps, shift);
-        float[] x = new float[initialLatent.Length];
-        if (addNoise)
-        {
-            float[] noise = GenerateGaussianNoise(initialLatent.Length, seed);
-            float s0 = sigmas[startStep];
-            for (int i = 0; i < x.Length; i++)
-            {
-                x[i] = initialLatent[i] * (1.0f - s0) + noise[i] * s0;
-            }
-        }
-        else
-        {
-            initialLatent.CopyTo(x);
-        }
-
-        bool useCfg = cfgScale > 1.0001f && negCapLen > 0;
-        for (int step = startStep; step < actualEnd; step++)
-        {
-            float sigma = sigmas[step];
-            float sigmaNext = sigmas[step + 1];
-            float dt = sigmaNext - sigma;
-
-            float[] posOut = forward(x, latentH, latentW, sigma, posCapBf16, posCapLen, enableCudaGraph);
-            if (useCfg)
-            {
-                float[] negOut = forward(x, latentH, latentW, sigma, negCapBf16, negCapLen, enableCudaGraph);
-                for (int i = 0; i < x.Length; i++)
-                {
-                    float pred = negOut[i] + cfgScale * (posOut[i] - negOut[i]);
-                    float vPred = -pred;
-                    x[i] += dt * vPred;
-                }
-            }
-            else
-            {
-                for (int i = 0; i < x.Length; i++)
-                {
-                    float vPred = -posOut[i];
-                    x[i] += dt * vPred;
-                }
-            }
-        }
-        return x;
+            steps, cfgScale, shift, seed, addNoise, startStep, endStep, enableCudaGraph,
+            controlHintProvider, onStepProgress, cancellationToken);
     }
 }

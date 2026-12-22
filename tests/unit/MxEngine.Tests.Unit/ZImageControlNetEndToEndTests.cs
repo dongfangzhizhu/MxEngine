@@ -128,4 +128,80 @@ public sealed class ZImageControlNetEndToEndTests
         _output.WriteLine($"[Z-Image ControlNet Union 8-block CUDA Graph] seq={seqLen}, time={sw.Elapsed.TotalSeconds:F2}s, hintAbsMax={absMax:F4}");
         Assert.True(absMax > 1e-4, $"Expected non-zero ControlNet hints, got absMax={absMax}");
     }
+
+    [Fact]
+    public void ZImageControlNetUnion_RealWeights_InjectsControlHintsIntoZImageDit_ChangingLatentOutput()
+    {
+        // Audit P0-04 regression test: prove ControlNet hints are genuinely injected into the Z-Image DiT
+        // residual stream during pure-GPU sampling (not discarded), and that distinct control images produce
+        // distinct guided latents.
+        string? cnPath = ResolveControlNetPath();
+        string? root = Environment.GetEnvironmentVariable("MXENGINE_MODELS_ROOT");
+        if (string.IsNullOrWhiteSpace(root)) root = @"E:\baskup";
+        string ditPath = Path.Combine(root, "ComfyUI_Z-Image-Nunchaku", "ComfyUI", "models", "diffusion_models", "svdq-int4_r32-z-image-turbo.safetensors");
+        if (cnPath is null || !File.Exists(ditPath))
+        {
+            if (GpuTestSupport.RequireWeights) Assert.Fail("Z-Image ControlNet or Nunchaku DiT weights missing.");
+            _output.WriteLine("Skipping Z-Image ControlNet residual injection GPU test: weights not present.");
+            return;
+        }
+
+        using MxContextHandle ctx = CreateContext();
+        const int latH = 16, latW = 16; // 128x128 image -> 8x8 patch tokens = 64
+        const int imgH = 128, imgW = 128;
+        int hTok = latH / 2, wTok = latW / 2;
+        int paddedTok = TokenLengthBucketer.Bucketize(hTok * wTok);
+
+        float[] emptyLat = new float[16 * latH * latW];
+        ushort[] cap = new ushort[16 * 2560];
+        for (int i = 0; i < cap.Length; i++) cap[i] = ConvRotPlanOps.FloatToBf16(MathF.Cos(i * 0.013f) * 0.1f);
+
+        // Two contrasting structural control images: horizontal split vs checkerboard
+        float[] imgA = new float[imgH * imgW * 3];
+        float[] imgB = new float[imgH * imgW * 3];
+        for (int y = 0; y < imgH; y++)
+        {
+            for (int x = 0; x < imgW; x++)
+            {
+                int idx = (y * imgW + x) * 3;
+                float vA = y < imgH / 2 ? 1.0f : 0.0f;
+                float vB = ((x / 16) + (y / 16)) % 2 == 0 ? 1.0f : 0.0f;
+                imgA[idx] = imgA[idx + 1] = imgA[idx + 2] = vA;
+                imgB[idx] = imgB[idx + 1] = imgB[idx + 2] = vB;
+            }
+        }
+
+        ushort[] patchesA = ZImageControlNetPlan.EncodeControlImageToPatches(imgA, imgH, imgW, latH, latW);
+        ushort[] patchesB = ZImageControlNetPlan.EncodeControlImageToPatches(imgB, imgH, imgW, latH, latW);
+
+        using var dit = ZImageNunchakuSvdqPlan.LoadFromSafeTensors(ctx, ditPath);
+        using var cn = ZImageControlNetPlan.LoadAndCompileForGrid(ctx, cnPath, hTok, wTok, paddedTok, enableCudaGraph: true);
+
+        float[] unguided = ZImageSampling.SampleEuler(
+            dit, emptyLat, latH, latW, cap, 16, cap, 16, steps: 2, cfgScale: 1.0f, shift: 3.0f, seed: 42,
+            addNoise: true, enableCudaGraph: true);
+
+        float[] guidedA = ZImageSampling.SampleEuler(
+            dit, emptyLat, latH, latW, cap, 16, cap, 16, steps: 2, cfgScale: 1.0f, shift: 3.0f, seed: 42,
+            addNoise: true, enableCudaGraph: true,
+            controlHintProvider: sigma => cn.ForwardHintsScaled(patchesA, ConvRotPlanOps.BuildSinusoidalTimestepBf16(sigma * 1000f, 256), 0.8f));
+
+        float[] guidedB = ZImageSampling.SampleEuler(
+            dit, emptyLat, latH, latW, cap, 16, cap, 16, steps: 2, cfgScale: 1.0f, shift: 3.0f, seed: 42,
+            addNoise: true, enableCudaGraph: true,
+            controlHintProvider: sigma => cn.ForwardHintsScaled(patchesB, ConvRotPlanOps.BuildSinusoidalTimestepBf16(sigma * 1000f, 256), 0.8f));
+
+        double diffA = 0, diffAB = 0;
+        for (int i = 0; i < unguided.Length; i++)
+        {
+            Assert.True(float.IsFinite(guidedA[i]) && float.IsFinite(guidedB[i]));
+            diffA += (guidedA[i] - unguided[i]) * (guidedA[i] - unguided[i]);
+            diffAB += (guidedA[i] - guidedB[i]) * (guidedA[i] - guidedB[i]);
+        }
+        double rmseA = Math.Sqrt(diffA / unguided.Length);
+        double rmseAB = Math.Sqrt(diffAB / unguided.Length);
+        _output.WriteLine($"[ControlNet Injection Verified] RMSE(guidedA vs unguided)={rmseA:F5}, RMSE(guidedA vs guidedB)={rmseAB:F5}");
+        Assert.True(rmseA > 1e-3, $"ControlNet had no measurable effect on Z-Image DiT output (RMSE={rmseA:E3}).");
+        Assert.True(rmseAB > 1e-4, $"Distinct control images produced indistinguishable outputs (RMSE={rmseAB:E3}).");
+    }
 }

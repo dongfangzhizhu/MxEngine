@@ -95,7 +95,7 @@ public sealed class ZImageNunchakuSvdqPlan : IDisposable
     }
 
     /// <summary>
-    /// Runs one full 34-block Nunchaku SVDQ INT4 Z-Image DiT forward pass.
+    /// Runs one full 34-block Nunchaku SVDQ INT4 Z-Image DiT forward pass with optional ControlNet residual hint injection.
     /// </summary>
     public float[] Forward(
         ReadOnlySpan<float> latentNchw,
@@ -104,87 +104,88 @@ public sealed class ZImageNunchakuSvdqPlan : IDisposable
         float sigma,
         ReadOnlySpan<ushort> capFeatsBf16,
         int capOriLen,
-        bool enableCudaGraph = true)
+        bool enableCudaGraph = true,
+        ReadOnlySpan<ushort> controlHintBf16 = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        if (latentH <= 0 || (latentH & 1) != 0 || latentW <= 0 || (latentW & 1) != 0)
-            throw new ArgumentOutOfRangeException(nameof(latentH), "latentH and latentW must be positive even integers.");
-        if (latentNchw.Length != 16 * latentH * latentW)
-            throw new ArgumentException($"Expected {16 * latentH * latentW} latent floats, got {latentNchw.Length}.", nameof(latentNchw));
-        if (capOriLen <= 0 || capFeatsBf16.Length != capOriLen * ZImageFullDitPlan.CapFeatDim)
-            throw new ArgumentException("capFeatsBf16 length must equal capOriLen * 2560.", nameof(capFeatsBf16));
+        ZImageFullDitPlan.ValidateInputs(latentNchw.Length, latentH, latentW, capFeatsBf16.Length, capOriLen);
 
-        int capPadLen = ((-capOriLen % ZImageFullDitPlan.SeqMultiOf) + ZImageFullDitPlan.SeqMultiOf) % ZImageFullDitPlan.SeqMultiOf;
-        int capPaddedLen = capOriLen + capPadLen;
-
+        int capPaddedLen = ZImageFullDitPlan.PadToMultiple(capOriLen, ZImageFullDitPlan.SeqMultiOf);
         CompiledGraph g = _graphCache.GetOrAdd((latentH, latentW, capPaddedLen),
             key => CompileForShape(key.LH, key.LW, key.CapLen, enableCudaGraph));
 
-        int hTok = latentH / 2;
-        int wTok = latentW / 2;
-        int xOriLen = hTok * wTok;
-        int xPadLen = ((-xOriLen % ZImageFullDitPlan.SeqMultiOf) + ZImageFullDitPlan.SeqMultiOf) % ZImageFullDitPlan.SeqMultiOf;
-        int xPaddedLen = xOriLen + xPadLen;
-
-        ushort[] xPatches = new ushort[xPaddedLen * ZImageFullDitPlan.PatchDim];
-        for (int ht = 0; ht < hTok; ht++)
-        {
-            for (int wt = 0; wt < wTok; wt++)
-            {
-                int tok = ht * wTok + wt;
-                int dstBase = tok * ZImageFullDitPlan.PatchDim;
-                int idx = 0;
-                for (int ph = 0; ph < 2; ph++)
-                {
-                    int r = ht * 2 + ph;
-                    for (int pw = 0; pw < 2; pw++)
-                    {
-                        int col = wt * 2 + pw;
-                        for (int c = 0; c < 16; c++)
-                        {
-                            xPatches[dstBase + idx++] = ConvRotPlanOps.FloatToBf16(latentNchw[(c * latentH + r) * latentW + col]);
-                        }
-                    }
-                }
-            }
-        }
-        for (int p = 0; p < xPadLen; p++)
-            Array.Copy(xPatches, (xOriLen - 1) * ZImageFullDitPlan.PatchDim, xPatches, (xOriLen + p) * ZImageFullDitPlan.PatchDim, ZImageFullDitPlan.PatchDim);
-
-        ushort[] capPadded = new ushort[capPaddedLen * ZImageFullDitPlan.CapFeatDim];
-        capFeatsBf16.CopyTo(capPadded);
-        for (int p = 0; p < capPadLen; p++)
-            capFeatsBf16.Slice((capOriLen - 1) * ZImageFullDitPlan.CapFeatDim, ZImageFullDitPlan.CapFeatDim)
-                .CopyTo(capPadded.AsSpan((capOriLen + p) * ZImageFullDitPlan.CapFeatDim, ZImageFullDitPlan.CapFeatDim));
-
+        ushort[] xPatches = ZImageFullDitPlan.PatchifyToBf16(latentNchw, latentH, latentW);
+        ushort[] capPadded = ZImageFullDitPlan.PadCapFeats(capFeatsBf16, capOriLen, capPaddedLen);
         float tScaled = (1.0f - sigma) * 1000.0f;
         ushort[] tSin = ConvRotPlanOps.BuildSinusoidalTimestepBf16(tScaled, dim: 256, maxPeriod: 10000.0f);
 
-        ushort[] outPatches = g.Run(xPatches, capPadded, tSin);
+        ushort[] outPatches = g.Run(xPatches, capPadded, tSin, controlHintBf16);
+        return ZImageFullDitPlan.UnpatchifyFromBf16(outPatches, latentH, latentW);
+    }
 
-        float[] output = new float[16 * latentH * latentW];
-        for (int ht = 0; ht < hTok; ht++)
+    /// <summary>
+    /// Executes pure-GPU Flow-Matching AuraFlow Euler sampling on Nunchaku SVDQ INT4 (AGENTS.md C-09, Audit P1-03).
+    /// </summary>
+    public float[] SampleEulerOnGpu(
+        ReadOnlySpan<float> initialLatentNchw,
+        int latentH,
+        int latentW,
+        ReadOnlySpan<ushort> posCapBf16,
+        int posCapOriLen,
+        ReadOnlySpan<ushort> negCapBf16,
+        int negCapOriLen,
+        int steps,
+        float cfgScale,
+        float shift,
+        long seed,
+        bool addNoise = true,
+        int startStep = 0,
+        int endStep = -1,
+        bool enableCudaGraph = true,
+        Func<float, ushort[]?>? controlHintProvider = null,
+        Action<int, int>? onStepProgress = null,
+        CancellationToken cancellationToken = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ZImageFullDitPlan.ValidateInputs(initialLatentNchw.Length, latentH, latentW, posCapBf16.Length, posCapOriLen);
+        int actualEnd = endStep < 0 ? steps : Math.Min(endStep, steps);
+        float[] sigmas = ZImageSampling.BuildAuraFlowSigmas(steps, shift);
+
+        float[] xInitNchw = new float[initialLatentNchw.Length];
+        if (addNoise)
         {
-            for (int wt = 0; wt < wTok; wt++)
-            {
-                int tok = ht * wTok + wt;
-                int srcBase = tok * ZImageFullDitPlan.PatchDim;
-                int idx = 0;
-                for (int ph = 0; ph < 2; ph++)
-                {
-                    int r = ht * 2 + ph;
-                    for (int pw = 0; pw < 2; pw++)
-                    {
-                        int col = wt * 2 + pw;
-                        for (int c = 0; c < 16; c++)
-                        {
-                            output[(c * latentH + r) * latentW + col] = ConvRotPlanOps.Bf16ToFloat(outPatches[srcBase + idx++]);
-                        }
-                    }
-                }
-            }
+            float[] noise = ZImageSampling.GenerateGaussianNoise(initialLatentNchw.Length, seed);
+            float s0 = sigmas[startStep];
+            for (int i = 0; i < xInitNchw.Length; i++)
+                xInitNchw[i] = initialLatentNchw[i] * (1.0f - s0) + noise[i] * s0;
         }
-        return output;
+        else
+        {
+            initialLatentNchw.CopyTo(xInitNchw);
+        }
+
+        bool useCfg = cfgScale > 1.0001f && negCapOriLen > 0;
+        int posPaddedLen = ZImageFullDitPlan.PadToMultiple(posCapOriLen, ZImageFullDitPlan.SeqMultiOf);
+        CompiledGraph posGraph = _graphCache.GetOrAdd((latentH, latentW, posPaddedLen),
+            key => CompileForShape(key.LH, key.LW, key.CapLen, enableCudaGraph));
+        ushort[] posCapPadded = ZImageFullDitPlan.PadCapFeats(posCapBf16, posCapOriLen, posPaddedLen);
+
+        CompiledGraph? negGraph = null;
+        ushort[]? negCapPadded = null;
+        if (useCfg)
+        {
+            int negPaddedLen = ZImageFullDitPlan.PadToMultiple(negCapOriLen, ZImageFullDitPlan.SeqMultiOf);
+            negGraph = _graphCache.GetOrAdd((latentH, latentW, negPaddedLen),
+                key => CompileForShape(key.LH, key.LW, key.CapLen, enableCudaGraph));
+            negCapPadded = ZImageFullDitPlan.PadCapFeats(negCapBf16, negCapOriLen, negPaddedLen);
+        }
+
+        float[] xPatchesF32 = ZImageFullDitPlan.PatchifyToF32(xInitNchw, latentH, latentW);
+        float[] finalPatchesF32 = ZImageFullDitPlan.RunEulerLoopOnGpuCore(
+            _ctx, posGraph, posCapPadded, negGraph, negCapPadded,
+            xPatchesF32, sigmas, startStep, actualEnd, cfgScale,
+            controlHintProvider, onStepProgress, cancellationToken);
+        return ZImageFullDitPlan.UnpatchifyFromF32(finalPatchesF32, latentH, latentW);
     }
 
     private CompiledGraph CompileForShape(int latentH, int latentW, int capLen, bool enableCudaGraph)
@@ -217,6 +218,8 @@ public sealed class ZImageNunchakuSvdqPlan : IDisposable
         IntPtr dZeroShift = ConvRotPlanOps.AllocAct(_ctx, (ulong)H * bf16, owned);
 
         IntPtr dXEmb = ConvRotPlanOps.AllocAct(_ctx, (ulong)xLen * H * bf16, owned);
+        IntPtr dControlHint = ConvRotPlanOps.AllocAct(_ctx, (ulong)xLen * H * bf16, owned);
+        ConvRotPlanOps.Check(MxNativeMethods.CopySpanH2DAsync<ushort>(_ctx, dControlHint, new ushort[xLen * H]), "H2D(ZeroCtrlHint)");
         IntPtr dCapNorm = ConvRotPlanOps.AllocAct(_ctx, (ulong)capLen * Cap * bf16, owned);
         IntPtr dCapEmb = ConvRotPlanOps.AllocAct(_ctx, (ulong)capLen * H * bf16, owned);
         IntPtr dUnified = ConvRotPlanOps.AllocAct(_ctx, (ulong)totalLen * H * bf16, owned);
@@ -433,6 +436,8 @@ public sealed class ZImageNunchakuSvdqPlan : IDisposable
             for (int r = 0; r < ZImageFullDitPlan.NumRefinerLayers; r++)
                 AddBlock($"context_refiner.{r}", dCapEmb, dCapRope, capLen, modulation: false, seg: 3 + r);
 
+            ConvRotPlanOps.AddResidual(plan, dXEmb, dControlHint, dXEmb, (long)xLen * H, 5);
+
             var concat = new MxConcatSeqDesc
             {
                 StructSize = (uint)Marshal.SizeOf<MxConcatSeqDesc>(),
@@ -459,7 +464,7 @@ public sealed class ZImageNunchakuSvdqPlan : IDisposable
             AddBias(dOutPatches, "all_final_layer.2-1.linear.bias", xLen, Patch, 36);
 
             ConvRotPlanOps.Check(MxNativeMethods.PlanCompile(plan, enableCudaGraph), "PlanCompile(ZImageNunchakuSvdq)");
-            return new CompiledGraph(_ctx, plan, owned, dXPatches, dCapIn, dTSin, dOutPatches, xLen);
+            return new CompiledGraph(_ctx, plan, owned, dXPatches, dCapIn, dTSin, dControlHint, dOutPatches, xLen);
         }
         catch
         {
@@ -479,27 +484,57 @@ public sealed class ZImageNunchakuSvdqPlan : IDisposable
         _weights.Dispose();
     }
 
-    private sealed class CompiledGraph : IDisposable
+    private sealed class CompiledGraph : ZImageFullDitPlan.IZImageDeviceGraph, IDisposable
     {
         private readonly MxContextHandle _ctx;
         private readonly MxPlanHandle _plan;
         private readonly List<IntPtr> _owned;
-        private readonly IntPtr _dXPatches, _dCapIn, _dTSin, _dOutPatches;
+        private readonly IntPtr _dXPatches, _dCapIn, _dTSin, _dControlHint, _dOutPatches;
         private readonly int _xLen;
+        private bool _hasNonZeroHint;
 
         public CompiledGraph(MxContextHandle ctx, MxPlanHandle plan, List<IntPtr> owned,
-            IntPtr dXPatches, IntPtr dCapIn, IntPtr dTSin, IntPtr dOutPatches, int xLen)
+            IntPtr dXPatches, IntPtr dCapIn, IntPtr dTSin, IntPtr dControlHint, IntPtr dOutPatches, int xLen)
         {
             _ctx = ctx; _plan = plan; _owned = owned;
-            _dXPatches = dXPatches; _dCapIn = dCapIn; _dTSin = dTSin; _dOutPatches = dOutPatches; _xLen = xLen;
+            _dXPatches = dXPatches; _dCapIn = dCapIn; _dTSin = dTSin; _dControlHint = dControlHint; _dOutPatches = dOutPatches; _xLen = xLen;
         }
 
-        public ushort[] Run(ushort[] xPatches, ushort[] capPadded, ushort[] tSin)
+        public IntPtr XPatchesIn => _dXPatches;
+        public IntPtr OutPatches => _dOutPatches;
+
+        public void SetCaption(ReadOnlySpan<ushort> capPadded) =>
+            ConvRotPlanOps.Check(MxNativeMethods.CopySpanH2DAsync(_ctx, _dCapIn, capPadded), "H2D(capIn)");
+
+        public void SetControlHint(ReadOnlySpan<ushort> controlHintBf16)
+        {
+            if (controlHintBf16.IsEmpty)
+            {
+                if (_hasNonZeroHint)
+                {
+                    ConvRotPlanOps.Check(MxNativeMethods.CopySpanH2DAsync<ushort>(_ctx, _dControlHint, new ushort[_xLen * ZImageFullDitPlan.HiddenDim]), "H2D(ZeroCtrlHint)");
+                    _hasNonZeroHint = false;
+                }
+                return;
+            }
+            if (controlHintBf16.Length != _xLen * ZImageFullDitPlan.HiddenDim)
+                throw new ArgumentException($"ControlNet hint length {controlHintBf16.Length} != expected {_xLen * ZImageFullDitPlan.HiddenDim}.", nameof(controlHintBf16));
+            ConvRotPlanOps.Check(MxNativeMethods.CopySpanH2DAsync(_ctx, _dControlHint, controlHintBf16), "H2D(CtrlHint)");
+            _hasNonZeroHint = true;
+        }
+
+        public void RunOnDevice(ReadOnlySpan<ushort> tSin)
+        {
+            ConvRotPlanOps.Check(MxNativeMethods.CopySpanH2DAsync(_ctx, _dTSin, tSin), "H2D(tSin)");
+            ConvRotPlanOps.Check(MxNativeMethods.PlanRun(_plan), "PlanRun(ZImageNunchakuSvdq)");
+        }
+
+        public ushort[] Run(ushort[] xPatches, ushort[] capPadded, ushort[] tSin, ReadOnlySpan<ushort> controlHintBf16)
         {
             ConvRotPlanOps.Check(MxNativeMethods.CopySpanH2DAsync<ushort>(_ctx, _dXPatches, xPatches), "H2D(xPatches)");
-            ConvRotPlanOps.Check(MxNativeMethods.CopySpanH2DAsync<ushort>(_ctx, _dCapIn, capPadded), "H2D(capIn)");
-            ConvRotPlanOps.Check(MxNativeMethods.CopySpanH2DAsync<ushort>(_ctx, _dTSin, tSin), "H2D(tSin)");
-            ConvRotPlanOps.Check(MxNativeMethods.PlanRun(_plan), "PlanRun(ZImageNunchakuSvdq)");
+            SetCaption(capPadded);
+            SetControlHint(controlHintBf16);
+            RunOnDevice(tSin);
             ushort[] outPatches = new ushort[_xLen * ZImageFullDitPlan.PatchDim];
             ConvRotPlanOps.Check(MxNativeMethods.CopySpanD2HAsync<ushort>(_ctx, outPatches, _dOutPatches), "D2H(outPatches)");
             ConvRotPlanOps.Check(MxNativeMethods.ContextSync(_ctx), "Sync(ZImageNunchakuSvdq)");

@@ -64,14 +64,26 @@ public enum AudioEncoderKind
     SheetSage2,
 }
 
+/// <summary>Honest maturity classification enforced by CI and README (Audit P0-01..P0-03, P3-03).</summary>
+public enum ModelMaturityLevel
+{
+    /// <summary>Golden-aligned end-to-end production pipeline verified against reference PyTorch tensors.</summary>
+    ProductionGoldenAligned = 0,
+    /// <summary>Real-weight end-to-end pipeline wired on GPU; pixel-level reference golden parity pending.</summary>
+    RealWeightEndToEnd = 1,
+    /// <summary>GPU kernel-verified only; end-to-end sampling/generation is NOT wired and throws NotSupportedException.</summary>
+    KernelVerifiedOnly = 2,
+}
+
 /// <summary>
-/// Capability description for one model family. Single source of truth for honest maturity reporting (Audit P0-01, P2-01).
+/// Capability description for one model family. Single source of truth for honest maturity reporting (Audit P0-01, P2-01, P3-03).
 /// </summary>
 public sealed record ModelFamilyCapability(
     string FamilyId,
     string ArchitectureId,
     bool EndToEndWorkflowExecutable,
-    string StatusNote);
+    string StatusNote,
+    ModelMaturityLevel Maturity = ModelMaturityLevel.KernelVerifiedOnly);
 
 /// <summary>
 /// Central registry of model family capabilities and architecture identifiers (AGENTS.md A-38, A-39).
@@ -84,22 +96,28 @@ public static class ModelFamilyCapabilities
         {
             [ModelFamilyKind.MossImage] = new(
                 "moss_image", "moss-image-dit", true,
-                "Production end-to-end (Golden-aligned): Qwen3.5 TE + 42L DiT + FLUX.2 VAE + LoRA overlay."),
+                "Production end-to-end (Golden-aligned): Qwen3.5 TE + 42L DiT + FLUX.2 VAE + LoRA overlay.",
+                ModelMaturityLevel.ProductionGoldenAligned),
             [ModelFamilyKind.ZImage] = new(
                 "z_image", "z_image_nitrofusion2", true,
-                "Production end-to-end (Golden-aligned TE/VAE): Qwen3-4B TE + 34-block Z-Image DiT + AuraFlow Euler + FLUX.1 AE."),
+                "Production end-to-end (Golden-aligned TE/VAE): Qwen3-4B TE + 34-block Z-Image DiT (Int8-ConvRot / SVDQ INT4) + ControlNet Union + AuraFlow Euler + FLUX.1 AE.",
+                ModelMaturityLevel.ProductionGoldenAligned),
             [ModelFamilyKind.QwenImage21] = new(
                 "qwen_image_21", "qwen_image_2_1", true,
-                "Production end-to-end: Qwen3-VL-8B Int8-ConvRot TE + 32L Qwen-Image 2.1 DiT + 64ch 16x Qwen-Image 2.1 VAE."),
+                "Real-weight end-to-end (Golden image parity pending): Qwen3-VL-8B Int8-ConvRot TE + 32L Qwen-Image 2.1 DiT (3D mRoPE) + 64ch 16x VAE.",
+                ModelMaturityLevel.RealWeightEndToEnd),
             [ModelFamilyKind.LongCatAvatar] = new(
-                "longcat_avatar", "longcat_avatar_1_6", true,
-                "Production end-to-end (StageOnDemand): Whisper-Large-V3 + UMT5-XXL + 48L Int8-ConvRot 3D Video DiT + Wan 2.1 3D Causal VAE + RIFF/AVI."),
+                "longcat_avatar", "longcat_avatar_1_6", false,
+                "GPU kernel-verified only (Whisper/UMT5/48L DiT/Wan2.1 channel-proj slice); full 3D RoPE/AdaLN denoising & 8x/4x Wan2.1 upsampling not wired.",
+                ModelMaturityLevel.KernelVerifiedOnly),
             [ModelFamilyKind.MiniMaxH3] = new(
                 "minimax_h3", "minimax_h3_hyperflow_v8", false,
-                "GPU kernel-verified only; end-to-end sampling pipeline not wired."),
+                "GPU kernel-verified only; end-to-end audiovisual sampling pipeline not wired.",
+                ModelMaturityLevel.KernelVerifiedOnly),
             [ModelFamilyKind.YuE2] = new(
-                "yue2", "yue2_3b_music", true,
-                "Production end-to-end: 28L Int8-ConvRot Music DiT + Oobleck 1D Snake Audio VAE (48 kHz stereo) + SheetSage2 BF16."),
+                "yue2", "yue2_3b_music", false,
+                "GPU kernel-verified only (28L Music DiT + 1920x Oobleck 1D Snake Audio VAE + SheetSage2); autoregressive ABC/conditioning LM & flow sampler not wired.",
+                ModelMaturityLevel.KernelVerifiedOnly),
         };
 
     /// <summary>Gets the architecture identifier for a family.</summary>

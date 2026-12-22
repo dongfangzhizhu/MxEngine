@@ -64,6 +64,8 @@ public sealed class ZImageApplyDiffsynthControlNetNode : NodeBase
             {
                 ["controlnet_patch_path"] = patchPath,
                 ["controlnet_strength"] = strength,
+                ["control_image"] = image,
+                ["control_vae"] = vae,
                 ["control_image_width"] = image.Width,
                 ["control_image_height"] = image.Height,
                 ["control_vae_fingerprint"] = vae.Fingerprint,

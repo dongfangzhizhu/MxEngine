@@ -97,18 +97,14 @@ public sealed partial class MossImageHostServices : IModelAssetLoader, IDiffusio
         {
             return new QwenImage21DitModelHandle(_ctx, context.FilePath);
         }
-        if (family == ModelFamilyKind.YuE2 && context.FilePath.EndsWith(".safetensors", StringComparison.OrdinalIgnoreCase))
+        if (family == ModelFamilyKind.LongCatAvatar)
         {
-            return new YuE2MusicDitModelHandle(_ctx, context.FilePath);
-        }
-        if (family == ModelFamilyKind.LongCatAvatar && context.FilePath.EndsWith(".safetensors", StringComparison.OrdinalIgnoreCase))
-        {
-            return new LongCatAvatarDitModelHandle(context.FilePath);
+            return LongCatAvatarHostService.CreateHandle(context);
         }
 
         if (family != ModelFamilyKind.MossImage)
         {
-            // Audit P0-01: never mis-wrap non-MOSS checkpoints as MOSS-Image (would fail obscurely or waste VRAM).
+            // Audit P0-01..P0-03: non-E2E families (MiniMaxH3, YuE2, LongCatAvatar) return honest KernelVerifiedModelHandle.
             return new KernelVerifiedModelHandle(family, context.FilePath);
         }
 
@@ -227,13 +223,17 @@ public sealed partial class MossImageHostServices : IModelAssetLoader, IDiffusio
             case AudioEncoderKind.Whisper:
                 return new WhisperAudioEncoderHandle(_ctx, context.FilePath);
             case AudioEncoderKind.SheetSage2:
-                return new SheetSage2AudioEncoderHandle(_ctx, context.FilePath);
+                return YuE2HostService.CreateSheetSage2Handle(_ctx, context);
             case AudioEncoderKind.Unknown:
             default:
                 throw new InvalidDataException(
                     $"Unrecognized audio encoder checkpoint '{Path.GetFileName(context.FilePath)}' (expected Whisper-Large-V3 or SheetSage2).");
         }
     }
+
+    /// <summary>Materializes the real Oobleck 1D Snake Audio VAE handle for YuE2 checkpoints (Audit P0-03).</summary>
+    internal IVaeHandle CreateYuE2VaeHandle(ModelFamilyLoadContext context) =>
+        YuE2HostService.CreateAudioVaeHandle(_ctx, context);
 
     /// <inheritdoc />
     public IModelBundle LoadBundle(string filePath)
@@ -349,7 +349,7 @@ public sealed partial class MossImageHostServices : IModelAssetLoader, IDiffusio
                 $"LoRA overlay is not supported for kernel-verified family '{kv.FamilyId}' ({kv.ArchitectureId}) in this build.");
         }
 
-        if (baseModel is ZImageDitModelHandle or ZImageNunchakuDitModelHandle or QwenImage21DitModelHandle or LongCatAvatarDitModelHandle)
+        if (baseModel is ZImageDitModelHandle or ZImageNunchakuDitModelHandle or QwenImage21DitModelHandle)
         {
             return new ConfiguredModelHandle(
                 baseModel,
@@ -397,19 +397,11 @@ public sealed partial class MossImageHostServices : IModelAssetLoader, IDiffusio
         IModelHandle effectiveModel = UnwrapModel(model);
         if (effectiveModel is ZImageDitModelHandle or ZImageNunchakuDitModelHandle)
         {
-            return SampleZImage(effectiveModel, model, positive, negative, initialLatent, seed, steps, cfgScale, shift, cancellationToken);
+            return ZImageHostService.Sample(_ctx, effectiveModel, model, positive, negative, initialLatent, seed, steps, cfgScale, shift, cancellationToken);
         }
         if (effectiveModel is QwenImage21DitModelHandle qwenImageDit)
         {
             return SampleQwenImage21(qwenImageDit, model, positive, negative, initialLatent, seed, steps, cfgScale, shift, cancellationToken);
-        }
-        if (effectiveModel is YuE2MusicDitModelHandle yue2Dit)
-        {
-            return SampleYuE2(yue2Dit, positive, initialLatent, seed, steps, cancellationToken);
-        }
-        if (effectiveModel is LongCatAvatarDitModelHandle longCatDit)
-        {
-            return SampleLongCatAvatar(longCatDit, positive, initialLatent, seed, steps, cancellationToken);
         }
         if (effectiveModel is KernelVerifiedModelHandle kv)
         {
@@ -573,7 +565,7 @@ public sealed partial class MossImageHostServices : IModelAssetLoader, IDiffusio
         return cur;
     }
 
-    private static bool TryGetModifierFloat(IModelHandle model, string key, out float value)
+    internal static bool TryGetModifierFloat(IModelHandle model, string key, out float value)
     {
         IModelHandle cur = model;
         int guard = 0;
@@ -594,7 +586,7 @@ public sealed partial class MossImageHostServices : IModelAssetLoader, IDiffusio
         return false;
     }
 
-    private static bool TryGetModifierString(IModelHandle model, string key, out string? value)
+    internal static bool TryGetModifierString(IModelHandle model, string key, out string? value)
     {
         IModelHandle cur = model;
         int guard = 0;
@@ -611,7 +603,24 @@ public sealed partial class MossImageHostServices : IModelAssetLoader, IDiffusio
         return false;
     }
 
-    private static LatentPayload AdaptEmptyLatentIfNeeded(
+    internal static bool TryGetModifierObject(IModelHandle model, string key, out object? value)
+    {
+        IModelHandle cur = model;
+        int guard = 0;
+        while (cur is ConfiguredModelHandle cfg && guard++ < 16)
+        {
+            if (cfg.Parameters.TryGetValue(key, out object? raw) && raw is not null)
+            {
+                value = raw;
+                return true;
+            }
+            cur = cfg.Inner;
+        }
+        value = null;
+        return false;
+    }
+
+    internal static LatentPayload AdaptEmptyLatentIfNeeded(
         LatentPayload initialLatent,
         int targetChannels,
         int targetDownsample,

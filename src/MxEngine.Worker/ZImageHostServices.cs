@@ -6,9 +6,15 @@ using MxEngine.Tokenizers;
 
 namespace MxEngine.Worker;
 
-public sealed partial class MossImageHostServices
+/// <summary>
+/// Standalone Z-Image / NitroFusion2 / Nunchaku SVDQ INT4 + ControlNet Union host service
+/// (Audit P0-04, P1-03, P2-03). Uses pure-GPU Euler sampling with genuine per-step ControlNet
+/// residual hint injection into the Z-Image DiT stream.
+/// </summary>
+internal static class ZImageHostService
 {
-    private LatentPayload SampleZImage(
+    public static LatentPayload Sample(
+        MxContextHandle ctx,
         IModelHandle baseZImageHandle,
         IModelHandle wrappedModel,
         ConditioningPayload positive,
@@ -21,12 +27,12 @@ public sealed partial class MossImageHostServices
         CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        if (TryGetModifierFloat(wrappedModel, "sampling_shift", out float modShift) && modShift > 0f)
+        if (MossImageHostServices.TryGetModifierFloat(wrappedModel, "sampling_shift", out float modShift) && modShift > 0f)
         {
             shift = modShift;
         }
 
-        LatentPayload targetLatent = AdaptEmptyLatentIfNeeded(
+        LatentPayload targetLatent = MossImageHostServices.AdaptEmptyLatentIfNeeded(
             initialLatent, targetChannels: 16, targetDownsample: 8, targetFamily: "z_image_flux1_ae");
         int latH = targetLatent.Height;
         int latW = targetLatent.Width;
@@ -36,58 +42,105 @@ public sealed partial class MossImageHostServices
                 $"Z-Image expects 16-channel latents (FLUX.1 AE), got {targetLatent.Format.Channels} channels.");
         }
 
-        // If a Z-Image ControlNet Union patch is attached, execute its 8-block CUDA Graph to produce hints.
-        if (TryGetModifierString(wrappedModel, "controlnet_patch_path", out string? cnPath) &&
-            !string.IsNullOrWhiteSpace(cnPath) && File.Exists(cnPath))
+        // Audit P0-04: real ControlNet Union per-step residual injection into Z-Image DiT.
+        ZImageControlNetPlan? controlNet = null;
+        Func<float, ushort[]>? controlHintProvider = null;
+        try
         {
-            int seqLen = Math.Max(1, (latH / 2) * (latW / 2));
-            using var cn = ZImageControlNetPlan.LoadAndCompile(_ctx, cnPath, seqLen: seqLen, enableCudaGraph: true);
-            ushort[] patches = new ushort[seqLen * ZImageFullDitPlan.PatchDim];
-            ushort[] adaln = ConvRotPlanOps.BuildSinusoidalTimestepBf16(500.0f, dim: 256);
-            _ = cn.ForwardHints(patches, adaln);
+            if (MossImageHostServices.TryGetModifierString(wrappedModel, "controlnet_patch_path", out string? cnPath) &&
+                !string.IsNullOrWhiteSpace(cnPath))
+            {
+                if (!File.Exists(cnPath))
+                {
+                    throw new FileNotFoundException($"Z-Image ControlNet Union patch file not found: '{cnPath}'.", cnPath);
+                }
+
+                float strength = MossImageHostServices.TryGetModifierFloat(wrappedModel, "controlnet_strength", out float s)
+                    ? s
+                    : 1.0f;
+
+                if (MathF.Abs(strength) > 1e-6f)
+                {
+                    if (!MossImageHostServices.TryGetModifierObject(wrappedModel, "control_image", out object? rawImg) ||
+                        rawImg is not ImagePayload controlImage)
+                    {
+                        throw new InvalidOperationException(
+                            "Z-Image ControlNet Union requires a non-null control_image (ImagePayload); silent zero-input fallback is prohibited (AGENTS.md C-18).");
+                    }
+
+                    int hTok = Math.Max(1, latH / 2);
+                    int wTok = Math.Max(1, latW / 2);
+                    int imgTok = hTok * wTok;
+                    int paddedImgTok = TokenLengthBucketer.Bucketize(imgTok);
+
+                    controlNet = ZImageControlNetPlan.LoadAndCompileForGrid(
+                        ctx, cnPath, hTok, wTok, paddedSeqLen: paddedImgTok, enableCudaGraph: true);
+
+                    ushort[] controlPatches = ZImageControlNetPlan.EncodeControlImageToPatches(
+                        controlImage.DataNhwc, controlImage.Height, controlImage.Width, latH, latW);
+                    ushort[] paddedPatches = new ushort[paddedImgTok * ZImageFullDitPlan.PatchDim];
+                    Array.Copy(controlPatches, paddedPatches, Math.Min(controlPatches.Length, paddedPatches.Length));
+
+                    ZImageControlNetPlan cnRef = controlNet;
+                    controlHintProvider = sigma =>
+                    {
+                        float t = sigma * 1000.0f;
+                        ushort[] adaln = ConvRotPlanOps.BuildSinusoidalTimestepBf16(t, dim: 256);
+                        return cnRef.ForwardHintsScaled(paddedPatches, adaln, strength);
+                    };
+                }
+            }
+
+            float[] sampled = baseZImageHandle switch
+            {
+                ZImageDitModelHandle ditHandle => ZImageSampling.SampleEuler(
+                    ditHandle.Plan,
+                    targetLatent.Data,
+                    latH,
+                    latW,
+                    positive.HiddenStatesBf16,
+                    positive.SequenceLength,
+                    negative.HiddenStatesBf16,
+                    negative.SequenceLength,
+                    steps,
+                    cfgScale,
+                    shift,
+                    seed,
+                    addNoise: true,
+                    enableCudaGraph: true,
+                    controlHintProvider: controlHintProvider,
+                    cancellationToken: cancellationToken),
+                ZImageNunchakuDitModelHandle nunchakuHandle => ZImageSampling.SampleEuler(
+                    nunchakuHandle.Plan,
+                    targetLatent.Data,
+                    latH,
+                    latW,
+                    positive.HiddenStatesBf16,
+                    positive.SequenceLength,
+                    negative.HiddenStatesBf16,
+                    negative.SequenceLength,
+                    steps,
+                    cfgScale,
+                    shift,
+                    seed,
+                    addNoise: true,
+                    enableCudaGraph: true,
+                    controlHintProvider: controlHintProvider,
+                    cancellationToken: cancellationToken),
+                _ => throw new InvalidOperationException($"Unsupported Z-Image handle type: {baseZImageHandle.GetType().Name}"),
+            };
+
+            return new LatentPayload(
+                targetLatent.Format,
+                targetLatent.BatchSize,
+                latH,
+                latW,
+                sampled);
         }
-
-        float[] sampled = baseZImageHandle switch
+        finally
         {
-            ZImageDitModelHandle ditHandle => ZImageSampling.SampleEuler(
-                ditHandle.Plan,
-                targetLatent.Data,
-                latH,
-                latW,
-                positive.HiddenStatesBf16,
-                positive.SequenceLength,
-                negative.HiddenStatesBf16,
-                negative.SequenceLength,
-                steps,
-                cfgScale,
-                shift,
-                seed,
-                addNoise: true,
-                enableCudaGraph: true),
-            ZImageNunchakuDitModelHandle nunchakuHandle => ZImageSampling.SampleEuler(
-                nunchakuHandle.Plan,
-                targetLatent.Data,
-                latH,
-                latW,
-                positive.HiddenStatesBf16,
-                positive.SequenceLength,
-                negative.HiddenStatesBf16,
-                negative.SequenceLength,
-                steps,
-                cfgScale,
-                shift,
-                seed,
-                addNoise: true,
-                enableCudaGraph: true),
-            _ => throw new InvalidOperationException($"Unsupported Z-Image handle type: {baseZImageHandle.GetType().Name}"),
-        };
-
-        return new LatentPayload(
-            targetLatent.Format,
-            targetLatent.BatchSize,
-            latH,
-            latW,
-            sampled);
+            controlNet?.Dispose();
+        }
     }
 }
 

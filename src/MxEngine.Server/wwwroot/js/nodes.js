@@ -297,6 +297,8 @@ export class MxSplitSigmasNode extends MxNodeBase {
 export class MxLongCatAvatarToVideoNode extends MxNodeBase {
     static typeId = 'longcat.avatar_to_video';
     static title = 'LongCat Avatar Conditioning + Empty Latent';
+    static experimental = true;
+    static experimentalNote = 'LongCat-Avatar is GPU kernel-verified only; full 3D RoPE/AdaLN sampling and 8x/4x Wan 2.1 upsampling are not wired yet.';
     static category = 'LongCat Avatar';
     static headerColor = '#0369a1';
     static inputPorts = [
@@ -323,6 +325,8 @@ export class MxLongCatAvatarToVideoNode extends MxNodeBase {
 
 export class MxLongCatCacheNode extends MxNodeBase {
     static typeId = 'longcat.cache';
+    static experimental = true;
+    static experimentalNote = 'LongCat-Avatar is GPU kernel-verified only; end-to-end video sampling is not wired yet.';
     static title = 'LongCat Cache';
     static category = 'LongCat Avatar';
     static headerColor = '#0369a1';
@@ -498,6 +502,8 @@ export class MxQwenImage21CacheNode extends MxNodeBase {
 
 export class MxEmptyYuE2LatentAudioNode extends MxNodeBase {
     static typeId = 'yue2.empty_latent_audio';
+    static experimental = true;
+    static experimentalNote = 'YuE2 is GPU kernel-verified only; autoregressive ABC/conditioning LM and music sampling are not wired yet.';
     static title = 'Empty YuE2 Latent Audio';
     static category = 'YuE2 Music';
     static headerColor = '#059669';
@@ -508,6 +514,8 @@ export class MxEmptyYuE2LatentAudioNode extends MxNodeBase {
 
 export class MxSheetSage2AudioToAbcNode extends MxNodeBase {
     static typeId = 'yue2.sheetsage2_audio_to_abc';
+    static experimental = true;
+    static experimentalNote = 'YuE2/SheetSage2 is GPU kernel-verified only; autoregressive ABC transcription is not wired yet.';
     static title = 'SheetSage2 Audio To ABC';
     static category = 'YuE2 Music';
     static headerColor = '#059669';
@@ -521,6 +529,8 @@ export class MxSheetSage2AudioToAbcNode extends MxNodeBase {
 
 export class MxYuE2GenerateAbcNode extends MxNodeBase {
     static typeId = 'yue2.generate_abc';
+    static experimental = true;
+    static experimentalNote = 'YuE2 is GPU kernel-verified only; autoregressive ABC generation is not wired yet.';
     static title = 'YuE2 Generate ABC';
     static category = 'YuE2 Music';
     static headerColor = '#059669';
@@ -534,6 +544,8 @@ export class MxYuE2GenerateAbcNode extends MxNodeBase {
 
 export class MxYuE2GenerateMusicNode extends MxNodeBase {
     static typeId = 'yue2.generate_music';
+    static experimental = true;
+    static experimentalNote = 'YuE2 is GPU kernel-verified only; music text conditioning is not wired yet.';
     static title = 'YuE2 Generate Music';
     static category = 'YuE2 Music';
     static headerColor = '#059669';

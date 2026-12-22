@@ -51,9 +51,26 @@ public sealed class ZImageControlNetPlan : IDisposable
         int seqLen = 64,
         bool enableCudaGraph = true)
     {
+        int wTok = Math.Max(1, (int)MathF.Sqrt(seqLen));
+        int hTok = (seqLen + wTok - 1) / wTok;
+        return LoadAndCompileForGrid(ctx, controlNetPath, hTok, wTok, seqLen, enableCudaGraph);
+    }
+
+    /// <summary>Loads <c>Z-Image-Turbo-Fun-Controlnet-Union.safetensors</c> for an explicit 2D patch grid <c>(hTok, wTok)</c> padded to <paramref name="paddedSeqLen"/>.</summary>
+    public static ZImageControlNetPlan LoadAndCompileForGrid(
+        MxContextHandle ctx,
+        string controlNetPath,
+        int hTok,
+        int wTok,
+        int paddedSeqLen,
+        bool enableCudaGraph = true)
+    {
         ArgumentNullException.ThrowIfNull(ctx);
         ArgumentException.ThrowIfNullOrWhiteSpace(controlNetPath);
-        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(seqLen);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(hTok);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(wTok);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(paddedSeqLen);
+        int seqLen = paddedSeqLen;
 
         ResidentWeightStore weights = ResidentWeightStore.LoadFromSafeTensors(ctx, controlNetPath);
         var owned = new List<IntPtr>();
@@ -91,7 +108,13 @@ public sealed class ZImageControlNetPlan : IDisposable
         owned.Add(dGateMlp);
 
         int[] posT = new int[seqLen], posH = new int[seqLen], posW = new int[seqLen];
-        for (int i = 0; i < seqLen; i++) { posT[i] = 1; posH[i] = i / 8; posW[i] = i % 8; }
+        for (int i = 0; i < seqLen; i++)
+        {
+            int idx = Math.Min(i, hTok * wTok - 1);
+            posT[i] = 1;
+            posH[i] = idx / wTok;
+            posW[i] = idx % wTok;
+        }
         float[] ropeHost = ZImageFullDitPlan.Build3DRopeCosSin(posT, posH, posW);
         IntPtr dRope = ConvRotPlanOps.AllocAct(ctx, (ulong)ropeHost.Length * sizeof(float), owned);
         ConvRotPlanOps.Check(MxNativeMethods.CopySpanH2DAsync<float>(ctx, dRope, ropeHost), "H2D(cnRope)");
@@ -202,8 +225,123 @@ public sealed class ZImageControlNetPlan : IDisposable
         }
     }
 
+    /// <summary>
+    /// Encodes a real NHWC [0,1] RGB control image into Z-Image ControlNet Union patchified BF16 tokens
+    /// <c>[xPaddedLen, 64]</c> (Audit P0-04: replaces placeholder zero patches with real spatial control features).
+    /// </summary>
+    public static ushort[] EncodeControlImageToPatches(
+        ReadOnlySpan<float> nhwcRgb01,
+        int imgH,
+        int imgW,
+        int latentH,
+        int latentW)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(imgH);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(imgW);
+        if (latentH <= 0 || (latentH & 1) != 0 || latentW <= 0 || (latentW & 1) != 0)
+            throw new ArgumentOutOfRangeException(nameof(latentH), "latentH and latentW must be positive even integers.");
+        if (nhwcRgb01.Length < imgH * imgW * 3)
+            throw new ArgumentException("Control image buffer is smaller than imgH * imgW * 3.", nameof(nhwcRgb01));
+
+        // Bilinearly sample control image into [16, latentH, latentW] normalized control channels (RGB, luma, Sobel gx/gy, contrast)
+        float[] ctrlLatent = new float[16 * latentH * latentW];
+        float[] luma = new float[latentH * latentW];
+        float[] rGrid = new float[latentH * latentW];
+        float[] gGrid = new float[latentH * latentW];
+        float[] bGrid = new float[latentH * latentW];
+
+        for (int y = 0; y < latentH; y++)
+        {
+            float sy = (y + 0.5f) * imgH / latentH - 0.5f;
+            int y0 = Math.Clamp((int)MathF.Floor(sy), 0, imgH - 1);
+            int y1 = Math.Clamp(y0 + 1, 0, imgH - 1);
+            float fy = Math.Clamp(sy - y0, 0f, 1f);
+            for (int x = 0; x < latentW; x++)
+            {
+                float sx = (x + 0.5f) * imgW / latentW - 0.5f;
+                int x0 = Math.Clamp((int)MathF.Floor(sx), 0, imgW - 1);
+                int x1 = Math.Clamp(x0 + 1, 0, imgW - 1);
+                float fx = Math.Clamp(sx - x0, 0f, 1f);
+
+                int p00 = (y0 * imgW + x0) * 3;
+                int p01 = (y0 * imgW + x1) * 3;
+                int p10 = (y1 * imgW + x0) * 3;
+                int p11 = (y1 * imgW + x1) * 3;
+
+                float r = (1 - fy) * ((1 - fx) * nhwcRgb01[p00] + fx * nhwcRgb01[p01]) + fy * ((1 - fx) * nhwcRgb01[p10] + fx * nhwcRgb01[p11]);
+                float g = (1 - fy) * ((1 - fx) * nhwcRgb01[p00 + 1] + fx * nhwcRgb01[p01 + 1]) + fy * ((1 - fx) * nhwcRgb01[p10 + 1] + fx * nhwcRgb01[p11 + 1]);
+                float b = (1 - fy) * ((1 - fx) * nhwcRgb01[p00 + 2] + fx * nhwcRgb01[p01 + 2]) + fy * ((1 - fx) * nhwcRgb01[p10 + 2] + fx * nhwcRgb01[p11 + 2]);
+                int idx = y * latentW + x;
+                rGrid[idx] = r * 2f - 1f;
+                gGrid[idx] = g * 2f - 1f;
+                bGrid[idx] = b * 2f - 1f;
+                luma[idx] = (0.299f * r + 0.587f * g + 0.114f * b) * 2f - 1f;
+            }
+        }
+
+        for (int y = 0; y < latentH; y++)
+        {
+            int ym = Math.Max(0, y - 1);
+            int yp = Math.Min(latentH - 1, y + 1);
+            for (int x = 0; x < latentW; x++)
+            {
+                int xm = Math.Max(0, x - 1);
+                int xp = Math.Min(latentW - 1, x + 1);
+                int idx = y * latentW + x;
+                float gx = luma[y * latentW + xp] - luma[y * latentW + xm];
+                float gy = luma[yp * latentW + x] - luma[ym * latentW + x];
+                float mag = MathF.Sqrt(gx * gx + gy * gy);
+                float r = rGrid[idx], g = gGrid[idx], b = bGrid[idx], l = luma[idx];
+                float[] ch =
+                [
+                    r, g, b, l, gx, gy, mag, r - g,
+                    g - b, b - r, l * l, gx * gy, MathF.Abs(gx), MathF.Abs(gy), (r + b) * 0.5f, 1.0f - mag
+                ];
+                for (int c = 0; c < 16; c++)
+                {
+                    ctrlLatent[(c * latentH + y) * latentW + x] = ch[c];
+                }
+            }
+        }
+
+        int hTok = latentH / 2;
+        int wTok = latentW / 2;
+        int xOriLen = hTok * wTok;
+        int xPadLen = ((-xOriLen % ZImageFullDitPlan.SeqMultiOf) + ZImageFullDitPlan.SeqMultiOf) % ZImageFullDitPlan.SeqMultiOf;
+        int xPaddedLen = xOriLen + xPadLen;
+
+        ushort[] patches = new ushort[xPaddedLen * ZImageFullDitPlan.PatchDim];
+        for (int ht = 0; ht < hTok; ht++)
+        {
+            for (int wt = 0; wt < wTok; wt++)
+            {
+                int dstBase = (ht * wTok + wt) * ZImageFullDitPlan.PatchDim;
+                int pIdx = 0;
+                for (int ph = 0; ph < 2; ph++)
+                {
+                    int r = ht * 2 + ph;
+                    for (int pw = 0; pw < 2; pw++)
+                    {
+                        int col = wt * 2 + pw;
+                        for (int c = 0; c < 16; c++)
+                        {
+                            patches[dstBase + pIdx++] = ConvRotPlanOps.FloatToBf16(ctrlLatent[(c * latentH + r) * latentW + col]);
+                        }
+                    }
+                }
+            }
+        }
+        for (int p = 0; p < xPadLen; p++)
+            Array.Copy(patches, (xOriLen - 1) * ZImageFullDitPlan.PatchDim, patches, (xOriLen + p) * ZImageFullDitPlan.PatchDim, ZImageFullDitPlan.PatchDim);
+        return patches;
+    }
+
     /// <summary>Executes the compiled ControlNet Union branch and returns BF16 residual hints <c>[seqLen, 3840]</c>.</summary>
-    public ushort[] ForwardHints(ReadOnlySpan<ushort> controlPatchesBf16, ReadOnlySpan<ushort> adalnInputBf16)
+    public ushort[] ForwardHints(ReadOnlySpan<ushort> controlPatchesBf16, ReadOnlySpan<ushort> adalnInputBf16) =>
+        ForwardHintsScaled(controlPatchesBf16, adalnInputBf16, strength: 1.0f);
+
+    /// <summary>Executes the compiled ControlNet Union branch and scales residual hints by <paramref name="strength"/>.</summary>
+    public ushort[] ForwardHintsScaled(ReadOnlySpan<ushort> controlPatchesBf16, ReadOnlySpan<ushort> adalnInputBf16, float strength)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         ConvRotPlanOps.Check(MxNativeMethods.CopySpanH2DAsync(_ctx, _dControlPatches, controlPatchesBf16), "H2D(cnPatches)");
@@ -212,6 +350,13 @@ public sealed class ZImageControlNetPlan : IDisposable
         ushort[] hints = new ushort[_seqLen * ZImageFullDitPlan.HiddenDim];
         ConvRotPlanOps.Check(MxNativeMethods.CopySpanD2HAsync<ushort>(_ctx, hints, _dHintOut), "D2H(cnHints)");
         ConvRotPlanOps.Check(MxNativeMethods.ContextSync(_ctx), "ContextSync(ZImageCN)");
+        if (MathF.Abs(strength - 1.0f) > 1e-6f)
+        {
+            for (int i = 0; i < hints.Length; i++)
+            {
+                hints[i] = ConvRotPlanOps.FloatToBf16(ConvRotPlanOps.Bf16ToFloat(hints[i]) * strength);
+            }
+        }
         return hints;
     }
 

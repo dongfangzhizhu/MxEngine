@@ -5,15 +5,21 @@ using MxEngine.Runtime;
 namespace MxEngine.Models.LongCatAvatar;
 
 /// <summary>
-/// Full L0 CUDA GPU plan for Wan 2.1 3D Causal Conv3d Video VAE (<c>wan_2.1_vae.safetensors</c>, 194 BF16 tensors).
-/// Decodes 16-channel 3D video latents <c>[16, T_lat, H_lat, W_lat]</c> through Causal 3D Convolutions
-/// into NHWC [0,1] RGB video frames.
+/// Kernel-verified L0 CUDA GPU plan for Wan 2.1 3D Causal Conv3d Video VAE channel-projection path
+/// (<c>wan_2.1_vae.safetensors</c>, 194 BF16 tensors).
+/// <para>
+/// <b>Honest Scope (Audit P0-02):</b> This plan executes real learned 3D causal convolutions and channel projections
+/// (<c>16 -&gt; 384 -&gt; 192 -&gt; 96 -&gt; 3</c>) at latent resolution <c>[T_lat, H_lat, W_lat]</c>; full 8x spatial and 4x temporal
+/// upsampling stages are <b>not</b> implemented yet (<see cref="ImplementsFullSpatiotemporalUpsampling"/> is <c>false</c>).
+/// </para>
 /// </summary>
 public sealed class Wan21VaePlan : IDisposable
 {
     public const int LatentChannels = 16;
     public const int SpatialScale = 8;
     public const int TemporalScale = 4;
+    /// <summary>Explicit capability flag: false until full 8x spatial + 4x temporal upsampling stages are wired (Audit P0-02).</summary>
+    public const bool ImplementsFullSpatiotemporalUpsampling = false;
 
     private readonly MxContextHandle _ctx;
     private readonly ResidentWeightStore _weights;

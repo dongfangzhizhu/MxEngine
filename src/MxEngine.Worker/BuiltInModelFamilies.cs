@@ -186,16 +186,12 @@ public static class BuiltInModelFamilies
             detect: static probe => MossImageHostServices.IsAceMusicCheckpoint(probe),
             create: context => RequireHost(host).CreateAceVaeHandle(context)));
 
-        // YuE2 3B combined checkpoint (single file: 28L Music DiT + text conditioning + Oobleck 1D Snake Audio VAE).
-        registry.Register(new BuiltInTextEncoderProvider(
-            "yue2_text_encoder",
-            "yue2_3b_music",
-            detect: static probe => MossImageHostServices.IsYuE2Checkpoint(probe),
-            create: static context => MossImageHostServices.CreateYuE2TextEncoderHandle(context)));
+        // YuE2 3B combined checkpoint: expose real 1920x Oobleck 1D Snake Audio VAE; unimplemented text/LM encoder
+        // remains honestly unsupported (Audit P0-03).
         registry.Register(new BuiltInVaeProvider(
             "yue2_audio_vae",
             "yue2_3b_music",
-            detect: static probe => MossImageHostServices.IsYuE2Checkpoint(probe),
+            detect: static probe => YuE2HostService.IsYuE2Checkpoint(probe),
             create: context => RequireHost(host).CreateYuE2VaeHandle(context)));
 
         return registry;
