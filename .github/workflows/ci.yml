@@ -5,6 +5,13 @@ on:
     branches: [ main ]
   pull_request:
     branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      run_self_hosted_gpu_regression:
+        description: "Run self-hosted multi-architecture GPU runtime regression suite (Audit E11)"
+        required: false
+        default: false
+        type: boolean
 
 jobs:
   dotnet-build-and-test:
@@ -27,10 +34,10 @@ jobs:
       - name: Run Architecture Rules Guard (AGENTS.md A-01..A-05, A-38, C-10, C-23)
         run: dotnet test tests/arch/MxEngine.Tests.Arch/MxEngine.Tests.Arch.csproj -c Release --no-build -v normal
 
-      - name: Run All CPU Unit, Security, Plugin, IPC, HTTP/WS/SSE, Golden-CPU & Workflow Regression Suites (Audit P2-04, D06, D08, D14, D15)
+      - name: Run All CPU Unit, Security, Licensing, Plugin, IPC, HTTP/WS/SSE, Golden-CPU & Workflow Regression Suites (Audit P2-04, D06, D08, D14, D15, E02, E07, E09)
         run: >
           dotnet test tests/unit/MxEngine.Tests.Unit/MxEngine.Tests.Unit.csproj -c Release --no-build -v normal
-          --filter "FullyQualifiedName~AceSamplerGoldenTests|FullyQualifiedName~AceTokenizerGoldenTests|FullyQualifiedName~GoldenAlignmentTests|FullyQualifiedName~GraphExecutorTests|FullyQualifiedName~M1CoreTests|FullyQualifiedName~MediaAndStageTests|FullyQualifiedName~ModelExtensionContractTests|FullyQualifiedName~MossImageModelTests|FullyQualifiedName~P1RuntimeAndPluginTests|FullyQualifiedName~PluginHostAndWorkerTests|FullyQualifiedName~SafeTensorsReaderTests|FullyQualifiedName~SecurityHardeningTests|FullyQualifiedName~ServerApiAndIpcTests|FullyQualifiedName~StabilityAndLruTests|FullyQualifiedName~TokenizerAndNodesTests|FullyQualifiedName~WorkerParityAndNodeSemanticsTests|FullyQualifiedName~WorkerServerIpcTests|FullyQualifiedName~WorkflowVerificationRegressionTests|FullyQualifiedName~AllSixPlugins|FullyQualifiedName~AllWebUiPresets|FullyQualifiedName~HonestMaturity|FullyQualifiedName~Build3DMRopeTable|FullyQualifiedName~Plugin_Loads|FullyQualifiedName~PluginSecurity_WholeDirectorySigning|FullyQualifiedName~HostServices_ApplyLora_RejectsModels"
+          --filter "FullyQualifiedName~AceSamplerGoldenTests|FullyQualifiedName~AceTokenizerGoldenTests|FullyQualifiedName~GoldenAlignmentTests|FullyQualifiedName~GraphExecutorTests|FullyQualifiedName~M1CoreTests|FullyQualifiedName~MediaAndStageTests|FullyQualifiedName~ModelExtensionContractTests|FullyQualifiedName~MossImageModelTests|FullyQualifiedName~P1RuntimeAndPluginTests|FullyQualifiedName~PluginHostAndWorkerTests|FullyQualifiedName~SafeTensorsReaderTests|FullyQualifiedName~SecurityHardeningTests|FullyQualifiedName~ServerApiAndIpcTests|FullyQualifiedName~StabilityAndLruTests|FullyQualifiedName~TokenizerAndNodesTests|FullyQualifiedName~WorkerParityAndNodeSemanticsTests|FullyQualifiedName~WorkerServerIpcTests|FullyQualifiedName~WorkflowVerificationRegressionTests|FullyQualifiedName~AllSixPlugins|FullyQualifiedName~AllWebUiPresets|FullyQualifiedName~HonestMaturity|FullyQualifiedName~Build3DMRopeTable|FullyQualifiedName~Plugin_Loads|FullyQualifiedName~PluginSecurity_WholeDirectorySigning|FullyQualifiedName~PluginSecurity_CommercialOfflineLicense|FullyQualifiedName~HostServices_ApplyLora_SupportsZImageAndQwenImage21"
 
   native-cuda-multiarch-linux:
     runs-on: ubuntu-22.04
@@ -52,23 +59,55 @@ jobs:
           gcc -std=c11 -Wall -Wextra -Werror -fsyntax-only -Inative/include /tmp/abi_check.c
           g++ -std=c++20 -Wall -Wextra -Werror -fsyntax-only -Inative/include /tmp/abi_check.cpp
 
-      - name: Compile ALL Native C++ & CUDA Kernels for Multi-Arch sm_80;86;89;90 (Audit D09, D16)
+      - name: Compile ALL Native C++ & CUDA Kernels for Multi-Arch sm_80;86;89;90 (Audit D09, D16, E10)
         working-directory: native
         run: |
           cmake --preset linux-release-multiarch
           cmake --build --preset linux-release-multiarch --parallel
           ls -lh build/linux-release-multiarch/libmxengine_native.so build/linux-release-multiarch/mxengine_native_smoke build/linux-release-multiarch/mxengine_dit_block_test
 
-  native-windows-cpp-check:
+  native-cuda-multiarch-windows:
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
 
-      - name: Compile C++20 Strict Header & Platform Translation Unit (Windows MSVC, Audit D09)
+      - name: Install Ninja Build Tool
+        shell: pwsh
+        run: choco install ninja -y --no-progress
+
+      - name: Install NVIDIA CUDA Toolkit 12.4 (nvcc + cudart + cuBLASLt + NVTX) on Windows (Audit E08)
+        uses: Jimver/cuda-toolkit@v0.2.21
+        with:
+          cuda: '12.4.1'
+          method: 'network'
+          sub-packages: '["nvcc", "cudart", "cublas_dev", "nvtx"]'
+
+      - name: Compile ALL Native C++ & CUDA Kernels on Windows MSVC+NVCC for Multi-Arch sm_80;86;89;90 (Audit E08, E10)
         shell: cmd
         run: |
           call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
           echo #include "mxengine/mx_abi.h" > %TEMP%\abi_check.cpp
           cl /nologo /std:c++20 /W4 /WX /Zs /Inative\include %TEMP%\abi_check.cpp
-          cl /nologo /std:c++20 /EHsc /W4 /WX /c /Inative\include /Inative\src native\src\platform\mx_platform.cpp /Fo:%TEMP%\mx_platform.obj
-          cmake --version
+          cd native
+          cmake --preset win-release-multiarch
+          cmake --build --preset win-release-multiarch --parallel
+          dir build\win-release-multiarch\mxengine_native.dll build\win-release-multiarch\mxengine_native_smoke.exe build\win-release-multiarch\mxengine_dit_block_test.exe
+
+  gpu-multiarch-runtime-regression:
+    if: github.event_name == 'workflow_dispatch' && github.event.inputs.run_self_hosted_gpu_regression == 'true'
+    runs-on: [ self-hosted, gpu ]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build Native CUDA Library & Run Native GPU Smoke + DiT Block Tests (Audit E11)
+        working-directory: native
+        run: |
+          cmake --preset linux-release-multiarch
+          cmake --build --preset linux-release-multiarch --parallel
+          ./build/linux-release-multiarch/mxengine_native_smoke
+          ./build/linux-release-multiarch/mxengine_dit_block_test
+
+      - name: Build & Run GPU Plugin, Security, VRAM Eviction & SDK Tests on Physical GPU (Audit E01..E05, E11)
+        run: |
+          dotnet build MxEngine.sln -c Release
+          dotnet test tests/unit/MxEngine.Tests.Unit/MxEngine.Tests.Unit.csproj -c Release --no-build -v normal --filter "FullyQualifiedName~ThirdPartyGpuPluginTests"
