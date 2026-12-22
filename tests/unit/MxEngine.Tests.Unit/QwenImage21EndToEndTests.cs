@@ -161,4 +161,33 @@ public sealed class QwenImage21EndToEndTests
         Assert.InRange(mean, 0.01, 0.99);
         Assert.True(std > 0.01, $"Expected non-degenerate image std > 0.01, got {std:F4}");
     }
+
+    [Fact]
+    public void QwenImage21_Build3DMRopeTable_EncodesDistinct2DSpatialAxesAndDisjointTextAxis()
+    {
+        // Audit P1-03: verify 3D mRoPE [16, 56, 56] structure (frame=0 for image, height/width centered, text past spatial extent)
+        const int h = 4, w = 4, txtLen = 8;
+        float[] rope = QwenImage21FullDitPlan.Build3DMRopeTable(h, w, txtLen);
+        Assert.Equal((h * w + txtLen) * QwenImage21FullDitPlan.HeadDim, rope.Length);
+
+        // Image token (y=0, x=0): frame axis sin=0, cos=1; height != 0, width != 0
+        int row00 = 0;
+        for (int i = 0; i < 8; i++)
+        {
+            Assert.Equal(0.0f, rope[row00 + i], 5);
+            Assert.Equal(1.0f, rope[row00 + 64 + i], 5);
+        }
+
+        // Image tokens (y=0, x=1) and (y=1, x=0) must differ on H and W axes respectively
+        int row01 = 1 * 128;
+        int row10 = w * 128;
+        Assert.Equal(rope[row00 + 8], rope[row01 + 8], 5);     // same y -> identical H axis
+        Assert.NotEqual(rope[row00 + 36], rope[row01 + 36]);   // different x -> distinct W axis
+        Assert.NotEqual(rope[row00 + 8], rope[row10 + 8]);     // different y -> distinct H axis
+        Assert.Equal(rope[row00 + 36], rope[row10 + 36], 5);   // same x -> identical W axis
+
+        // Text token 0 has non-zero frame-axis angle (disjoint from image frame=0)
+        int txtRow0 = (h * w) * 128;
+        Assert.True(MathF.Abs(rope[txtRow0 + 0]) > 1e-4f, "Text token must have non-zero frame-axis rotation.");
+    }
 }

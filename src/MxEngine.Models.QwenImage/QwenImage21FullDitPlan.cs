@@ -7,8 +7,10 @@ namespace MxEngine.Models.QwenImage;
 /// <summary>
 /// Full, end-to-end L0 CUDA Graph DiT for <c>Qwen-Image 2.1</c> (<c>qwen_image_2.1_int8_convrot.safetensors</c>):
 /// <c>img_in (64→4096)</c>, <c>txt_in (4096→4096)</c>, <c>time_text_embed</c>, shared <c>modulation.1 (4096→16384)</c>,
-/// 32 Int8-ConvRot transformer blocks with QK-RMSNorm + RoPE + PTX FlashAttention-2 + SwiGLU (<c>gate_up/out</c>),
-/// and <c>norm_out.linear</c> + <c>proj_out (4096→64)</c>.
+/// 32 Int8-ConvRot transformer blocks with QK-RMSNorm + 3D mRoPE (<c>[16, 56, 56]</c>, <c>theta=10000</c>) +
+/// PTX FlashAttention-2 + SwiGLU (<c>gate_up/out</c>), and <c>norm_out.linear</c> + <c>proj_out (4096→64)</c>.
+/// Implements token-length bucketing (<see cref="TokenLengthBucketer"/>) and pure-GPU Euler sampling
+/// with zero per-step CPU/GPU latent transfers (AGENTS.md C-09, Audit P1-03).
 /// </summary>
 public sealed class QwenImage21FullDitPlan : IDisposable
 {
@@ -20,6 +22,8 @@ public sealed class QwenImage21FullDitPlan : IDisposable
     public const int NumHeads = 32;
     /// <summary>Dimension per head.</summary>
     public const int HeadDim = 128;
+    /// <summary>3D mRoPE axis split [frame=16, height=56, width=56] summing to <see cref="HeadDim"/>.</summary>
+    public static readonly int[] MRopeAxes = [16, 56, 56];
     /// <summary>SwiGLU FFN intermediate dimension.</summary>
     public const int FfnDim = 12288;
     /// <summary>Number of transformer blocks.</summary>
@@ -28,7 +32,7 @@ public sealed class QwenImage21FullDitPlan : IDisposable
     private readonly MxContextHandle _ctx;
     private readonly ResidentWeightStore _weights;
     private readonly bool _ownsWeights;
-    private readonly BoundedLruCache<(int LH, int LW, int TxtLen), CompiledGraph> _graphCache;
+    private readonly BoundedLruCache<(int LH, int LW, int TxtBucket), CompiledGraph> _graphCache;
     private bool _disposed;
 
     /// <summary>Gets the model weight fingerprint.</summary>
@@ -51,7 +55,92 @@ public sealed class QwenImage21FullDitPlan : IDisposable
         return new QwenImage21FullDitPlan(ctx, weights, ownsWeights: true, maxCachedShapes);
     }
 
-    /// <summary>Runs one full 32-layer Qwen-Image 2.1 DiT forward pass.</summary>
+    /// <summary>
+    /// Builds the Qwen-Image 2.1 3D mRoPE table (<c>axes=[16, 56, 56]</c>, <c>theta=10000</c>) in
+    /// NeoX half-split <c>[sin(0..63), cos(0..63)]</c> layout for <c>[img(H*W), txt(txtLen)]</c> tokens (Audit P1-03).
+    /// </summary>
+    public static float[] Build3DMRopeTable(int latentH, int latentW, int txtLen, double theta = 10000.0)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(latentH);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(latentW);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(txtLen);
+
+        int imgSeq = latentH * latentW;
+        int totalSeq = imgSeq + txtLen;
+        const int half = HeadDim / 2; // 64
+        const int halfT = 8;          // 16 / 2
+        const int halfH = 28;         // 56 / 2
+        const int halfW = 28;         // 56 / 2
+
+        double[] invT = new double[halfT];
+        for (int i = 0; i < halfT; i++) invT[i] = 1.0 / Math.Pow(theta, (2.0 * i) / 16.0);
+        double[] invH = new double[halfH];
+        for (int i = 0; i < halfH; i++) invH[i] = 1.0 / Math.Pow(theta, (2.0 * i) / 56.0);
+        double[] invW = new double[halfW];
+        for (int i = 0; i < halfW; i++) invW[i] = 1.0 / Math.Pow(theta, (2.0 * i) / 56.0);
+
+        float[] table = new float[totalSeq * HeadDim];
+        int hCenter = latentH / 2;
+        int wCenter = latentW / 2;
+
+        // Image tokens: (frame=0, y - H/2, x - W/2)
+        for (int y = 0; y < latentH; y++)
+        {
+            double py = y - hCenter;
+            for (int x = 0; x < latentW; x++)
+            {
+                double px = x - wCenter;
+                int row = (y * latentW + x) * HeadDim;
+                for (int i = 0; i < halfT; i++)
+                {
+                    table[row + i] = 0.0f;            // sin(0)
+                    table[row + half + i] = 1.0f;     // cos(0)
+                }
+                for (int i = 0; i < halfH; i++)
+                {
+                    double a = py * invH[i];
+                    table[row + halfT + i] = (float)Math.Sin(a);
+                    table[row + half + halfT + i] = (float)Math.Cos(a);
+                }
+                for (int i = 0; i < halfW; i++)
+                {
+                    double a = px * invW[i];
+                    table[row + halfT + halfH + i] = (float)Math.Sin(a);
+                    table[row + half + halfT + halfH + i] = (float)Math.Cos(a);
+                }
+            }
+        }
+
+        // Text tokens: sequential 1D index starting past image spatial extent on all 3 axes
+        int txtStartPos = Math.Max(latentH - hCenter, latentW - wCenter) + 1;
+        for (int t = 0; t < txtLen; t++)
+        {
+            double p = txtStartPos + t;
+            int row = (imgSeq + t) * HeadDim;
+            for (int i = 0; i < halfT; i++)
+            {
+                double a = p * invT[i];
+                table[row + i] = (float)Math.Sin(a);
+                table[row + half + i] = (float)Math.Cos(a);
+            }
+            for (int i = 0; i < halfH; i++)
+            {
+                double a = p * invH[i];
+                table[row + halfT + i] = (float)Math.Sin(a);
+                table[row + half + halfT + i] = (float)Math.Cos(a);
+            }
+            for (int i = 0; i < halfW; i++)
+            {
+                double a = p * invW[i];
+                table[row + halfT + halfH + i] = (float)Math.Sin(a);
+                table[row + half + halfT + halfH + i] = (float)Math.Cos(a);
+            }
+        }
+
+        return table;
+    }
+
+    /// <summary>Runs one full 32-layer Qwen-Image 2.1 DiT forward pass with bucketed <paramref name="txtLen"/>.</summary>
     public float[] Forward(
         ReadOnlySpan<float> latentNchw,
         int latentH,
@@ -63,17 +152,13 @@ public sealed class QwenImage21FullDitPlan : IDisposable
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         int imgSeq = latentH * latentW;
-        if (latentNchw.Length != LatentChannels * imgSeq)
-        {
-            throw new ArgumentException($"Expected {LatentChannels * imgSeq} latent floats, got {latentNchw.Length}.", nameof(latentNchw));
-        }
-        if (txtLen <= 0 || txtFeatsBf16.Length != txtLen * HiddenDim)
-        {
-            throw new ArgumentException("txtFeatsBf16 length must equal txtLen * 4096.", nameof(txtFeatsBf16));
-        }
+        ValidateInputs(latentNchw.Length, imgSeq, txtFeatsBf16.Length, txtLen);
 
-        CompiledGraph g = _graphCache.GetOrAdd((latentH, latentW, txtLen),
-            key => CompileForShape(key.LH, key.LW, key.TxtLen, enableCudaGraph));
+        int txtBucket = TokenLengthBucketer.Bucketize(txtLen);
+        CompiledGraph g = _graphCache.GetOrAdd((latentH, latentW, txtBucket),
+            key => CompileForShape(key.LH, key.LW, key.TxtBucket, enableCudaGraph));
+
+        ushort[] txtPadded = PadTextFeats(txtFeatsBf16, txtLen, txtBucket);
 
         // NCHW [64, H, W] -> [H*W, 64] BF16
         ushort[] imgTokens = new ushort[imgSeq * LatentChannels];
@@ -87,7 +172,7 @@ public sealed class QwenImage21FullDitPlan : IDisposable
         }
 
         ushort[] tSin = ConvRotPlanOps.BuildSinusoidalTimestepBf16(sigma * 1000.0f, dim: 256, maxPeriod: 10000.0f);
-        ushort[] outTokens = g.Run(imgTokens, txtFeatsBf16, tSin);
+        ushort[] outTokens = g.Run(imgTokens, txtPadded, tSin);
 
         // [H*W, 64] BF16 -> NCHW [64, H, W] FP32
         float[] output = new float[LatentChannels * imgSeq];
@@ -100,6 +185,174 @@ public sealed class QwenImage21FullDitPlan : IDisposable
             }
         }
         return output;
+    }
+
+    /// <summary>
+    /// Executes pure-GPU Flow-Matching Euler sampling for Qwen-Image 2.1 (AGENTS.md C-09, Audit P1-03):
+    /// keeps the FP32 latent 100% resident on GPU across all sampling steps with zero per-step D2H/H2D latent copies,
+    /// bucketed text lengths, and true 3D mRoPE.
+    /// </summary>
+    public float[] SampleEulerOnGpu(
+        ReadOnlySpan<float> initialLatentNchw,
+        int latentH,
+        int latentW,
+        ReadOnlySpan<ushort> posTxtBf16,
+        int posTxtLen,
+        ReadOnlySpan<ushort> negTxtBf16,
+        int negTxtLen,
+        int steps,
+        float cfgScale,
+        float shift,
+        long seed,
+        bool enableCudaGraph = true,
+        Action<int, int>? onStepProgress = null,
+        CancellationToken cancellationToken = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        int imgSeq = latentH * latentW;
+        ValidateInputs(initialLatentNchw.Length, imgSeq, posTxtBf16.Length, posTxtLen);
+
+        float[] sigmas = QwenImage21Sampling.BuildSigmas(steps, shift);
+        var rng = new Random(unchecked((int)(seed ^ (seed >> 32))));
+        float[] noiseNchw = new float[initialLatentNchw.Length];
+        for (int i = 0; i < noiseNchw.Length; i += 2)
+        {
+            double u1 = Math.Max(1e-12, 1.0 - rng.NextDouble());
+            double u2 = rng.NextDouble();
+            double mag = Math.Sqrt(-2.0 * Math.Log(u1));
+            double theta = 2.0 * Math.PI * u2;
+            noiseNchw[i] = (float)(mag * Math.Cos(theta));
+            if (i + 1 < noiseNchw.Length) noiseNchw[i + 1] = (float)(mag * Math.Sin(theta));
+        }
+
+        // Convert NCHW [64, H, W] -> token-major [H*W, 64] FP32 ONCE before the GPU loop
+        float[] xTokensF32 = new float[imgSeq * LatentChannels];
+        for (int s = 0; s < imgSeq; s++)
+        {
+            int dst = s * LatentChannels;
+            for (int c = 0; c < LatentChannels; c++)
+            {
+                xTokensF32[dst + c] = noiseNchw[c * imgSeq + s];
+            }
+        }
+
+        bool useCfg = cfgScale > 1.0001f && negTxtLen > 0;
+        int posBucket = TokenLengthBucketer.Bucketize(posTxtLen);
+        CompiledGraph posGraph = _graphCache.GetOrAdd((latentH, latentW, posBucket),
+            key => CompileForShape(key.LH, key.LW, key.TxtBucket, enableCudaGraph));
+        ushort[] posTxtPadded = PadTextFeats(posTxtBf16, posTxtLen, posBucket);
+
+        CompiledGraph? negGraph = null;
+        ushort[]? negTxtPadded = null;
+        if (useCfg)
+        {
+            int negBucket = TokenLengthBucketer.Bucketize(negTxtLen);
+            negGraph = _graphCache.GetOrAdd((latentH, latentW, negBucket),
+                key => CompileForShape(key.LH, key.LW, key.TxtBucket, enableCudaGraph));
+            negTxtPadded = PadTextFeats(negTxtBf16, negTxtLen, negBucket);
+        }
+
+        long elemCount = xTokensF32.Length;
+        bool sameGraphForCfg = useCfg && ReferenceEquals(posGraph, negGraph);
+
+        ConvRotPlanOps.Check(MxNativeMethods.BufAlloc(_ctx, MxMemPool.Activation, (ulong)elemCount * sizeof(float), out IntPtr dLatentF32), "BufAlloc(QwenLatF32)");
+        IntPtr dCondScratch = IntPtr.Zero;
+        if (sameGraphForCfg)
+        {
+            ConvRotPlanOps.Check(MxNativeMethods.BufAlloc(_ctx, MxMemPool.Activation, (ulong)elemCount * 2UL, out dCondScratch), "BufAlloc(QwenCondScratch)");
+        }
+
+        try
+        {
+            ConvRotPlanOps.Check(MxNativeMethods.CopySpanH2DAsync<float>(_ctx, dLatentF32, xTokensF32), "H2D(QwenLatF32)");
+            if (!sameGraphForCfg)
+            {
+                posGraph.SetText(posTxtPadded);
+                negGraph?.SetText(negTxtPadded!);
+            }
+
+            for (int step = 0; step < steps; step++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                float sigma = sigmas[step];
+                float dt = sigmas[step + 1] - sigma;
+                ushort[] tSin = ConvRotPlanOps.BuildSinusoidalTimestepBf16(sigma * 1000.0f, dim: 256, maxPeriod: 10000.0f);
+
+                if (sameGraphForCfg) posGraph.SetText(posTxtPadded);
+                ConvRotPlanOps.Check(MxNativeMethods.SamplerF32ToBf16(_ctx, dLatentF32, posGraph.ImgInDevicePtr, elemCount), "SamplerF32ToBf16(QwenPos)");
+                posGraph.RunOnDevice(tSin);
+
+                if (useCfg && negGraph is not null)
+                {
+                    IntPtr condOut = posGraph.ImgOutDevicePtr;
+                    if (sameGraphForCfg)
+                    {
+                        ushort[] tmpCond = new ushort[elemCount];
+                        ConvRotPlanOps.Check(MxNativeMethods.CopySpanD2HAsync<ushort>(_ctx, tmpCond, posGraph.ImgOutDevicePtr), "D2H(QwenCondSave)");
+                        ConvRotPlanOps.Check(MxNativeMethods.ContextSync(_ctx), "Sync(QwenCondSave)");
+                        ConvRotPlanOps.Check(MxNativeMethods.CopySpanH2DAsync<ushort>(_ctx, dCondScratch, tmpCond), "H2D(QwenCondSave)");
+                        condOut = dCondScratch;
+                        negGraph.SetText(negTxtPadded!);
+                    }
+                    ConvRotPlanOps.Check(MxNativeMethods.SamplerF32ToBf16(_ctx, dLatentF32, negGraph.ImgInDevicePtr, elemCount), "SamplerF32ToBf16(QwenNeg)");
+                    negGraph.RunOnDevice(tSin);
+                    ConvRotPlanOps.Check(MxNativeMethods.SamplerEulerStep(_ctx, dLatentF32, condOut, negGraph.ImgOutDevicePtr, cfgScale, dt, elemCount), "SamplerEulerStep(QwenCfg)");
+                }
+                else
+                {
+                    ConvRotPlanOps.Check(MxNativeMethods.SamplerEulerStep(_ctx, dLatentF32, posGraph.ImgOutDevicePtr, IntPtr.Zero, 1.0f, dt, elemCount), "SamplerEulerStep(QwenNoCfg)");
+                }
+                onStepProgress?.Invoke(step + 1, steps);
+            }
+
+            float[] finalTokensF32 = new float[elemCount];
+            ConvRotPlanOps.Check(MxNativeMethods.CopySpanD2HAsync<float>(_ctx, finalTokensF32, dLatentF32), "D2H(QwenFinal)");
+            ConvRotPlanOps.Check(MxNativeMethods.ContextSync(_ctx), "Sync(QwenFinal)");
+
+            // [H*W, 64] FP32 -> NCHW [64, H, W] FP32 ONCE after the GPU loop
+            float[] outputNchw = new float[LatentChannels * imgSeq];
+            for (int s = 0; s < imgSeq; s++)
+            {
+                int src = s * LatentChannels;
+                for (int c = 0; c < LatentChannels; c++)
+                {
+                    outputNchw[c * imgSeq + s] = finalTokensF32[src + c];
+                }
+            }
+            return outputNchw;
+        }
+        finally
+        {
+            if (dCondScratch != IntPtr.Zero) _ = MxNativeMethods.BufFree(_ctx, dCondScratch);
+            _ = MxNativeMethods.BufFree(_ctx, dLatentF32);
+        }
+    }
+
+    private static void ValidateInputs(int latentLen, int imgSeq, int txtLenElems, int txtLen)
+    {
+        if (latentLen != LatentChannels * imgSeq)
+        {
+            throw new ArgumentException($"Expected {LatentChannels * imgSeq} latent floats, got {latentLen}.", nameof(latentLen));
+        }
+        if (txtLen <= 0 || txtLenElems != txtLen * HiddenDim)
+        {
+            throw new ArgumentException("txtFeatsBf16 length must equal txtLen * 4096.", nameof(txtLenElems));
+        }
+    }
+
+    private static ushort[] PadTextFeats(ReadOnlySpan<ushort> txtFeatsBf16, int txtLen, int bucketLen)
+    {
+        ushort[] padded = new ushort[bucketLen * HiddenDim];
+        txtFeatsBf16.CopyTo(padded);
+        if (bucketLen > txtLen)
+        {
+            ReadOnlySpan<ushort> lastTok = txtFeatsBf16.Slice((txtLen - 1) * HiddenDim, HiddenDim);
+            for (int p = txtLen; p < bucketLen; p++)
+            {
+                lastTok.CopyTo(padded.AsSpan(p * HiddenDim, HiddenDim));
+            }
+        }
+        return padded;
     }
 
     private CompiledGraph CompileForShape(int latentH, int latentW, int txtLen, bool enableCudaGraph)
@@ -151,9 +404,10 @@ public sealed class QwenImage21FullDitPlan : IDisposable
         owned.Add(dGateMlp);
         owned.Add(dHiddenImg);
 
-        float[] ropeHost = ConvRotPlanOps.BuildNeoXRopeSinCosTable(totalSeq, HeadDim, 10000.0);
+        // Audit P1-03: True 3D mRoPE [16, 56, 56] instead of 1D NeoX RoPE
+        float[] ropeHost = Build3DMRopeTable(latentH, latentW, txtLen, 10000.0);
         IntPtr dRope = ConvRotPlanOps.AllocAct(_ctx, (ulong)ropeHost.Length * sizeof(float), owned);
-        ConvRotPlanOps.Check(MxNativeMethods.CopySpanH2DAsync<float>(_ctx, dRope, ropeHost), "H2D(QwenImgRope)");
+        ConvRotPlanOps.Check(MxNativeMethods.CopySpanH2DAsync<float>(_ctx, dRope, ropeHost), "H2D(QwenImg3DMRope)");
 
         ConvRotPlanOps.Check(MxNativeMethods.PlanCreate(_ctx, out MxPlanHandle plan), "PlanCreate(QwenImg21)");
         try
@@ -279,6 +533,9 @@ public sealed class QwenImage21FullDitPlan : IDisposable
         private readonly int _imgSeq;
         private bool _disposed;
 
+        public IntPtr ImgInDevicePtr => _dImgIn;
+        public IntPtr ImgOutDevicePtr => _dImgOut;
+
         public CompiledGraph(MxContextHandle ctx, MxPlanHandle plan, List<IntPtr> owned,
             IntPtr dImgIn, IntPtr dTxtIn, IntPtr dTSin, IntPtr dImgOut, int imgSeq)
         {
@@ -292,12 +549,20 @@ public sealed class QwenImage21FullDitPlan : IDisposable
             _imgSeq = imgSeq;
         }
 
+        public void SetText(ReadOnlySpan<ushort> txtPadded) =>
+            ConvRotPlanOps.Check(MxNativeMethods.CopySpanH2DAsync(_ctx, _dTxtIn, txtPadded), "H2D(qTxtIn)");
+
+        public void RunOnDevice(ReadOnlySpan<ushort> tSin)
+        {
+            ConvRotPlanOps.Check(MxNativeMethods.CopySpanH2DAsync(_ctx, _dTSin, tSin), "H2D(qTSin)");
+            ConvRotPlanOps.Check(MxNativeMethods.PlanRun(_plan), "PlanRun(QwenImg21)");
+        }
+
         public ushort[] Run(ReadOnlySpan<ushort> imgTokens, ReadOnlySpan<ushort> txtTokens, ReadOnlySpan<ushort> tSin)
         {
             ConvRotPlanOps.Check(MxNativeMethods.CopySpanH2DAsync(_ctx, _dImgIn, imgTokens), "H2D(qImgIn)");
-            ConvRotPlanOps.Check(MxNativeMethods.CopySpanH2DAsync(_ctx, _dTxtIn, txtTokens), "H2D(qTxtIn)");
-            ConvRotPlanOps.Check(MxNativeMethods.CopySpanH2DAsync(_ctx, _dTSin, tSin), "H2D(qTSin)");
-            ConvRotPlanOps.Check(MxNativeMethods.PlanRun(_plan), "PlanRun(QwenImg21)");
+            SetText(txtTokens);
+            RunOnDevice(tSin);
             ushort[] outTokens = new ushort[_imgSeq * LatentChannels];
             ConvRotPlanOps.Check(MxNativeMethods.CopySpanD2HAsync<ushort>(_ctx, outTokens, _dImgOut), "D2H(qImgOut)");
             ConvRotPlanOps.Check(MxNativeMethods.ContextSync(_ctx), "ContextSync(QwenImg21)");

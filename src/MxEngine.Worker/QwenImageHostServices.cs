@@ -47,7 +47,8 @@ internal static class QwenImageHostService
             cfgScale,
             shift,
             seed,
-            enableCudaGraph: true);
+            enableCudaGraph: true,
+            cancellationToken: cancellationToken);
 
         return new LatentPayload(targetLatent.Format, targetLatent.BatchSize, targetLatent.Height, targetLatent.Width, sampled);
     }
