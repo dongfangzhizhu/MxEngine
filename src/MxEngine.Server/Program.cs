@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.WebSockets;
 using System.Text;
 using System.Text.Json;
 using System.Threading.Channels;
@@ -33,6 +34,7 @@ public static class Program
             MaxRequestsPerMinute = int.TryParse(FindArg(args, "--rate-limit-rpm"), out int rpm) && rpm >= 0
                 ? rpm
                 : 240,
+            TrustProxyHeaders = args.Contains("--trust-proxy-headers", StringComparer.OrdinalIgnoreCase),
         };
 
         using var cts = new CancellationTokenSource();
@@ -110,11 +112,19 @@ public sealed class MxHttpServer : IDisposable
     private readonly ServerRateLimiter _rateLimiter;
     private readonly HttpListener _listener = new();
     private readonly CancellationTokenSource _cts = new();
+    private readonly SemaphoreSlim _catalogCacheLock = new(1, 1);
+    private int _cachedCatalogWorkerPid = -1;
+    private WorkerIpcResponse? _cachedNodesResp;
+    private Dictionary<string, object>? _cachedObjectInfo;
+    private int _catalogFetchCount;
     private Task? _acceptLoop;
     private bool _disposed;
 
     /// <summary>Gets the backing job queue manager.</summary>
     public JobQueueManager Queue => _queue;
+
+    /// <summary>Gets how many times the server fetched the node catalog from the Worker over IPC (Audit D15 cache observability).</summary>
+    public int CatalogFetchCount => Volatile.Read(ref _catalogFetchCount);
 
     /// <summary>Initializes an HTTP server bound to <paramref name="listenPrefix"/>.</summary>
     public MxHttpServer(
@@ -132,10 +142,10 @@ public sealed class MxHttpServer : IDisposable
         _workflowsDir = workflowsDir;
         _outputsDir = outputsDir;
         _security = security ?? new ServerSecurityOptions();
-        _rateLimiter = new ServerRateLimiter(_security.MaxRequestsPerMinute);
-        _queue = new JobQueueManager(supervisor);
+        _rateLimiter = new ServerRateLimiter(_security.MaxRequestsPerMinute, _security.MaxTrackedRateLimitClients);
         Directory.CreateDirectory(_workflowsDir);
         Directory.CreateDirectory(_outputsDir);
+        _queue = new JobQueueManager(supervisor, Path.Combine(_workflowsDir, "history.json"));
         _listener.Prefixes.Add(_listenPrefix);
     }
 
@@ -217,8 +227,11 @@ public sealed class MxHttpServer : IDisposable
                 }
             }
 
-            // Audit P1-05: per-IP sliding window rate limiter
-            string clientIp = ctx.Request.RemoteEndPoint?.Address.ToString() ?? "unknown";
+            // Audit P1-05, D14: bounded per-IP sliding window rate limiter honoring X-Forwarded-For when configured
+            string clientIp = ServerRateLimiter.ResolveClientIp(
+                ctx.Request.RemoteEndPoint?.Address.ToString(),
+                ctx.Request.Headers["X-Forwarded-For"],
+                _security.TrustProxyHeaders);
             if (!_rateLimiter.TryAcquire(clientIp))
             {
                 ctx.Response.Headers["Retry-After"] = "60";
@@ -226,18 +239,30 @@ public sealed class MxHttpServer : IDisposable
                 return;
             }
 
-            // Audit P1-05: optional API key authentication for API & ComfyUI endpoints (WebUI static assets + /healthz exempt)
+            // Audit P1-05, D14: header-only API key auth (Authorization: Bearer or X-API-Key ONLY; URL query ?api_key= rejected!)
             bool isProtectedRoute = path.StartsWith("/api/", StringComparison.Ordinal) ||
-                path is "/prompt" or "/queue" or "/history" or "/object_info" ||
+                path is "/prompt" or "/queue" or "/history" or "/object_info" or "/ws" ||
                 path.StartsWith("/history/", StringComparison.Ordinal) ||
                 path.StartsWith("/object_info/", StringComparison.Ordinal);
 
             if (isProtectedRoute && !ServerRateLimiter.IsAuthorized(
                 _security.ApiKey,
                 ctx.Request.Headers["Authorization"],
-                ctx.Request.Headers["X-API-Key"] ?? ctx.Request.QueryString["api_key"]))
+                ctx.Request.Headers["X-API-Key"]))
             {
-                await WriteJsonAsync(ctx.Response, 401, new { error = "Unauthorized: valid API key required." }, ct).ConfigureAwait(false);
+                await WriteJsonAsync(ctx.Response, 401, new { error = "Unauthorized: valid API key required via Authorization or X-API-Key header." }, ct).ConfigureAwait(false);
+                return;
+            }
+
+            // Audit D15: standard ComfyUI WebSocket progress endpoint (/ws)
+            if (method == "GET" && path == "/ws")
+            {
+                if (!ctx.Request.IsWebSocketRequest)
+                {
+                    await WriteJsonAsync(ctx.Response, 400, new { error = "Expected WebSocket upgrade request on /ws." }, ct).ConfigureAwait(false);
+                    return;
+                }
+                await HandleComfyWebSocketAsync(ctx, ct).ConfigureAwait(false);
                 return;
             }
 
@@ -305,6 +330,7 @@ public sealed class MxHttpServer : IDisposable
             {
                 string[] files = Directory.EnumerateFiles(_workflowsDir, "*.json")
                     .Select(static f => Path.GetFileNameWithoutExtension(f))
+                    .Where(static n => !string.Equals(n, "history", StringComparison.OrdinalIgnoreCase))
                     .OrderBy(static n => n, StringComparer.OrdinalIgnoreCase)
                     .ToArray();
                 await WriteJsonAsync(ctx.Response, 200, new { workflows = files }, ct).ConfigureAwait(false);
@@ -369,6 +395,7 @@ public sealed class MxHttpServer : IDisposable
             if (method == "POST" && path == "/api/v1/worker/restart")
             {
                 await _supervisor.RestartAsync(ct).ConfigureAwait(false);
+                InvalidateCatalogCache();
                 await WriteJsonAsync(ctx.Response, 200, new { restarted = true, worker_pid = _supervisor.CurrentWorkerPid }, ct).ConfigureAwait(false);
                 return;
             }
@@ -398,8 +425,7 @@ public sealed class MxHttpServer : IDisposable
 
             if (method == "GET" && path == "/api/v1/nodes")
             {
-                WorkerIpcResponse nodesResp = await _supervisor.SendAsync(
-                    new WorkerIpcRequest(WorkerIpcProtocol.CurrentVersion, Guid.NewGuid().ToString("N"), "nodes"), ct).ConfigureAwait(false);
+                (WorkerIpcResponse nodesResp, _) = await GetCachedCatalogAsync(ct).ConfigureAwait(false);
                 if (!nodesResp.Success)
                 {
                     await WriteJsonAsync(ctx.Response, 500, new { error = nodesResp.ErrorMessage ?? "Failed to enumerate nodes." }, ct).ConfigureAwait(false);
@@ -475,17 +501,15 @@ public sealed class MxHttpServer : IDisposable
                 return;
             }
 
-            // Audit P1-02: Real ComfyUI-compatible /object_info, /object_info/{class}, /history, /history/{id}, /prompt
+            // Audit P1-02, D15: ComfyUI-compatible /object_info cached by Worker PID (zero redundant IPC round-trips!)
             if (method == "GET" && (path == "/object_info" || path.StartsWith("/object_info/", StringComparison.Ordinal)))
             {
-                WorkerIpcResponse nodesResp = await _supervisor.SendAsync(
-                    new WorkerIpcRequest(WorkerIpcProtocol.CurrentVersion, Guid.NewGuid().ToString("N"), "nodes"), ct).ConfigureAwait(false);
+                (WorkerIpcResponse nodesResp, Dictionary<string, object> fullSchema) = await GetCachedCatalogAsync(ct).ConfigureAwait(false);
                 if (!nodesResp.Success)
                 {
                     await WriteJsonAsync(ctx.Response, 500, new { error = nodesResp.ErrorMessage ?? "Failed to enumerate nodes." }, ct).ConfigureAwait(false);
                     return;
                 }
-                Dictionary<string, object> fullSchema = JobQueueManager.BuildComfyObjectInfo(nodesResp.Nodes ?? []);
                 if (path == "/object_info")
                 {
                     await WriteJsonAsync(ctx.Response, 200, fullSchema, ct).ConfigureAwait(false);
@@ -590,6 +614,206 @@ public sealed class MxHttpServer : IDisposable
         }
     }
 
+    private void InvalidateCatalogCache()
+    {
+        _cachedCatalogWorkerPid = -1;
+        _cachedNodesResp = null;
+        _cachedObjectInfo = null;
+    }
+
+    private async Task<(WorkerIpcResponse NodesResp, Dictionary<string, object> ObjectInfo)> GetCachedCatalogAsync(CancellationToken ct)
+    {
+        int currentPid = _supervisor.CurrentWorkerPid;
+        if (currentPid > 0 && currentPid == _cachedCatalogWorkerPid &&
+            _cachedNodesResp is not null && _cachedObjectInfo is not null)
+        {
+            return (_cachedNodesResp, _cachedObjectInfo);
+        }
+
+        await _catalogCacheLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            currentPid = _supervisor.CurrentWorkerPid;
+            if (currentPid > 0 && currentPid == _cachedCatalogWorkerPid &&
+                _cachedNodesResp is not null && _cachedObjectInfo is not null)
+            {
+                return (_cachedNodesResp, _cachedObjectInfo);
+            }
+
+            WorkerIpcResponse resp = await _supervisor.SendAsync(
+                new WorkerIpcRequest(WorkerIpcProtocol.CurrentVersion, Guid.NewGuid().ToString("N"), "nodes"), ct).ConfigureAwait(false);
+            Interlocked.Increment(ref _catalogFetchCount);
+            Dictionary<string, object> schema = resp.Success
+                ? JobQueueManager.BuildComfyObjectInfo(resp.Nodes ?? [])
+                : new Dictionary<string, object>(StringComparer.Ordinal);
+            if (resp.Success)
+            {
+                _cachedCatalogWorkerPid = resp.WorkerPid > 0 ? resp.WorkerPid : _supervisor.CurrentWorkerPid;
+                _cachedNodesResp = resp;
+                _cachedObjectInfo = schema;
+            }
+            return (resp, schema);
+        }
+        finally
+        {
+            _catalogCacheLock.Release();
+        }
+    }
+
+    /// <summary>
+    /// Standard ComfyUI WebSocket progress endpoint (<c>GET /ws</c>, Audit D15) emitting authentic
+    /// <c>status</c>, <c>execution_start</c>, <c>executing</c>, <c>progress</c>, <c>executed</c>,
+    /// and <c>execution_error</c> JSON frames.
+    /// </summary>
+    private async Task HandleComfyWebSocketAsync(HttpListenerContext ctx, CancellationToken ct)
+    {
+        string sid = ctx.Request.QueryString["clientId"] ?? Guid.NewGuid().ToString("N");
+        HttpListenerWebSocketContext wsCtx = await ctx.AcceptWebSocketAsync(subProtocol: null).ConfigureAwait(false);
+        using WebSocket ws = wsCtx.WebSocket;
+        using var wsCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+
+        (Guid subId, ChannelReader<ServerProgressEvent> reader) = _queue.SubscribeSse();
+        Task recvTask = Task.Run(async () =>
+        {
+            byte[] buf = new byte[1024];
+            try
+            {
+                while (ws.State == WebSocketState.Open && !wsCts.IsCancellationRequested)
+                {
+                    WebSocketReceiveResult r = await ws.ReceiveAsync(buf, wsCts.Token).ConfigureAwait(false);
+                    if (r.MessageType == WebSocketMessageType.Close)
+                    {
+                        await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, "bye", CancellationToken.None).ConfigureAwait(false);
+                        break;
+                    }
+                }
+            }
+            catch
+            {
+                // client disconnected
+            }
+            finally
+            {
+                wsCts.Cancel();
+            }
+        }, CancellationToken.None);
+
+        async Task SendWsJsonAsync(object payload)
+        {
+            if (ws.State != WebSocketState.Open) return;
+            byte[] bytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(payload, WorkerIpcProtocol.JsonOptions));
+            await ws.SendAsync(bytes, WebSocketMessageType.Text, endOfMessage: true, wsCts.Token).ConfigureAwait(false);
+        }
+
+        try
+        {
+            await SendWsJsonAsync(new
+            {
+                type = "status",
+                data = new
+                {
+                    status = new { exec_info = new { queue_remaining = _queue.RemainingQueueCount } },
+                    sid,
+                },
+            }).ConfigureAwait(false);
+
+            await foreach (ServerProgressEvent evt in reader.ReadAllAsync(wsCts.Token).ConfigureAwait(false))
+            {
+                switch (evt.EventType)
+                {
+                    case "job_queued":
+                        await SendWsJsonAsync(new
+                        {
+                            type = "status",
+                            data = new { status = new { exec_info = new { queue_remaining = _queue.RemainingQueueCount } } },
+                        }).ConfigureAwait(false);
+                        break;
+                    case "job_started":
+                        await SendWsJsonAsync(new
+                        {
+                            type = "execution_start",
+                            data = new { prompt_id = evt.JobId },
+                        }).ConfigureAwait(false);
+                        break;
+                    case "progress":
+                        if (!string.IsNullOrWhiteSpace(evt.NodeId))
+                        {
+                            await SendWsJsonAsync(new
+                            {
+                                type = "executing",
+                                data = new { node = evt.NodeId, prompt_id = evt.JobId },
+                            }).ConfigureAwait(false);
+                        }
+                        if (evt.Step.HasValue && evt.TotalSteps.HasValue)
+                        {
+                            await SendWsJsonAsync(new
+                            {
+                                type = "progress",
+                                data = new
+                                {
+                                    value = evt.Step.Value,
+                                    max = evt.TotalSteps.Value,
+                                    prompt_id = evt.JobId,
+                                    node = evt.NodeId,
+                                },
+                            }).ConfigureAwait(false);
+                        }
+                        break;
+                    case "job_completed":
+                        await SendWsJsonAsync(new
+                        {
+                            type = "executed",
+                            data = new
+                            {
+                                node = evt.NodeId ?? "output",
+                                prompt_id = evt.JobId,
+                                output = new { path = evt.OutputPath },
+                            },
+                        }).ConfigureAwait(false);
+                        await SendWsJsonAsync(new
+                        {
+                            type = "executing",
+                            data = new { node = (string?)null, prompt_id = evt.JobId },
+                        }).ConfigureAwait(false);
+                        await SendWsJsonAsync(new
+                        {
+                            type = "status",
+                            data = new { status = new { exec_info = new { queue_remaining = _queue.RemainingQueueCount } } },
+                        }).ConfigureAwait(false);
+                        break;
+                    case "job_failed":
+                    case "job_cancelled":
+                        await SendWsJsonAsync(new
+                        {
+                            type = "execution_error",
+                            data = new
+                            {
+                                prompt_id = evt.JobId,
+                                node_id = evt.NodeId,
+                                exception_message = evt.Message ?? evt.Status,
+                            },
+                        }).ConfigureAwait(false);
+                        await SendWsJsonAsync(new
+                        {
+                            type = "executing",
+                            data = new { node = (string?)null, prompt_id = evt.JobId },
+                        }).ConfigureAwait(false);
+                        break;
+                }
+            }
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or WebSocketException or HttpListenerException or IOException)
+        {
+            // client closed WebSocket
+        }
+        finally
+        {
+            _queue.UnsubscribeSse(subId);
+            wsCts.Cancel();
+            try { await recvTask.ConfigureAwait(false); } catch { }
+        }
+    }
+
     private async Task HandleSseStreamAsync(HttpListenerContext ctx, CancellationToken ct)
     {
         ctx.Response.StatusCode = 200;
@@ -655,6 +879,7 @@ public sealed class MxHttpServer : IDisposable
         _cts.Cancel();
         try { _listener.Stop(); _listener.Close(); } catch { }
         _queue.Dispose();
+        _catalogCacheLock.Dispose();
         _cts.Dispose();
     }
 }

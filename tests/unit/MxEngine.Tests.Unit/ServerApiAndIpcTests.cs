@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Sockets;
+using System.Net.WebSockets;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -122,10 +123,14 @@ public sealed class ServerApiAndIpcTests
             using var handler = new SocketsHttpHandler { UseProxy = false };
             using var http = new HttpClient(handler) { BaseAddress = new Uri(baseUrl) };
 
-            // 1. P1-05: Unauthenticated API call returns 401; /healthz stays accessible
+            // 1. P1-05 & D14: Unauthenticated AND query-string ?api_key= MUST both return 401; /healthz stays accessible
             using (HttpResponseMessage unauth = await http.GetAsync("/object_info"))
             {
                 Assert.Equal(HttpStatusCode.Unauthorized, unauth.StatusCode);
+            }
+            using (HttpResponseMessage queryKeyRejected = await http.GetAsync($"/object_info?api_key={apiKey}"))
+            {
+                Assert.Equal(HttpStatusCode.Unauthorized, queryKeyRejected.StatusCode);
             }
             using (HttpResponseMessage health = await http.GetAsync("/healthz"))
             {
@@ -135,12 +140,17 @@ public sealed class ServerApiAndIpcTests
 
             http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
 
-            // 2. P1-02: Real ComfyUI /object_info returns full node schemas (not an empty stub!)
+            // 2. P1-02 & D15: Real ComfyUI /object_info returns full node schemas AND caches by Worker PID!
             string objectInfoJson = await http.GetStringAsync("/object_info");
             JsonObject objInfo = JsonNode.Parse(objectInfoJson)!.AsObject();
             Assert.True(objInfo.Count >= 30, $"Expected >=30 nodes in /object_info, got {objInfo.Count}");
             Assert.NotNull(objInfo["core.ksampler"]?["input"]?["required"]);
             Assert.NotNull(objInfo["core.ksampler"]?["output"]);
+            int fetchesAfterFirst = server.CatalogFetchCount;
+            Assert.Equal(1, fetchesAfterFirst);
+            _ = await http.GetStringAsync("/object_info");
+            _ = await http.GetStringAsync("/object_info/core.ksampler");
+            Assert.Equal(1, server.CatalogFetchCount); // Cache hit: ZERO extra Worker IPC round-trips!
 
             // 3. P1-05: Oversized request body returns 413 Payload Too Large
             string hugePayload = new string('a', 2048);
@@ -173,7 +183,18 @@ public sealed class ServerApiAndIpcTests
             string? firstSseLine = await sseReader.ReadLineAsync(sseCts.Token);
             Assert.Equal("event: connected", firstSseLine);
 
-            // 6. P1-02 & P3-02: Submit ComfyUI-wrapped POST /prompt and verify /history + /queue + SSE events
+            // 5b. D15: Connect real ComfyUI WebSocket (/ws?clientId=test-ws) alongside SSE!
+            using var ws = new ClientWebSocket();
+            ws.Options.Proxy = null;
+            ws.Options.SetRequestHeader("Authorization", $"Bearer {apiKey}");
+            await ws.ConnectAsync(new Uri($"ws://127.0.0.1:{port}/ws?clientId=test-ws"), sseCts.Token);
+            byte[] wsBuf = new byte[4096];
+            WebSocketReceiveResult firstWs = await ws.ReceiveAsync(wsBuf, sseCts.Token);
+            string firstWsMsg = Encoding.UTF8.GetString(wsBuf, 0, firstWs.Count);
+            Assert.Contains("\"type\":\"status\"", firstWsMsg, StringComparison.Ordinal);
+            Assert.Contains("\"sid\":\"test-ws\"", firstWsMsg, StringComparison.Ordinal);
+
+            // 6. P1-02 & P3-02: Submit ComfyUI-wrapped POST /prompt and verify /history + /queue + SSE + WebSocket events
             string comfyPrompt = """
                 {
                   "prompt": {
@@ -213,6 +234,33 @@ public sealed class ServerApiAndIpcTests
                 }
             }
             Assert.True(sawCompleted, "Expected SSE stream to emit job_completed event for executed /prompt job.");
+
+            // Verify ComfyUI WebSocket (/ws) received 'executed' frame for promptId (Audit D15)
+            bool sawWsExecuted = false;
+            for (int i = 0; i < 20 && !sawWsExecuted; i++)
+            {
+                WebSocketReceiveResult r = await ws.ReceiveAsync(wsBuf, sseCts.Token);
+                string msg = Encoding.UTF8.GetString(wsBuf, 0, r.Count);
+                if (msg.Contains("\"type\":\"executed\"", StringComparison.Ordinal) &&
+                    msg.Contains(promptId, StringComparison.Ordinal))
+                {
+                    sawWsExecuted = true;
+                }
+            }
+            Assert.True(sawWsExecuted, "Expected ComfyUI /ws WebSocket to emit 'executed' frame for promptId.");
+            await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, "done", sseCts.Token);
+
+            // D15: Restart MxHttpServer with the same workflowsDir and verify /history/{promptId} survived disk persistence!
+            server.Dispose();
+            int port2 = GetFreeLoopbackPort();
+            string baseUrl2 = $"http://127.0.0.1:{port2}/";
+            using var server2 = new MxHttpServer(baseUrl2, supervisor, wwwroot, workflows, outputs, security);
+            server2.Start();
+            using var http2 = new HttpClient(new SocketsHttpHandler { UseProxy = false }) { BaseAddress = new Uri(baseUrl2) };
+            http2.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
+            JsonObject persistedHistory = JsonNode.Parse(await http2.GetStringAsync($"/history/{promptId}"))!.AsObject();
+            Assert.NotNull(persistedHistory[promptId]);
+            Assert.Equal("success", persistedHistory[promptId]!["status"]!["status_str"]!.GetValue<string>());
         }
         finally
         {
@@ -221,14 +269,26 @@ public sealed class ServerApiAndIpcTests
     }
 
     [Fact]
-    public void ServerRateLimiter_EnforcesPerIpLimit()
+    public void ServerRateLimiter_EnforcesPerIpLimit_BoundedEviction_AndProxyHeaders()
     {
-        // Audit P1-05: per-IP sliding window rejects floods with 429
-        var limiter = new ServerRateLimiter(maxRequestsPerMinute: 3);
+        // Audit P1-05 & D14: per-IP sliding window rejects floods, caps tracked IP count under IP spoofing,
+        // and honors X-Forwarded-For only when TrustProxyHeaders=true.
+        var limiter = new ServerRateLimiter(maxRequestsPerMinute: 3, maxTrackedClients: 32);
         Assert.True(limiter.TryAcquire("127.0.0.1"));
         Assert.True(limiter.TryAcquire("127.0.0.1"));
         Assert.True(limiter.TryAcquire("127.0.0.1"));
         Assert.False(limiter.TryAcquire("127.0.0.1"));
         Assert.True(limiter.TryAcquire("10.0.0.2"));
+
+        // Flood with 200 distinct spoofed IPs -> bucket dictionary MUST stay bounded!
+        for (int i = 0; i < 200; i++)
+        {
+            Assert.True(limiter.TryAcquire($"198.51.100.{i}"));
+        }
+        Assert.True(limiter.TrackedClientCount <= 33, $"Expected bounded rate-limiter buckets (<=33), got {limiter.TrackedClientCount}");
+
+        // X-Forwarded-For resolution
+        Assert.Equal("127.0.0.1", ServerRateLimiter.ResolveClientIp("127.0.0.1", "203.0.113.9, 10.0.0.1", trustProxyHeaders: false));
+        Assert.Equal("203.0.113.9", ServerRateLimiter.ResolveClientIp("127.0.0.1", "203.0.113.9, 10.0.0.1", trustProxyHeaders: true));
     }
 }

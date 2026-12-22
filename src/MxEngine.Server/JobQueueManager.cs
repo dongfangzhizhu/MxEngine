@@ -23,16 +23,55 @@ public sealed class ServerSecurityOptions
 
     /// <summary>Per-IP sliding window maximum requests per minute (0 disables rate limiting).</summary>
     public int MaxRequestsPerMinute { get; init; } = 240;
+
+    /// <summary>Maximum number of tracked client IP buckets kept in memory (Audit D14).</summary>
+    public int MaxTrackedRateLimitClients { get; init; } = 4096;
+
+    /// <summary>When true, uses the leftmost <c>X-Forwarded-For</c> client IP behind a trusted reverse proxy (Audit D14).</summary>
+    public bool TrustProxyHeaders { get; init; }
 }
 
-/// <summary>Per-IP sliding-window rate limiter protecting server endpoints from flood DoS (Audit P1-05).</summary>
+/// <summary>
+/// Bounded per-IP sliding-window rate limiter with stale-bucket eviction protecting server endpoints
+/// from both request floods and IP-spoofing memory exhaustion (Audit P1-05, D14).
+/// </summary>
 public sealed class ServerRateLimiter
 {
-    private readonly int _maxPerMinute;
-    private readonly ConcurrentDictionary<string, Queue<long>> _buckets = new(StringComparer.Ordinal);
+    private sealed class ClientBucket
+    {
+        public readonly Queue<long> Timestamps = new();
+        public long LastSeenMs;
+    }
 
-    /// <summary>Initializes a per-IP rate limiter.</summary>
-    public ServerRateLimiter(int maxRequestsPerMinute) => _maxPerMinute = maxRequestsPerMinute;
+    private readonly int _maxPerMinute;
+    private readonly int _maxTrackedClients;
+    private readonly ConcurrentDictionary<string, ClientBucket> _buckets = new(StringComparer.Ordinal);
+    private long _lastSweepMs;
+
+    /// <summary>Initializes a bounded per-IP rate limiter.</summary>
+    public ServerRateLimiter(int maxRequestsPerMinute, int maxTrackedClients = 4096)
+    {
+        _maxPerMinute = maxRequestsPerMinute;
+        _maxTrackedClients = Math.Max(16, maxTrackedClients);
+    }
+
+    /// <summary>Gets the current number of tracked client IP buckets.</summary>
+    public int TrackedClientCount => _buckets.Count;
+
+    /// <summary>Resolves the client IP address, optionally honoring <c>X-Forwarded-For</c> behind a trusted proxy (Audit D14).</summary>
+    public static string ResolveClientIp(string? remoteIp, string? xForwardedFor, bool trustProxyHeaders)
+    {
+        if (trustProxyHeaders && !string.IsNullOrWhiteSpace(xForwardedFor))
+        {
+            int comma = xForwardedFor.IndexOf(',');
+            string first = (comma >= 0 ? xForwardedFor[..comma] : xForwardedFor).Trim();
+            if (!string.IsNullOrEmpty(first))
+            {
+                return first;
+            }
+        }
+        return string.IsNullOrWhiteSpace(remoteIp) ? "unknown" : remoteIp.Trim();
+    }
 
     /// <summary>Returns <c>true</c> if the request from <paramref name="clientKey"/> is allowed.</summary>
     public bool TryAcquire(string clientKey)
@@ -40,19 +79,61 @@ public sealed class ServerRateLimiter
         if (_maxPerMinute <= 0) return true;
         long nowTicks = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         long cutoff = nowTicks - 60_000L;
-        Queue<long> queue = _buckets.GetOrAdd(clientKey, static _ => new Queue<long>());
-        lock (queue)
+
+        // Audit D14: periodic stale sweep + hard cap eviction to bound memory under IP-spoofing floods
+        if (_buckets.Count > _maxTrackedClients || nowTicks - Interlocked.Read(ref _lastSweepMs) >= 60_000L)
         {
-            while (queue.Count > 0 && queue.Peek() < cutoff)
+            SweepAndCap(nowTicks, cutoff);
+        }
+
+        ClientBucket bucket = _buckets.GetOrAdd(clientKey, static _ => new ClientBucket());
+        lock (bucket)
+        {
+            bucket.LastSeenMs = nowTicks;
+            while (bucket.Timestamps.Count > 0 && bucket.Timestamps.Peek() < cutoff)
             {
-                queue.Dequeue();
+                bucket.Timestamps.Dequeue();
             }
-            if (queue.Count >= _maxPerMinute)
+            if (bucket.Timestamps.Count >= _maxPerMinute)
             {
                 return false;
             }
-            queue.Enqueue(nowTicks);
+            bucket.Timestamps.Enqueue(nowTicks);
             return true;
+        }
+    }
+
+    private void SweepAndCap(long nowTicks, long cutoff)
+    {
+        Interlocked.Exchange(ref _lastSweepMs, nowTicks);
+        foreach (KeyValuePair<string, ClientBucket> kv in _buckets)
+        {
+            lock (kv.Value)
+            {
+                while (kv.Value.Timestamps.Count > 0 && kv.Value.Timestamps.Peek() < cutoff)
+                {
+                    kv.Value.Timestamps.Dequeue();
+                }
+                if (kv.Value.Timestamps.Count == 0 && kv.Value.LastSeenMs < cutoff)
+                {
+                    _buckets.TryRemove(kv.Key, out _);
+                }
+            }
+        }
+
+        // Hard cap: if still above _maxTrackedClients, evict oldest-seen buckets down to 75% capacity
+        if (_buckets.Count > _maxTrackedClients)
+        {
+            int target = Math.Max(1, (_maxTrackedClients * 3) / 4);
+            int toRemove = _buckets.Count - target;
+            foreach (string key in _buckets
+                .OrderBy(static kv => kv.Value.LastSeenMs)
+                .Take(toRemove)
+                .Select(static kv => kv.Key)
+                .ToArray())
+            {
+                _buckets.TryRemove(key, out _);
+            }
         }
     }
 
@@ -154,6 +235,8 @@ public sealed record ServerProgressEvent(
 public sealed class JobQueueManager : IDisposable
 {
     private readonly WorkerSupervisor _supervisor;
+    private readonly string? _historyFilePath;
+    private readonly object _historyPersistLock = new();
     private readonly Channel<(ServerJobRecord Record, WorkerIpcRequest Request)> _queue =
         Channel.CreateUnbounded<(ServerJobRecord, WorkerIpcRequest)>(new UnboundedChannelOptions { SingleReader = true });
     private readonly ConcurrentDictionary<string, ServerJobRecord> _jobs = new(StringComparer.Ordinal);
@@ -166,12 +249,125 @@ public sealed class JobQueueManager : IDisposable
     private volatile string? _runningJobId;
     private bool _disposed;
 
-    /// <summary>Initializes a job queue manager attached to <paramref name="supervisor"/>.</summary>
-    public JobQueueManager(WorkerSupervisor supervisor)
+    /// <summary>Initializes a job queue manager attached to <paramref name="supervisor"/>, optionally persisting history to <paramref name="historyFilePath"/> (Audit D15).</summary>
+    public JobQueueManager(WorkerSupervisor supervisor, string? historyFilePath = null)
     {
         _supervisor = supervisor ?? throw new ArgumentNullException(nameof(supervisor));
+        _historyFilePath = historyFilePath;
+        LoadPersistedHistory();
         _supervisor.ProgressReceived += HandleWorkerProgress;
         _consumerTask = Task.Run(ConsumeLoopAsync);
+    }
+
+    /// <summary>Gets the count of currently queued + running jobs (for ComfyUI WebSocket <c>exec_info.queue_remaining</c>).</summary>
+    public int RemainingQueueCount
+    {
+        get
+        {
+            int count = 0;
+            foreach (ServerJobRecord rec in _jobs.Values)
+            {
+                if (rec.Status is "queued" or "running") count++;
+            }
+            return count;
+        }
+    }
+
+    private sealed record PersistedHistoryEntry(
+        string JobId,
+        long Number,
+        string Kind,
+        string Status,
+        DateTimeOffset SubmittedUtc,
+        DateTimeOffset? StartedUtc,
+        DateTimeOffset? CompletedUtc,
+        string? OutputPath,
+        IReadOnlyList<ArtifactInfo>? Artifacts,
+        string? ErrorMessage,
+        double ElapsedMs,
+        int WorkerPid);
+
+    private sealed record PersistedHistoryDocument(int SchemaVersion, List<PersistedHistoryEntry> Entries);
+
+    private void LoadPersistedHistory()
+    {
+        if (string.IsNullOrWhiteSpace(_historyFilePath) || !File.Exists(_historyFilePath)) return;
+        try
+        {
+            string json = File.ReadAllText(_historyFilePath, Encoding.UTF8);
+            PersistedHistoryDocument? doc = JsonSerializer.Deserialize<PersistedHistoryDocument>(json, WorkerIpcProtocol.JsonOptions);
+            if (doc is null || doc.SchemaVersion != 1 || doc.Entries is null) return;
+            long maxNum = 0;
+            lock (_orderLock)
+            {
+                foreach (PersistedHistoryEntry e in doc.Entries)
+                {
+                    if (string.IsNullOrWhiteSpace(e.JobId) || _jobs.ContainsKey(e.JobId)) continue;
+                    var rec = new ServerJobRecord
+                    {
+                        JobId = e.JobId,
+                        Number = e.Number,
+                        Kind = e.Kind,
+                        Status = e.Status,
+                        SubmittedUtc = e.SubmittedUtc,
+                        StartedUtc = e.StartedUtc,
+                        CompletedUtc = e.CompletedUtc,
+                        OutputPath = e.OutputPath,
+                        Artifacts = e.Artifacts,
+                        ErrorMessage = e.ErrorMessage,
+                        ElapsedMs = e.ElapsedMs,
+                        WorkerPid = e.WorkerPid,
+                    };
+                    if (_jobs.TryAdd(rec.JobId, rec))
+                    {
+                        _jobOrder.Add(rec.JobId);
+                        if (rec.Number > maxNum) maxNum = rec.Number;
+                    }
+                }
+            }
+            if (maxNum > 0) Interlocked.Exchange(ref _sequence, maxNum);
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"[MxEngine.Server] Failed to load persisted history '{_historyFilePath}': {ex.Message}");
+        }
+    }
+
+    private void SavePersistedHistory()
+    {
+        if (string.IsNullOrWhiteSpace(_historyFilePath)) return;
+        List<PersistedHistoryEntry> entries = new();
+        lock (_orderLock)
+        {
+            foreach (string id in _jobOrder)
+            {
+                if (_jobs.TryGetValue(id, out ServerJobRecord? r) &&
+                    r.Status is "completed" or "failed" or "cancelled")
+                {
+                    entries.Add(new PersistedHistoryEntry(
+                        r.JobId, r.Number, r.Kind, r.Status,
+                        r.SubmittedUtc, r.StartedUtc, r.CompletedUtc,
+                        r.OutputPath, r.Artifacts, r.ErrorMessage,
+                        r.ElapsedMs, r.WorkerPid));
+                }
+            }
+        }
+        try
+        {
+            lock (_historyPersistLock)
+            {
+                string? dir = Path.GetDirectoryName(_historyFilePath);
+                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                string tmp = _historyFilePath + ".tmp";
+                string json = JsonSerializer.Serialize(new PersistedHistoryDocument(1, entries), WorkerIpcProtocol.JsonOptions);
+                File.WriteAllText(tmp, json, Encoding.UTF8);
+                File.Move(tmp, _historyFilePath, overwrite: true);
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"[MxEngine.Server] Failed to persist history '{_historyFilePath}': {ex.Message}");
+        }
     }
 
     /// <summary>Enqueues a workflow JSON job for FIFO execution.</summary>
@@ -260,6 +456,7 @@ public sealed class JobQueueManager : IDisposable
                 WorkerPid: _supervisor.CurrentWorkerPid);
             rec.FinalResponse = resp;
             rec.Completion.TrySetResult(resp);
+            SavePersistedHistory();
             PublishEvent(new ServerProgressEvent("job_cancelled", jobId, "cancelled", Message: rec.ErrorMessage));
         }
 
@@ -471,6 +668,7 @@ public sealed class JobQueueManager : IDisposable
                         : "failed";
                 rec.FinalResponse = resp;
                 rec.Completion.TrySetResult(resp);
+                SavePersistedHistory();
 
                 PublishEvent(new ServerProgressEvent(
                     rec.Status switch { "completed" => "job_completed", "cancelled" => "job_cancelled", _ => "job_failed" },
