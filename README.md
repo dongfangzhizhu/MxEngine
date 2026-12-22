@@ -2,27 +2,28 @@
 
 **English** | [简体中文](README_ZH.md)
 
-A **zero-Python**, native **.NET 8 LTS + C++/CUDA** inference engine and visual node workflow studio featuring production end-to-end support for **MOSS-Image**, **ACE-Music-V1-Flash**, **Z-Image (V6 / ControlNet / Nunchaku)**, and **Qwen-Image 2.1**, plus GPU kernel-verified scaffolding for **LongCat-Video-Avatar**, **MiniMax-H3-V8**, and **YuE2** — engineered for high performance, strict architectural hygiene, and cross-platform offline deployment (**Windows & Linux**, configurable CUDA architectures `sm_80;86;89;90`, tuned for **NVIDIA RTX 4090 / `sm_89`**).
+A **zero-Python**, native **.NET 8 LTS + C++/CUDA** inference engine and visual node workflow studio.
+
+- **4 Production End-to-End Model Families**: **MOSS-Image (V3)**, **ACE-Music-V1-Flash**, **Z-Image (V6 / ControlNet / Nunchaku)**, and **Qwen-Image 2.1** — complete text/audio conditioning, diffusion sampling, and VAE decoding verified on real weights.
+- **3 Experimental Kernel-Verified Scaffolding Families** *(not E2E samplers yet; explicitly badged `EXPERIMENTAL`)*: **LongCat-Video-Avatar** (includes full 4× temporal + 8× spatial tiled 720p Wan 2.1 3D Causal VAE), **YuE2**, and **MiniMax-H3-V8**.
+- **Cross-Platform Offline Deployment**: **Windows & Linux** (`sm_80;86;89;90` multi-arch builds verified; runtime tuned and verified on **NVIDIA RTX 4090 / `sm_89`**).
 
 ---
 
 ## Highlights
 
-- **100% Zero-Python Runtime**
-  - Custom C++/CUDA L0 core (`mxengine_native`, C ABI v0.9) with hand-written PTX FlashAttention-2 MMA BF16 kernels (**with dynamic GPU key-padding masking `mx_plan_add_sdpa_masked`**), unlimited-width W8A8 INT8 Tensor Core ConvRot ($H_4^{\otimes 4}$), TF32 Tensor Core `im2col + cuBLASLt` VAE Conv2d, **cuBLASLt BF16 Tensor Core `im2col` 3D Causal Conv3d**, 4-warp KV-tiled online-softmax Cross-Attention, Conv1d, BigVGAN/Oobleck Snake activations, GGUF `Q4_K_M` & SVDQuant INT4 dequantization, **CUDA Driver API PTX module execution (`mx_ptx_module_load`, `mx_plan_add_ptx_kernel`)**, **dynamic plugin C++/CUDA op libraries (`mx_load_native_op_library`, `mx_register_custom_op`)**, and pure-GPU Euler+CFG+ControlNet hot-path sampling.
-  - Pure-managed `.NET 8` BPE/HuggingFace tokenizers, SafeTensors & GGUF v2/v3 readers, 128-bin Whisper log-Mel spectrogram, zero-dependency PNG / WAV / RIFF-AVI codecs, and bounded LRU GPU handle & `StageOnDemand` VRAM managers.
-- **Production End-to-End Speed on a Single RTX 4090 (24 GiB)**
-  - **MOSS-Image 1024×1024 8-Step DMD**: **`3.59 s`** cold (incl. CUDA Graph compile), **`~2.5 s`** warm, **`10.42 GiB`** total resident weights (`Qwen3.5-9B W4A8` + `42L Int8-ConvRot DiT` + `567 MiB DMD LoRA` + `FLUX.2 Small VAE`).
-  - **ACE-Music-V1-Flash**: Full plugin-hosted Golden-aligned music generation (FlashLM + prompt/lyrics encoders + 24L DiT + `ab3` sampler + 48 kHz stereo Audio VAE).
-  - **Z-Image (V6 / ControlNet Union / Nunchaku SVDQ INT4)**: Golden-aligned `Qwen3-4B` (`cos > 0.999`), **real `FLUX.1 AE` Encoder + Decoder (`PSNR = 39.37 dB, cos = 0.999805` round-trip)**, pure-GPU Euler loop with **zero-D2H/H2D pure-GPU ControlNet residual hint injection (`mx_sampler_scale_bf16`)**, and `203.9 ms/step` Nunchaku SVDQ INT4 r32.
-  - **Qwen-Image 2.1**: Pure-GPU Euler sampling with **bit-exact key-padding-masked FlashAttention-2 (`cos = 1.00000000, maxAbsDiff = 0.000` across all 32 layers)** and true 3D mRoPE (`[16, 56, 56]`), **`19.11 s`** cold E2E (`256×256` 2-step: Qwen3-VL-8B + 32L DiT `8.04 s` + 64ch 16× TF32 VAE `1.46 s`).
-- **Production HTTP Server, Multiplexed IPC & ComfyUI Compatibility**
+- **100% Zero-Python Runtime (C++/CUDA L0 + .NET 8 L1/L2)**
+  - Custom C++/CUDA L0 core (`mxengine_native`, C ABI v0.9) with hand-written PTX FlashAttention-2 MMA BF16 kernels (**dynamic GPU key-padding mask `mx_plan_add_sdpa_masked`**), unlimited-width W8A8 INT8 Tensor Core ConvRot ($H_4^{\otimes 4}$), **native OCP FP8 E4M3FN & IEEE FP8 E5M2 dequant + cuBLASLt BF16 Tensor Core GEMM inside CUDA Graphs (`max_err=0.000e+00`)**, **community GGUF `Q8_0`, `Q4_0`, `Q4_K`, `Q5_K`, `Q6_K` & SVDQuant INT4 dequantization**, TF32 Tensor Core `im2col + cuBLASLt` VAE Conv2d, **cuBLASLt BF16 Tensor Core `im2col` 3D Causal Conv3d + Wan 2.1 2× causal temporal unshuffle (`mx_plan_add_time_unshuffle_2x`)**, 4-warp KV-tiled online-softmax Cross-Attention, Conv1d, BigVGAN/Oobleck Snake activations, **CUDA Driver API PTX module execution (`mx_ptx_module_load`, `mx_plan_add_ptx_kernel`)**, **dynamic plugin C++/CUDA op libraries (`mx_load_native_op_library`, `mx_register_custom_op`)**, and pure-GPU Euler+CFG+ControlNet hot-path sampling.
+  - Pure-managed `.NET 8` BPE/HuggingFace tokenizers, SafeTensors & GGUF v2/v3 readers (with DMA-safe synchronized multi-chunk H2D uploads), 128-bin Whisper log-Mel spectrogram, zero-dependency PNG / WAV / RIFF-AVI codecs, and bounded LRU GPU handle & `StageOnDemand` VRAM managers.
+- **Proven 10B+ Multi-Component SDK-Only Plugin Architecture (`NodeBase` / `MxNodeBase`)**
+  - Plugins referencing **ONLY `MxEngine.Nodes.Sdk`** (`AGENTS.md A-03`) can implement full multi-billion-parameter model pipelines end-to-end — proven in production by **`plugins/z-image` + `plugins/z-image-controlnet`**, which execute the entire **10B+ Z-Image stack (`Qwen3-4B 35L TE` + `34L 6B DiT` + `2.88 GB 8-block BF16 ControlNet Union` wired into `GraphExecutor` + `FLUX.1 AE`)** exclusively via `IGpuComputeService` + `IGpuPlanBuilder` with zero references to `MxEngine.Runtime` or `MxEngine.Interop`.
+  - First-class SDK primitives: SafeTensors & GGUF (`Q8_0`/`Q4_0`/`Q4_K`/`Q5_K`/`Q6_K`), FP8 (`E4M3`/`E5M2`), LoRA `WeightPatch` bypass (`LoadLoraPatch`, `AddLoraLinearBypass`), HuggingFace/BPE tokenizers, 2D/3D/1D CNN/VAE/Audio ops, 3D mRoPE & KV-Cache GQA, VRAM budget querying & host LRU eviction (`GetVramStatus`, `RequestVramHeadroom`), and per-node permission-scoped DI (`INodeGpuComputeScopeResolver`).
+- **Two-Tier Plugin Security Sandbox & Commercial Offline Licensing**
+  - **Tier A (In-Process `AssemblyLoadContext`)**: Per-plugin permission-scoped `IGpuComputeService` proxy with zero direct engine field exposure (`_inner` removed), host-only `IHostNativeExtensionLoader` (no runtime `dlopen`/PTX injection from plugin code), whole-directory recursive SHA-256 (`fileHashes`), ECDSA/RSA-PSS signing, offline commercial licensing (`license.json`: expiry, semver range, machine-fingerprint binding, entitlements), and offline CRL revocation (`--require-plugin-license`, `--trusted-license-keys`, `--revoked-plugin-keys`, `--revoked-license-ids`, `--machine-fingerprint`).
+  - **Tier B (Out-of-Process OS Sandbox)**: `IsolatedPluginProcess` (`--isolated-plugins` / `MxEngine.Worker --plugin-sandbox <dir>`) executes untrusted third-party plugins in a dedicated child OS PID with scrubbed host secret environment variables (`MXENGINE_API_KEY`, `MXENGINE_TRUSTED_*`, `MXENGINE_CORS_ORIGIN`) over NDJSON IPC.
+- **Production HTTP Server, Multiplexed IPC, Built-in WebUI Auth & ComfyUI Compatibility**
   - Isolated `MxEngine.Worker` supervised over **full-duplex multiplexed NDJSON IPC** with **cooperative job cancellation** (aborts jobs cleanly while preserving resident GPU VRAM and Worker PID).
-  - Multi-job FIFO queue (`GET /api/v1/queue`, `POST /api/v1/queue/{id}/cancel`, `GET /api/v1/jobs/{id}`), real-time **SSE (`GET /api/v1/events`) + standard ComfyUI WebSocket (`GET /ws`)** progress streaming, authentic **ComfyUI HTTP API** (**Worker-PID-cached** `GET /object_info`, `POST /prompt`, **disk-persisted** `GET /history`, `GET /queue`), header-only `--api-key` auth (`401`) with **single-use 30s CSPRNG stream tickets (`POST /api/v1/auth/stream-ticket`)** so built-in WebUI `/ws` & SSE work seamlessly when `--api-key` is enabled without leaking keys in URLs, bounded-memory per-IP rate limiting (`429`, optional `--trust-proxy-headers`), 4 MiB body guard (`413`), optional `--cors-origin`, and 64 KiB `FileStream` HTTP `Range` (`206 Partial Content`) media streaming.
-- **Production Third-Party GPU Plugin SDK, Official GPU Plugins & Commercial Security (`NodeBase` / `MxNodeBase`)**
-  - Plugins referencing **only `MxEngine.Nodes.Sdk`** (`AGENTS.md A-03`, proven by official **`plugins/z-image` (`Flux1AePluginVaeHandle`, real FLUX.1 AE Encode+Decode `PSNR=30.58 dB, cos=0.99895`)**, official **`plugins/z-image-controlnet` (`ZImageControlNetPluginModel`, real 2.88 GB 8-block BF16 DiT)**, and external `MxEngine.GpuModelTestPlugin`) have full access to **`IGpuComputeService` + `IGpuPlanBuilder`**: SafeTensors & **GGUF v2/v3** weight loading, **first-class LoRA `WeightPatch` bypass (`LoadLoraPatch`, `AddLoraLinearBypass`)**, **HuggingFace/BPE tokenizers**, **2D/3D/1D CNN/VAE/Audio ops**, **3D mRoPE & KV-Cache GQA**, **community quantization (Q4_K_M / SVDQ INT4 / W4A8 / INT8)**, **VRAM budget querying & active host LRU cache eviction (`GetVramStatus`, `RequestVramHeadroom`)**, and per-plugin permission-scoped `.ptx` / native op execution.
-  - **Strict plugin security sandbox**: `IGpuComputeService` never exposes runtime `dlopen`/PTX injection (`IHostNativeExtensionLoader` is strictly host-only); `PluginLoader` enforces **whole-directory recursive SHA-256 (`fileHashes`)**, **ECDSA/RSA-PSS signing**, **permission allow-lists**, **offline commercial licensing (`license.json`: expiry, version range, machine-fingerprint binding, entitlements)**, and **offline CRL key/license revocation** (`--require-plugin-license`, `--trusted-license-keys`, `--revoked-plugin-keys`, `--revoked-license-ids`, `--machine-fingerprint`), all forwarded from Server to Worker.
-  - **Real GPU LoRA bypass (`WeightPatch`)** supported on **MOSS-Image**, **Z-Image / NitroFusion2**, and **Qwen-Image 2.1** (zero base-weight duplication in VRAM).
+  - Multi-job FIFO queue, real-time **SSE (`GET /api/v1/events`) + standard ComfyUI WebSocket (`GET /ws`)**, authentic **ComfyUI HTTP API** (Worker-PID-cached `GET /object_info`, `POST /prompt`, disk-persisted `GET /history`, `GET /queue`), header-only `--api-key` auth (`401`) with **30s single-use CSPRNG stream tickets (`POST /api/v1/auth/stream-ticket`)** and a **built-in WebUI API Key modal (`#btn-api-key` / `#auth-modal` + centralized `apiFetch()`)** that automatically handles `401` prompts and live SSE/catalog reconnection, bounded per-IP rate limiting (`429`), 4 MiB body guard (`413`), optional `--cors-origin`, and 64 KiB `FileStream` HTTP `Range` (`206`) media streaming.
 
 ---
 
@@ -31,9 +32,9 @@ A **zero-Python**, native **.NET 8 LTS + C++/CUDA** inference engine and visual 
 ```text
 ┌──────────────────────────────────────────────────────────────────────┐
 │ L2  Node, Server & WebUI Layer (.NET 8)                              │
-│     Server (+ WebUI, Queue, SSE, ComfyUI API) ──Multiplexed IPC──▶   │
-│     Worker (Standalone Family Services + Bounded LRU VRAM Pools)     │
-│     Engine ─ Nodes.Sdk (NodeBase) ─ Built-in Nodes ─ Hardened Plugins│
+│     Server (+ WebUI Auth Modal, Queue, SSE, ComfyUI API) ──IPC──▶    │
+│     Worker (Family Services + Per-Node DI Scoping + LRU VRAM Pools)  │
+│     Engine ─ Nodes.Sdk (NodeBase) ─ Built-in Nodes ─ Two-Tier Plugins│
 ├──────────────────────────────────────────────────────────────────────┤
 │ L1  Model & Runtime Layer (.NET 8)                                   │
 │     Models.{MossImage, AceMusic, ZImage, QwenImage, LongCatAvatar,   │
@@ -50,17 +51,24 @@ A **zero-Python**, native **.NET 8 LTS + C++/CUDA** inference engine and visual 
 
 ## Model Maturity Matrix
 
-> MxEngine strictly enforces a 3-tier maturity contract ([`docs/audit/golden-acceptance-criteria.md`](docs/audit/golden-acceptance-criteria.md), [`docs/audit/remediation-log-b3fb7df.md`](docs/audit/remediation-log-b3fb7df.md), [`docs/audit/remediation-log-3f10044.md`](docs/audit/remediation-log-3f10044.md)). Only genuine end-to-end pipelines are marked **Yes** in *E2E Executable*; `KernelVerifiedOnly` families return honest handles that raise `NotSupportedException` on diffusion sampling (zero synthetic/modulo placeholders) and are badged `EXPERIMENTAL` in the WebUI.
+> MxEngine strictly enforces a 3-tier maturity contract ([`docs/audit/golden-acceptance-criteria.md`](docs/audit/golden-acceptance-criteria.md), [`docs/audit/remediation-log-caaa0fe.md`](docs/audit/remediation-log-caaa0fe.md)). Only the **4 production families** below are end-to-end executable (**Yes**). The **3 experimental families** are explicitly separated as `KernelVerifiedOnly` scaffolding that raise `NotSupportedException` on diffusion sampling (zero synthetic/modulo placeholders) and are badged `EXPERIMENTAL` in the WebUI.
 
-| Model Family | Maturity Tier (`ModelMaturityLevel`) | E2E Executable | Worker & Plugin Surface | Numerical / Functional Verification |
+### Production End-to-End Model Families (4)
+
+| Model Family | Maturity Tier (`ModelMaturityLevel`) | E2E Executable | Host / Plugin Surface | Numerical & Functional Verification |
 |---|---|---|---|---|
-| **MOSS-Image (V3)** | **Tier 1: `ProductionGoldenAligned`** | **Yes** — T2I, layout-guided, img2img, edit/depth | Built-in (`MossImageHostServices` + `Nodes.MossImage`) | PyTorch golden-aligned (`FLUX.2 VAE cos=0.999608, PSNR=36.90 dB`); `1024×1024` 8-step DMD E2E verified (`3.59 s` cold / `~2.5 s` warm) |
+| **MOSS-Image (V3)** | **Tier 1: `ProductionGoldenAligned`** | **Yes** — T2I, layout-guided, img2img, edit/depth | Built-in (`MossImageHostServices` + `Nodes.MossImage`) | PyTorch golden-aligned (`FLUX.2 VAE cos=0.999608, PSNR=36.90 dB`); `1024×1024` 8-step DMD verified (`3.59 s` cold / `~2.5 s` warm) |
 | **ACE-Music-V1-Flash** | **Tier 1: `ProductionGoldenAligned`** | **Yes** — checkpoint → FlashLM → conditioning → `ab3` → 48 kHz Audio VAE | Standalone `AceMusicHostService` + `plugins/ace-music/` (11 nodes) | Per-module PyTorch golden alignment (tokenizers, greedy LM logits, conditioning, 24L DiT, `ab3` trajectory, 48 kHz stereo WAV/mp3 via Worker IPC) |
-| **Z-Image (V6 / ControlNet / Nunchaku)** | **Tier 1: `ProductionGoldenAligned`** | **Yes** — Qwen3-4B → 34L DiT (Int8-ConvRot / SVDQ INT4) + ControlNet Union → FLUX.1 AE | Standalone `ZImageHostService` + 3 plugins (`z-image`, `z-image-controlnet`, `z-image-nunchaku`, 10 nodes) | Golden-aligned Qwen3-4B (`cos > 0.999`) & FLUX.1 AE (`cos > 0.9995, PSNR > 40 dB`); pure-GPU Euler loop + real ControlNet Union residual injection verified (`RMSE=0.54439` vs unguided) |
-| **Qwen-Image 2.1** | **Tier 2: `RealWeightEndToEnd`** | **Yes** — Qwen3-VL-8B → 32L DiT (3D mRoPE, pure-GPU Euler) → 64ch 16× TF32 VAE | Standalone `QwenImageHostService` + `plugins/qwen-image/` (5 nodes) | Full `256×256` real-weight E2E (`19.11 s` cold, `DiT 8.04 s`, `VAE 1.46 s`); full diffusers golden fixture tracked for Tier 1 promotion |
-| **LongCat-Video-Avatar** | **Tier 3: `KernelVerifiedOnly`** | **No** — raises `NotSupportedException` on E2E sampling | `LongCatAvatarHostService` + `EXPERIMENTAL` WebUI nodes | Real GPU kernels verified for Whisper-Large-V3 (32L), UMT5-XXL (24L), 48L DiT slice, and **full 8× spatial-upsampling 15-ResBlock3d Wan 2.1 3D Causal VAE (`4×16×16 → 4×128×128` RGB in `24.6 ms`)**; full 3D RoPE/AdaLN denoising & 4× temporal upsampling pending |
-| **YuE2** | **Tier 3: `KernelVerifiedOnly`** | **No** — raises `NotSupportedException` on E2E sampling | `YuE2HostService` (exposes real 1920× Oobleck Audio VAE & SheetSage2) + `plugins/yue2/` + `EXPERIMENTAL` WebUI nodes | Real GPU 28L Music DiT forward, 1920× Oobleck 1D Snake Audio VAE (48 kHz stereo WAV), and SheetSage2 BF16 verified; autoregressive ABC/lyrics LM & flow-matching scheduler pending |
-| **MiniMax-H3-V8** | **Tier 3: `KernelVerifiedOnly`** | **No** — raises `NotSupportedException` on E2E sampling | Built-in family detection + `EXPERIMENTAL` WebUI nodes | Real GPU Qwen3VL-32B GGUF `Q4_K_M`, FL2VA DiT (FlashSDPA), SolVAE 24L, BigVGAN AudioVAE kernels verified; audiovisual sampling pipeline pending |
+| **Z-Image (V6 / ControlNet / Nunchaku)** | **Tier 1: `ProductionGoldenAligned`** | **Yes** — Qwen3-4B → 34L DiT (Int8-ConvRot / SVDQ INT4) + ControlNet Union → FLUX.1 AE | **Full SDK-Only Plugins**: `plugins/z-image` (`Qwen3PluginTextEncoder`, `ZImagePluginDit`, `Flux1AePluginVaeHandle`), `plugins/z-image-controlnet` (`ZImageControlNetPluginModel` wired in production), `plugins/z-image-nunchaku` | Golden-aligned Qwen3-4B (`cos > 0.999`) & FLUX.1 AE (`cos=0.999805, PSNR=39.37 dB`); full 10B+ multi-component SDK-only E2E pipeline verified on RTX 4090 (`RMSE=0.54439` ControlNet residual impact) |
+| **Qwen-Image 2.1** | **Tier 2: `RealWeightEndToEnd`** | **Yes** — Qwen3-VL-8B → 32L DiT (3D mRoPE, masked FA2, pure-GPU Euler) → 64ch 16× TF32 VAE | Standalone `QwenImageHostService` + `plugins/qwen-image/` (5 nodes) | Full `256×256` real-weight E2E (`19.11 s` cold, `DiT 8.04 s`, `VAE 1.46 s`), bit-exact masked FA2 (`cos=1.00000000, maxAbsDiff=0.000`); diffusers golden fixture tracked for Tier 1 promotion |
+
+### Experimental Kernel-Verified Scaffolding Families (3 — Not E2E Samplers)
+
+| Model Family | Maturity Tier (`ModelMaturityLevel`) | E2E Executable | Current Real-Weight Verified Scope | Pending for E2E Promotion |
+|---|---|---|---|---|
+| **LongCat-Video-Avatar** | **Tier 3: `KernelVerifiedOnly`** | **No** (`NotSupportedException` on E2E sampling) | Whisper-Large-V3 (32L), UMT5-XXL (24L), 48L DiT slice, and **full 4× causal temporal (`time_conv` + 2× unshuffle) + 8× spatial + automatic 720p spatial-tiled Wan 2.1 3D Causal VAE (`13×128×128` in `334.1 ms`; tiled `5×720×1280` in `9.07 s` with ~1.15 GiB peak activations, 0 OOM)** | Full 48L 3D RoPE/AdaLN audiovisual diffusion sampling loop |
+| **YuE2** | **Tier 3: `KernelVerifiedOnly`** | **No** (`NotSupportedException` on E2E sampling) | Real GPU 28L Music DiT forward, 1920× Oobleck 1D Snake Audio VAE (48 kHz stereo WAV), and SheetSage2 BF16 | Autoregressive ABC/lyrics LM & flow-matching scheduler |
+| **MiniMax-H3-V8** | **Tier 3: `KernelVerifiedOnly`** | **No** (`NotSupportedException` on E2E sampling) | Real GPU Qwen3VL-32B GGUF `Q4_K_M`, FL2VA DiT (FlashSDPA), SolVAE 24L, BigVGAN AudioVAE kernels | Audiovisual diffusion sampling pipeline |
 
 ---
 
@@ -73,9 +81,10 @@ A **zero-Python**, native **.NET 8 LTS + C++/CUDA** inference engine and visual 
 | FLUX.2 Small VAE Decoder (TF32) | Tier 1 (Golden) | `1024×1024` | `0.31 GiB` | `627.7 ms` cold / `~200 ms` warm |
 | **MOSS-Image E2E 1024×1024 8-Step DMD** | **Tier 1 (Golden)** | **`1024×1024` RGB PNG** | **`10.42 GiB`** | **`3.59 s` cold / `~2.5 s` warm** |
 | Z-Image: Nunchaku SVDQ INT4 r32 (34L CUDA Graph) | Tier 1 (Golden) | `512×512` | `3.36 GiB` | `203.9 ms / step` (warm) |
-| Z-Image: ControlNet Union (8-block BF16 + DiT Injection) | Tier 1 (Golden) | `seq = 64` | `2.88 GiB` | `8.60 s` cold (`RMSE=0.544` vs unguided) |
+| Z-Image: Full 10B+ SDK-Only Pipeline (TE+DiT+ControlNet+AE) | Tier 1 (Golden) | `128×128` RGB | `StageOnDemand` | End-to-end verified 100% via `MxEngine.Nodes.Sdk` |
 | **Qwen-Image 2.1 E2E (3D mRoPE + Pure-GPU Euler)** | **Tier 2 (E2E)** | **`256×256` 2-step** | **`16.3 GiB`** | **`19.11 s` cold (`DiT 8.04 s`, `VAE 1.46 s`)** |
-| LongCat-Avatar: Whisper (32L) / UMT5-XXL (24L) | Tier 3 (Kernel) | `seq = 64` | `0.65 / 5.69 GiB` | `15.0 ms` / `11.2 ms` |
+| Wan 2.1 3D Causal VAE (4× Temporal + 8× Spatial) | Tier 3 (Kernel) | `4×16×16 → 13×128×128` | `0.25 GiB` | `334.1 ms` (`RIFF/AVI 671 KB`) |
+| Wan 2.1 3D Causal VAE (Automatic Spatial Tiling) | Tier 3 (Kernel) | `2×90×160 → 5×720×1280` | `0.25 GiB` | `9,065.5 ms` (~1.15 GiB peak act, 0 OOM) |
 | MiniMax-H3: GGUF `Q4_K_M` / FL2VA / SolVAE / BigVGAN | Tier 3 (Kernel) | `seq = 64` | `StageOnDemand` | `5.1 / 51.2 / 7.7 / 4.6 ms` |
 | YuE2: Oobleck 1D Snake Audio VAE (1920×) + SheetSage2 | Tier 3 (Kernel) | `1.0 s` 48 kHz WAV | `3.69 GiB` | `2 s` DiT+VAE smoke (`1.7 ms` SheetSage2) |
 
@@ -96,9 +105,9 @@ cmd /c "call ""C:\Program Files\Microsoft Visual Studio\18\Professional\VC\Auxil
 ```bash
 export PATH=/usr/local/cuda-13.0/bin:$PATH
 export LD_LIBRARY_PATH=/usr/local/cuda-13.0/lib64
-cmake --preset linux-release && cmake --build --preset linux-release --parallel
-./native/build/linux-release/mxengine_native_smoke
-./native/build/linux-release/mxengine_dit_block_test
+cmake --preset linux-release-multiarch && cmake --build --preset linux-release-multiarch --parallel
+./native/build/linux-release-multiarch/mxengine_native_smoke
+./native/build/linux-release-multiarch/mxengine_dit_block_test
 ```
 
 ### 2. Build & Test .NET 8 Solution
@@ -116,19 +125,20 @@ dotnet run --project src/MxEngine.Server/MxEngine.Server.csproj -c Release -- `
   --worker dotnet `
   --worker-args "src/MxEngine.Worker/bin/Release/net8.0/MxEngine.Worker.dll --ipc --native-lib native/build/win-release/mxengine_native.dll --models-dir /path/to/models --tokenizer-dir /path/to/qwen35_tokenizer"
 ```
-Optional security flags: `--api-key <secret>`, `--cors-origin <origin>`, `--max-body-bytes <bytes>`, `--rate-limit-rpm <rpm>`, and Worker plugin flags `--require-plugin-hashes`, `--require-signed-plugins`, `--trusted-plugin-keys <path>`, `--allowed-plugin-permissions <csv>`.
+Optional security flags: `--api-key <secret>`, `--cors-origin <origin>`, `--max-body-bytes <bytes>`, `--rate-limit-rpm <rpm>`, `--isolated-plugins`, and Worker plugin flags `--require-plugin-hashes`, `--require-signed-plugins`, `--trusted-plugin-keys <path>`, `--allowed-plugin-permissions <csv>`, `--require-plugin-license`, `--trusted-license-keys <path>`.
 
-Open **`http://127.0.0.1:8188/`** in your browser to build workflows, import ComfyUI/MxEngine `.json` graphs, and watch live SSE progress updates.
+Open **`http://127.0.0.1:8188/`** in your browser to build workflows, configure API Key authentication via the toolbar lock button if `--api-key` is enabled, import ComfyUI/MxEngine `.json` graphs, and watch live SSE progress updates.
 
 ---
 
 ## Documentation & Governance
 
 - [AGENTS.md](AGENTS.md) — Engineering constraints & architecture rules (enforced by `tests/arch/MxEngine.Tests.Arch`)
+- [docs/audit/remediation-log-caaa0fe.md](docs/audit/remediation-log-caaa0fe.md) — 10-item adversarial audit remediation record (`F01..F10`)
 - [docs/audit/remediation-log-2fc741f.md](docs/audit/remediation-log-2fc741f.md) — 12-item adversarial audit remediation record (`E01..E12`)
 - [docs/audit/remediation-log-3f10044.md](docs/audit/remediation-log-3f10044.md) — 16-item adversarial audit remediation record (`D01..D16`)
 - [docs/audit/remediation-log-b3fb7df.md](docs/audit/remediation-log-b3fb7df.md) — 20-item adversarial audit remediation record
-- [docs/plugin-security-and-multiarch.md](docs/plugin-security-and-multiarch.md) — Plugin isolation/licensing security model & multi-arch CUDA matrix
+- [docs/plugin-security-and-multiarch.md](docs/plugin-security-and-multiarch.md) — Two-tier plugin isolation/licensing security model & multi-arch CUDA matrix
 - [docs/audit/golden-acceptance-criteria.md](docs/audit/golden-acceptance-criteria.md) — 3-tier model maturity & numerical acceptance criteria
 - [docs/model-spec/moss-image.md](docs/model-spec/moss-image.md) — Verified MOSS-Image model specification (`V-01..V-15`)
 - [docs/toolchain.lock.md](docs/toolchain.lock.md) — Pinned SDK, CUDA, and compiler versions
