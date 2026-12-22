@@ -114,6 +114,7 @@ public sealed class ZImageFullDitPlan : IDisposable
         bool enableCudaGraph = true,
         Func<float, ushort[]?>? controlHintProvider = null,
         Action<int, int>? onStepProgress = null,
+        Action<float, IntPtr, int>? controlHintDeviceWriter = null,
         CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
@@ -154,7 +155,7 @@ public sealed class ZImageFullDitPlan : IDisposable
         float[] finalPatchesF32 = RunEulerLoopOnGpuCore(
             _ctx, posGraph, posCapPadded, negGraph, negCapPadded,
             xPatchesF32, sigmas, startStep, actualEnd, cfgScale,
-            controlHintProvider, onStepProgress, cancellationToken);
+            controlHintProvider, controlHintDeviceWriter, onStepProgress, cancellationToken);
         return UnpatchifyFromF32(finalPatchesF32, latentH, latentW);
     }
 
@@ -168,7 +169,8 @@ public sealed class ZImageFullDitPlan : IDisposable
             throw new ArgumentException("capFeatsBf16 length must equal capOriLen * 2560.", nameof(capLen));
     }
 
-    internal static int PadToMultiple(int len, int multiple) =>
+    /// <summary>Pads <paramref name="len"/> up to the nearest multiple of <paramref name="multiple"/>.</summary>
+    public static int PadToMultiple(int len, int multiple) =>
         len + (((-len % multiple) + multiple) % multiple);
 
     internal static ushort[] PadCapFeats(ReadOnlySpan<ushort> capFeatsBf16, int capOriLen, int capPaddedLen)
@@ -266,8 +268,11 @@ public sealed class ZImageFullDitPlan : IDisposable
     {
         IntPtr XPatchesIn { get; }
         IntPtr OutPatches { get; }
+        IntPtr ControlHintIn { get; }
+        int ControlHintElements { get; }
         void SetCaption(ReadOnlySpan<ushort> capPadded);
         void SetControlHint(ReadOnlySpan<ushort> controlHintBf16);
+        void MarkControlHintDirty();
         void RunOnDevice(ReadOnlySpan<ushort> tSin);
     }
 
@@ -283,6 +288,7 @@ public sealed class ZImageFullDitPlan : IDisposable
         int actualEnd,
         float cfgScale,
         Func<float, ushort[]?>? controlHintProvider,
+        Action<float, IntPtr, int>? controlHintDeviceWriter,
         Action<int, int>? onStepProgress,
         CancellationToken cancellationToken)
     {
@@ -306,7 +312,7 @@ public sealed class ZImageFullDitPlan : IDisposable
                 negGraph?.SetCaption(negCapPadded!);
             }
 
-            if (controlHintProvider is null)
+            if (controlHintProvider is null && controlHintDeviceWriter is null)
             {
                 posGraph.SetControlHint(default);
                 if (negGraph is not null && !sameGraphForCfg) negGraph.SetControlHint(default);
@@ -320,7 +326,20 @@ public sealed class ZImageFullDitPlan : IDisposable
                 float dtNeg = -(sigmas[step + 1] - sigma); // Z-Image velocity is v_pred = -model_out
                 ushort[] tSin = ConvRotPlanOps.BuildSinusoidalTimestepBf16((1.0f - sigma) * 1000.0f, dim: 256, maxPeriod: 10000.0f);
 
-                if (controlHintProvider is not null)
+                if (controlHintDeviceWriter is not null)
+                {
+                    // Pure-GPU ControlNet hint write (Audit D07, C-09: zero D2H/H2D round-trip!)
+                    controlHintDeviceWriter(sigma, posGraph.ControlHintIn, posGraph.ControlHintElements);
+                    posGraph.MarkControlHintDirty();
+                    if (negGraph is not null && !sameGraphForCfg)
+                    {
+                        ConvRotPlanOps.Check(
+                            MxNativeMethods.BufCopyD2DAsync(ctx, negGraph.ControlHintIn, posGraph.ControlHintIn, (ulong)posGraph.ControlHintElements * 2UL),
+                            "D2D(CtrlHintNeg)");
+                        negGraph.MarkControlHintDirty();
+                    }
+                }
+                else if (controlHintProvider is not null)
                 {
                     ushort[]? hint = controlHintProvider(sigma);
                     ReadOnlySpan<ushort> hintSpan = hint is not null ? hint : default;
@@ -337,11 +356,8 @@ public sealed class ZImageFullDitPlan : IDisposable
                     IntPtr condOut = posGraph.OutPatches;
                     if (sameGraphForCfg)
                     {
-                        // Save cond BF16 patches into scratch before reusing same compiled graph for uncond
-                        ushort[] tmpCond = new ushort[elemCount];
-                        ConvRotPlanOps.Check(MxNativeMethods.CopySpanD2HAsync<ushort>(ctx, tmpCond, posGraph.OutPatches), "D2H(condSave)");
-                        ConvRotPlanOps.Check(MxNativeMethods.ContextSync(ctx), "Sync(condSave)");
-                        ConvRotPlanOps.Check(MxNativeMethods.CopySpanH2DAsync<ushort>(ctx, dCondScratch, tmpCond), "H2D(condSave)");
+                        // Audit D07 / C-09: pure async GPU D2D copy (zero host sync / zero D2H / zero H2D!)
+                        ConvRotPlanOps.Check(MxNativeMethods.BufCopyD2DAsync(ctx, dCondScratch, posGraph.OutPatches, (ulong)elemCount * 2UL), "D2D(condSave)");
                         condOut = dCondScratch;
                         negGraph.SetCaption(negCapPadded!);
                     }
@@ -696,6 +712,9 @@ public sealed class ZImageFullDitPlan : IDisposable
 
         public IntPtr XPatchesIn => _dXPatches;
         public IntPtr OutPatches => _dOutPatches;
+        public IntPtr ControlHintIn => _dControlHint;
+        public int ControlHintElements => _xLen * HiddenDim;
+        public void MarkControlHintDirty() => _hasNonZeroHint = true;
 
         public void SetCaption(ReadOnlySpan<ushort> capPadded) =>
             ConvRotPlanOps.Check(MxNativeMethods.CopySpanH2DAsync(_ctx, _dCapIn, capPadded), "H2D(capPadded)");

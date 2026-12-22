@@ -226,137 +226,78 @@ public sealed class ZImageControlNetPlan : IDisposable
     }
 
     /// <summary>
-    /// Encodes a real NHWC [0,1] RGB control image into Z-Image ControlNet Union patchified BF16 tokens
-    /// <c>[xPaddedLen, 64]</c> (Audit P0-04: replaces placeholder zero patches with real spatial control features).
+    /// Patchifies a real 16-channel FLUX.1 AE VAE-encoded control latent (<c>NCHW [16, latentH, latentW]</c>)
+    /// into Z-Image ControlNet Union BF16 tokens <c>[xPaddedLen, 64]</c> (Audit D07: replaces fabricated
+    /// RGB/Sobel features with authentic FLUX.1 AE latent encoding).
     /// </summary>
-    public static ushort[] EncodeControlImageToPatches(
-        ReadOnlySpan<float> nhwcRgb01,
-        int imgH,
-        int imgW,
+    public static ushort[] PatchifyControlLatentToBf16(
+        ReadOnlySpan<float> vaeLatent16ChNchw,
         int latentH,
         int latentW)
     {
-        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(imgH);
-        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(imgW);
         if (latentH <= 0 || (latentH & 1) != 0 || latentW <= 0 || (latentW & 1) != 0)
             throw new ArgumentOutOfRangeException(nameof(latentH), "latentH and latentW must be positive even integers.");
-        if (nhwcRgb01.Length < imgH * imgW * 3)
-            throw new ArgumentException("Control image buffer is smaller than imgH * imgW * 3.", nameof(nhwcRgb01));
+        int expected = 16 * latentH * latentW;
+        if (vaeLatent16ChNchw.Length != expected)
+            throw new ArgumentException($"Expected 16x{latentH}x{latentW}={expected} VAE latent floats, got {vaeLatent16ChNchw.Length}.", nameof(vaeLatent16ChNchw));
 
-        // Bilinearly sample control image into [16, latentH, latentW] normalized control channels (RGB, luma, Sobel gx/gy, contrast)
-        float[] ctrlLatent = new float[16 * latentH * latentW];
-        float[] luma = new float[latentH * latentW];
-        float[] rGrid = new float[latentH * latentW];
-        float[] gGrid = new float[latentH * latentW];
-        float[] bGrid = new float[latentH * latentW];
+        return ZImageFullDitPlan.PatchifyToBf16(vaeLatent16ChNchw, latentH, latentW);
+    }
 
-        for (int y = 0; y < latentH; y++)
+    /// <summary>
+    /// Uploads pre-encoded control patches to GPU VRAM once before the sampling loop (Audit D07, C-09).
+    /// </summary>
+    public void SetControlPatches(ReadOnlySpan<ushort> controlPatchesBf16)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        int expected = _seqLen * ZImageFullDitPlan.PatchDim;
+        if (controlPatchesBf16.Length != expected)
+            throw new ArgumentException($"Control patches length {controlPatchesBf16.Length} != expected {expected}.", nameof(controlPatchesBf16));
+        ConvRotPlanOps.Check(MxNativeMethods.CopySpanH2DAsync(_ctx, _dControlPatches, controlPatchesBf16), "H2D(cnPatches)");
+    }
+
+    /// <summary>
+    /// Executes the compiled ControlNet Union CUDA Graph and writes strength-scaled BF16 residual hints
+    /// directly into <paramref name="dHintDst"/> in GPU VRAM using <c>mx_sampler_scale_bf16</c>
+    /// (Audit D07, C-09: ZERO per-step D2H/H2D round-trip and ZERO host scaling loop!).
+    /// </summary>
+    public void ForwardHintsToDevice(ReadOnlySpan<ushort> adalnInputBf16, float strength, IntPtr dHintDst, int dstElements)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        int hintElements = _seqLen * ZImageFullDitPlan.HiddenDim;
+        if (dstElements < hintElements)
+            throw new ArgumentException($"Destination hint buffer ({dstElements} elems) is smaller than {hintElements}.", nameof(dstElements));
+        ConvRotPlanOps.Check(MxNativeMethods.CopySpanH2DAsync(_ctx, _dAdaIn, adalnInputBf16), "H2D(cnAdaIn)");
+        ConvRotPlanOps.Check(MxNativeMethods.PlanRun(_plan), "PlanRun(ZImageCN)");
+        if (MathF.Abs(strength - 1.0f) <= 1e-6f)
         {
-            float sy = (y + 0.5f) * imgH / latentH - 0.5f;
-            int y0 = Math.Clamp((int)MathF.Floor(sy), 0, imgH - 1);
-            int y1 = Math.Clamp(y0 + 1, 0, imgH - 1);
-            float fy = Math.Clamp(sy - y0, 0f, 1f);
-            for (int x = 0; x < latentW; x++)
-            {
-                float sx = (x + 0.5f) * imgW / latentW - 0.5f;
-                int x0 = Math.Clamp((int)MathF.Floor(sx), 0, imgW - 1);
-                int x1 = Math.Clamp(x0 + 1, 0, imgW - 1);
-                float fx = Math.Clamp(sx - x0, 0f, 1f);
-
-                int p00 = (y0 * imgW + x0) * 3;
-                int p01 = (y0 * imgW + x1) * 3;
-                int p10 = (y1 * imgW + x0) * 3;
-                int p11 = (y1 * imgW + x1) * 3;
-
-                float r = (1 - fy) * ((1 - fx) * nhwcRgb01[p00] + fx * nhwcRgb01[p01]) + fy * ((1 - fx) * nhwcRgb01[p10] + fx * nhwcRgb01[p11]);
-                float g = (1 - fy) * ((1 - fx) * nhwcRgb01[p00 + 1] + fx * nhwcRgb01[p01 + 1]) + fy * ((1 - fx) * nhwcRgb01[p10 + 1] + fx * nhwcRgb01[p11 + 1]);
-                float b = (1 - fy) * ((1 - fx) * nhwcRgb01[p00 + 2] + fx * nhwcRgb01[p01 + 2]) + fy * ((1 - fx) * nhwcRgb01[p10 + 2] + fx * nhwcRgb01[p11 + 2]);
-                int idx = y * latentW + x;
-                rGrid[idx] = r * 2f - 1f;
-                gGrid[idx] = g * 2f - 1f;
-                bGrid[idx] = b * 2f - 1f;
-                luma[idx] = (0.299f * r + 0.587f * g + 0.114f * b) * 2f - 1f;
-            }
+            ConvRotPlanOps.Check(MxNativeMethods.BufCopyD2DAsync(_ctx, dHintDst, _dHintOut, (ulong)hintElements * 2UL), "D2D(cnHints)");
         }
-
-        for (int y = 0; y < latentH; y++)
+        else
         {
-            int ym = Math.Max(0, y - 1);
-            int yp = Math.Min(latentH - 1, y + 1);
-            for (int x = 0; x < latentW; x++)
-            {
-                int xm = Math.Max(0, x - 1);
-                int xp = Math.Min(latentW - 1, x + 1);
-                int idx = y * latentW + x;
-                float gx = luma[y * latentW + xp] - luma[y * latentW + xm];
-                float gy = luma[yp * latentW + x] - luma[ym * latentW + x];
-                float mag = MathF.Sqrt(gx * gx + gy * gy);
-                float r = rGrid[idx], g = gGrid[idx], b = bGrid[idx], l = luma[idx];
-                float[] ch =
-                [
-                    r, g, b, l, gx, gy, mag, r - g,
-                    g - b, b - r, l * l, gx * gy, MathF.Abs(gx), MathF.Abs(gy), (r + b) * 0.5f, 1.0f - mag
-                ];
-                for (int c = 0; c < 16; c++)
-                {
-                    ctrlLatent[(c * latentH + y) * latentW + x] = ch[c];
-                }
-            }
+            ConvRotPlanOps.Check(MxNativeMethods.SamplerScaleBf16(_ctx, _dHintOut, dHintDst, strength, hintElements), "ScaleBf16(cnHints)");
         }
-
-        int hTok = latentH / 2;
-        int wTok = latentW / 2;
-        int xOriLen = hTok * wTok;
-        int xPadLen = ((-xOriLen % ZImageFullDitPlan.SeqMultiOf) + ZImageFullDitPlan.SeqMultiOf) % ZImageFullDitPlan.SeqMultiOf;
-        int xPaddedLen = xOriLen + xPadLen;
-
-        ushort[] patches = new ushort[xPaddedLen * ZImageFullDitPlan.PatchDim];
-        for (int ht = 0; ht < hTok; ht++)
-        {
-            for (int wt = 0; wt < wTok; wt++)
-            {
-                int dstBase = (ht * wTok + wt) * ZImageFullDitPlan.PatchDim;
-                int pIdx = 0;
-                for (int ph = 0; ph < 2; ph++)
-                {
-                    int r = ht * 2 + ph;
-                    for (int pw = 0; pw < 2; pw++)
-                    {
-                        int col = wt * 2 + pw;
-                        for (int c = 0; c < 16; c++)
-                        {
-                            patches[dstBase + pIdx++] = ConvRotPlanOps.FloatToBf16(ctrlLatent[(c * latentH + r) * latentW + col]);
-                        }
-                    }
-                }
-            }
-        }
-        for (int p = 0; p < xPadLen; p++)
-            Array.Copy(patches, (xOriLen - 1) * ZImageFullDitPlan.PatchDim, patches, (xOriLen + p) * ZImageFullDitPlan.PatchDim, ZImageFullDitPlan.PatchDim);
-        return patches;
     }
 
     /// <summary>Executes the compiled ControlNet Union branch and returns BF16 residual hints <c>[seqLen, 3840]</c>.</summary>
     public ushort[] ForwardHints(ReadOnlySpan<ushort> controlPatchesBf16, ReadOnlySpan<ushort> adalnInputBf16) =>
         ForwardHintsScaled(controlPatchesBf16, adalnInputBf16, strength: 1.0f);
 
-    /// <summary>Executes the compiled ControlNet Union branch and scales residual hints by <paramref name="strength"/>.</summary>
+    /// <summary>Executes the compiled ControlNet Union branch with GPU-side scaling and returns BF16 residual hints.</summary>
     public ushort[] ForwardHintsScaled(ReadOnlySpan<ushort> controlPatchesBf16, ReadOnlySpan<ushort> adalnInputBf16, float strength)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        ConvRotPlanOps.Check(MxNativeMethods.CopySpanH2DAsync(_ctx, _dControlPatches, controlPatchesBf16), "H2D(cnPatches)");
+        SetControlPatches(controlPatchesBf16);
         ConvRotPlanOps.Check(MxNativeMethods.CopySpanH2DAsync(_ctx, _dAdaIn, adalnInputBf16), "H2D(cnAdaIn)");
         ConvRotPlanOps.Check(MxNativeMethods.PlanRun(_plan), "PlanRun(ZImageCN)");
-        ushort[] hints = new ushort[_seqLen * ZImageFullDitPlan.HiddenDim];
-        ConvRotPlanOps.Check(MxNativeMethods.CopySpanD2HAsync<ushort>(_ctx, hints, _dHintOut), "D2H(cnHints)");
-        ConvRotPlanOps.Check(MxNativeMethods.ContextSync(_ctx), "ContextSync(ZImageCN)");
+        int count = _seqLen * ZImageFullDitPlan.HiddenDim;
         if (MathF.Abs(strength - 1.0f) > 1e-6f)
         {
-            for (int i = 0; i < hints.Length; i++)
-            {
-                hints[i] = ConvRotPlanOps.FloatToBf16(ConvRotPlanOps.Bf16ToFloat(hints[i]) * strength);
-            }
+            ConvRotPlanOps.Check(MxNativeMethods.SamplerScaleBf16(_ctx, _dHintOut, _dHintOut, strength, count), "ScaleBf16(cnHintsInPlace)");
         }
+        ushort[] hints = new ushort[count];
+        ConvRotPlanOps.Check(MxNativeMethods.CopySpanD2HAsync<ushort>(_ctx, hints, _dHintOut), "D2H(cnHints)");
+        ConvRotPlanOps.Check(MxNativeMethods.ContextSync(_ctx), "ContextSync(ZImageCN)");
         return hints;
     }
 

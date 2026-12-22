@@ -144,6 +144,7 @@ public sealed class ZImageNunchakuSvdqPlan : IDisposable
         bool enableCudaGraph = true,
         Func<float, ushort[]?>? controlHintProvider = null,
         Action<int, int>? onStepProgress = null,
+        Action<float, IntPtr, int>? controlHintDeviceWriter = null,
         CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
@@ -184,7 +185,7 @@ public sealed class ZImageNunchakuSvdqPlan : IDisposable
         float[] finalPatchesF32 = ZImageFullDitPlan.RunEulerLoopOnGpuCore(
             _ctx, posGraph, posCapPadded, negGraph, negCapPadded,
             xPatchesF32, sigmas, startStep, actualEnd, cfgScale,
-            controlHintProvider, onStepProgress, cancellationToken);
+            controlHintProvider, controlHintDeviceWriter, onStepProgress, cancellationToken);
         return ZImageFullDitPlan.UnpatchifyFromF32(finalPatchesF32, latentH, latentW);
     }
 
@@ -502,6 +503,9 @@ public sealed class ZImageNunchakuSvdqPlan : IDisposable
 
         public IntPtr XPatchesIn => _dXPatches;
         public IntPtr OutPatches => _dOutPatches;
+        public IntPtr ControlHintIn => _dControlHint;
+        public int ControlHintElements => _xLen * ZImageFullDitPlan.HiddenDim;
+        public void MarkControlHintDirty() => _hasNonZeroHint = true;
 
         public void SetCaption(ReadOnlySpan<ushort> capPadded) =>
             ConvRotPlanOps.Check(MxNativeMethods.CopySpanH2DAsync(_ctx, _dCapIn, capPadded), "H2D(capIn)");

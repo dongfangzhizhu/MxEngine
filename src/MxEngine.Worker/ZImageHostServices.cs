@@ -42,9 +42,9 @@ internal static class ZImageHostService
                 $"Z-Image expects 16-channel latents (FLUX.1 AE), got {targetLatent.Format.Channels} channels.");
         }
 
-        // Audit P0-04: real ControlNet Union per-step residual injection into Z-Image DiT.
+        // Audit D07: real FLUX.1 AE VAE encoding + pure-GPU ControlNet Union residual injection (zero D2H/H2D per step!).
         ZImageControlNetPlan? controlNet = null;
-        Func<float, ushort[]>? controlHintProvider = null;
+        Action<float, IntPtr, int>? controlHintDeviceWriter = null;
         try
         {
             if (MossImageHostServices.TryGetModifierString(wrappedModel, "controlnet_patch_path", out string? cnPath) &&
@@ -57,7 +57,7 @@ internal static class ZImageHostService
 
                 float strength = MossImageHostServices.TryGetModifierFloat(wrappedModel, "controlnet_strength", out float s)
                     ? s
-                    : 1.0f;
+                    : (MossImageHostServices.TryGetModifierFloat(wrappedModel, "control_strength", out float s2) ? s2 : 1.0f);
 
                 if (MathF.Abs(strength) > 1e-6f)
                 {
@@ -67,26 +67,43 @@ internal static class ZImageHostService
                         throw new InvalidOperationException(
                             "Z-Image ControlNet Union requires a non-null control_image (ImagePayload); silent zero-input fallback is prohibited (AGENTS.md C-18).");
                     }
+                    if (!MossImageHostServices.TryGetModifierObject(wrappedModel, "control_vae", out object? rawVae) ||
+                        rawVae is not IVaeHandle controlVae)
+                    {
+                        throw new InvalidOperationException(
+                            "Z-Image ControlNet Union requires a real FLUX.1 AE VAE handle ('control_vae') to encode control_image into 16-channel latents (Audit D07, C-18).");
+                    }
+
+                    int targetImgH = latH * 8;
+                    int targetImgW = latW * 8;
+                    ImagePayload alignedImage = (controlImage.Height == targetImgH && controlImage.Width == targetImgW)
+                        ? controlImage
+                        : ResizeImageBilinear(controlImage, targetImgH, targetImgW);
+
+                    LatentPayload encodedCtrl = controlVae.Encode(alignedImage);
+                    if (encodedCtrl.Format.Channels != 16 || encodedCtrl.Height != latH || encodedCtrl.Width != latW)
+                    {
+                        throw new InvalidOperationException(
+                            $"ControlNet VAE produced latent [{encodedCtrl.Format.Channels},{encodedCtrl.Height},{encodedCtrl.Width}], expected [16,{latH},{latW}].");
+                    }
 
                     int hTok = Math.Max(1, latH / 2);
                     int wTok = Math.Max(1, latW / 2);
                     int imgTok = hTok * wTok;
-                    int paddedImgTok = TokenLengthBucketer.Bucketize(imgTok);
+                    int paddedImgTok = ZImageFullDitPlan.PadToMultiple(imgTok, ZImageFullDitPlan.SeqMultiOf);
 
                     controlNet = ZImageControlNetPlan.LoadAndCompileForGrid(
                         ctx, cnPath, hTok, wTok, paddedSeqLen: paddedImgTok, enableCudaGraph: true);
 
-                    ushort[] controlPatches = ZImageControlNetPlan.EncodeControlImageToPatches(
-                        controlImage.DataNhwc, controlImage.Height, controlImage.Width, latH, latW);
-                    ushort[] paddedPatches = new ushort[paddedImgTok * ZImageFullDitPlan.PatchDim];
-                    Array.Copy(controlPatches, paddedPatches, Math.Min(controlPatches.Length, paddedPatches.Length));
+                    ushort[] controlPatches = ZImageControlNetPlan.PatchifyControlLatentToBf16(encodedCtrl.Data, latH, latW);
+                    controlNet.SetControlPatches(controlPatches);
 
                     ZImageControlNetPlan cnRef = controlNet;
-                    controlHintProvider = sigma =>
+                    controlHintDeviceWriter = (sigma, dHintDst, dstElems) =>
                     {
-                        float t = sigma * 1000.0f;
+                        float t = (1.0f - sigma) * 1000.0f;
                         ushort[] adaln = ConvRotPlanOps.BuildSinusoidalTimestepBf16(t, dim: 256);
-                        return cnRef.ForwardHintsScaled(paddedPatches, adaln, strength);
+                        cnRef.ForwardHintsToDevice(adaln, strength, dHintDst, dstElems);
                     };
                 }
             }
@@ -108,7 +125,7 @@ internal static class ZImageHostService
                     seed,
                     addNoise: true,
                     enableCudaGraph: true,
-                    controlHintProvider: controlHintProvider,
+                    controlHintDeviceWriter: controlHintDeviceWriter,
                     cancellationToken: cancellationToken),
                 ZImageNunchakuDitModelHandle nunchakuHandle => ZImageSampling.SampleEuler(
                     nunchakuHandle.Plan,
@@ -125,7 +142,7 @@ internal static class ZImageHostService
                     seed,
                     addNoise: true,
                     enableCudaGraph: true,
-                    controlHintProvider: controlHintProvider,
+                    controlHintDeviceWriter: controlHintDeviceWriter,
                     cancellationToken: cancellationToken),
                 _ => throw new InvalidOperationException($"Unsupported Z-Image handle type: {baseZImageHandle.GetType().Name}"),
             };
@@ -141,6 +158,39 @@ internal static class ZImageHostService
         {
             controlNet?.Dispose();
         }
+    }
+
+    private static ImagePayload ResizeImageBilinear(ImagePayload src, int dstH, int dstW)
+    {
+        float[] dst = new float[dstH * dstW * 3];
+        int srcH = src.Height, srcW = src.Width;
+        for (int y = 0; y < dstH; y++)
+        {
+            float sy = (y + 0.5f) * srcH / dstH - 0.5f;
+            int y0 = Math.Clamp((int)MathF.Floor(sy), 0, srcH - 1);
+            int y1 = Math.Clamp(y0 + 1, 0, srcH - 1);
+            float fy = Math.Clamp(sy - y0, 0f, 1f);
+            for (int x = 0; x < dstW; x++)
+            {
+                float sx = (x + 0.5f) * srcW / dstW - 0.5f;
+                int x0 = Math.Clamp((int)MathF.Floor(sx), 0, srcW - 1);
+                int x1 = Math.Clamp(x0 + 1, 0, srcW - 1);
+                float fx = Math.Clamp(sx - x0, 0f, 1f);
+
+                int p00 = (y0 * srcW + x0) * 3;
+                int p01 = (y0 * srcW + x1) * 3;
+                int p10 = (y1 * srcW + x0) * 3;
+                int p11 = (y1 * srcW + x1) * 3;
+                int d = (y * dstW + x) * 3;
+                for (int c = 0; c < 3; c++)
+                {
+                    dst[d + c] =
+                        (1 - fy) * ((1 - fx) * src.DataNhwc[p00 + c] + fx * src.DataNhwc[p01 + c]) +
+                        fy * ((1 - fx) * src.DataNhwc[p10 + c] + fx * src.DataNhwc[p11 + c]);
+                }
+            }
+        }
+        return new ImagePayload(src.BatchSize, dstH, dstW, dst);
     }
 }
 
@@ -281,13 +331,14 @@ internal sealed class Qwen3TextEncoderHandle : ITextEncoderHandle, IDisposable
     }
 }
 
-/// <summary>Production GPU-backed FLUX.1 AE (<c>ae.safetensors</c>) VAE handle wrapping <see cref="Flux1AeDecoderPlan"/>.</summary>
+/// <summary>Production GPU-backed FLUX.1 AE (<c>ae.safetensors</c>) VAE handle supporting both Encode and Decode (Audit D07).</summary>
 internal sealed class Flux1AeVaeHandle : IVaeHandle, IDisposable
 {
     private readonly MxContextHandle _ctx;
     private readonly string _filePath;
     private ResidentWeightStore? _weights;
     private readonly BoundedLruCache<(int H, int W), Flux1AeDecoderPlan> _decoderCache = new(2);
+    private readonly BoundedLruCache<(int H, int W), Flux1AeEncoderPlan> _encoderCache = new(2);
     private bool _disposed;
 
     public Flux1AeVaeHandle(MxContextHandle ctx, string filePath)
@@ -299,27 +350,49 @@ internal sealed class Flux1AeVaeHandle : IVaeHandle, IDisposable
 
     public string Fingerprint { get; }
 
+    private ResidentWeightStore EnsureWeights() =>
+        _weights ??= ResidentWeightStore.LoadFromSafeTensors(
+            _ctx,
+            _filePath,
+            tensorFilter: k => k.StartsWith("decoder.", StringComparison.Ordinal) || k.StartsWith("encoder.", StringComparison.Ordinal));
+
     public ImagePayload Decode(LatentPayload latent)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentNullException.ThrowIfNull(latent);
-        _weights ??= ResidentWeightStore.LoadFromSafeTensors(
-            _ctx, _filePath, tensorFilter: k => k.StartsWith("decoder.", StringComparison.Ordinal));
+        ResidentWeightStore weights = EnsureWeights();
         Flux1AeDecoderPlan plan = _decoderCache.GetOrAdd(
             (latent.Height, latent.Width),
-            key => Flux1AeDecoderPlan.Compile(_ctx, _weights, key.H, key.W, enableCudaGraph: true));
+            key => Flux1AeDecoderPlan.Compile(_ctx, weights, key.H, key.W, enableCudaGraph: true));
         float[] rgb = plan.Decode(latent.Data);
         return new ImagePayload(latent.BatchSize, plan.ImageHeight, plan.ImageWidth, rgb);
     }
 
-    public LatentPayload Encode(ImagePayload image) =>
-        throw new NotSupportedException("Flux1AeVaeHandle currently implements Decode; Encode is tracked for Img2Img.");
+    public LatentPayload Encode(ImagePayload image)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentNullException.ThrowIfNull(image);
+        ResidentWeightStore weights = EnsureWeights();
+        Flux1AeEncoderPlan plan = _encoderCache.GetOrAdd(
+            (image.Height, image.Width),
+            key => Flux1AeEncoderPlan.Compile(_ctx, weights, key.H, key.W, enableCudaGraph: true));
+        float[] latent = plan.Encode(image.DataNhwc);
+        var format = new LatentFormatInfo(
+            "z_image_flux1_ae",
+            Channels: 16,
+            SpatialDownsampleFactor: 8,
+            HasTemporalDimension: false,
+            ScaleFactor: Flux1AeDecoderPlan.DefaultScalingFactor,
+            ShiftFactor: Flux1AeDecoderPlan.DefaultShiftFactor);
+        return new LatentPayload(format, image.BatchSize, plan.LatentHeight, plan.LatentWidth, latent);
+    }
 
     public void Dispose()
     {
         if (_disposed) return;
         _disposed = true;
         _decoderCache.Dispose();
+        _encoderCache.Dispose();
         _weights?.Dispose();
         _weights = null;
     }

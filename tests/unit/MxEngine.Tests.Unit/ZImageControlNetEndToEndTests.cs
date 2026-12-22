@@ -127,19 +127,76 @@ public sealed class ZImageControlNetEndToEndTests
     }
 
     [Fact]
-    public void ZImageControlNetUnion_RealWeights_InjectsControlHintsIntoZImageDit_ChangingLatentOutput()
+    public void Flux1AeEncoderAndDecoder_RealWeights_RoundTripReconstructsImageWithHighPsnr()
     {
-        // Audit P0-04 regression test: prove ControlNet hints are genuinely injected into the Z-Image DiT
-        // residual stream during pure-GPU sampling (not discarded), and that distinct control images produce
-        // distinct guided latents.
+        // Audit D07: verify the real FLUX.1 AE encoder (ae.safetensors encoder.*) reconstructs
+        // images faithfully through Flux1AeDecoderPlan on RTX 4090!
+        string? aePath = GpuTestSupport.ResolveModelFile("ComfyUI_Z-Image-V6/ComfyUI/models/vae", "ae.safetensors");
+        if (aePath is null)
+        {
+            if (GpuTestSupport.RequireWeights) Assert.Fail("ae.safetensors missing.");
+            _output.WriteLine("Skipping FLUX.1 AE Encoder round-trip GPU test: ae.safetensors not present.");
+            return;
+        }
+
+        using MxContextHandle ctx = CreateContext();
+        using ResidentWeightStore weights = ResidentWeightStore.LoadFromSafeTensors(ctx, aePath);
+        const int imgH = 128, imgW = 128;
+        float[] src = new float[imgH * imgW * 3];
+        for (int y = 0; y < imgH; y++)
+        {
+            for (int x = 0; x < imgW; x++)
+            {
+                int idx = (y * imgW + x) * 3;
+                float u = x / (float)(imgW - 1);
+                float v = y / (float)(imgH - 1);
+                src[idx] = 0.2f + 0.6f * u;
+                src[idx + 1] = 0.2f + 0.6f * v;
+                src[idx + 2] = 0.5f + 0.3f * MathF.Sin(u * MathF.PI * 2f) * MathF.Cos(v * MathF.PI * 2f);
+            }
+        }
+
+        using Flux1AeEncoderPlan enc = Flux1AeEncoderPlan.Compile(ctx, weights, imgH, imgW, enableCudaGraph: true);
+        using Flux1AeDecoderPlan dec = Flux1AeDecoderPlan.Compile(ctx, weights, enc.LatentHeight, enc.LatentWidth, enableCudaGraph: true);
+        float[] lat = enc.Encode(src);
+        float[] recon = dec.Decode(lat);
+
+        Assert.Equal(16 * (imgH / 8) * (imgW / 8), lat.Length);
+        Assert.Equal(src.Length, recon.Length);
+
+        double mse = 0, dot = 0, n1 = 0, n2 = 0;
+        for (int i = 0; i < src.Length; i++)
+        {
+            Assert.True(float.IsFinite(recon[i]));
+            double d = src[i] - recon[i];
+            mse += d * d;
+            dot += src[i] * recon[i];
+            n1 += src[i] * src[i];
+            n2 += recon[i] * recon[i];
+        }
+        mse /= src.Length;
+        double psnr = 10.0 * Math.Log10(1.0 / Math.Max(mse, 1e-12));
+        double cos = dot / (Math.Sqrt(n1) * Math.Sqrt(n2));
+        _output.WriteLine($"[FLUX.1 AE Encode->Decode RoundTrip 128x128] PSNR={psnr:F2} dB, cos={cos:F6}");
+        Assert.True(psnr >= 26.0, $"FLUX.1 AE round-trip PSNR too low: {psnr:F2} dB");
+        Assert.True(cos >= 0.995, $"FLUX.1 AE round-trip cosine too low: {cos:F6}");
+    }
+
+    [Fact]
+    public void ZImageControlNetUnion_RealWeights_InjectsVaeEncodedControlHintsOnPureGpu_ChangingLatentOutput()
+    {
+        // Audit D07 regression test: prove ControlNet encodes control images with REAL FLUX.1 AE VAE
+        // (ae.safetensors) and writes scaled hints directly into DiT VRAM via pure-GPU ForwardHintsToDevice
+        // (zero fabricated Sobel channels, zero per-step D2H/H2D copy).
         string? cnPath = ResolveControlNetPath();
         string? ditPath = GpuTestSupport.ResolveModelFile(
             "ComfyUI_Z-Image-Nunchaku/ComfyUI/models/diffusion_models",
             "svdq-int4_r32-z-image-turbo.safetensors");
-        if (cnPath is null || ditPath is null)
+        string? aePath = GpuTestSupport.ResolveModelFile("ComfyUI_Z-Image-V6/ComfyUI/models/vae", "ae.safetensors");
+        if (cnPath is null || ditPath is null || aePath is null)
         {
-            if (GpuTestSupport.RequireWeights) Assert.Fail("Z-Image ControlNet or Nunchaku DiT weights missing.");
-            _output.WriteLine("Skipping Z-Image ControlNet residual injection GPU test: weights not present.");
+            if (GpuTestSupport.RequireWeights) Assert.Fail("Z-Image ControlNet, Nunchaku DiT, or ae.safetensors weights missing.");
+            _output.WriteLine("Skipping Z-Image ControlNet pure-GPU residual injection test: weights not present.");
             return;
         }
 
@@ -147,13 +204,13 @@ public sealed class ZImageControlNetEndToEndTests
         const int latH = 16, latW = 16; // 128x128 image -> 8x8 patch tokens = 64
         const int imgH = 128, imgW = 128;
         int hTok = latH / 2, wTok = latW / 2;
-        int paddedTok = TokenLengthBucketer.Bucketize(hTok * wTok);
+        int paddedTok = ZImageFullDitPlan.PadToMultiple(hTok * wTok, ZImageFullDitPlan.SeqMultiOf);
 
         float[] emptyLat = new float[16 * latH * latW];
         ushort[] cap = new ushort[16 * 2560];
         for (int i = 0; i < cap.Length; i++) cap[i] = ConvRotPlanOps.FloatToBf16(MathF.Cos(i * 0.013f) * 0.1f);
 
-        // Two contrasting structural control images: horizontal split vs checkerboard
+        // Two contrasting structural control images encoded by the REAL FLUX.1 AE VAE Encoder!
         float[] imgA = new float[imgH * imgW * 3];
         float[] imgB = new float[imgH * imgW * 3];
         for (int y = 0; y < imgH; y++)
@@ -168,8 +225,14 @@ public sealed class ZImageControlNetEndToEndTests
             }
         }
 
-        ushort[] patchesA = ZImageControlNetPlan.EncodeControlImageToPatches(imgA, imgH, imgW, latH, latW);
-        ushort[] patchesB = ZImageControlNetPlan.EncodeControlImageToPatches(imgB, imgH, imgW, latH, latW);
+        ushort[] patchesA;
+        ushort[] patchesB;
+        using (ResidentWeightStore aeWeights = ResidentWeightStore.LoadFromSafeTensors(ctx, aePath, tensorFilter: k => k.StartsWith("encoder.", StringComparison.Ordinal)))
+        using (Flux1AeEncoderPlan aeEnc = Flux1AeEncoderPlan.Compile(ctx, aeWeights, imgH, imgW, enableCudaGraph: true))
+        {
+            patchesA = ZImageControlNetPlan.PatchifyControlLatentToBf16(aeEnc.Encode(imgA), latH, latW);
+            patchesB = ZImageControlNetPlan.PatchifyControlLatentToBf16(aeEnc.Encode(imgB), latH, latW);
+        }
 
         using var dit = ZImageNunchakuSvdqPlan.LoadFromSafeTensors(ctx, ditPath);
         using var cn = ZImageControlNetPlan.LoadAndCompileForGrid(ctx, cnPath, hTok, wTok, paddedTok, enableCudaGraph: true);
@@ -178,15 +241,19 @@ public sealed class ZImageControlNetEndToEndTests
             dit, emptyLat, latH, latW, cap, 16, cap, 16, steps: 2, cfgScale: 1.0f, shift: 3.0f, seed: 42,
             addNoise: true, enableCudaGraph: true);
 
+        cn.SetControlPatches(patchesA);
         float[] guidedA = ZImageSampling.SampleEuler(
             dit, emptyLat, latH, latW, cap, 16, cap, 16, steps: 2, cfgScale: 1.0f, shift: 3.0f, seed: 42,
             addNoise: true, enableCudaGraph: true,
-            controlHintProvider: sigma => cn.ForwardHintsScaled(patchesA, ConvRotPlanOps.BuildSinusoidalTimestepBf16(sigma * 1000f, 256), 0.8f));
+            controlHintDeviceWriter: (sigma, dHint, elems) =>
+                cn.ForwardHintsToDevice(ConvRotPlanOps.BuildSinusoidalTimestepBf16((1.0f - sigma) * 1000f, 256), 0.8f, dHint, elems));
 
+        cn.SetControlPatches(patchesB);
         float[] guidedB = ZImageSampling.SampleEuler(
             dit, emptyLat, latH, latW, cap, 16, cap, 16, steps: 2, cfgScale: 1.0f, shift: 3.0f, seed: 42,
             addNoise: true, enableCudaGraph: true,
-            controlHintProvider: sigma => cn.ForwardHintsScaled(patchesB, ConvRotPlanOps.BuildSinusoidalTimestepBf16(sigma * 1000f, 256), 0.8f));
+            controlHintDeviceWriter: (sigma, dHint, elems) =>
+                cn.ForwardHintsToDevice(ConvRotPlanOps.BuildSinusoidalTimestepBf16((1.0f - sigma) * 1000f, 256), 0.8f, dHint, elems));
 
         double diffA = 0, diffAB = 0;
         for (int i = 0; i < unguided.Length; i++)
@@ -197,7 +264,7 @@ public sealed class ZImageControlNetEndToEndTests
         }
         double rmseA = Math.Sqrt(diffA / unguided.Length);
         double rmseAB = Math.Sqrt(diffAB / unguided.Length);
-        _output.WriteLine($"[ControlNet Injection Verified] RMSE(guidedA vs unguided)={rmseA:F5}, RMSE(guidedA vs guidedB)={rmseAB:F5}");
+        _output.WriteLine($"[FLUX.1 AE + Pure-GPU ControlNet Injection Verified] RMSE(guidedA vs unguided)={rmseA:F5}, RMSE(guidedA vs guidedB)={rmseAB:F5}");
         Assert.True(rmseA > 1e-3, $"ControlNet had no measurable effect on Z-Image DiT output (RMSE={rmseA:E3}).");
         Assert.True(rmseAB > 1e-4, $"Distinct control images produced indistinguishable outputs (RMSE={rmseAB:E3}).");
     }

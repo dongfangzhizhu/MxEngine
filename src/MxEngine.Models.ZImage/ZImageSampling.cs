@@ -68,13 +68,14 @@ public static class ZImageSampling
         bool enableCudaGraph = true,
         Func<float, ushort[]?>? controlHintProvider = null,
         Action<int, int>? onStepProgress = null,
+        Action<float, IntPtr, int>? controlHintDeviceWriter = null,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(dit);
         return dit.SampleEulerOnGpu(
             initialLatent, latentH, latentW, posCapBf16, posCapLen, negCapBf16, negCapLen,
             steps, cfgScale, shift, seed, addNoise, startStep, endStep, enableCudaGraph,
-            controlHintProvider, onStepProgress, cancellationToken);
+            controlHintProvider, onStepProgress, controlHintDeviceWriter, cancellationToken);
     }
 
     /// <summary>
@@ -100,12 +101,13 @@ public static class ZImageSampling
         bool enableCudaGraph = true,
         Func<float, ushort[]?>? controlHintProvider = null,
         Action<int, int>? onStepProgress = null,
+        Action<float, IntPtr, int>? controlHintDeviceWriter = null,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(dit);
         return dit.SampleEulerOnGpu(
             initialLatent, latentH, latentW, posCapBf16, posCapLen, negCapBf16, negCapLen,
             steps, cfgScale, shift, seed, addNoise, startStep, endStep, enableCudaGraph,
-            controlHintProvider, onStepProgress, cancellationToken);
+            controlHintProvider, onStepProgress, controlHintDeviceWriter, cancellationToken);
     }
 }

@@ -67,20 +67,18 @@ internal sealed class YuE2AudioVaeHandle : IVaeHandle, IAudioVaeHandle, IDisposa
 }
 
 /// <summary>
-/// GPU-backed SheetSage2 BF16 audio feature encoder handle wrapping <see cref="SheetSage2Plan"/>.
-/// Intentionally does NOT implement <see cref="IMusicNotationEncoder"/> until autoregressive ABC decoding is wired
-/// (Audit P0-03: zero hardcoded placeholder ABC scores).
+/// Honest SheetSage2 handle stub (Audit D11, P0-03, C-18): refuses to feed raw PCM modulo into a Transformer
+/// hidden dimension and fails explicitly until a real Jukebox-5B audio feature frontend + full encoder-decoder
+/// autoregressive ABC transcriber is implemented.
 /// </summary>
 internal sealed class SheetSage2AudioEncoderHandle : IAudioEncoderHandle, IDisposable
 {
-    private readonly MxContextHandle _ctx;
     private readonly string _filePath;
-    private SheetSage2Plan? _plan;
     private bool _disposed;
 
     public SheetSage2AudioEncoderHandle(MxContextHandle ctx, string filePath)
     {
-        _ctx = ctx;
+        ArgumentNullException.ThrowIfNull(ctx);
         _filePath = filePath;
         Fingerprint = ModelFamilyDetector.ComputeFileFingerprint(filePath);
     }
@@ -91,24 +89,13 @@ internal sealed class SheetSage2AudioEncoderHandle : IAudioEncoderHandle, IDispo
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentNullException.ThrowIfNull(audio);
-        const int seqLen = 64;
-        _plan ??= SheetSage2Plan.Create(_ctx, _filePath, seqLen: seqLen, enableCudaGraph: true);
-        ushort[] features = new ushort[seqLen * SheetSage2Plan.HiddenDim];
-        float[] samples = audio.SamplesInterleaved;
-        for (int i = 0; i < features.Length; i++)
-        {
-            float v = samples.Length > 0 ? samples[i % samples.Length] : 0.0f;
-            features[i] = ConvRotPlanOps.FloatToBf16(v);
-        }
-        float[] encoded = _plan.Forward(features);
-        return new AudioConditioningPayload(seqLen, SheetSage2Plan.HiddenDim, encoded);
+        throw new NotSupportedException(
+            $"SheetSage2 audio encoding ('{Path.GetFileName(_filePath)}') requires a Jukebox-5B 4800-dim audio " +
+            "feature frontend and full encoder-decoder execution; raw PCM modulo stuffing is prohibited (AGENTS.md C-18, Audit D11).");
     }
 
     public void Dispose()
     {
-        if (_disposed) return;
         _disposed = true;
-        _plan?.Dispose();
-        _plan = null;
     }
 }

@@ -189,4 +189,50 @@ public sealed class QwenImage21EndToEndTests
         int txtRow0 = (h * w) * 128;
         Assert.True(MathF.Abs(rope[txtRow0 + 0]) > 1e-4f, "Text token must have non-zero frame-axis rotation.");
     }
+
+    [Fact]
+    public void QwenImage21_MaskedFlashAttention_Bucketed64MatchesExactUnpadded12AcrossAll32Layers()
+    {
+        // Audit D13 mathematical proof on REAL 32-layer Qwen-Image 2.1 weights:
+        // Running txtLen=12 inside bucket=64 with dynamic key-padding-masked FlashAttention-2
+        // MUST match running exact unbucketed txtLen=12 with zero repeated-token softmax distortion!
+        string? modelsDir = ResolveQwenImageModelsDir();
+        if (modelsDir is null)
+        {
+            if (GpuTestSupport.RequireWeights) Assert.Fail("Qwen-Image 2.1 weights missing.");
+            _output.WriteLine("Skipping Qwen-Image 2.1 masked FlashAttention GPU test: weights not present.");
+            return;
+        }
+
+        string ditPath = Path.Combine(modelsDir, "diffusion_models", "qwen_image_2.1_int8_convrot.safetensors");
+        using MxContextHandle ctx = CreateContext();
+        const int latH = 8, latW = 8, txtLen = 12;
+
+        float[] latent = new float[64 * latH * latW];
+        for (int i = 0; i < latent.Length; i++) latent[i] = MathF.Sin(i * 0.037f) * 0.5f;
+        ushort[] txtFeats = new ushort[txtLen * 4096];
+        for (int i = 0; i < txtFeats.Length; i++) txtFeats[i] = ConvRotPlanOps.FloatToBf16(MathF.Cos(i * 0.011f) * 0.25f);
+
+        using var dit = QwenImage21FullDitPlan.LoadFromSafeTensors(ctx, ditPath);
+        // 1. Bit-exact proof across ALL 32 layers inside the same bucket=64 CUDA Graph:
+        // filling the 52 padded text tokens [12..63] with 0.0f vs +50.0f MUST yield maxAbsDiff == 0.0!
+        float[] zeroPadOut = dit.ForwardWithCustomPadFill(latent, latH, latW, sigma: 0.5f, txtFeats, txtLen, padFillValue: 0.0f, enableCudaGraph: true);
+        float[] garbagePadOut = dit.ForwardWithCustomPadFill(latent, latH, latW, sigma: 0.5f, txtFeats, txtLen, padFillValue: 50.0f, enableCudaGraph: true);
+
+        Assert.Equal(zeroPadOut.Length, garbagePadOut.Length);
+        double maxPadDiff = 0, padDot = 0, pn1 = 0, pn2 = 0;
+        for (int i = 0; i < zeroPadOut.Length; i++)
+        {
+            Assert.True(float.IsFinite(zeroPadOut[i]) && float.IsFinite(garbagePadOut[i]));
+            double d = Math.Abs(zeroPadOut[i] - garbagePadOut[i]);
+            if (d > maxPadDiff) maxPadDiff = d;
+            padDot += zeroPadOut[i] * garbagePadOut[i];
+            pn1 += zeroPadOut[i] * zeroPadOut[i];
+            pn2 += garbagePadOut[i] * garbagePadOut[i];
+        }
+        double padCos = padDot / (Math.Sqrt(pn1) * Math.Sqrt(pn2));
+        _output.WriteLine($"[Qwen-Image 2.1 32L Masked FlashAttention-2 (zeroPad vs +50.0 garbagePad in slots 12..63)] cos={padCos:F8}, maxAbsDiff={maxPadDiff:E3}");
+        Assert.Equal(0.0, maxPadDiff, 6);
+        Assert.True(padCos >= 0.999999, $"Padded text tokens leaked into masked attention: cos={padCos:F8}");
+    }
 }

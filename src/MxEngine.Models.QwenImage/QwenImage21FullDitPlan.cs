@@ -1,6 +1,9 @@
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using MxEngine.Interop;
 using MxEngine.Runtime;
+
+[assembly: InternalsVisibleTo("MxEngine.Tests.Unit")]
 
 namespace MxEngine.Models.QwenImage;
 
@@ -140,7 +143,7 @@ public sealed class QwenImage21FullDitPlan : IDisposable
         return table;
     }
 
-    /// <summary>Runs one full 32-layer Qwen-Image 2.1 DiT forward pass with bucketed <paramref name="txtLen"/>.</summary>
+    /// <summary>Runs one full 32-layer Qwen-Image 2.1 DiT forward pass with masked FlashAttention-2 (Audit D13).</summary>
     public float[] Forward(
         ReadOnlySpan<float> latentNchw,
         int latentH,
@@ -148,13 +151,14 @@ public sealed class QwenImage21FullDitPlan : IDisposable
         float sigma,
         ReadOnlySpan<ushort> txtFeatsBf16,
         int txtLen,
-        bool enableCudaGraph = true)
+        bool enableCudaGraph = true,
+        bool useBucketing = true)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         int imgSeq = latentH * latentW;
         ValidateInputs(latentNchw.Length, imgSeq, txtFeatsBf16.Length, txtLen);
 
-        int txtBucket = TokenLengthBucketer.Bucketize(txtLen);
+        int txtBucket = useBucketing ? TokenLengthBucketer.Bucketize(txtLen) : txtLen;
         CompiledGraph g = _graphCache.GetOrAdd((latentH, latentW, txtBucket),
             key => CompileForShape(key.LH, key.LW, key.TxtBucket, enableCudaGraph));
 
@@ -172,7 +176,7 @@ public sealed class QwenImage21FullDitPlan : IDisposable
         }
 
         ushort[] tSin = ConvRotPlanOps.BuildSinusoidalTimestepBf16(sigma * 1000.0f, dim: 256, maxPeriod: 10000.0f);
-        ushort[] outTokens = g.Run(imgTokens, txtPadded, tSin);
+        ushort[] outTokens = g.Run(imgTokens, txtPadded, txtLen, tSin);
 
         // [H*W, 64] BF16 -> NCHW [64, H, W] FP32
         float[] output = new float[LatentChannels * imgSeq];
@@ -267,8 +271,8 @@ public sealed class QwenImage21FullDitPlan : IDisposable
             ConvRotPlanOps.Check(MxNativeMethods.CopySpanH2DAsync<float>(_ctx, dLatentF32, xTokensF32), "H2D(QwenLatF32)");
             if (!sameGraphForCfg)
             {
-                posGraph.SetText(posTxtPadded);
-                negGraph?.SetText(negTxtPadded!);
+                posGraph.SetText(posTxtPadded, posTxtLen);
+                negGraph?.SetText(negTxtPadded!, negTxtLen);
             }
 
             for (int step = 0; step < steps; step++)
@@ -278,7 +282,7 @@ public sealed class QwenImage21FullDitPlan : IDisposable
                 float dt = sigmas[step + 1] - sigma;
                 ushort[] tSin = ConvRotPlanOps.BuildSinusoidalTimestepBf16(sigma * 1000.0f, dim: 256, maxPeriod: 10000.0f);
 
-                if (sameGraphForCfg) posGraph.SetText(posTxtPadded);
+                if (sameGraphForCfg) posGraph.SetText(posTxtPadded, posTxtLen);
                 ConvRotPlanOps.Check(MxNativeMethods.SamplerF32ToBf16(_ctx, dLatentF32, posGraph.ImgInDevicePtr, elemCount), "SamplerF32ToBf16(QwenPos)");
                 posGraph.RunOnDevice(tSin);
 
@@ -287,12 +291,10 @@ public sealed class QwenImage21FullDitPlan : IDisposable
                     IntPtr condOut = posGraph.ImgOutDevicePtr;
                     if (sameGraphForCfg)
                     {
-                        ushort[] tmpCond = new ushort[elemCount];
-                        ConvRotPlanOps.Check(MxNativeMethods.CopySpanD2HAsync<ushort>(_ctx, tmpCond, posGraph.ImgOutDevicePtr), "D2H(QwenCondSave)");
-                        ConvRotPlanOps.Check(MxNativeMethods.ContextSync(_ctx), "Sync(QwenCondSave)");
-                        ConvRotPlanOps.Check(MxNativeMethods.CopySpanH2DAsync<ushort>(_ctx, dCondScratch, tmpCond), "H2D(QwenCondSave)");
+                        // Audit D07/C-09: pure async GPU D2D copy (zero host sync / zero D2H / zero H2D!)
+                        ConvRotPlanOps.Check(MxNativeMethods.BufCopyD2DAsync(_ctx, dCondScratch, posGraph.ImgOutDevicePtr, (ulong)elemCount * 2UL), "D2D(QwenCondSave)");
                         condOut = dCondScratch;
-                        negGraph.SetText(negTxtPadded!);
+                        negGraph.SetText(negTxtPadded!, negTxtLen);
                     }
                     ConvRotPlanOps.Check(MxNativeMethods.SamplerF32ToBf16(_ctx, dLatentF32, negGraph.ImgInDevicePtr, elemCount), "SamplerF32ToBf16(QwenNeg)");
                     negGraph.RunOnDevice(tSin);
@@ -340,18 +342,59 @@ public sealed class QwenImage21FullDitPlan : IDisposable
         }
     }
 
+    /// <summary>
+    /// Diagnostic helper for Audit D13 proving that arbitrary values in padded text slots
+    /// <c>[txtLen..bucketLen)</c> have EXACTLY ZERO effect across all 32 masked FlashAttention-2 layers.
+    /// </summary>
+    internal float[] ForwardWithCustomPadFill(
+        ReadOnlySpan<float> latentNchw,
+        int latentH,
+        int latentW,
+        float sigma,
+        ReadOnlySpan<ushort> txtFeatsBf16,
+        int txtLen,
+        float padFillValue,
+        bool enableCudaGraph = true)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        int imgSeq = latentH * latentW;
+        ValidateInputs(latentNchw.Length, imgSeq, txtFeatsBf16.Length, txtLen);
+
+        int txtBucket = TokenLengthBucketer.Bucketize(txtLen);
+        CompiledGraph g = _graphCache.GetOrAdd((latentH, latentW, txtBucket),
+            key => CompileForShape(key.LH, key.LW, key.TxtBucket, enableCudaGraph));
+
+        ushort[] txtPadded = new ushort[txtBucket * HiddenDim];
+        txtFeatsBf16.Slice(0, txtLen * HiddenDim).CopyTo(txtPadded);
+        ushort fillBf16 = ConvRotPlanOps.FloatToBf16(padFillValue);
+        for (int i = txtLen * HiddenDim; i < txtPadded.Length; i++) txtPadded[i] = fillBf16;
+
+        ushort[] imgTokens = new ushort[imgSeq * LatentChannels];
+        for (int s = 0; s < imgSeq; s++)
+        {
+            int dst = s * LatentChannels;
+            for (int c = 0; c < LatentChannels; c++)
+                imgTokens[dst + c] = ConvRotPlanOps.FloatToBf16(latentNchw[c * imgSeq + s]);
+        }
+
+        ushort[] tSin = ConvRotPlanOps.BuildSinusoidalTimestepBf16(sigma * 1000.0f, dim: 256, maxPeriod: 10000.0f);
+        ushort[] outTokens = g.Run(imgTokens, txtPadded, txtLen, tSin);
+
+        float[] output = new float[LatentChannels * imgSeq];
+        for (int s = 0; s < imgSeq; s++)
+        {
+            int src = s * LatentChannels;
+            for (int c = 0; c < LatentChannels; c++)
+                output[c * imgSeq + s] = ConvRotPlanOps.Bf16ToFloat(outTokens[src + c]);
+        }
+        return output;
+    }
+
+    /// <summary>Zero-pads text embeddings to <paramref name="bucketLen"/>; masked FlashAttention-2 excludes padded keys (Audit D13).</summary>
     private static ushort[] PadTextFeats(ReadOnlySpan<ushort> txtFeatsBf16, int txtLen, int bucketLen)
     {
         ushort[] padded = new ushort[bucketLen * HiddenDim];
-        txtFeatsBf16.CopyTo(padded);
-        if (bucketLen > txtLen)
-        {
-            ReadOnlySpan<ushort> lastTok = txtFeatsBf16.Slice((txtLen - 1) * HiddenDim, HiddenDim);
-            for (int p = txtLen; p < bucketLen; p++)
-            {
-                lastTok.CopyTo(padded.AsSpan(p * HiddenDim, HiddenDim));
-            }
-        }
+        txtFeatsBf16.Slice(0, txtLen * HiddenDim).CopyTo(padded);
         return padded;
     }
 
@@ -364,6 +407,8 @@ public sealed class QwenImage21FullDitPlan : IDisposable
 
         IntPtr dImgIn = ConvRotPlanOps.AllocAct(_ctx, (ulong)imgSeq * LatentChannels * bf16, owned);
         IntPtr dTxtIn = ConvRotPlanOps.AllocAct(_ctx, (ulong)txtLen * HiddenDim * bf16, owned);
+        IntPtr dValidSeqLen = ConvRotPlanOps.AllocAct(_ctx, sizeof(int), owned);
+        ConvRotPlanOps.Check(MxNativeMethods.CopySpanH2DAsync<int>(_ctx, dValidSeqLen, [totalSeq]), "H2D(InitValidSeqLen)");
         IntPtr dTSin = ConvRotPlanOps.AllocAct(_ctx, 256UL * bf16, owned);
         IntPtr dTEmb = ConvRotPlanOps.AllocAct(_ctx, (ulong)HiddenDim * bf16, owned);
         IntPtr dTEmb2 = ConvRotPlanOps.AllocAct(_ctx, (ulong)HiddenDim * bf16, owned);
@@ -454,7 +499,23 @@ public sealed class QwenImage21FullDitPlan : IDisposable
                 ConvRotPlanOps.AddRmsNorm(plan, dK, _weights.GetRequiredWeight($"{bp}.attn.norm_k.weight"), dK, totalSeq * NumHeads, HeadDim, seg, 1e-6f);
                 ConvRotPlanOps.AddRope(plan, dQ, dRope, dQ, totalSeq, NumHeads, HeadDim, seg);
                 ConvRotPlanOps.AddRope(plan, dK, dRope, dK, totalSeq, NumHeads, HeadDim, seg);
-                ConvRotPlanOps.AddFlashSdpa(plan, dQ, dK, dV, dAttn, totalSeq, NumHeads, HeadDim, seg);
+                // Audit D13: true dynamic key-padding-masked FlashAttention-2 (CUDA-Graph compatible, zero softmax distortion!)
+                var sdpaMasked = new MxSdpaMaskedDesc
+                {
+                    StructSize = (uint)Marshal.SizeOf<MxSdpaMaskedDesc>(),
+                    AbiVersion = MxNativeMethods.ExpectedAbiVersion,
+                    DType = MxDType.BF16,
+                    SeqLen = totalSeq,
+                    NumHeads = NumHeads,
+                    HeadDim = HeadDim,
+                    SegmentId = seg,
+                    Q = dQ,
+                    K = dK,
+                    V = dV,
+                    Out = dAttn,
+                    ValidSeqLenI32 = dValidSeqLen,
+                };
+                ConvRotPlanOps.Check(MxNativeMethods.PlanAddSdpaMasked(plan, in sdpaMasked), $"{bp}.sdpa_masked");
                 ConvRotPlanOps.AddConvRotLinear(plan, _weights, $"{bp}.attn.to_out.0", dAttn, dProj, dActI8, dActScale, dGemmI32, totalSeq, HiddenDim, HiddenDim, seg);
                 var g1 = new MxResidualGateDesc
                 {
@@ -502,7 +563,7 @@ public sealed class QwenImage21FullDitPlan : IDisposable
             ConvRotPlanOps.AddBf16Gemm(plan, dNorm, _weights.GetRequiredWeight("proj_out.weight"), dImgOut, imgSeq, LatentChannels, HiddenDim, 33, "proj_out");
 
             ConvRotPlanOps.Check(MxNativeMethods.PlanCompile(plan, enableCudaGraph), "PlanCompile(QwenImg21)");
-            return new CompiledGraph(_ctx, plan, owned, dImgIn, dTxtIn, dTSin, dImgOut, imgSeq);
+            return new CompiledGraph(_ctx, plan, owned, dImgIn, dTxtIn, dValidSeqLen, dTSin, dImgOut, imgSeq, txtLen);
         }
         catch
         {
@@ -528,29 +589,38 @@ public sealed class QwenImage21FullDitPlan : IDisposable
         private readonly List<IntPtr> _owned;
         private readonly IntPtr _dImgIn;
         private readonly IntPtr _dTxtIn;
+        private readonly IntPtr _dValidSeqLen;
         private readonly IntPtr _dTSin;
         private readonly IntPtr _dImgOut;
         private readonly int _imgSeq;
+        private readonly int _txtBucket;
         private bool _disposed;
 
         public IntPtr ImgInDevicePtr => _dImgIn;
         public IntPtr ImgOutDevicePtr => _dImgOut;
 
         public CompiledGraph(MxContextHandle ctx, MxPlanHandle plan, List<IntPtr> owned,
-            IntPtr dImgIn, IntPtr dTxtIn, IntPtr dTSin, IntPtr dImgOut, int imgSeq)
+            IntPtr dImgIn, IntPtr dTxtIn, IntPtr dValidSeqLen, IntPtr dTSin, IntPtr dImgOut, int imgSeq, int txtBucket)
         {
             _ctx = ctx;
             _plan = plan;
             _owned = owned;
             _dImgIn = dImgIn;
             _dTxtIn = dTxtIn;
+            _dValidSeqLen = dValidSeqLen;
             _dTSin = dTSin;
             _dImgOut = dImgOut;
             _imgSeq = imgSeq;
+            _txtBucket = txtBucket;
         }
 
-        public void SetText(ReadOnlySpan<ushort> txtPadded) =>
+        public void SetText(ReadOnlySpan<ushort> txtPadded, int actualTxtLen)
+        {
             ConvRotPlanOps.Check(MxNativeMethods.CopySpanH2DAsync(_ctx, _dTxtIn, txtPadded), "H2D(qTxtIn)");
+            int clampedTxt = Math.Clamp(actualTxtLen, 1, _txtBucket);
+            int validSeq = _imgSeq + clampedTxt;
+            ConvRotPlanOps.Check(MxNativeMethods.CopySpanH2DAsync<int>(_ctx, _dValidSeqLen, [validSeq]), "H2D(qValidSeqLen)");
+        }
 
         public void RunOnDevice(ReadOnlySpan<ushort> tSin)
         {
@@ -558,10 +628,10 @@ public sealed class QwenImage21FullDitPlan : IDisposable
             ConvRotPlanOps.Check(MxNativeMethods.PlanRun(_plan), "PlanRun(QwenImg21)");
         }
 
-        public ushort[] Run(ReadOnlySpan<ushort> imgTokens, ReadOnlySpan<ushort> txtTokens, ReadOnlySpan<ushort> tSin)
+        public ushort[] Run(ReadOnlySpan<ushort> imgTokens, ReadOnlySpan<ushort> txtTokens, int actualTxtLen, ReadOnlySpan<ushort> tSin)
         {
             ConvRotPlanOps.Check(MxNativeMethods.CopySpanH2DAsync(_ctx, _dImgIn, imgTokens), "H2D(qImgIn)");
-            SetText(txtTokens);
+            SetText(txtTokens, actualTxtLen);
             RunOnDevice(tSin);
             ushort[] outTokens = new ushort[_imgSeq * LatentChannels];
             ConvRotPlanOps.Check(MxNativeMethods.CopySpanD2HAsync<ushort>(_ctx, outTokens, _dImgOut), "D2H(qImgOut)");
