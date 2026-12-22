@@ -9,18 +9,19 @@
 ## 核心特性
 
 - **100% 零 Python 运行时**
-  - 自研 C++/CUDA L0 核心（`mxengine_native`，C ABI v0.9）：手写 PTX FlashAttention-2 BF16 MMA 核函数、无限宽度 W8A8 INT8 Tensor Core ConvRot（$H_4^{\otimes 4}$）、TF32 Tensor Core `im2col + cuBLASLt` VAE 卷积、共享内存空间分块 3D Causal Conv3d、4-Warp KV 分块在线 Softmax 交叉注意力、Conv1d、BigVGAN/Oobleck Snake 激活、GGUF `Q4_K_M` 与 SVDQuant INT4 反量化、可扩展自定义算子注册表（`mx_register_custom_op`）与纯 GPU 采样热路径。
+  - 自研 C++/CUDA L0 核心（`mxengine_native`，C ABI v0.9）：手写 PTX FlashAttention-2 BF16 MMA 核函数（**支持动态 GPU Key-Padding Mask `mx_plan_add_sdpa_masked`**）、无限宽度 W8A8 INT8 Tensor Core ConvRot（$H_4^{\otimes 4}$）、TF32 Tensor Core `im2col + cuBLASLt` VAE 卷积、**cuBLASLt BF16 Tensor Core `im2col` 3D Causal Conv3d**、4-Warp KV 分块在线 Softmax 交叉注意力、Conv1d、BigVGAN/Oobleck Snake 激活、GGUF `Q4_K_M` 与 SVDQuant INT4 反量化、**CUDA Driver API PTX 模块加载与 Graph 内执行（`mx_ptx_module_load` / `mx_plan_add_ptx_kernel`）**、**插件动态 C++/CUDA 算子库加载（`mx_load_native_op_library` / `mx_register_custom_op`）**，以及纯 GPU Euler+CFG+ControlNet 热路径采样。
   - 纯托管 `.NET 8` BPE/HuggingFace 分词器、SafeTensors & GGUF v2/v3 解析器、128-bin Whisper log-Mel 频谱提取、零第三方依赖 PNG / WAV / RIFF-AVI 编解码器，以及有界 LRU GPU 句柄缓存与 `StageOnDemand` 分阶段显存管理器。
 - **单卡 RTX 4090（24 GiB）端到端高性能**
   - **MOSS-Image 1024×1024 8 步 DMD**：冷态（含 CUDA Graph 编译）**`3.59 s`**，热态 **`~2.5 s`**，总常驻权重仅 **`10.42 GiB`**（`Qwen3.5-9B W4A8` + `42L Int8-ConvRot DiT` + `567 MiB DMD LoRA` + `FLUX.2 Small VAE`）。
   - **ACE-Music-V1-Flash**：完整插件承载的 Golden 对齐音乐生成流水线（FlashLM + 提示词/歌词编码器 + 24L DiT + `ab3` 采样器 + 48 kHz 立体声音频 VAE）。
-  - **Z-Image（V6 / ControlNet Union / Nunchaku SVDQ INT4）**：Golden 对齐 `Qwen3-4B`（`cos > 0.999`）与 `FLUX.1 AE`（`cos > 0.9995, PSNR > 40 dB`），纯 GPU Euler 循环、逐采样步真实 ControlNet 残差特征注入，Nunchaku SVDQ INT4 r32 热态 **`203.9 ms/step`**。
-  - **Qwen-Image 2.1**：纯 GPU Euler 采样 + `txtLen` 分桶缓存 + 真实 3D mRoPE（`[16, 56, 56]`），`256×256` 2 步冷态端到端 **`19.11 s`**（DiT `8.04 s` + 64ch 16× TF32 VAE `1.46 s`）。
+  - **Z-Image（V6 / ControlNet Union / Nunchaku SVDQ INT4）**：Golden 对齐 `Qwen3-4B`（`cos > 0.999`）与 **真实 `FLUX.1 AE` 编码器 + 解码器（回环实测 `PSNR = 39.37 dB, cos = 0.999805`）**，纯 GPU Euler 循环与**零 D2H/H2D 纯 GPU ControlNet 残差注入（`mx_sampler_scale_bf16`）**，Nunchaku SVDQ INT4 r32 热态 **`203.9 ms/step`**。
+  - **Qwen-Image 2.1**：纯 GPU Euler 采样 + **全 32 层位精确 Key-Padding Mask FlashAttention-2（`cos = 1.00000000, maxAbsDiff = 0.000`）** + 真实 3D mRoPE（`[16, 56, 56]`），`256×256` 2 步冷态端到端 **`19.11 s`**（DiT `8.04 s` + 64ch 16× TF32 VAE `1.46 s`）。
 - **生产级 HTTP 服务、全双工多路复用 IPC 与 ComfyUI 兼容 API**
-  - 独立 `MxEngine.Worker` 进程通过**全双工多路复用 NDJSON IPC** 通信，支持**协作式任务取消**（取消运行中任务时不杀进程、不丢失 16 GiB 常驻显存、保持 Worker PID 不变）。
-  - 多任务 FIFO 队列（`GET /api/v1/queue`、`POST /api/v1/queue/{id}/cancel`、`GET /api/v1/jobs/{id}`）、实时 **SSE 进度流**（`GET /api/v1/events`）、真实 **ComfyUI HTTP API**（`GET /object_info`、`POST /prompt`、`GET /history`、`GET /queue`）、可选 `--api-key` 认证（`401`）、按 IP 限流（`429`）、4 MiB 请求体上限（`413`）、可选 `--cors-origin` 以及 64 KiB `FileStream` HTTP `Range`（`206 Partial Content`）流式媒体传输。
-- **加固型插件安全沙箱（`NodeBase` / `MxNodeBase`）**
-  - 基于隔离 `AssemblyLoadContext` 的插件加载器，在程序集加载**之前**强制校验 **SHA-256 完整性摘要**、**ECDSA P-256/P-384 与 RSA-PSS 加密签名**及**权限白名单**（`--require-plugin-hashes`、`--require-signed-plugins`、`--trusted-plugin-keys`、`--allowed-plugin-permissions`）。
+  - 独立 `MxEngine.Worker` 进程通过**全双工多路复用 NDJSON IPC** 通信，支持**协作式任务取消**（取消运行中任务时不杀进程、不丢失常驻显存、保持 Worker PID 不变）。
+  - 多任务 FIFO 队列（`GET /api/v1/queue`、`POST /api/v1/queue/{id}/cancel`、`GET /api/v1/jobs/{id}`）、实时 **SSE（`GET /api/v1/events`）+ 标准 ComfyUI WebSocket（`GET /ws`）** 进度推送、真实 **ComfyUI HTTP API**（**按 Worker PID 缓存** `GET /object_info`、`POST /prompt`、**磁盘持久化** `GET /history`、`GET /queue`）、仅请求头 `--api-key` 认证（`401`）、有界防泄漏按 IP 限流（`429`，可选 `--trust-proxy-headers`）、4 MiB 请求体上限（`413`）、可选 `--cors-origin` 以及 64 KiB `FileStream` HTTP `Range`（`206 Partial Content`）流式媒体传输。
+- **真正可用的第三方 GPU 插件 SDK 与整目录签名安全沙箱（`NodeBase` / `MxNodeBase`）**
+  - 外部第三方插件**仅需引用 `MxEngine.Nodes.Sdk`**（零宿主代码修改，已由 `MxEngine.GpuModelTestPlugin` 实卡端到端验证）即可通过 **`IGpuComputeService`** 加载 `.safetensors` 权重、编译融合 cuBLASLt GEMM + 插件自带 **`.ptx` CUDA 核函数** + 原生 C++/CUDA 算子库的 CUDA Graph，并通过多态 `ISampleableModelHandle` / `ILoraCapableModelHandle` 无缝接入 `KSamplerNode` 与 `LoraLoaderNode`。
+  - 隔离 `AssemblyLoadContext` 插件加载器在加载前强制校验**整目录递归 SHA-256（`fileHashes`）**与覆盖所有 `.dll`/`.so`/`.ptx`/`.js`/`.css`/`.html` 文件的 **ECDSA P-256/P-384 与 RSA-PSS 加密签名**及**权限白名单**，并由 `MxEngine.Server` 自动向 `MxEngine.Worker` 透传全部安全参数。
 
 ---
 
@@ -48,7 +49,7 @@
 
 ## 模型成熟度矩阵
 
-> MxEngine 严格执行三级成熟度分级（详见 [`docs/audit/golden-acceptance-criteria.md`](docs/audit/golden-acceptance-criteria.md) 与 [`docs/audit/remediation-log-b3fb7df.md`](docs/audit/remediation-log-b3fb7df.md)）。仅完整打通真实端到端采样与解码链路的家族在「端到端可执行」列标记为**是**；`KernelVerifiedOnly` 家族返回诚实句柄（请求采样时明确抛出 `NotSupportedException`，绝不使用取模/硬编码占位逻辑），其 WebUI 节点标注为 `EXPERIMENTAL`。
+> MxEngine 严格执行三级成熟度分级（详见 [`docs/audit/golden-acceptance-criteria.md`](docs/audit/golden-acceptance-criteria.md)、[`docs/audit/remediation-log-b3fb7df.md`](docs/audit/remediation-log-b3fb7df.md) 与 [`docs/audit/remediation-log-3f10044.md`](docs/audit/remediation-log-3f10044.md)）。仅完整打通真实端到端采样与解码链路的家族在「端到端可执行」列标记为**是**；`KernelVerifiedOnly` 家族返回诚实句柄（请求采样时明确抛出 `NotSupportedException`，绝不使用取模/硬编码占位逻辑），其 WebUI 节点标注为 `EXPERIMENTAL`。
 
 | 模型家族 | 成熟度等级（`ModelMaturityLevel`） | 端到端可执行 | Worker 与插件形态 | 数值与功能验证范围 |
 |---|---|---|---|---|
