@@ -1,7 +1,9 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Threading.Channels;
 using MxEngine.Engine;
 using MxEngine.Interop;
 using MxEngine.Nodes.Core;
@@ -120,12 +122,21 @@ public static class Program
             }
 
             // Signal readiness to supervisor
-            Console.Out.WriteLine(WorkerIpcProtocol.Serialize(new WorkerIpcResponse(
+            object stdoutLock = new();
+            void WriteResponse(WorkerIpcResponse response)
+            {
+                lock (stdoutLock)
+                {
+                    Console.Out.WriteLine(WorkerIpcProtocol.Serialize(response));
+                    Console.Out.Flush();
+                }
+            }
+
+            WriteResponse(new WorkerIpcResponse(
                 WorkerIpcProtocol.CurrentVersion,
                 RequestId: "ready",
                 Success: true,
-                WorkerPid: Environment.ProcessId)));
-            Console.Out.Flush();
+                WorkerPid: Environment.ProcessId));
 
             // A-48: executor gets a port registry containing built-in + plugin-declared port types.
             var portRegistry = new PortTypeRegistry();
@@ -134,12 +145,114 @@ public static class Program
                 foreach (string portType in pluginHost.PortTypes) portRegistry.Register(portType);
             }
             var executor = new GraphExecutor(portRegistry);
+
+            // Audit P1-01 & P3-01: multiplexed IPC loop — control commands (ping, nodes, cancel, shutdown) are
+            // answered immediately even while a heavy GPU job is executing; GPU jobs run on a dedicated serialized
+            // consumer with per-request CancellationTokenSource for cooperative cancellation without killing Worker!
+            var activeJobs = new ConcurrentDictionary<string, CancellationTokenSource>(StringComparer.Ordinal);
+            var jobChannel = Channel.CreateUnbounded<(WorkerIpcRequest Request, CancellationTokenSource Cts)>(
+                new UnboundedChannelOptions { SingleReader = true, SingleWriter = true });
+
+            Task jobConsumer = Task.Run(() =>
+            {
+                foreach ((WorkerIpcRequest jobReq, CancellationTokenSource jobCts) in jobChannel.Reader.ReadAllAsync().ToBlockingEnumerable())
+                {
+                    WorkerIpcResponse jobResp;
+                    try
+                    {
+                        jobCts.Token.ThrowIfCancellationRequested();
+                        Action<string, int, int, bool> progressCallback = (nodeId, step, total, cached) =>
+                        {
+                            WriteResponse(new WorkerIpcResponse(
+                                WorkerIpcProtocol.CurrentVersion,
+                                jobReq.RequestId,
+                                Success: true,
+                                WorkerPid: Environment.ProcessId,
+                                EventType: "progress",
+                                NodeId: nodeId,
+                                Step: step,
+                                TotalSteps: total,
+                                Message: cached ? "cached" : "executing"));
+                        };
+
+                        if (jobReq.Command == "t2i")
+                        {
+                            if (ctx is null || jobReq.T2I is null)
+                            {
+                                jobResp = new WorkerIpcResponse(
+                                    WorkerIpcProtocol.CurrentVersion, jobReq.RequestId, Success: false,
+                                    ErrorCode: "INVALID_STATE", ErrorMessage: "GPU context or T2I payload missing.",
+                                    WorkerPid: Environment.ProcessId);
+                            }
+                            else
+                            {
+                                BpeTokenizer? tok = !string.IsNullOrWhiteSpace(jobReq.T2I.TokenizerDir) && Directory.Exists(jobReq.T2I.TokenizerDir)
+                                    ? BpeTokenizer.LoadFromDirectory(jobReq.T2I.TokenizerDir)
+                                    : null;
+                                host ??= new MossImageHostServices(ctx, tok, pluginHost?.ModelFamilyProviders);
+                                jobResp = ExecuteT2I(ctx, host, executor, pluginHost, jobReq.RequestId, jobReq.T2I, progressCallback, jobCts.Token);
+                            }
+                        }
+                        else if (jobReq.Command == "workflow")
+                        {
+                            if (string.IsNullOrWhiteSpace(jobReq.WorkflowJson))
+                            {
+                                jobResp = new WorkerIpcResponse(
+                                    WorkerIpcProtocol.CurrentVersion, jobReq.RequestId, Success: false,
+                                    ErrorCode: "INVALID_STATE", ErrorMessage: "workflow_json missing.",
+                                    WorkerPid: Environment.ProcessId);
+                            }
+                            else
+                            {
+                                string? modelsDir = FindArgValue(args, "--models-dir");
+                                string? tokDir = FindArgValue(args, "--tokenizer-dir");
+                                BpeTokenizer? tok = ctx is not null && !string.IsNullOrWhiteSpace(tokDir) && Directory.Exists(tokDir)
+                                    ? BpeTokenizer.LoadFromDirectory(tokDir)
+                                    : null;
+                                if (ctx is not null)
+                                {
+                                    host ??= new MossImageHostServices(ctx, tok, pluginHost?.ModelFamilyProviders);
+                                }
+                                jobResp = ExecuteDynamicWorkflow(ctx, host, executor, pluginHost, jobReq.RequestId, jobReq.WorkflowJson, modelsDir, progressCallback, jobCts.Token);
+                            }
+                        }
+                        else
+                        {
+                            jobResp = new WorkerIpcResponse(
+                                WorkerIpcProtocol.CurrentVersion, jobReq.RequestId, Success: false,
+                                ErrorCode: "UNKNOWN_COMMAND", ErrorMessage: $"Unknown job command '{jobReq.Command}'.",
+                                WorkerPid: Environment.ProcessId);
+                        }
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        jobResp = new WorkerIpcResponse(
+                            WorkerIpcProtocol.CurrentVersion, jobReq.RequestId, Success: false,
+                            ErrorCode: "CANCELLED", ErrorMessage: "Job cancelled cooperatively; GPU context preserved.",
+                            WorkerPid: Environment.ProcessId);
+                    }
+                    catch (Exception ex)
+                    {
+                        jobResp = new WorkerIpcResponse(
+                            WorkerIpcProtocol.CurrentVersion, jobReq.RequestId, Success: false,
+                            ErrorCode: ex.GetType().Name, ErrorMessage: ex.Message,
+                            WorkerPid: Environment.ProcessId);
+                    }
+                    finally
+                    {
+                        activeJobs.TryRemove(jobReq.RequestId, out _);
+                        jobCts.Dispose();
+                    }
+
+                    WriteResponse(jobResp);
+                }
+            });
+
             string? line;
             while ((line = Console.In.ReadLine()) is not null)
             {
                 if (string.IsNullOrWhiteSpace(line)) continue;
 
-                WorkerIpcResponse resp;
                 string currentRequestId = "error";
                 try
                 {
@@ -147,89 +260,80 @@ public static class Program
                     currentRequestId = string.IsNullOrWhiteSpace(req.RequestId) ? "error" : req.RequestId;
                     if (req.Command == "shutdown")
                     {
-                        Console.Out.WriteLine(WorkerIpcProtocol.Serialize(new WorkerIpcResponse(
-                            WorkerIpcProtocol.CurrentVersion, req.RequestId, Success: true, WorkerPid: Environment.ProcessId)));
-                        Console.Out.Flush();
+                        foreach (CancellationTokenSource active in activeJobs.Values)
+                        {
+                            try { active.Cancel(); } catch (ObjectDisposedException) { }
+                        }
+                        WriteResponse(new WorkerIpcResponse(
+                            WorkerIpcProtocol.CurrentVersion, req.RequestId, Success: true, WorkerPid: Environment.ProcessId));
                         break;
                     }
 
                     if (req.Command == "ping")
                     {
-                        resp = new WorkerIpcResponse(
-                            WorkerIpcProtocol.CurrentVersion, req.RequestId, Success: true, WorkerPid: Environment.ProcessId);
+                        WriteResponse(new WorkerIpcResponse(
+                            WorkerIpcProtocol.CurrentVersion, req.RequestId, Success: true, WorkerPid: Environment.ProcessId));
                     }
                     else if (req.Command == "nodes")
                     {
-                        resp = new WorkerIpcResponse(
+                        WriteResponse(new WorkerIpcResponse(
                             WorkerIpcProtocol.CurrentVersion,
                             req.RequestId,
                             Success: true,
                             WorkerPid: Environment.ProcessId,
                             Nodes: BuildNodeCatalog(pluginHost),
-                            ComfyMappings: BuildComfyMappings(pluginHost));
+                            ComfyMappings: BuildComfyMappings(pluginHost)));
                     }
-                    else if (req.Command == "t2i")
+                    else if (req.Command == "cancel")
                     {
-                        if (ctx is null || req.T2I is null)
+                        string targetId = req.CancelRequestId ?? string.Empty;
+                        bool found = false;
+                        if (!string.IsNullOrWhiteSpace(targetId) &&
+                            activeJobs.TryGetValue(targetId, out CancellationTokenSource? targetCts))
                         {
-                            resp = new WorkerIpcResponse(
-                                WorkerIpcProtocol.CurrentVersion, req.RequestId, Success: false,
-                                ErrorCode: "INVALID_STATE", ErrorMessage: "GPU context or T2I payload missing.",
-                                WorkerPid: Environment.ProcessId);
+                            try { targetCts.Cancel(); found = true; } catch (ObjectDisposedException) { }
                         }
-                        else
-                        {
-                            BpeTokenizer? tok = !string.IsNullOrWhiteSpace(req.T2I.TokenizerDir) && Directory.Exists(req.T2I.TokenizerDir)
-                                ? BpeTokenizer.LoadFromDirectory(req.T2I.TokenizerDir)
-                                : null;
-                            host ??= new MossImageHostServices(ctx, tok, pluginHost?.ModelFamilyProviders);
-                            resp = ExecuteT2I(ctx, host, executor, pluginHost, req.RequestId, req.T2I);
-                        }
+                        WriteResponse(new WorkerIpcResponse(
+                            WorkerIpcProtocol.CurrentVersion,
+                            req.RequestId,
+                            Success: true,
+                            WorkerPid: Environment.ProcessId,
+                            Message: found ? "cancellation_requested" : "not_found"));
                     }
-                    else if (req.Command == "workflow")
+                    else if (req.Command is "t2i" or "workflow")
                     {
-                        if (string.IsNullOrWhiteSpace(req.WorkflowJson))
+                        var jobCts = new CancellationTokenSource();
+                        activeJobs[req.RequestId] = jobCts;
+                        if (!jobChannel.Writer.TryWrite((req, jobCts)))
                         {
-                            resp = new WorkerIpcResponse(
+                            activeJobs.TryRemove(req.RequestId, out _);
+                            jobCts.Dispose();
+                            WriteResponse(new WorkerIpcResponse(
                                 WorkerIpcProtocol.CurrentVersion, req.RequestId, Success: false,
-                                ErrorCode: "INVALID_STATE", ErrorMessage: "workflow_json missing.",
-                                WorkerPid: Environment.ProcessId);
-                        }
-                        else
-                        {
-                            string? modelsDir = FindArgValue(args, "--models-dir");
-                            string? tokDir = FindArgValue(args, "--tokenizer-dir");
-                            BpeTokenizer? tok = ctx is not null && !string.IsNullOrWhiteSpace(tokDir) && Directory.Exists(tokDir)
-                                ? BpeTokenizer.LoadFromDirectory(tokDir)
-                                : null;
-                            if (ctx is not null)
-                            {
-                                host ??= new MossImageHostServices(ctx, tok, pluginHost?.ModelFamilyProviders);
-                            }
-                            resp = ExecuteDynamicWorkflow(ctx, host, executor, pluginHost, req.RequestId, req.WorkflowJson, modelsDir);
+                                ErrorCode: "SHUTTING_DOWN", ErrorMessage: "Worker job queue is closed.",
+                                WorkerPid: Environment.ProcessId));
                         }
                     }
                     else
                     {
-                        resp = new WorkerIpcResponse(
+                        WriteResponse(new WorkerIpcResponse(
                             WorkerIpcProtocol.CurrentVersion, req.RequestId, Success: false,
                             ErrorCode: "UNKNOWN_COMMAND", ErrorMessage: $"Unknown command '{req.Command}'.",
-                            WorkerPid: Environment.ProcessId);
+                            WorkerPid: Environment.ProcessId));
                     }
                 }
                 catch (Exception ex)
                 {
                     // Audit P1-01: preserve original RequestId so caller correlates error responses accurately
-                    resp = new WorkerIpcResponse(
+                    WriteResponse(new WorkerIpcResponse(
                         WorkerIpcProtocol.CurrentVersion, RequestId: currentRequestId, Success: false,
                         ErrorCode: ex.GetType().Name, ErrorMessage: ex.Message,
-                        WorkerPid: Environment.ProcessId);
+                        WorkerPid: Environment.ProcessId));
                 }
-
-                Console.Out.WriteLine(WorkerIpcProtocol.Serialize(resp));
-                Console.Out.Flush();
             }
 
+            jobChannel.Writer.TryComplete();
+            jobConsumer.Wait(TimeSpan.FromSeconds(5));
             return 0;
         }
         finally
@@ -246,7 +350,9 @@ public static class Program
         GraphExecutor executor,
         PluginHost? pluginHost,
         string requestId,
-        T2IJobPayload job)
+        T2IJobPayload job,
+        Action<string, int, int, bool>? onNodeProgress = null,
+        CancellationToken cancellationToken = default)
     {
         Stopwatch sw = Stopwatch.StartNew();
         bool useLora = !string.IsNullOrWhiteSpace(job.LoraPath);
@@ -305,7 +411,7 @@ public static class Program
             edges.Add(new("load_dit", "model", "sample", "model"));
         }
 
-        _ = executor.Execute(new WorkflowGraph(FormatVersion: 1, nodes, edges), BuildServices(host, pluginHost));
+        _ = executor.Execute(new WorkflowGraph(FormatVersion: 1, nodes, edges), BuildServices(host, pluginHost), onNodeProgress, cancellationToken);
         sw.Stop();
 
         MxMemStats mem = new()
@@ -435,7 +541,9 @@ public static class Program
         PluginHost? pluginHost,
         string requestId,
         string workflowJson,
-        string? modelsDir)
+        string? modelsDir,
+        Action<string, int, int, bool>? onNodeProgress = null,
+        CancellationToken cancellationToken = default)
     {
         Stopwatch sw = Stopwatch.StartNew();
         JsonObject root = JsonNode.Parse(workflowJson)?.AsObject()
@@ -490,7 +598,7 @@ public static class Program
                 eObj["to_port"]!.GetValue<string>()));
         }
 
-        GraphExecutionResult result = executor.Execute(new WorkflowGraph(FormatVersion: 1, nodes, edges), BuildServices(host, pluginHost));
+        GraphExecutionResult result = executor.Execute(new WorkflowGraph(FormatVersion: 1, nodes, edges), BuildServices(host, pluginHost), onNodeProgress, cancellationToken);
         sw.Stop();
 
         var artifacts = new List<ArtifactInfo>();

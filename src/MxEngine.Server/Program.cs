@@ -1,17 +1,18 @@
 using System.Net;
 using System.Text;
 using System.Text.Json;
+using System.Threading.Channels;
 using MxEngine.Platform;
 
 namespace MxEngine.Server;
 
 /// <summary>
 /// Offline HTTP API supervisor host (<c>MxEngine.Server</c>, AGENTS.md C-06, C-17, A-60).
-/// Delegates all GPU inference to an isolated <c>MxEngine.Worker</c> child process via <see cref="WorkerSupervisor"/>.
+/// Delegates all GPU inference to an isolated <c>MxEngine.Worker</c> child process via <see cref="WorkerSupervisor"/>
+/// and <see cref="JobQueueManager"/>.
 /// </summary>
 public static class Program
 {
-    private static readonly string[] SupportedFamilies = ["moss_image", "longcat_avatar", "minimax_h3", "z_image", "qwen_image_21", "yue2"];
     /// <summary>Server entry point.</summary>
     public static async Task<int> Main(string[] args)
     {
@@ -27,40 +28,136 @@ public static class Program
         string wwwroot = Path.Combine(AppContext.BaseDirectory, "wwwroot");
         string workflowsDir = FindArg(args, "--workflows-dir") ?? Path.Combine(Directory.GetCurrentDirectory(), "workflows");
         string outputsDir = FindArg(args, "--outputs-dir") ?? Path.Combine(Directory.GetCurrentDirectory(), "outputs");
-        Directory.CreateDirectory(workflowsDir);
-        Directory.CreateDirectory(outputsDir);
+
+        var security = new ServerSecurityOptions
+        {
+            ApiKey = FindArg(args, "--api-key") ?? Environment.GetEnvironmentVariable("MXENGINE_API_KEY"),
+            CorsOrigin = FindArg(args, "--cors-origin") ?? Environment.GetEnvironmentVariable("MXENGINE_CORS_ORIGIN"),
+            MaxRequestBodyBytes = long.TryParse(FindArg(args, "--max-body-bytes"), out long maxBytes) && maxBytes > 0
+                ? maxBytes
+                : 4L * 1024 * 1024,
+            MaxRequestsPerMinute = int.TryParse(FindArg(args, "--rate-limit-rpm"), out int rpm) && rpm >= 0
+                ? rpm
+                : 240,
+        };
 
         using var cts = new CancellationTokenSource();
         Console.CancelKeyPress += (_, e) => { e.Cancel = true; cts.Cancel(); };
 
         using var supervisor = new WorkerSupervisor(workerExe, workerArgs);
-        using var listener = new HttpListener();
-        listener.Prefixes.Add(listenPrefix);
-        listener.Start();
+        using var server = new MxHttpServer(listenPrefix, supervisor, wwwroot, workflowsDir, outputsDir, security);
+        server.Start();
         Console.WriteLine($"MxEngine.Server + WebUI listening on {listenPrefix} (wwwroot={wwwroot}, workflows={workflowsDir}, outputs={outputsDir})");
+        await server.WaitUntilStoppedAsync(cts.Token).ConfigureAwait(false);
+        return 0;
+    }
 
+    private static string? FindArg(string[] args, string flag)
+    {
+        for (int i = 0; i < args.Length - 1; i++)
+        {
+            if (string.Equals(args[i], flag, StringComparison.OrdinalIgnoreCase)) return args[i + 1];
+        }
+        return null;
+    }
+}
+
+/// <summary>
+/// Testable HTTP server implementing MxEngine v1 REST + SSE + multi-job queue + ComfyUI-compatible
+/// <c>/object_info</c>, <c>/prompt</c>, <c>/history</c>, <c>/queue</c> + Range-streaming media + API security
+/// (Audit P1-01, P1-02, P1-05, P3-01, P3-02).
+/// </summary>
+public sealed class MxHttpServer : IDisposable
+{
+    private readonly string _listenPrefix;
+    private readonly WorkerSupervisor _supervisor;
+    private readonly JobQueueManager _queue;
+    private readonly string _wwwroot;
+    private readonly string _workflowsDir;
+    private readonly string _outputsDir;
+    private readonly ServerSecurityOptions _security;
+    private readonly ServerRateLimiter _rateLimiter;
+    private readonly HttpListener _listener = new();
+    private readonly CancellationTokenSource _cts = new();
+    private Task? _acceptLoop;
+    private bool _disposed;
+
+    /// <summary>Gets the backing job queue manager.</summary>
+    public JobQueueManager Queue => _queue;
+
+    /// <summary>Initializes an HTTP server bound to <paramref name="listenPrefix"/>.</summary>
+    public MxHttpServer(
+        string listenPrefix,
+        WorkerSupervisor supervisor,
+        string wwwroot,
+        string workflowsDir,
+        string outputsDir,
+        ServerSecurityOptions? security = null)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(listenPrefix);
+        _listenPrefix = listenPrefix;
+        _supervisor = supervisor ?? throw new ArgumentNullException(nameof(supervisor));
+        _wwwroot = wwwroot;
+        _workflowsDir = workflowsDir;
+        _outputsDir = outputsDir;
+        _security = security ?? new ServerSecurityOptions();
+        _rateLimiter = new ServerRateLimiter(_security.MaxRequestsPerMinute);
+        _queue = new JobQueueManager(supervisor);
+        Directory.CreateDirectory(_workflowsDir);
+        Directory.CreateDirectory(_outputsDir);
+        _listener.Prefixes.Add(_listenPrefix);
+    }
+
+    /// <summary>Starts listening for HTTP requests.</summary>
+    public void Start()
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        _listener.Start();
+        _acceptLoop = Task.Run(AcceptLoopAsync);
+    }
+
+    /// <summary>Waits until <paramref name="ct"/> is cancelled or the server stops.</summary>
+    public async Task WaitUntilStoppedAsync(CancellationToken ct)
+    {
+        using CancellationTokenRegistration reg = ct.Register(() =>
+        {
+            try { _cts.Cancel(); _listener.Stop(); } catch { }
+        });
+        if (_acceptLoop is not null)
+        {
+            await _acceptLoop.ConfigureAwait(false);
+        }
+    }
+
+    private async Task AcceptLoopAsync()
+    {
         try
         {
-            while (!cts.IsCancellationRequested)
+            while (!_cts.IsCancellationRequested)
             {
-                HttpListenerContext httpCtx = await listener.GetContextAsync().WaitAsync(cts.Token).ConfigureAwait(false);
-                _ = HandleRequestSafeAsync(httpCtx, supervisor, wwwroot, workflowsDir, outputsDir, cts.Token);
+                HttpListenerContext httpCtx = await _listener.GetContextAsync().WaitAsync(_cts.Token).ConfigureAwait(false);
+                _ = HandleRequestSafeAsync(httpCtx, _cts.Token);
             }
         }
         catch (OperationCanceledException)
         {
-            // graceful shutdown
+            // graceful stop
         }
-
-        return 0;
+        catch (HttpListenerException)
+        {
+            // listener closed
+        }
+        catch (ObjectDisposedException)
+        {
+            // disposed
+        }
     }
 
-    private static async Task HandleRequestSafeAsync(
-        HttpListenerContext ctx, WorkerSupervisor supervisor, string wwwroot, string workflowsDir, string outputsDir, CancellationToken ct)
+    private async Task HandleRequestSafeAsync(HttpListenerContext ctx, CancellationToken ct)
     {
         try
         {
-            await HandleRequestAsync(ctx, supervisor, wwwroot, workflowsDir, outputsDir, ct).ConfigureAwait(false);
+            await HandleRequestAsync(ctx, ct).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -68,17 +165,114 @@ public static class Program
         }
     }
 
-    private static async Task HandleRequestAsync(
-        HttpListenerContext ctx, WorkerSupervisor supervisor, string wwwroot, string workflowsDir, string outputsDir, CancellationToken ct)
+    private async Task HandleRequestAsync(HttpListenerContext ctx, CancellationToken ct)
     {
         try
         {
             string path = ctx.Request.Url?.AbsolutePath ?? "/";
             string method = ctx.Request.HttpMethod;
 
+            // Audit P1-05: optional CORS headers & preflight handling
+            if (!string.IsNullOrWhiteSpace(_security.CorsOrigin))
+            {
+                ctx.Response.Headers["Access-Control-Allow-Origin"] = _security.CorsOrigin;
+                ctx.Response.Headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization, X-API-Key";
+                ctx.Response.Headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS";
+                if (method == "OPTIONS")
+                {
+                    ctx.Response.StatusCode = 204;
+                    ctx.Response.OutputStream.Close();
+                    return;
+                }
+            }
+
+            // Audit P1-05: per-IP sliding window rate limiter
+            string clientIp = ctx.Request.RemoteEndPoint?.Address.ToString() ?? "unknown";
+            if (!_rateLimiter.TryAcquire(clientIp))
+            {
+                ctx.Response.Headers["Retry-After"] = "60";
+                await WriteJsonAsync(ctx.Response, 429, new { error = "Too Many Requests" }, ct).ConfigureAwait(false);
+                return;
+            }
+
+            // Audit P1-05: optional API key authentication for API & ComfyUI endpoints (WebUI static assets + /healthz exempt)
+            bool isProtectedRoute = path.StartsWith("/api/", StringComparison.Ordinal) ||
+                path is "/prompt" or "/queue" or "/history" or "/object_info" ||
+                path.StartsWith("/history/", StringComparison.Ordinal) ||
+                path.StartsWith("/object_info/", StringComparison.Ordinal);
+
+            if (isProtectedRoute && !ServerRateLimiter.IsAuthorized(
+                _security.ApiKey,
+                ctx.Request.Headers["Authorization"],
+                ctx.Request.Headers["X-API-Key"] ?? ctx.Request.QueryString["api_key"]))
+            {
+                await WriteJsonAsync(ctx.Response, 401, new { error = "Unauthorized: valid API key required." }, ct).ConfigureAwait(false);
+                return;
+            }
+
+            // Audit P3-01: real Server-Sent Events (SSE) progress stream
+            if (method == "GET" && path == "/api/v1/events")
+            {
+                await HandleSseStreamAsync(ctx, ct).ConfigureAwait(false);
+                return;
+            }
+
+            // Audit P3-02: multi-job queue inspection & cooperative cancellation
+            if (method == "GET" && (path == "/api/v1/queue" || path == "/queue"))
+            {
+                await WriteJsonAsync(ctx.Response, 200, _queue.GetQueueSnapshot(), ct).ConfigureAwait(false);
+                return;
+            }
+
+            if (path.StartsWith("/api/v1/queue/", StringComparison.Ordinal))
+            {
+                string rest = path["/api/v1/queue/".Length..];
+                if (method == "POST" && rest.EndsWith("/cancel", StringComparison.Ordinal))
+                {
+                    string jobId = Uri.UnescapeDataString(rest[..^"/cancel".Length]);
+                    bool cancelled = await _queue.CancelJobAsync(jobId, ct).ConfigureAwait(false);
+                    await WriteJsonAsync(ctx.Response, cancelled ? 200 : 404, new { job_id = jobId, cancelled }, ct).ConfigureAwait(false);
+                    return;
+                }
+                if (method == "DELETE")
+                {
+                    string jobId = Uri.UnescapeDataString(rest);
+                    bool cancelled = await _queue.CancelJobAsync(jobId, ct).ConfigureAwait(false);
+                    await WriteJsonAsync(ctx.Response, cancelled ? 200 : 404, new { job_id = jobId, deleted = cancelled }, ct).ConfigureAwait(false);
+                    return;
+                }
+            }
+
+            if (method == "GET" && path.StartsWith("/api/v1/jobs/", StringComparison.Ordinal))
+            {
+                string jobId = Uri.UnescapeDataString(path["/api/v1/jobs/".Length..]);
+                ServerJobRecord? rec = _queue.GetJob(jobId);
+                if (rec is null)
+                {
+                    await WriteJsonAsync(ctx.Response, 404, new { error = "Job not found." }, ct).ConfigureAwait(false);
+                    return;
+                }
+                await WriteJsonAsync(ctx.Response, 200, new
+                {
+                    job_id = rec.JobId,
+                    number = rec.Number,
+                    kind = rec.Kind,
+                    status = rec.Status,
+                    current_node = rec.CurrentNodeId,
+                    step = rec.Step,
+                    total_steps = rec.TotalSteps,
+                    output_path = rec.OutputPath,
+                    artifacts = rec.Artifacts,
+                    error = rec.ErrorMessage,
+                    elapsed_ms = rec.ElapsedMs,
+                    worker_pid = rec.WorkerPid,
+                }, ct).ConfigureAwait(false);
+                return;
+            }
+
             if (method == "GET" && path == "/api/v1/workflows")
             {
-                string[] files = Directory.EnumerateFiles(workflowsDir, "*.json")
+                string[] files = Directory.EnumerateFiles(_workflowsDir, "*.json")
                     .Select(static f => Path.GetFileNameWithoutExtension(f))
                     .OrderBy(static n => n, StringComparer.OrdinalIgnoreCase)
                     .ToArray();
@@ -95,7 +289,7 @@ public static class Program
                     await WriteJsonAsync(ctx.Response, 400, new { error = "Invalid workflow name." }, ct).ConfigureAwait(false);
                     return;
                 }
-                string wfFile = Path.Combine(workflowsDir, $"{safeName}.json");
+                string wfFile = Path.Combine(_workflowsDir, $"{safeName}.json");
 
                 if (method == "GET")
                 {
@@ -104,20 +298,22 @@ public static class Program
                         await WriteJsonAsync(ctx.Response, 404, new { error = "Workflow not found." }, ct).ConfigureAwait(false);
                         return;
                     }
-                    byte[] bytes = await File.ReadAllBytesAsync(wfFile, ct).ConfigureAwait(false);
-                    ctx.Response.StatusCode = 200;
-                    ctx.Response.ContentType = "application/json; charset=utf-8";
-                    ctx.Response.ContentLength64 = bytes.Length;
-                    await ctx.Response.OutputStream.WriteAsync(bytes, ct).ConfigureAwait(false);
-                    ctx.Response.OutputStream.Close();
+                    await JobQueueManager.StreamFileWithRangeAsync(
+                        ctx.Request, ctx.Response, wfFile, "application/json; charset=utf-8", ct).ConfigureAwait(false);
                     return;
                 }
 
                 if (method == "POST" || method == "PUT")
                 {
-                    using var reader = new StreamReader(ctx.Request.InputStream, Encoding.UTF8);
-                    string content = await reader.ReadToEndAsync(ct).ConfigureAwait(false);
-                    using JsonDocument _ = JsonDocument.Parse(content); // validate JSON
+                    (bool tooLarge, string content) = await JobQueueManager.ReadBodyWithLimitAsync(
+                        ctx.Request, _security.MaxRequestBodyBytes, ct).ConfigureAwait(false);
+                    if (tooLarge)
+                    {
+                        ctx.Response.KeepAlive = false;
+                        await WriteJsonAsync(ctx.Response, 413, new { error = "Request body exceeds maximum size limit." }, ct).ConfigureAwait(false);
+                        return;
+                    }
+                    using JsonDocument _ = JsonDocument.Parse(content);
                     await File.WriteAllTextAsync(wfFile, content, Encoding.UTF8, ct).ConfigureAwait(false);
                     await WriteJsonAsync(ctx.Response, 200, new { saved = true, name = safeName }, ct).ConfigureAwait(false);
                     return;
@@ -133,7 +329,7 @@ public static class Program
 
             if (method == "GET" && path == "/healthz")
             {
-                WorkerIpcResponse ping = await supervisor.SendAsync(
+                WorkerIpcResponse ping = await _supervisor.SendAsync(
                     new WorkerIpcRequest(WorkerIpcProtocol.CurrentVersion, Guid.NewGuid().ToString("N"), "ping"), ct).ConfigureAwait(false);
                 await WriteJsonAsync(ctx.Response, 200, ping, ct).ConfigureAwait(false);
                 return;
@@ -141,24 +337,37 @@ public static class Program
 
             if (method == "POST" && path == "/api/v1/worker/restart")
             {
-                await supervisor.RestartAsync(ct).ConfigureAwait(false);
-                await WriteJsonAsync(ctx.Response, 200, new { restarted = true, worker_pid = supervisor.CurrentWorkerPid }, ct).ConfigureAwait(false);
+                await _supervisor.RestartAsync(ct).ConfigureAwait(false);
+                await WriteJsonAsync(ctx.Response, 200, new { restarted = true, worker_pid = _supervisor.CurrentWorkerPid }, ct).ConfigureAwait(false);
                 return;
             }
 
             if (method == "POST" && path == "/api/v1/workflow")
             {
-                using var reader = new StreamReader(ctx.Request.InputStream, Encoding.UTF8);
-                string workflowJson = await reader.ReadToEndAsync(ct).ConfigureAwait(false);
-                WorkerIpcResponse resp = await supervisor.SendAsync(
-                    new WorkerIpcRequest(WorkerIpcProtocol.CurrentVersion, Guid.NewGuid().ToString("N"), "workflow", WorkflowJson: workflowJson), ct).ConfigureAwait(false);
+                (bool tooLarge, string workflowJson) = await JobQueueManager.ReadBodyWithLimitAsync(
+                    ctx.Request, _security.MaxRequestBodyBytes, ct).ConfigureAwait(false);
+                if (tooLarge)
+                {
+                    ctx.Response.KeepAlive = false;
+                    await WriteJsonAsync(ctx.Response, 413, new { error = "Request body exceeds maximum size limit." }, ct).ConfigureAwait(false);
+                    return;
+                }
+
+                ServerJobRecord rec = _queue.EnqueueWorkflow(workflowJson, kind: "workflow");
+                if (string.Equals(ctx.Request.QueryString["async"], "1", StringComparison.Ordinal))
+                {
+                    await WriteJsonAsync(ctx.Response, 202, new { job_id = rec.JobId, number = rec.Number, status = rec.Status }, ct).ConfigureAwait(false);
+                    return;
+                }
+
+                WorkerIpcResponse resp = await rec.Completion.Task.WaitAsync(ct).ConfigureAwait(false);
                 await WriteJsonAsync(ctx.Response, resp.Success ? 200 : 500, resp, ct).ConfigureAwait(false);
                 return;
             }
 
             if (method == "GET" && path == "/api/v1/nodes")
             {
-                WorkerIpcResponse nodesResp = await supervisor.SendAsync(
+                WorkerIpcResponse nodesResp = await _supervisor.SendAsync(
                     new WorkerIpcRequest(WorkerIpcProtocol.CurrentVersion, Guid.NewGuid().ToString("N"), "nodes"), ct).ConfigureAwait(false);
                 if (!nodesResp.Success)
                 {
@@ -175,10 +384,11 @@ public static class Program
                 return;
             }
 
+            // Audit P1-05: streaming FileStream + HTTP Range (206 Partial Content) for image and media files
             if (method == "GET" && path == "/api/v1/image")
             {
                 string? imgPath = ctx.Request.QueryString["path"];
-                if (!ServerPathGuard.TryResolveAllowedImagePath(outputsDir, imgPath, out string safeImgPath))
+                if (!ServerPathGuard.TryResolveAllowedImagePath(_outputsDir, imgPath, out string safeImgPath))
                 {
                     await WriteJsonAsync(ctx.Response, 403, new { error = "Access denied: image path outside allowed outputs directory." }, ct).ConfigureAwait(false);
                     return;
@@ -188,19 +398,15 @@ public static class Program
                     await WriteJsonAsync(ctx.Response, 404, new { error = "Image not found." }, ct).ConfigureAwait(false);
                     return;
                 }
-                byte[] imgBytes = await File.ReadAllBytesAsync(safeImgPath, ct).ConfigureAwait(false);
-                ctx.Response.StatusCode = 200;
-                ctx.Response.ContentType = ServerPathGuard.GetMediaContentType(safeImgPath);
-                ctx.Response.ContentLength64 = imgBytes.Length;
-                await ctx.Response.OutputStream.WriteAsync(imgBytes, ct).ConfigureAwait(false);
-                ctx.Response.OutputStream.Close();
+                await JobQueueManager.StreamFileWithRangeAsync(
+                    ctx.Request, ctx.Response, safeImgPath, ServerPathGuard.GetMediaContentType(safeImgPath), ct).ConfigureAwait(false);
                 return;
             }
 
             if (method == "GET" && path == "/api/v1/media")
             {
                 string? mediaPath = ctx.Request.QueryString["path"];
-                if (!ServerPathGuard.TryResolveAllowedMediaPath(outputsDir, mediaPath, out string safeMediaPath))
+                if (!ServerPathGuard.TryResolveAllowedMediaPath(_outputsDir, mediaPath, out string safeMediaPath))
                 {
                     await WriteJsonAsync(ctx.Response, 403, new { error = "Access denied: media path outside allowed outputs directory." }, ct).ConfigureAwait(false);
                     return;
@@ -210,19 +416,21 @@ public static class Program
                     await WriteJsonAsync(ctx.Response, 404, new { error = "Media not found." }, ct).ConfigureAwait(false);
                     return;
                 }
-                byte[] mediaBytes = await File.ReadAllBytesAsync(safeMediaPath, ct).ConfigureAwait(false);
-                ctx.Response.StatusCode = 200;
-                ctx.Response.ContentType = ServerPathGuard.GetMediaContentType(safeMediaPath);
-                ctx.Response.ContentLength64 = mediaBytes.Length;
-                await ctx.Response.OutputStream.WriteAsync(mediaBytes, ct).ConfigureAwait(false);
-                ctx.Response.OutputStream.Close();
+                await JobQueueManager.StreamFileWithRangeAsync(
+                    ctx.Request, ctx.Response, safeMediaPath, ServerPathGuard.GetMediaContentType(safeMediaPath), ct).ConfigureAwait(false);
                 return;
             }
 
             if (method == "POST" && path == "/api/v1/t2i")
             {
-                using var reader = new StreamReader(ctx.Request.InputStream, Encoding.UTF8);
-                string body = await reader.ReadToEndAsync(ct).ConfigureAwait(false);
+                (bool tooLarge, string body) = await JobQueueManager.ReadBodyWithLimitAsync(
+                    ctx.Request, _security.MaxRequestBodyBytes, ct).ConfigureAwait(false);
+                if (tooLarge)
+                {
+                    ctx.Response.KeepAlive = false;
+                    await WriteJsonAsync(ctx.Response, 413, new { error = "Request body exceeds maximum size limit." }, ct).ConfigureAwait(false);
+                    return;
+                }
                 T2IJobPayload? job = JsonSerializer.Deserialize<T2IJobPayload>(body, WorkerIpcProtocol.JsonOptions);
                 if (job is null)
                 {
@@ -230,53 +438,99 @@ public static class Program
                     return;
                 }
 
-                WorkerIpcResponse resp = await supervisor.SendAsync(
-                    new WorkerIpcRequest(WorkerIpcProtocol.CurrentVersion, Guid.NewGuid().ToString("N"), "t2i", job), ct).ConfigureAwait(false);
+                ServerJobRecord rec = _queue.EnqueueT2I(job);
+                WorkerIpcResponse resp = await rec.Completion.Task.WaitAsync(ct).ConfigureAwait(false);
                 await WriteJsonAsync(ctx.Response, resp.Success ? 200 : 500, resp, ct).ConfigureAwait(false);
                 return;
             }
 
-            // Audit P1-06: ComfyUI-compatible HTTP endpoints (/object_info, /prompt, /history)
-            if (method == "GET" && path == "/object_info")
+            // Audit P1-02: Real ComfyUI-compatible /object_info, /object_info/{class}, /history, /history/{id}, /prompt
+            if (method == "GET" && (path == "/object_info" || path.StartsWith("/object_info/", StringComparison.Ordinal)))
             {
-                await WriteJsonAsync(ctx.Response, 200, new
+                WorkerIpcResponse nodesResp = await _supervisor.SendAsync(
+                    new WorkerIpcRequest(WorkerIpcProtocol.CurrentVersion, Guid.NewGuid().ToString("N"), "nodes"), ct).ConfigureAwait(false);
+                if (!nodesResp.Success)
                 {
-                    engine = "MxEngine",
-                    protocol_version = WorkerIpcProtocol.CurrentVersion,
-                    supported_families = SupportedFamilies,
-                }, ct).ConfigureAwait(false);
+                    await WriteJsonAsync(ctx.Response, 500, new { error = nodesResp.ErrorMessage ?? "Failed to enumerate nodes." }, ct).ConfigureAwait(false);
+                    return;
+                }
+                Dictionary<string, object> fullSchema = JobQueueManager.BuildComfyObjectInfo(nodesResp.Nodes ?? []);
+                if (path == "/object_info")
+                {
+                    await WriteJsonAsync(ctx.Response, 200, fullSchema, ct).ConfigureAwait(false);
+                    return;
+                }
+                string requestedClass = Uri.UnescapeDataString(path["/object_info/".Length..]);
+                if (fullSchema.TryGetValue(requestedClass, out object? entry))
+                {
+                    await WriteJsonAsync(ctx.Response, 200, new Dictionary<string, object> { [requestedClass] = entry }, ct).ConfigureAwait(false);
+                }
+                else
+                {
+                    await WriteJsonAsync(ctx.Response, 404, new Dictionary<string, object>(), ct).ConfigureAwait(false);
+                }
                 return;
             }
 
             if (method == "GET" && (path == "/history" || path.StartsWith("/history/", StringComparison.Ordinal)))
             {
-                await WriteJsonAsync(ctx.Response, 200, new Dictionary<string, object>(), ct).ConfigureAwait(false);
+                string? promptId = path.Length > "/history/".Length
+                    ? Uri.UnescapeDataString(path["/history/".Length..])
+                    : null;
+                await WriteJsonAsync(ctx.Response, 200, _queue.GetComfyHistory(promptId), ct).ConfigureAwait(false);
                 return;
             }
 
             if (method == "POST" && path == "/prompt")
             {
-                using var reader = new StreamReader(ctx.Request.InputStream, Encoding.UTF8);
-                string promptJson = await reader.ReadToEndAsync(ct).ConfigureAwait(false);
-                string promptId = Guid.NewGuid().ToString("N");
-                WorkerIpcResponse resp = await supervisor.SendAsync(
-                    new WorkerIpcRequest(WorkerIpcProtocol.CurrentVersion, promptId, "workflow", WorkflowJson: promptJson), ct).ConfigureAwait(false);
-                await WriteJsonAsync(ctx.Response, resp.Success ? 200 : 400, new
+                (bool tooLarge, string rawBody) = await JobQueueManager.ReadBodyWithLimitAsync(
+                    ctx.Request, _security.MaxRequestBodyBytes, ct).ConfigureAwait(false);
+                if (tooLarge)
                 {
-                    prompt_id = promptId,
-                    success = resp.Success,
-                    error = resp.ErrorMessage,
-                    output_path = resp.OutputPath,
+                    ctx.Response.KeepAlive = false;
+                    await WriteJsonAsync(ctx.Response, 413, new { error = "Request body exceeds maximum size limit." }, ct).ConfigureAwait(false);
+                    return;
+                }
+                string normalizedWorkflow;
+                try
+                {
+                    normalizedWorkflow = JobQueueManager.NormalizePromptPayload(rawBody);
+                }
+                catch (Exception ex) when (ex is JsonException or InvalidDataException)
+                {
+                    await WriteJsonAsync(ctx.Response, 400, new { error = ex.Message, node_errors = new Dictionary<string, object>() }, ct).ConfigureAwait(false);
+                    return;
+                }
+
+                ServerJobRecord rec = _queue.EnqueueWorkflow(normalizedWorkflow, kind: "prompt");
+                if (string.Equals(ctx.Request.QueryString["sync"], "1", StringComparison.Ordinal))
+                {
+                    WorkerIpcResponse resp = await rec.Completion.Task.WaitAsync(ct).ConfigureAwait(false);
+                    await WriteJsonAsync(ctx.Response, resp.Success ? 200 : 400, new
+                    {
+                        prompt_id = rec.JobId,
+                        number = rec.Number,
+                        node_errors = new Dictionary<string, object>(),
+                        success = resp.Success,
+                        error = resp.ErrorMessage,
+                        output_path = resp.OutputPath,
+                    }, ct).ConfigureAwait(false);
+                    return;
+                }
+
+                await WriteJsonAsync(ctx.Response, 200, new
+                {
+                    prompt_id = rec.JobId,
+                    number = rec.Number,
+                    node_errors = new Dictionary<string, object>(),
                 }, ct).ConfigureAwait(false);
                 return;
             }
 
-            // Static WebUI files from wwwroot/ (canonical trailing-separator traversal guard, Audit P0-05)
-            if (method == "GET" && ServerPathGuard.TryResolveSafeStaticFile(wwwroot, path, out string full) && File.Exists(full))
+            // Static WebUI files from wwwroot/ (canonical trailing-separator traversal guard)
+            if (method == "GET" && ServerPathGuard.TryResolveSafeStaticFile(_wwwroot, path, out string full) && File.Exists(full))
             {
-                byte[] bytes = await File.ReadAllBytesAsync(full, ct).ConfigureAwait(false);
-                ctx.Response.StatusCode = 200;
-                ctx.Response.ContentType = Path.GetExtension(full).ToLowerInvariant() switch
+                string contentType = Path.GetExtension(full).ToLowerInvariant() switch
                 {
                     ".html" => "text/html; charset=utf-8",
                     ".css" => "text/css; charset=utf-8",
@@ -286,9 +540,7 @@ public static class Program
                     ".svg" => "image/svg+xml",
                     _ => "application/octet-stream",
                 };
-                ctx.Response.ContentLength64 = bytes.Length;
-                await ctx.Response.OutputStream.WriteAsync(bytes, ct).ConfigureAwait(false);
-                ctx.Response.OutputStream.Close();
+                await JobQueueManager.StreamFileWithRangeAsync(ctx.Request, ctx.Response, full, contentType, ct).ConfigureAwait(false);
                 return;
             }
 
@@ -304,6 +556,40 @@ public static class Program
             {
                 // client disconnected or headers already sent
             }
+        }
+    }
+
+    private async Task HandleSseStreamAsync(HttpListenerContext ctx, CancellationToken ct)
+    {
+        ctx.Response.StatusCode = 200;
+        ctx.Response.ContentType = "text/event-stream; charset=utf-8";
+        ctx.Response.Headers["Cache-Control"] = "no-cache";
+        ctx.Response.Headers["X-Accel-Buffering"] = "no";
+        ctx.Response.SendChunked = true;
+
+        (Guid subId, ChannelReader<ServerProgressEvent> reader) = _queue.SubscribeSse();
+        try
+        {
+            byte[] connected = Encoding.UTF8.GetBytes("event: connected\ndata: {\"engine\":\"MxEngine\"}\n\n");
+            await ctx.Response.OutputStream.WriteAsync(connected, ct).ConfigureAwait(false);
+            await ctx.Response.OutputStream.FlushAsync(ct).ConfigureAwait(false);
+
+            await foreach (ServerProgressEvent evt in reader.ReadAllAsync(ct).ConfigureAwait(false))
+            {
+                string json = JsonSerializer.Serialize(evt, WorkerIpcProtocol.JsonOptions);
+                byte[] frame = Encoding.UTF8.GetBytes($"event: {evt.EventType}\ndata: {json}\n\n");
+                await ctx.Response.OutputStream.WriteAsync(frame, ct).ConfigureAwait(false);
+                await ctx.Response.OutputStream.FlushAsync(ct).ConfigureAwait(false);
+            }
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or HttpListenerException or IOException)
+        {
+            // client closed SSE stream
+        }
+        finally
+        {
+            _queue.UnsubscribeSse(subId);
+            try { ctx.Response.OutputStream.Close(); } catch { }
         }
     }
 
@@ -330,12 +616,14 @@ public static class Program
         return sb.ToString().Trim();
     }
 
-    private static string? FindArg(string[] args, string flag)
+    /// <inheritdoc />
+    public void Dispose()
     {
-        for (int i = 0; i < args.Length - 1; i++)
-        {
-            if (string.Equals(args[i], flag, StringComparison.OrdinalIgnoreCase)) return args[i + 1];
-        }
-        return null;
+        if (_disposed) return;
+        _disposed = true;
+        _cts.Cancel();
+        try { _listener.Stop(); _listener.Close(); } catch { }
+        _queue.Dispose();
+        _cts.Dispose();
     }
 }

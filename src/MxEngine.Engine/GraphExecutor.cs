@@ -58,6 +58,17 @@ public sealed class GraphExecutor
     public GraphExecutionResult Execute(
         WorkflowGraph graph,
         IReadOnlyDictionary<Type, object>? services = null,
+        CancellationToken cancellationToken = default) =>
+        Execute(graph, services, onNodeProgress: null, cancellationToken);
+
+    /// <summary>
+    /// Executes all nodes in topological order with optional per-node progress callback
+    /// <c>(nodeId, completedOrCurrentIndex, totalNodes, fromCache)</c> (Audit P3-01).
+    /// </summary>
+    public GraphExecutionResult Execute(
+        WorkflowGraph graph,
+        IReadOnlyDictionary<Type, object>? services,
+        Action<string, int, int, bool>? onNodeProgress,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(graph);
@@ -119,8 +130,9 @@ public sealed class GraphExecutor
         int executed = 0;
         int cached = 0;
 
-        foreach (string nodeId in order)
+        for (int nodeIdx = 0; nodeIdx < order.Count; nodeIdx++)
         {
+            string nodeId = order[nodeIdx];
             cancellationToken.ThrowIfCancellationRequested();
             GraphNodeInstance inst = nodeMap[nodeId];
             var inputs = new Dictionary<string, object?>(inst.StaticInputs, StringComparer.Ordinal);
@@ -139,9 +151,11 @@ public sealed class GraphExecutor
                 _cacheLru.AddFirst(hitNode);
                 allOutputs[nodeId] = hitNode.Value.Outputs;
                 cached++;
+                onNodeProgress?.Invoke(nodeId, nodeIdx + 1, order.Count, true);
                 continue;
             }
 
+            onNodeProgress?.Invoke(nodeId, nodeIdx + 1, order.Count, false);
             var ctx = new NodeExecutionContext(inputs, services, cancellationToken);
             IReadOnlyDictionary<string, object?> result = inst.Node.Execute(ctx);
             allOutputs[nodeId] = result;

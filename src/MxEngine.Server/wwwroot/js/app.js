@@ -67,10 +67,37 @@ const runBtn = document.getElementById('btn-run');
 let activeWorkflowName = 'moss_8step_dmd';
 const runHistory = [];
 
+// Audit P3-01: real-time SSE progress stream from MxEngine.Server (/api/v1/events)
+let activeEventSource = null;
+function connectProgressEvents() {
+    if (typeof EventSource === 'undefined') return;
+    try {
+        activeEventSource?.close();
+        activeEventSource = new EventSource('/api/v1/events');
+        activeEventSource.addEventListener('progress', (e) => {
+            try {
+                const evt = JSON.parse(e.data);
+                const pct = evt.total_steps > 0 ? Math.round((evt.step / evt.total_steps) * 100) : 0;
+                log(`Node ${evt.node_id || '...'} (${evt.step || 0}/${evt.total_steps || 0}, ${pct}%)`, evt.message || '');
+            } catch { /* ignore malformed event */ }
+        });
+        activeEventSource.addEventListener('job_cancelled', (e) => {
+            try {
+                const evt = JSON.parse(e.data);
+                log(`Job ${evt.job_id} cancelled cooperatively.`);
+            } catch { /* ignore */ }
+        });
+    } catch {
+        // offline or unsupported environment
+    }
+}
+
 function log(msg, stats = '') {
     logMsgEl.textContent = msg;
     if (stats) statsEl.textContent = stats;
 }
+
+connectProgressEvents();
 
 function setActiveWorkflowName(name) {
     activeWorkflowName = name;

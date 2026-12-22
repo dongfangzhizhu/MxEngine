@@ -75,7 +75,8 @@ public sealed record WorkerIpcRequest(
     string RequestId,
     string Command,
     T2IJobPayload? T2I = null,
-    string? WorkflowJson = null);
+    string? WorkflowJson = null,
+    string? CancelRequestId = null);
 
 /// <summary>Serialized port descriptor for the dynamic node catalog (<c>GET /api/v1/nodes</c>, AGENTS.md A-47).</summary>
 public sealed record NodeCatalogPort(
@@ -121,7 +122,7 @@ public sealed record ComfyNodeMappingDto(
 /// <summary>Artifact produced by a workflow execution (image/audio/video file on disk).</summary>
 public sealed record ArtifactInfo(string Path, string Kind);
 
-/// <summary>Versioned Worker → Server IPC response envelope.</summary>
+/// <summary>Versioned Worker → Server IPC response or streaming progress event envelope (Audit P1-01, P3-01).</summary>
 public sealed record WorkerIpcResponse(
     int ProtocolVersion,
     string RequestId,
@@ -135,4 +136,9 @@ public sealed record WorkerIpcResponse(
     int WorkerPid = 0,
     IReadOnlyList<NodeCatalogEntry>? Nodes = null,
     IReadOnlyDictionary<string, ComfyNodeMappingDto>? ComfyMappings = null,
-    IReadOnlyList<ArtifactInfo>? Artifacts = null);
+    IReadOnlyList<ArtifactInfo>? Artifacts = null,
+    string? EventType = null,
+    string? NodeId = null,
+    int? Step = null,
+    int? TotalSteps = null,
+    string? Message = null);
