@@ -134,23 +134,25 @@ public sealed class LongCatAvatarGpuTests
             Assert.All(ditOut, v => Assert.True(float.IsFinite(v)));
             stageMgr.EvictStage("longcat_dit", "stage3_done");
 
-            // Stage 4: Wan 2.1 3D Causal Conv3d VAE Decoder (Full 8× Spatial Upsampling: 16×16 -> 128×128, Audit E06) + Pure-.NET RIFF/AVI export
-            var vae = stageMgr.AcquireStage("wan_vae", 1 * GiB, () => Wan21VaePlan.CreateDecoder(ctx, vaePath, tLat: 4, hLat: 16, wLat: 16, enableCudaGraph: false));
-            Assert.True(Wan21VaePlan.ImplementsSpatial8xUpsampling);
+            // Stage 4: Wan 2.1 3D Causal Conv3d VAE Decoder (Full 4× Temporal + 8× Spatial: 4×16×16 -> 13×128×128, Audit F06) + Pure-.NET RIFF/AVI export
+            var vae = stageMgr.AcquireStage("wan_vae", 2 * GiB, () => Wan21VaePlan.CreateDecoder(ctx, vaePath, tLat: 4, hLat: 16, wLat: 16, enableCudaGraph: false));
+            Assert.True(Wan21VaePlan.ImplementsFullSpatiotemporalUpsampling);
+            Assert.True(Wan21VaePlan.SupportsSpatialTiling);
+            Assert.Equal(13, vae.OutputFrames);
             Assert.Equal(128, vae.OutputHeight);
             Assert.Equal(128, vae.OutputWidth);
             float[] latent = new float[16 * 4 * 16 * 16];
             Array.Fill(latent, 0.1f);
             sw.Restart();
             float[] rgbFrames = vae.DecodeLatent(latent);
-            _output.WriteLine($"[Stage 4] Wan 2.1 3D Causal VAE Decode (4x16x16 -> 4x128x128 8x spatial): {sw.Elapsed.TotalMilliseconds:F1} ms, finite={rgbFrames.All(float.IsFinite)}");
-            Assert.Equal(4 * 128 * 128 * 3, rgbFrames.Length);
+            _output.WriteLine($"[Stage 4] Wan 2.1 3D Causal VAE Decode (4x16x16 -> 13x128x128 4x-T 8x-S): {sw.Elapsed.TotalMilliseconds:F1} ms, finite={rgbFrames.All(float.IsFinite)}");
+            Assert.Equal(13 * 128 * 128 * 3, rgbFrames.Length);
             Assert.All(rgbFrames, v => Assert.True(float.IsFinite(v)));
 
             string aviOut = Path.Combine(Path.GetTempPath(), $"mx_longcat_e2e_{Guid.NewGuid():N}.avi");
             try
             {
-                AviVideoWriter.WriteAvi(aviOut, frameCount: 4, height: 128, width: 128, fps: 25f, rgbFrames, 16000, 1, pcm);
+                AviVideoWriter.WriteAvi(aviOut, frameCount: 13, height: 128, width: 128, fps: 25f, rgbFrames, 16000, 1, pcm);
                 Assert.True(File.Exists(aviOut));
                 Assert.True(new FileInfo(aviOut).Length > 1024);
                 _output.WriteLine($"[Stage 4] Pure-.NET RIFF/AVI written: {new FileInfo(aviOut).Length} bytes");
@@ -159,16 +161,32 @@ public sealed class LongCatAvatarGpuTests
             {
                 if (File.Exists(aviOut)) File.Delete(aviOut);
             }
+            stageMgr.EvictStage("wan_vae", "stage4_done");
+
+            // Stage 5 (Audit F06): Prove 720p (90x160 latent -> 720x1280 pixels) spatial tiled decoding runs cleanly under bounded VRAM (NO 16.98 GiB OOM!)
+            Assert.True(Wan21VaePlan.EstimateTileActivationBytes(tLat: 16, tileH: 16, tileW: 16) < 2UL * 1024UL * 1024UL * 1024UL);
+            using var vae720p = Wan21VaePlan.CreateDecoder(ctx, vaePath, tLat: 2, hLat: 90, wLat: 160, enableCudaGraph: false, maxTileLat: 32, overlapLat: 4);
+            Assert.True(vae720p.UsesSpatialTiling);
+            Assert.Equal(5, vae720p.OutputFrames);
+            Assert.Equal(720, vae720p.OutputHeight);
+            Assert.Equal(1280, vae720p.OutputWidth);
+            float[] lat720p = new float[16 * 2 * 90 * 160];
+            Array.Fill(lat720p, 0.05f);
+            sw.Restart();
+            float[] rgb720p = vae720p.DecodeLatent(lat720p);
+            _output.WriteLine($"[Stage 5 F06] Wan 2.1 Tiled 720p Decode (2x90x160 -> 5x720x1280): {sw.Elapsed.TotalMilliseconds:F1} ms, elems={rgb720p.Length}, finite={rgb720p.All(float.IsFinite)}");
+            Assert.Equal(5 * 720 * 1280 * 3, rgb720p.Length);
+            Assert.All(rgb720p, v => Assert.True(float.IsFinite(v)));
         }
     }
 
     [Fact]
     public void LongCatAvatar_HonestMaturity_RejectsFakeEndToEndSamplingAndDocumentsWanVaeLimitation()
     {
-        // Audit P0-01 & P0-02: LongCat-Avatar is KernelVerifiedOnly; Wan21VaePlan does not yet implement
-        // full 8x spatial / 4x temporal upsampling, and E2E sampling must throw NotSupportedException rather
-        // than running a synthetic modulo placeholder.
-        Assert.False(Wan21VaePlan.ImplementsFullSpatiotemporalUpsampling);
+        // Audit P0-01 & F06: LongCat-Avatar DiT remains KernelVerifiedOnly (E2E sampling honestly throws
+        // NotSupportedException), while Wan21VaePlan now implements full 4x temporal + 8x spatial + tiled 720p decoding.
+        Assert.True(Wan21VaePlan.ImplementsFullSpatiotemporalUpsampling);
+        Assert.True(Wan21VaePlan.SupportsSpatialTiling);
         Assert.False(ModelFamilyCapabilities.All[ModelFamilyKind.LongCatAvatar].EndToEndWorkflowExecutable);
         Assert.Equal(ModelMaturityLevel.KernelVerifiedOnly, ModelFamilyCapabilities.All[ModelFamilyKind.LongCatAvatar].Maturity);
 

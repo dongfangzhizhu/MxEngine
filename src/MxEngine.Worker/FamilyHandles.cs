@@ -131,19 +131,19 @@ internal sealed class Wan21VaeHandle : IVaeHandle, IDisposable
         Wan21VaePlan plan = _decoderCache.GetOrAdd(key, k =>
             Wan21VaePlan.CreateDecoder(_ctx, _path, tLat: k.T, hLat: k.H, wLat: k.W, enableCudaGraph: true));
 
-        int tFrames = Math.Max(1, latent.BatchSize);
         float[] framesNhwc = plan.DecodeLatent(latent.Data);
+        int outT = plan.OutputFrames;
         int outH = plan.OutputHeight;
         int outW = plan.OutputWidth;
         int frameStride = outH * outW * 3;
         if (framesNhwc.Length < frameStride)
         {
             throw new InvalidOperationException(
-                $"Wan21 VAE decoder returned {framesNhwc.Length} values, expected at least {frameStride} for one 8x-upsampled frame.");
+                $"Wan21 VAE decoder returned {framesNhwc.Length} values, expected at least {frameStride} for one 4x-temporal 8x-spatial frame.");
         }
 
         int actualFrames = Math.Max(1, framesNhwc.Length / frameStride);
-        return new ImagePayload(BatchSize: Math.Min(tFrames, actualFrames), Height: outH, Width: outW, DataNhwc: framesNhwc);
+        return new ImagePayload(BatchSize: Math.Min(outT, actualFrames), Height: outH, Width: outW, DataNhwc: framesNhwc);
     }
 
     public void Dispose()
