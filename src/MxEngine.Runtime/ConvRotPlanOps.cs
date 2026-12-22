@@ -92,8 +92,10 @@ public static class ConvRotPlanOps
         Check(MxNativeMethods.PlanAddAddResidual(plan, in desc), "add_residual");
     }
 
-    /// <summary>Appends a dense BF16 GEMM op (<c>C = A @ B^T</c>).</summary>
-    public static void AddBf16Gemm(MxPlanHandle plan, IntPtr a, IntPtr b, IntPtr c, int m, int n, int k, int segmentId, string opName = "bf16_gemm")
+    /// <summary>Appends a dense BF16 GEMM op (<c>C = alpha * A @ B^T + beta * C</c>).</summary>
+    public static void AddBf16Gemm(
+        MxPlanHandle plan, IntPtr a, IntPtr b, IntPtr c, int m, int n, int k, int segmentId,
+        string opName = "bf16_gemm", float alpha = 1.0f, float beta = 0.0f)
     {
         var g = new MxGemmDesc
         {
@@ -109,13 +111,36 @@ public static class ConvRotPlanOps
             TransB = 1,
             QuantScheme = MxQuantScheme.None,
             SegmentId = segmentId,
-            Alpha = 1.0f,
-            Beta = 0.0f,
+            Alpha = alpha,
+            Beta = beta,
             A = a,
             B = b,
             C = c,
         };
         Check(MxNativeMethods.PlanAddGemm(plan, in g), opName);
+    }
+
+    /// <summary>
+    /// Appends a zero-copy low-rank BF16 LoRA bypass (<c>out += scale * (x @ down^T) @ up^T</c>)
+    /// when <paramref name="loraPatch"/> adapts <paramref name="loraKey"/> (AGENTS.md A-33, Audit E07).
+    /// </summary>
+    public static bool AddLoraBypass(
+        MxPlanHandle plan,
+        WeightPatch? loraPatch,
+        string loraKey,
+        IntPtr xBf16,
+        IntPtr outBf16,
+        IntPtr dLoraMidBf16,
+        int rows,
+        int segmentId)
+    {
+        if (loraPatch is null || dLoraMidBf16 == IntPtr.Zero || !loraPatch.TryGetLayer(loraKey, out LoraLayerEntry lora))
+        {
+            return false;
+        }
+        AddBf16Gemm(plan, xBf16, lora.DownBufferBf16, dLoraMidBf16, rows, lora.Rank, lora.InDim, segmentId, $"lora_down({loraKey})", alpha: 1.0f, beta: 0.0f);
+        AddBf16Gemm(plan, dLoraMidBf16, lora.UpBufferBf16, outBf16, rows, lora.OutDim, lora.Rank, segmentId, $"lora_up({loraKey})", alpha: lora.Scale, beta: 1.0f);
+        return true;
     }
 
     /// <summary>

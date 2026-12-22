@@ -462,11 +462,19 @@ mx_status execute_ops_eager(mx_plan_t* plan) noexcept {
                 break;
             }
             case PlanOpKind::Upsample2x:
-                st = mx::kernels::launch_upsample_2x_nchw(
-                    stream,
-                    static_cast<const float*>(op.upsample2x.x->ptr),
-                    static_cast<float*>(op.upsample2x.y->ptr),
-                    op.upsample2x.c, op.upsample2x.h, op.upsample2x.w);
+                if (op.upsample2x.reserved[0] == static_cast<uint64_t>(MX_DTYPE_BF16)) {
+                    st = mx::kernels::launch_upsample_2x_nchw_bf16(
+                        stream,
+                        op.upsample2x.x->ptr,
+                        op.upsample2x.y->ptr,
+                        op.upsample2x.c, op.upsample2x.h, op.upsample2x.w);
+                } else {
+                    st = mx::kernels::launch_upsample_2x_nchw(
+                        stream,
+                        static_cast<const float*>(op.upsample2x.x->ptr),
+                        static_cast<float*>(op.upsample2x.y->ptr),
+                        op.upsample2x.c, op.upsample2x.h, op.upsample2x.w);
+                }
                 break;
             case PlanOpKind::VaeAttn: {
                 if (op.attn_use_gemm) {

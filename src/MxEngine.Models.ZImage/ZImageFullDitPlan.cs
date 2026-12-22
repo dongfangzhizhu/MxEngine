@@ -38,28 +38,43 @@ public sealed class ZImageFullDitPlan : IDisposable
 
     private readonly MxContextHandle _ctx;
     private readonly ResidentWeightStore _weights;
+    private readonly WeightPatch? _loraPatch;
     private readonly bool _ownsWeights;
     private readonly BoundedLruCache<(int LH, int LW, int CapLen), CompiledGraph> _graphCache;
     private bool _disposed;
 
-    /// <summary>Gets the model weight fingerprint.</summary>
-    public string Fingerprint => _weights.ModelFingerprint;
+    /// <summary>Gets the model weight (plus optional LoRA overlay) fingerprint.</summary>
+    public string Fingerprint => _loraPatch is null
+        ? _weights.ModelFingerprint
+        : $"{_weights.ModelFingerprint}+lora:{_loraPatch.PatchFingerprint}";
 
-    private ZImageFullDitPlan(MxContextHandle ctx, ResidentWeightStore weights, bool ownsWeights, int maxCachedShapes)
+    private ZImageFullDitPlan(MxContextHandle ctx, ResidentWeightStore weights, WeightPatch? loraPatch, bool ownsWeights, int maxCachedShapes)
     {
         _ctx = ctx;
         _weights = weights;
+        _loraPatch = loraPatch;
         _ownsWeights = ownsWeights;
         _graphCache = new BoundedLruCache<(int, int, int), CompiledGraph>(maxCachedShapes);
     }
 
     /// <summary>Loads an Int8-ConvRot Z-Image / NitroFusion2 checkpoint into GPU weight pool.</summary>
-    public static ZImageFullDitPlan LoadFromSafeTensors(MxContextHandle ctx, string weightsPath, int maxCachedShapes = 2)
+    public static ZImageFullDitPlan LoadFromSafeTensors(MxContextHandle ctx, string weightsPath, int maxCachedShapes = 2, WeightPatch? loraPatch = null)
     {
         ArgumentNullException.ThrowIfNull(ctx);
         ArgumentException.ThrowIfNullOrWhiteSpace(weightsPath);
         ResidentWeightStore weights = ResidentWeightStore.LoadFromSafeTensors(ctx, weightsPath);
-        return new ZImageFullDitPlan(ctx, weights, ownsWeights: true, maxCachedShapes);
+        return new ZImageFullDitPlan(ctx, weights, loraPatch, ownsWeights: true, maxCachedShapes);
+    }
+
+    /// <summary>
+    /// Creates a LoRA-overlaid view sharing this plan's immutable base weights in VRAM with zero weight duplication
+    /// (AGENTS.md A-33, Audit E07).
+    /// </summary>
+    public ZImageFullDitPlan CreateWithLora(WeightPatch loraPatch, int maxCachedShapes = 2)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentNullException.ThrowIfNull(loraPatch);
+        return new ZImageFullDitPlan(_ctx, _weights, loraPatch, ownsWeights: false, maxCachedShapes);
     }
 
     /// <summary>
@@ -448,6 +463,9 @@ public sealed class ZImageFullDitPlan : IDisposable
         ConvRotPlanOps.Check(MxNativeMethods.CopySpanH2DAsync<ushort>(_ctx, dControlHint, new ushort[xLen * HiddenDim]), "H2D(ZeroCtrlHint)");
         IntPtr dCapNorm = ConvRotPlanOps.AllocAct(_ctx, (ulong)capLen * CapFeatDim * bf16, owned);
         IntPtr dCapEmb = ConvRotPlanOps.AllocAct(_ctx, (ulong)capLen * HiddenDim * bf16, owned);
+        IntPtr dLoraMid = (_loraPatch is not null && _loraPatch.MaxRank > 0)
+            ? ConvRotPlanOps.AllocAct(_ctx, (ulong)totalLen * (ulong)_loraPatch.MaxRank * bf16, owned)
+            : IntPtr.Zero;
         IntPtr dUnified = ConvRotPlanOps.AllocAct(_ctx, (ulong)totalLen * HiddenDim * bf16, owned);
 
         IntPtr dNorm = ConvRotPlanOps.AllocAct(_ctx, (ulong)totalLen * HiddenDim * bf16, owned);
@@ -562,6 +580,7 @@ public sealed class ZImageFullDitPlan : IDisposable
                 }
 
                 ConvRotPlanOps.AddConvRotLinear(plan, _weights, $"{bp}.attention.qkv", dNorm, dQkv, dActI8, dActScale, dGemmI32, seq, HiddenDim, QkvDim, seg);
+                ConvRotPlanOps.AddLoraBypass(plan, _loraPatch, $"{bp}.attention.qkv", dNorm, dQkv, dLoraMid, seq, seg);
                 var sp = new MxSplitQkvDesc
                 {
                     StructSize = (uint)Marshal.SizeOf<MxSplitQkvDesc>(),
@@ -576,6 +595,10 @@ public sealed class ZImageFullDitPlan : IDisposable
                     V = dV,
                 };
                 ConvRotPlanOps.Check(MxNativeMethods.PlanAddSplitQkv(plan, in sp), $"{bp}.split_qkv");
+                // Also support diffusers-style split Q/K/V LoRA adapters (Audit E07)
+                ConvRotPlanOps.AddLoraBypass(plan, _loraPatch, $"{bp}.attention.to_q", dNorm, dQ, dLoraMid, seq, seg);
+                ConvRotPlanOps.AddLoraBypass(plan, _loraPatch, $"{bp}.attention.to_k", dNorm, dK, dLoraMid, seq, seg);
+                ConvRotPlanOps.AddLoraBypass(plan, _loraPatch, $"{bp}.attention.to_v", dNorm, dV, dLoraMid, seq, seg);
 
                 ConvRotPlanOps.AddRmsNorm(plan, dQ, _weights.GetRequiredWeight($"{bp}.attention.q_norm.weight"), dQ, seq * NumHeads, HeadDim, seg, NormEps);
                 ConvRotPlanOps.AddRmsNorm(plan, dK, _weights.GetRequiredWeight($"{bp}.attention.k_norm.weight"), dK, seq * NumHeads, HeadDim, seg, NormEps);
@@ -583,6 +606,10 @@ public sealed class ZImageFullDitPlan : IDisposable
                 ConvRotPlanOps.AddRopeInterleaved(plan, dK, ropeBuf, dK, seq, NumHeads, HeadDim, seg);
                 ConvRotPlanOps.AddFlashSdpa(plan, dQ, dK, dV, dAttn, seq, NumHeads, HeadDim, seg);
                 ConvRotPlanOps.AddConvRotLinear(plan, _weights, $"{bp}.attention.out", dAttn, dProj, dActI8, dActScale, dGemmI32, seq, HiddenDim, HiddenDim, seg);
+                if (!ConvRotPlanOps.AddLoraBypass(plan, _loraPatch, $"{bp}.attention.out", dAttn, dProj, dLoraMid, seq, seg))
+                {
+                    ConvRotPlanOps.AddLoraBypass(plan, _loraPatch, $"{bp}.attention.to_out.0", dAttn, dProj, dLoraMid, seq, seg);
+                }
                 ConvRotPlanOps.AddRmsNorm(plan, dProj, _weights.GetRequiredWeight($"{bp}.attention_norm2.weight"), dPostNorm, seq, HiddenDim, seg, NormEps);
                 if (modulation) AddResGate(seqBuf, dPostNorm, dGateMsa, seq, seg);
                 else ConvRotPlanOps.AddResidual(plan, seqBuf, dPostNorm, seqBuf, (long)seq * HiddenDim, seg);
@@ -596,9 +623,12 @@ public sealed class ZImageFullDitPlan : IDisposable
                     ConvRotPlanOps.AddRmsNorm(plan, seqBuf, _weights.GetRequiredWeight($"{bp}.ffn_norm1.weight"), dNorm, seq, HiddenDim, seg, NormEps);
                 }
                 ConvRotPlanOps.AddConvRotLinear(plan, _weights, $"{bp}.feed_forward.w1", dNorm, dW1, dActI8, dActScale, dGemmI32, seq, HiddenDim, FfnDim, seg);
+                ConvRotPlanOps.AddLoraBypass(plan, _loraPatch, $"{bp}.feed_forward.w1", dNorm, dW1, dLoraMid, seq, seg);
                 ConvRotPlanOps.AddConvRotLinear(plan, _weights, $"{bp}.feed_forward.w3", dNorm, dW3, dActI8, dActScale, dGemmI32, seq, HiddenDim, FfnDim, seg);
+                ConvRotPlanOps.AddLoraBypass(plan, _loraPatch, $"{bp}.feed_forward.w3", dNorm, dW3, dLoraMid, seq, seg);
                 ConvRotPlanOps.AddSwigluPair(plan, dW1, dW3, dSwiglu, (long)seq * FfnDim, seg);
                 ConvRotPlanOps.AddConvRotLinear(plan, _weights, $"{bp}.feed_forward.w2", dSwiglu, dProj, dActI8, dActScale, dGemmI32, seq, FfnDim, HiddenDim, seg);
+                ConvRotPlanOps.AddLoraBypass(plan, _loraPatch, $"{bp}.feed_forward.w2", dSwiglu, dProj, dLoraMid, seq, seg);
                 ConvRotPlanOps.AddRmsNorm(plan, dProj, _weights.GetRequiredWeight($"{bp}.ffn_norm2.weight"), dPostNorm, seq, HiddenDim, seg, NormEps);
                 if (modulation) AddResGate(seqBuf, dPostNorm, dGateMlp, seq, seg);
                 else ConvRotPlanOps.AddResidual(plan, seqBuf, dPostNorm, seqBuf, (long)seq * HiddenDim, seg);

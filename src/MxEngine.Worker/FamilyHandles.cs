@@ -133,15 +133,17 @@ internal sealed class Wan21VaeHandle : IVaeHandle, IDisposable
 
         int tFrames = Math.Max(1, latent.BatchSize);
         float[] framesNhwc = plan.DecodeLatent(latent.Data);
-        int frameStride = latent.Height * latent.Width * 3;
+        int outH = plan.OutputHeight;
+        int outW = plan.OutputWidth;
+        int frameStride = outH * outW * 3;
         if (framesNhwc.Length < frameStride)
         {
             throw new InvalidOperationException(
-                $"Wan21 VAE decoder returned {framesNhwc.Length} values, expected at least {frameStride} for one frame.");
+                $"Wan21 VAE decoder returned {framesNhwc.Length} values, expected at least {frameStride} for one 8x-upsampled frame.");
         }
 
         int actualFrames = Math.Max(1, framesNhwc.Length / frameStride);
-        return new ImagePayload(BatchSize: Math.Min(tFrames, actualFrames), Height: latent.Height, Width: latent.Width, DataNhwc: framesNhwc);
+        return new ImagePayload(BatchSize: Math.Min(tFrames, actualFrames), Height: outH, Width: outW, DataNhwc: framesNhwc);
     }
 
     public void Dispose()

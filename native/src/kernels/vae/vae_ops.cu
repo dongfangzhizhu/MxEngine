@@ -207,6 +207,28 @@ __global__ __launch_bounds__(256) void upsample_nearest2x_nchw_kernel(
     y[idx] = x[(static_cast<size_t>(c) * H + iy) * W + ix];
 }
 
+__global__ __launch_bounds__(256) void upsample_nearest2x_nchw_u16_kernel(
+    const uint16_t* __restrict__ x, // [C, H, W] BF16/F16
+    uint16_t* __restrict__ y,       // [C, 2H, 2W] BF16/F16
+    int C,
+    int H,
+    int W) {
+    const int out_h = H * 2;
+    const int out_w = W * 2;
+    const size_t out_hw = static_cast<size_t>(out_h) * out_w;
+    const size_t total = static_cast<size_t>(C) * out_hw;
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+
+    const int c = static_cast<int>(idx / out_hw);
+    const int rem = static_cast<int>(idx % out_hw);
+    const int oy = rem / out_w;
+    const int ox = rem % out_w;
+    const int iy = oy >> 1;
+    const int ix = ox >> 1;
+    y[idx] = x[(static_cast<size_t>(c) * H + iy) * W + ix];
+}
+
 __global__ __launch_bounds__(256) void nchw_to_nhwc_rgb01_kernel(
     const float* __restrict__ x_nchw, // [3, H, W] in [-1, 1]
     float* __restrict__ y_nhwc,       // [H, W, 3] in [0, 1]
@@ -662,6 +684,24 @@ mx_status launch_upsample_2x_nchw(
     cudaError_t err = cudaGetLastError();
     nvtxRangePop();
     return mx::detail::map_cuda_error(err, "upsample_nearest2x_nchw_kernel");
+}
+
+mx_status launch_upsample_2x_nchw_bf16(
+    cudaStream_t stream,
+    const void* x,
+    void* y,
+    int32_t c,
+    int32_t h,
+    int32_t w) noexcept {
+    if (c <= 0 || h <= 0 || w <= 0 || !x || !y) return MX_ERR_INVALID_ARGUMENT;
+    nvtxRangePushA("vae.upsample_2x_bf16");
+    const size_t total = static_cast<size_t>(c) * (2 * h) * (2 * w);
+    const dim3 grid(static_cast<unsigned int>((total + 255) / 256));
+    upsample_nearest2x_nchw_u16_kernel<<<grid, 256, 0, stream>>>(
+        static_cast<const uint16_t*>(x), static_cast<uint16_t*>(y), c, h, w);
+    cudaError_t err = cudaGetLastError();
+    nvtxRangePop();
+    return mx::detail::map_cuda_error(err, "upsample_nearest2x_nchw_u16_kernel");
 }
 
 mx_status launch_vae_spatial_attn(

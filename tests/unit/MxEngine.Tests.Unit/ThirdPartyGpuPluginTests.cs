@@ -322,10 +322,12 @@ public sealed class ThirdPartyGpuPluginTests
     }
 
     [Fact]
-    public void HostServices_ApplyLora_RejectsModelsWithoutGenuineLoraSupport_NoSilentPlacebo()
+    public void HostServices_ApplyLora_SupportsZImageAndQwenImage21_AndRejectsUnsupportedHandlesHonesty()
     {
-        // Audit D08: models that do not implement ILoraCapableModelHandle must throw NotSupportedException
-        // rather than silently returning a no-op ConfiguredModelHandle wrapper!
+        // Audit D08 & E07:
+        // 1. Z-Image and Qwen-Image 2.1 NOW implement genuine GPU LoRA bypass (ILoraCapableModelHandle, E07).
+        // 2. Models without genuine LoRA support (e.g. LongCat KernelVerifiedModelHandle) STILL throw
+        //    NotSupportedException rather than silently returning a no-op placebo wrapper!
         string tmp = Path.Combine(Path.GetTempPath(), $"mx_lora_honest_{Guid.NewGuid():N}");
         Directory.CreateDirectory(tmp);
         try
@@ -334,15 +336,19 @@ public sealed class ThirdPartyGpuPluginTests
                 new() { ["x_embedder.weight"] = ([4, 4], new float[16]) });
             string qCkpt = WriteFloatSafetensors(Path.Combine(tmp, "qwen_image_2.1_int8_convrot.safetensors"),
                 new() { ["transformer_blocks.0.attn.qkv.weight"] = ([4, 4], new float[16]) });
+            string lcCkpt = WriteFloatSafetensors(Path.Combine(tmp, "longcat-avatar-1.6_int8_convrot.safetensors"),
+                new() { ["blocks.0.audio_cross_attn.q.weight"] = ([4, 4], new float[16]) });
             string dummyLora = WriteFloatSafetensors(Path.Combine(tmp, "dummy_lora.safetensors"),
                 new() { ["lora.alpha"] = ([1], [1.0f]) });
 
             using var host = new MossImageHostServices(new MxContextHandle());
             IModelHandle zHandle = host.LoadDiffusionModel(zCkpt);
             IModelHandle qHandle = host.LoadDiffusionModel(qCkpt);
+            IModelHandle lcHandle = host.LoadDiffusionModel(lcCkpt);
 
-            Assert.Throws<NotSupportedException>(() => host.ApplyLora(zHandle, dummyLora, 1.0f));
-            Assert.Throws<NotSupportedException>(() => host.ApplyLora(qHandle, dummyLora, 1.0f));
+            Assert.IsAssignableFrom<ILoraCapableModelHandle>(zHandle);
+            Assert.IsAssignableFrom<ILoraCapableModelHandle>(qHandle);
+            Assert.Throws<NotSupportedException>(() => host.ApplyLora(lcHandle, dummyLora, 1.0f));
         }
         finally
         {
@@ -779,6 +785,112 @@ public sealed class ThirdPartyGpuPluginTests
                 _output.WriteLine($"[Official Plugin 2.88GB ControlNet Union via IGpuComputeService ONLY] rms={rms:F5}");
                 Assert.True(rms > 1e-4, $"Expected non-trivial ControlNet hints, got rms={rms:E3}");
             }
+        }
+    }
+
+    [Fact]
+    public void BuiltInModels_ZImageAndQwenImage21_RealGpuLoraBypass_ChangesOutputMeasurably()
+    {
+        // Audit E07: prove real GPU LoRA low-rank bypass works end-to-end on real Z-Image DiT
+        // AND real Qwen-Image 2.1 DiT checkpoints without duplicating multi-GB base weights!
+        string? zPath = GpuTestSupport.ResolveModelFile("ComfyUI_Z-Image-V6/ComfyUI/models/diffusion_models", "nitrofusion2_int8_convrot_gptq.safetensors");
+        string? qPath = GpuTestSupport.ResolveModelFile("ComfyUI_Qwen-Image-2.1/ComfyUI/models/diffusion_models", "qwen_image_2.1_int8_convrot.safetensors");
+        if (zPath is null && qPath is null)
+        {
+            if (GpuTestSupport.RequireWeights) Assert.Fail("Neither Z-Image nor Qwen-Image 2.1 weights found.");
+            _output.WriteLine("Skipping Z-Image/Qwen-Image real GPU LoRA test: checkpoints not present.");
+            return;
+        }
+
+        string tmp = Path.Combine(Path.GetTempPath(), $"mx_e07_lora_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            MxNativeMethods.SetNativeLibrarySearchPath(GpuTestSupport.ResolveNativeLib());
+            var ctxOpts = new MxCtxOptions
+            {
+                StructSize = (uint)Marshal.SizeOf<MxCtxOptions>(),
+                AbiVersion = MxNativeMethods.ExpectedAbiVersion,
+                DeviceIndex = 0,
+                VramBudgetBytes = 20UL * 1024UL * 1024UL * 1024UL,
+            };
+            Assert.Equal(MxStatus.Ok, MxNativeMethods.ContextCreate(in ctxOpts, out MxContextHandle ctx));
+            using (ctx)
+            {
+                if (zPath is not null)
+                {
+                    const int d = 3840, rank = 4;
+                    float[] down = new float[rank * d];
+                    float[] up = new float[d * rank];
+                    for (int i = 0; i < down.Length; i++) down[i] = 0.05f * MathF.Sin(i * 0.013f + 0.3f);
+                    for (int i = 0; i < up.Length; i++) up[i] = 0.05f * MathF.Cos(i * 0.017f + 0.5f);
+                    string zLoraPath = WriteBf16Safetensors(Path.Combine(tmp, "z_lora.safetensors"), new()
+                    {
+                        ["layers.0.attention.out.lora_down.weight"] = ([rank, d], down),
+                        ["layers.0.attention.out.lora_up.weight"] = ([d, rank], up),
+                        ["layers.0.attention.out.alpha"] = ([1], [4.0f]),
+                    });
+
+                    using var host = new MossImageHostServices(ctx);
+                    IModelHandle baseModel = host.LoadDiffusionModel(zPath);
+                    IModelHandle loraModel = host.ApplyLora(baseModel, zLoraPath, strength: 1.5f);
+
+                    var lat = new LatentPayload(new LatentFormatInfo("z_image_flux1_ae", 16, 8, false), 1, 16, 16, new float[16 * 16 * 16]);
+                    var cond = new ConditioningPayload(8, 2560, Enumerable.Repeat((ushort)0x3B00, 8 * 2560).ToArray(), [1, 1, 1, 1, 1, 1, 1, 1]);
+                    LatentPayload baseOut = host.Sample(baseModel, cond, cond, lat, seed: 42, steps: 1, cfgScale: 1.0f, shift: 3.0f, cancellationToken: CancellationToken.None);
+                    LatentPayload loraOut = host.Sample(loraModel, cond, cond, lat, seed: 42, steps: 1, cfgScale: 1.0f, shift: 3.0f, cancellationToken: CancellationToken.None);
+
+                    double sumSq = 0;
+                    for (int i = 0; i < baseOut.Data.Length; i++)
+                    {
+                        Assert.True(float.IsFinite(loraOut.Data[i]));
+                        double diff = baseOut.Data[i] - loraOut.Data[i];
+                        sumSq += diff * diff;
+                    }
+                    double rmse = Math.Sqrt(sumSq / baseOut.Data.Length);
+                    _output.WriteLine($"[Audit E07 Z-Image Real GPU LoRA] base vs lora RMSE={rmse:E4}");
+                    Assert.True(rmse > 1e-4, $"Z-Image LoRA had no measurable effect (RMSE={rmse:E4})!");
+                }
+
+                if (qPath is not null)
+                {
+                    const int d = 4096, rank = 4;
+                    float[] down = new float[rank * d];
+                    float[] up = new float[d * rank];
+                    for (int i = 0; i < down.Length; i++) down[i] = 0.05f * MathF.Sin(i * 0.011f + 0.2f);
+                    for (int i = 0; i < up.Length; i++) up[i] = 0.05f * MathF.Cos(i * 0.019f + 0.4f);
+                    string qLoraPath = WriteBf16Safetensors(Path.Combine(tmp, "q_lora.safetensors"), new()
+                    {
+                        ["transformer_blocks.0.attn.to_out.0.lora_down.weight"] = ([rank, d], down),
+                        ["transformer_blocks.0.attn.to_out.0.lora_up.weight"] = ([d, rank], up),
+                        ["transformer_blocks.0.attn.to_out.0.alpha"] = ([1], [4.0f]),
+                    });
+
+                    using var host = new MossImageHostServices(ctx);
+                    IModelHandle baseModel = host.LoadDiffusionModel(qPath);
+                    IModelHandle loraModel = host.ApplyLora(baseModel, qLoraPath, strength: 1.5f);
+
+                    var lat = new LatentPayload(new LatentFormatInfo("qwen_image_2_1", 64, 16, false), 1, 8, 8, new float[64 * 8 * 8]);
+                    var cond = new ConditioningPayload(8, 4096, Enumerable.Repeat((ushort)0x3B00, 8 * 4096).ToArray(), [1, 1, 1, 1, 1, 1, 1, 1]);
+                    LatentPayload baseOut = host.Sample(baseModel, cond, cond, lat, seed: 42, steps: 1, cfgScale: 1.0f, shift: 3.0f, cancellationToken: CancellationToken.None);
+                    LatentPayload loraOut = host.Sample(loraModel, cond, cond, lat, seed: 42, steps: 1, cfgScale: 1.0f, shift: 3.0f, cancellationToken: CancellationToken.None);
+
+                    double sumSq = 0;
+                    for (int i = 0; i < baseOut.Data.Length; i++)
+                    {
+                        Assert.True(float.IsFinite(loraOut.Data[i]));
+                        double diff = baseOut.Data[i] - loraOut.Data[i];
+                        sumSq += diff * diff;
+                    }
+                    double rmse = Math.Sqrt(sumSq / baseOut.Data.Length);
+                    _output.WriteLine($"[Audit E07 Qwen-Image 2.1 Real GPU LoRA] base vs lora RMSE={rmse:E4}");
+                    Assert.True(rmse > 1e-4, $"Qwen-Image 2.1 LoRA had no measurable effect (RMSE={rmse:E4})!");
+                }
+            }
+        }
+        finally
+        {
+            try { Directory.Delete(tmp, recursive: true); } catch (IOException) { }
         }
     }
 }

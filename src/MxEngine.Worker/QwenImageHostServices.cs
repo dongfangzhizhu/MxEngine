@@ -54,11 +54,13 @@ internal static class QwenImageHostService
     }
 }
 
-/// <summary>Production GPU-backed Qwen-Image 2.1 DiT handle wrapping <see cref="QwenImage21FullDitPlan"/>.</summary>
-internal sealed class QwenImage21DitModelHandle : ISampleableModelHandle, IDisposable
+/// <summary>Production GPU-backed Qwen-Image 2.1 DiT handle wrapping <see cref="QwenImage21FullDitPlan"/> with real LoRA bypass (Audit E07).</summary>
+internal sealed class QwenImage21DitModelHandle : ISampleableModelHandle, ILoraCapableModelHandle, IDisposable
 {
     private readonly MxContextHandle _ctx;
     private readonly string _filePath;
+    private readonly WeightPatch? _ownedLoraPatch;
+    private readonly BoundedLruCache<string, QwenImage21DitModelHandle>? _loraOverlays;
     private QwenImage21FullDitPlan? _plan;
     private bool _disposed;
 
@@ -66,11 +68,39 @@ internal sealed class QwenImage21DitModelHandle : ISampleableModelHandle, IDispo
     {
         _ctx = ctx;
         _filePath = filePath;
+        _loraOverlays = new BoundedLruCache<string, QwenImage21DitModelHandle>(capacity: 2, StringComparer.Ordinal);
         Fingerprint = ModelFamilyDetector.ComputeFileFingerprint(filePath);
+    }
+
+    private QwenImage21DitModelHandle(MxContextHandle ctx, string filePath, QwenImage21FullDitPlan overlayPlan, WeightPatch ownedLoraPatch)
+    {
+        _ctx = ctx;
+        _filePath = filePath;
+        _plan = overlayPlan;
+        _ownedLoraPatch = ownedLoraPatch;
+        Fingerprint = overlayPlan.Fingerprint;
     }
 
     public string Fingerprint { get; }
     public string ArchitectureId => "qwen_image_2_1";
+
+    public IModelHandle ApplyLora(string loraPath, float strength)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentException.ThrowIfNullOrWhiteSpace(loraPath);
+        if (MathF.Abs(strength) < 1e-6f) return this;
+        string key = $"{Path.GetFullPath(loraPath)}|{strength:R}";
+        if (_loraOverlays is not null)
+        {
+            return _loraOverlays.GetOrAdd(key, _ =>
+            {
+                WeightPatch patch = WeightPatch.LoadFromSafeTensors(_ctx, loraPath, strength);
+                return new QwenImage21DitModelHandle(_ctx, _filePath, Plan.CreateWithLora(patch), patch);
+            });
+        }
+        WeightPatch directPatch = WeightPatch.LoadFromSafeTensors(_ctx, loraPath, strength);
+        return new QwenImage21DitModelHandle(_ctx, _filePath, Plan.CreateWithLora(directPatch), directPatch);
+    }
 
     public LatentPayload Sample(
         IModelHandle wrappedModel,
@@ -97,8 +127,10 @@ internal sealed class QwenImage21DitModelHandle : ISampleableModelHandle, IDispo
     {
         if (_disposed) return;
         _disposed = true;
+        _loraOverlays?.Dispose();
         _plan?.Dispose();
         _plan = null;
+        _ownedLoraPatch?.Dispose();
     }
 }
 

@@ -242,11 +242,13 @@ internal sealed class ZImageNunchakuDitModelHandle : ISampleableModelHandle, IDi
     }
 }
 
-/// <summary>Production GPU-backed Z-Image / NitroFusion2 DiT handle wrapping <see cref="ZImageFullDitPlan"/>.</summary>
-internal sealed class ZImageDitModelHandle : ISampleableModelHandle, IDisposable
+/// <summary>Production GPU-backed Z-Image / NitroFusion2 DiT handle wrapping <see cref="ZImageFullDitPlan"/> with real LoRA bypass (Audit E07).</summary>
+internal sealed class ZImageDitModelHandle : ISampleableModelHandle, ILoraCapableModelHandle, IDisposable
 {
     private readonly MxContextHandle _ctx;
     private readonly string _filePath;
+    private readonly WeightPatch? _ownedLoraPatch;
+    private readonly BoundedLruCache<string, ZImageDitModelHandle>? _loraOverlays;
     private ZImageFullDitPlan? _plan;
     private bool _disposed;
 
@@ -254,11 +256,39 @@ internal sealed class ZImageDitModelHandle : ISampleableModelHandle, IDisposable
     {
         _ctx = ctx;
         _filePath = filePath;
+        _loraOverlays = new BoundedLruCache<string, ZImageDitModelHandle>(capacity: 2, StringComparer.Ordinal);
         Fingerprint = ModelFamilyDetector.ComputeFileFingerprint(filePath);
+    }
+
+    private ZImageDitModelHandle(MxContextHandle ctx, string filePath, ZImageFullDitPlan overlayPlan, WeightPatch ownedLoraPatch)
+    {
+        _ctx = ctx;
+        _filePath = filePath;
+        _plan = overlayPlan;
+        _ownedLoraPatch = ownedLoraPatch;
+        Fingerprint = overlayPlan.Fingerprint;
     }
 
     public string Fingerprint { get; }
     public string ArchitectureId => "z_image_nitrofusion2";
+
+    public IModelHandle ApplyLora(string loraPath, float strength)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentException.ThrowIfNullOrWhiteSpace(loraPath);
+        if (MathF.Abs(strength) < 1e-6f) return this;
+        string key = $"{Path.GetFullPath(loraPath)}|{strength:R}";
+        if (_loraOverlays is not null)
+        {
+            return _loraOverlays.GetOrAdd(key, _ =>
+            {
+                WeightPatch patch = WeightPatch.LoadFromSafeTensors(_ctx, loraPath, strength);
+                return new ZImageDitModelHandle(_ctx, _filePath, Plan.CreateWithLora(patch), patch);
+            });
+        }
+        WeightPatch directPatch = WeightPatch.LoadFromSafeTensors(_ctx, loraPath, strength);
+        return new ZImageDitModelHandle(_ctx, _filePath, Plan.CreateWithLora(directPatch), directPatch);
+    }
 
     public LatentPayload Sample(
         IModelHandle wrappedModel,
@@ -285,8 +315,10 @@ internal sealed class ZImageDitModelHandle : ISampleableModelHandle, IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        _loraOverlays?.Dispose();
         _plan?.Dispose();
         _plan = null;
+        _ownedLoraPatch?.Dispose();
     }
 }
 

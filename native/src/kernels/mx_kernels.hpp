@@ -277,6 +277,14 @@ mx_status launch_upsample_2x_nchw(
     int32_t h,
     int32_t w) noexcept;
 
+mx_status launch_upsample_2x_nchw_bf16(
+    cudaStream_t stream,
+    const void* x,
+    void* y,
+    int32_t c,
+    int32_t h,
+    int32_t w) noexcept;
+
 mx_status launch_vae_spatial_attn(
     cudaStream_t stream,
     const float* q,

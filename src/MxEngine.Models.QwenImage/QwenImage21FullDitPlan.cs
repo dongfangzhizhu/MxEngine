@@ -34,28 +34,43 @@ public sealed class QwenImage21FullDitPlan : IDisposable
 
     private readonly MxContextHandle _ctx;
     private readonly ResidentWeightStore _weights;
+    private readonly WeightPatch? _loraPatch;
     private readonly bool _ownsWeights;
     private readonly BoundedLruCache<(int LH, int LW, int TxtBucket), CompiledGraph> _graphCache;
     private bool _disposed;
 
-    /// <summary>Gets the model weight fingerprint.</summary>
-    public string Fingerprint => _weights.ModelFingerprint;
+    /// <summary>Gets the model weight (plus optional LoRA overlay) fingerprint.</summary>
+    public string Fingerprint => _loraPatch is null
+        ? _weights.ModelFingerprint
+        : $"{_weights.ModelFingerprint}+lora:{_loraPatch.PatchFingerprint}";
 
-    private QwenImage21FullDitPlan(MxContextHandle ctx, ResidentWeightStore weights, bool ownsWeights, int maxCachedShapes)
+    private QwenImage21FullDitPlan(MxContextHandle ctx, ResidentWeightStore weights, WeightPatch? loraPatch, bool ownsWeights, int maxCachedShapes)
     {
         _ctx = ctx;
         _weights = weights;
+        _loraPatch = loraPatch;
         _ownsWeights = ownsWeights;
         _graphCache = new BoundedLruCache<(int, int, int), CompiledGraph>(maxCachedShapes);
     }
 
     /// <summary>Loads <c>qwen_image_2.1_int8_convrot.safetensors</c> into GPU weight pool.</summary>
-    public static QwenImage21FullDitPlan LoadFromSafeTensors(MxContextHandle ctx, string weightsPath, int maxCachedShapes = 2)
+    public static QwenImage21FullDitPlan LoadFromSafeTensors(MxContextHandle ctx, string weightsPath, int maxCachedShapes = 2, WeightPatch? loraPatch = null)
     {
         ArgumentNullException.ThrowIfNull(ctx);
         ArgumentException.ThrowIfNullOrWhiteSpace(weightsPath);
         ResidentWeightStore weights = ResidentWeightStore.LoadFromSafeTensors(ctx, weightsPath);
-        return new QwenImage21FullDitPlan(ctx, weights, ownsWeights: true, maxCachedShapes);
+        return new QwenImage21FullDitPlan(ctx, weights, loraPatch, ownsWeights: true, maxCachedShapes);
+    }
+
+    /// <summary>
+    /// Creates a LoRA-overlaid view sharing this plan's immutable base weights in VRAM with zero weight duplication
+    /// (AGENTS.md A-33, Audit E07).
+    /// </summary>
+    public QwenImage21FullDitPlan CreateWithLora(WeightPatch loraPatch, int maxCachedShapes = 2)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentNullException.ThrowIfNull(loraPatch);
+        return new QwenImage21FullDitPlan(_ctx, _weights, loraPatch, ownsWeights: false, maxCachedShapes);
     }
 
     /// <summary>
@@ -436,6 +451,9 @@ public sealed class QwenImage21FullDitPlan : IDisposable
         IntPtr dActI8 = ConvRotPlanOps.AllocAct(_ctx, (ulong)totalSeq * FfnDim, owned);
         IntPtr dActScale = ConvRotPlanOps.AllocAct(_ctx, (ulong)totalSeq * sizeof(float), owned);
         IntPtr dGemmI32 = ConvRotPlanOps.AllocAct(_ctx, (ulong)totalSeq * (FfnDim * 2) * sizeof(int), owned);
+        IntPtr dLoraMid = (_loraPatch is not null && _loraPatch.MaxRank > 0)
+            ? ConvRotPlanOps.AllocAct(_ctx, (ulong)totalSeq * (ulong)_loraPatch.MaxRank * bf16, owned)
+            : IntPtr.Zero;
 
         ConvRotPlanOps.Check(MxNativeMethods.CopySpanH2DAsync<ushort>(_ctx, dZeroShift, new ushort[HiddenDim]), "H2D(ZeroShift)");
         ConvRotPlanOps.Check(MxNativeMethods.BufSlice(_ctx, dModOut, 0, (ulong)HiddenDim * bf16, out IntPtr dScaleMsa), "Slice(sMsa)");
@@ -492,8 +510,11 @@ public sealed class QwenImage21FullDitPlan : IDisposable
 
                 ConvRotPlanOps.AddLayerNorm(plan, dHidden, dNorm, totalSeq, HiddenDim, seg, eps: 1e-6f, shift: dZeroShift, scale: dScaleMsa);
                 ConvRotPlanOps.AddConvRotLinear(plan, _weights, $"{bp}.attn.to_q", dNorm, dQ, dActI8, dActScale, dGemmI32, totalSeq, HiddenDim, HiddenDim, seg);
+                ConvRotPlanOps.AddLoraBypass(plan, _loraPatch, $"{bp}.attn.to_q", dNorm, dQ, dLoraMid, totalSeq, seg);
                 ConvRotPlanOps.AddConvRotLinear(plan, _weights, $"{bp}.attn.to_k", dNorm, dK, dActI8, dActScale, dGemmI32, totalSeq, HiddenDim, HiddenDim, seg);
+                ConvRotPlanOps.AddLoraBypass(plan, _loraPatch, $"{bp}.attn.to_k", dNorm, dK, dLoraMid, totalSeq, seg);
                 ConvRotPlanOps.AddConvRotLinear(plan, _weights, $"{bp}.attn.to_v", dNorm, dV, dActI8, dActScale, dGemmI32, totalSeq, HiddenDim, HiddenDim, seg);
+                ConvRotPlanOps.AddLoraBypass(plan, _loraPatch, $"{bp}.attn.to_v", dNorm, dV, dLoraMid, totalSeq, seg);
 
                 ConvRotPlanOps.AddRmsNorm(plan, dQ, _weights.GetRequiredWeight($"{bp}.attn.norm_q.weight"), dQ, totalSeq * NumHeads, HeadDim, seg, 1e-6f);
                 ConvRotPlanOps.AddRmsNorm(plan, dK, _weights.GetRequiredWeight($"{bp}.attn.norm_k.weight"), dK, totalSeq * NumHeads, HeadDim, seg, 1e-6f);
@@ -517,6 +538,7 @@ public sealed class QwenImage21FullDitPlan : IDisposable
                 };
                 ConvRotPlanOps.Check(MxNativeMethods.PlanAddSdpaMasked(plan, in sdpaMasked), $"{bp}.sdpa_masked");
                 ConvRotPlanOps.AddConvRotLinear(plan, _weights, $"{bp}.attn.to_out.0", dAttn, dProj, dActI8, dActScale, dGemmI32, totalSeq, HiddenDim, HiddenDim, seg);
+                ConvRotPlanOps.AddLoraBypass(plan, _loraPatch, $"{bp}.attn.to_out.0", dAttn, dProj, dLoraMid, totalSeq, seg);
                 var g1 = new MxResidualGateDesc
                 {
                     StructSize = (uint)Marshal.SizeOf<MxResidualGateDesc>(),
@@ -534,6 +556,7 @@ public sealed class QwenImage21FullDitPlan : IDisposable
 
                 ConvRotPlanOps.AddLayerNorm(plan, dHidden, dNorm, totalSeq, HiddenDim, seg, eps: 1e-6f, shift: dZeroShift, scale: dScaleMlp);
                 ConvRotPlanOps.AddConvRotLinear(plan, _weights, $"{bp}.img_mlp.gate_up", dNorm, dGateUp, dActI8, dActScale, dGemmI32, totalSeq, HiddenDim, FfnDim * 2, seg);
+                ConvRotPlanOps.AddLoraBypass(plan, _loraPatch, $"{bp}.img_mlp.gate_up", dNorm, dGateUp, dLoraMid, totalSeq, seg);
 
                 var sGate = new MxCopySubmatrixDesc
                 {
@@ -553,6 +576,7 @@ public sealed class QwenImage21FullDitPlan : IDisposable
                 ConvRotPlanOps.Check(MxNativeMethods.PlanAddCopySubmatrix(plan, in sUp), $"{bp}.split_up");
                 ConvRotPlanOps.AddSwigluPair(plan, dGate, dUp, dSwiglu, (long)totalSeq * FfnDim, seg);
                 ConvRotPlanOps.AddConvRotLinear(plan, _weights, $"{bp}.img_mlp.out", dSwiglu, dProj, dActI8, dActScale, dGemmI32, totalSeq, FfnDim, HiddenDim, seg);
+                ConvRotPlanOps.AddLoraBypass(plan, _loraPatch, $"{bp}.img_mlp.out", dSwiglu, dProj, dLoraMid, totalSeq, seg);
                 var g2 = g1 with { Gate = dGateMlp };
                 ConvRotPlanOps.Check(MxNativeMethods.PlanAddResidualGate(plan, in g2), $"{bp}.res_mlp");
             }

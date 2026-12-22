@@ -134,20 +134,23 @@ public sealed class LongCatAvatarGpuTests
             Assert.All(ditOut, v => Assert.True(float.IsFinite(v)));
             stageMgr.EvictStage("longcat_dit", "stage3_done");
 
-            // Stage 4: Wan 2.1 3D Causal Conv3d VAE Decoder + Pure-.NET RIFF/AVI export
+            // Stage 4: Wan 2.1 3D Causal Conv3d VAE Decoder (Full 8× Spatial Upsampling: 16×16 -> 128×128, Audit E06) + Pure-.NET RIFF/AVI export
             var vae = stageMgr.AcquireStage("wan_vae", 1 * GiB, () => Wan21VaePlan.CreateDecoder(ctx, vaePath, tLat: 4, hLat: 16, wLat: 16, enableCudaGraph: false));
+            Assert.True(Wan21VaePlan.ImplementsSpatial8xUpsampling);
+            Assert.Equal(128, vae.OutputHeight);
+            Assert.Equal(128, vae.OutputWidth);
             float[] latent = new float[16 * 4 * 16 * 16];
             Array.Fill(latent, 0.1f);
             sw.Restart();
             float[] rgbFrames = vae.DecodeLatent(latent);
-            _output.WriteLine($"[Stage 4] Wan 2.1 3D Causal VAE Decode (4x16x16): {sw.Elapsed.TotalMilliseconds:F1} ms, finite={rgbFrames.All(float.IsFinite)}");
-            Assert.Equal(4 * 16 * 16 * 3, rgbFrames.Length);
+            _output.WriteLine($"[Stage 4] Wan 2.1 3D Causal VAE Decode (4x16x16 -> 4x128x128 8x spatial): {sw.Elapsed.TotalMilliseconds:F1} ms, finite={rgbFrames.All(float.IsFinite)}");
+            Assert.Equal(4 * 128 * 128 * 3, rgbFrames.Length);
             Assert.All(rgbFrames, v => Assert.True(float.IsFinite(v)));
 
             string aviOut = Path.Combine(Path.GetTempPath(), $"mx_longcat_e2e_{Guid.NewGuid():N}.avi");
             try
             {
-                AviVideoWriter.WriteAvi(aviOut, frameCount: 4, height: 16, width: 16, fps: 25f, rgbFrames, 16000, 1, pcm);
+                AviVideoWriter.WriteAvi(aviOut, frameCount: 4, height: 128, width: 128, fps: 25f, rgbFrames, 16000, 1, pcm);
                 Assert.True(File.Exists(aviOut));
                 Assert.True(new FileInfo(aviOut).Length > 1024);
                 _output.WriteLine($"[Stage 4] Pure-.NET RIFF/AVI written: {new FileInfo(aviOut).Length} bytes");
