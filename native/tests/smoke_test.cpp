@@ -361,6 +361,165 @@ int main() {
         std::printf("Custom Op Registry (P2-02): PASSED (callback invoked=%d)\n", g_custom_op_calls);
     }
 
+    // 6. Audit D04: Real PTX module loading + CUDA Graph execution via cuLaunchKernel
+    {
+        static const char kScaleAddPtx[] =
+            ".version 7.0\n"
+            ".target sm_80\n"
+            ".address_size 64\n"
+            ".visible .entry scale_add_f32(\n"
+            "    .param .u64 p_in,\n"
+            "    .param .u64 p_out,\n"
+            "    .param .f32 p_scale,\n"
+            "    .param .u32 p_n\n"
+            ")\n"
+            "{\n"
+            "    .reg .pred %p<2>;\n"
+            "    .reg .b32 %r<5>;\n"
+            "    .reg .f32 %f<4>;\n"
+            "    .reg .b64 %rd<7>;\n"
+            "    ld.param.u64 %rd1, [p_in];\n"
+            "    ld.param.u64 %rd2, [p_out];\n"
+            "    ld.param.f32 %f1, [p_scale];\n"
+            "    ld.param.u32 %r1, [p_n];\n"
+            "    mov.u32 %r2, %ctaid.x;\n"
+            "    mov.u32 %r3, %ntid.x;\n"
+            "    mov.u32 %r4, %tid.x;\n"
+            "    mad.lo.u32 %r2, %r2, %r3, %r4;\n"
+            "    setp.ge.u32 %p1, %r2, %r1;\n"
+            "    @%p1 bra DONE;\n"
+            "    mul.wide.u32 %rd3, %r2, 4;\n"
+            "    add.s64 %rd4, %rd1, %rd3;\n"
+            "    add.s64 %rd5, %rd2, %rd3;\n"
+            "    ld.global.f32 %f2, [%rd4];\n"
+            "    fma.rn.f32 %f3, %f2, %f1, 1.5;\n"
+            "    st.global.f32 [%rd5], %f3;\n"
+            "DONE:\n"
+            "    ret;\n"
+            "}\n";
+
+        if ((st = mx_ptx_module_load(ctx, "smoke_ptx", kScaleAddPtx, std::strlen(kScaleAddPtx))) != MX_STATUS_OK) {
+            return fail("mx_ptx_module_load", st);
+        }
+        constexpr uint32_t N = 64;
+        std::vector<float> hin(N), hout(N, 0.0f);
+        for (uint32_t i = 0; i < N; ++i) hin[i] = static_cast<float>(i) * 0.25f;
+        mx_buf din = nullptr, dout = nullptr;
+        mx_buf_alloc(ctx, MX_POOL_ACTIVATION, N * sizeof(float), &din);
+        mx_buf_alloc(ctx, MX_POOL_ACTIVATION, N * sizeof(float), &dout);
+        mx_buf_copy_h2d_async(ctx, din, hin.data(), N * sizeof(float), 0);
+
+        struct ScalarPack { float scale; uint32_t n; } pack{ 2.5f, N };
+        mx_plan ptx_plan = nullptr;
+        mx_plan_create(ctx, &ptx_plan);
+        mx_ptx_kernel_desc pdesc{};
+        pdesc.struct_size = sizeof(pdesc);
+        pdesc.abi_version = MX_ABI_VERSION;
+        pdesc.module_id = "smoke_ptx";
+        pdesc.kernel_name = "scale_add_f32";
+        pdesc.grid_x = 1; pdesc.grid_y = 1; pdesc.grid_z = 1;
+        pdesc.block_x = 64; pdesc.block_y = 1; pdesc.block_z = 1;
+        pdesc.num_buffers = 2;
+        pdesc.buffers[0] = din;
+        pdesc.buffers[1] = dout;
+        pdesc.scalar_args = &pack;
+        pdesc.scalar_arg_count = 2;
+        pdesc.scalar_arg_sizes[0] = sizeof(float);
+        pdesc.scalar_arg_sizes[1] = sizeof(uint32_t);
+
+        if ((st = mx_plan_add_ptx_kernel(ptx_plan, &pdesc)) != MX_STATUS_OK) return fail("mx_plan_add_ptx_kernel", st);
+        if ((st = mx_plan_compile(ptx_plan, 1)) != MX_STATUS_OK) return fail("compile ptx plan", st);
+        if ((st = mx_plan_run(ptx_plan)) != MX_STATUS_OK) return fail("run ptx plan", st);
+        mx_buf_copy_d2h_async(ctx, hout.data(), dout, N * sizeof(float), 0);
+        mx_ctx_sync(ctx);
+
+        float max_err = 0.0f;
+        for (uint32_t i = 0; i < N; ++i) {
+            float ref = hin[i] * 2.5f + 1.5f;
+            float err = std::fabs(hout[i] - ref);
+            if (err > max_err) max_err = err;
+        }
+        mx_plan_destroy(ptx_plan);
+        mx_buf_free(ctx, dout);
+        mx_buf_free(ctx, din);
+        std::printf("PTX Module Kernel Launch in CUDA Graph (D04): max_abs_err=%.3e\n", max_err);
+        if (max_err > 1e-5f) return fail("ptx kernel accuracy", MX_ERR_INTERNAL_BUG);
+    }
+
+    // 7. Audit D13: Dynamic Key-Padding-Masked FlashAttention-2 BF16 exact equivalence vs unpadded seq
+    {
+        constexpr int valid_seq = 19, padded_seq = 64, heads = 2, hd = 128;
+        std::vector<uint16_t> hq(padded_seq * heads * hd, 0), hk(padded_seq * heads * hd, 0), hv(padded_seq * heads * hd, 0);
+        for (int i = 0; i < valid_seq * heads * hd; ++i) {
+            hq[i] = f32_to_bf16(std::sin(static_cast<float>(i) * 0.03f) * 0.4f);
+            hk[i] = f32_to_bf16(std::cos(static_cast<float>(i) * 0.05f) * 0.4f);
+            hv[i] = f32_to_bf16(std::sin(static_cast<float>(i) * 0.07f) * 0.4f);
+        }
+        // Fill garbage in padded tail (19..63) to prove masking ignores it 100%!
+        for (int i = valid_seq * heads * hd; i < padded_seq * heads * hd; ++i) {
+            hk[i] = f32_to_bf16(5.0f);
+            hv[i] = f32_to_bf16(-5.0f);
+        }
+
+        mx_buf dq = nullptr, dk = nullptr, dv = nullptr, dout_m = nullptr, dvalid = nullptr;
+        mx_buf dq_u = nullptr, dk_u = nullptr, dv_u = nullptr, dout_u = nullptr;
+        mx_buf_alloc(ctx, MX_POOL_ACTIVATION, hq.size() * 2, &dq);
+        mx_buf_alloc(ctx, MX_POOL_ACTIVATION, hk.size() * 2, &dk);
+        mx_buf_alloc(ctx, MX_POOL_ACTIVATION, hv.size() * 2, &dv);
+        mx_buf_alloc(ctx, MX_POOL_ACTIVATION, hq.size() * 2, &dout_m);
+        mx_buf_alloc(ctx, MX_POOL_ACTIVATION, sizeof(int32_t), &dvalid);
+
+        mx_buf_alloc(ctx, MX_POOL_ACTIVATION, valid_seq * heads * hd * 2, &dq_u);
+        mx_buf_alloc(ctx, MX_POOL_ACTIVATION, valid_seq * heads * hd * 2, &dk_u);
+        mx_buf_alloc(ctx, MX_POOL_ACTIVATION, valid_seq * heads * hd * 2, &dv_u);
+        mx_buf_alloc(ctx, MX_POOL_ACTIVATION, valid_seq * heads * hd * 2, &dout_u);
+
+        int32_t vlen = valid_seq;
+        mx_buf_copy_h2d_async(ctx, dq, hq.data(), hq.size() * 2, 0);
+        mx_buf_copy_h2d_async(ctx, dk, hk.data(), hk.size() * 2, 0);
+        mx_buf_copy_h2d_async(ctx, dv, hv.data(), hv.size() * 2, 0);
+        mx_buf_copy_h2d_async(ctx, dvalid, &vlen, sizeof(int32_t), 0);
+
+        mx_buf_copy_h2d_async(ctx, dq_u, hq.data(), valid_seq * heads * hd * 2, 0);
+        mx_buf_copy_h2d_async(ctx, dk_u, hk.data(), valid_seq * heads * hd * 2, 0);
+        mx_buf_copy_h2d_async(ctx, dv_u, hv.data(), valid_seq * heads * hd * 2, 0);
+
+        mx_plan pm = nullptr, pu = nullptr;
+        mx_plan_create(ctx, &pm);
+        mx_sdpa_masked_desc md{};
+        md.struct_size = sizeof(md); md.abi_version = MX_ABI_VERSION;
+        md.dtype = MX_DTYPE_BF16; md.seq_len = padded_seq; md.num_heads = heads; md.head_dim = hd;
+        md.q = dq; md.k = dk; md.v = dv; md.valid_seq_len_i32 = dvalid; md.out = dout_m;
+        if ((st = mx_plan_add_sdpa_masked(pm, &md)) != MX_STATUS_OK) return fail("add_sdpa_masked", st);
+        if ((st = mx_plan_compile(pm, 1)) != MX_STATUS_OK) return fail("compile sdpa_masked", st);
+        if ((st = mx_plan_run(pm)) != MX_STATUS_OK) return fail("run sdpa_masked", st);
+
+        mx_plan_create(ctx, &pu);
+        mx_sdpa_desc ud{};
+        ud.struct_size = sizeof(ud); ud.abi_version = MX_ABI_VERSION;
+        ud.dtype = MX_DTYPE_BF16; ud.seq_len = valid_seq; ud.num_heads = heads; ud.head_dim = hd;
+        ud.q = dq_u; ud.k = dk_u; ud.v = dv_u; ud.out = dout_u;
+        mx_plan_add_sdpa(pu, &ud);
+        mx_plan_compile(pu, 1);
+        mx_plan_run(pu);
+
+        std::vector<uint16_t> out_m(valid_seq * heads * hd), out_u(valid_seq * heads * hd);
+        mx_buf_copy_d2h_async(ctx, out_m.data(), dout_m, out_m.size() * 2, 0);
+        mx_buf_copy_d2h_async(ctx, out_u.data(), dout_u, out_u.size() * 2, 0);
+        mx_ctx_sync(ctx);
+
+        float max_diff = 0.0f;
+        for (size_t i = 0; i < out_m.size(); ++i) {
+            float d = std::fabs(bf16_to_f32(out_m[i]) - bf16_to_f32(out_u[i]));
+            if (d > max_diff) max_diff = d;
+        }
+        mx_plan_destroy(pm); mx_plan_destroy(pu);
+        mx_buf_free(ctx, dout_u); mx_buf_free(ctx, dv_u); mx_buf_free(ctx, dk_u); mx_buf_free(ctx, dq_u);
+        mx_buf_free(ctx, dvalid); mx_buf_free(ctx, dout_m); mx_buf_free(ctx, dv); mx_buf_free(ctx, dk); mx_buf_free(ctx, dq);
+        std::printf("Masked FlashAttention-2 BF16 (valid=19 in bucket=64 vs unpadded=19, D13): max_diff=%.3e\n", max_diff);
+        if (max_diff > 1e-3f) return fail("masked sdpa equivalence", MX_ERR_INTERNAL_BUG);
+    }
+
     mx_ctx_destroy(ctx);
     return 0;
 }

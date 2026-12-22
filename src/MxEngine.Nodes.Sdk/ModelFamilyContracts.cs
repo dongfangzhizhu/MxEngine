@@ -37,8 +37,45 @@ public sealed record CheckpointProbe(
     public bool HasPrefix(string prefix) => TensorNames.Any(k => k.StartsWith(prefix, StringComparison.Ordinal));
 }
 
-/// <summary>Inputs available when a provider materializes a handle for a detected checkpoint (E-06).</summary>
-public sealed record ModelFamilyLoadContext(string FilePath, CheckpointProbe Probe);
+/// <summary>
+/// Inputs available when a provider materializes a handle for a detected checkpoint (E-06, Audit D01).
+/// Carries <see cref="GpuCompute"/> so third-party plugins can load checkpoints, allocate GPU buffers,
+/// compile CUDA Graph Plans, and launch PTX/custom ops without referencing host internals.
+/// </summary>
+public sealed record ModelFamilyLoadContext(
+    string FilePath,
+    CheckpointProbe Probe,
+    IGpuComputeService? GpuCompute = null);
+
+/// <summary>
+/// Public sampling contract implemented by any diffusion model handle (built-in OR third-party plugin)
+/// so <c>KSamplerNode</c> and host samplers dispatch polymorphically without hardcoded built-in type checks (Audit D01, D05).
+/// </summary>
+public interface ISampleableModelHandle : IModelHandle
+{
+    /// <summary>Runs diffusion denoising and returns the sampled latent payload.</summary>
+    LatentPayload Sample(
+        IModelHandle wrappedModel,
+        ConditioningPayload positive,
+        ConditioningPayload? negative,
+        LatentPayload initialLatent,
+        long seed,
+        int steps,
+        float cfgScale,
+        SamplerOptions options,
+        CancellationToken cancellationToken);
+}
+
+/// <summary>
+/// Public LoRA capability contract implemented by any diffusion model handle (built-in OR third-party plugin)
+/// that genuinely supports LoRA weight overlays (Audit D05, D08).
+/// Models that do NOT implement this interface explicitly fail with <see cref="NotSupportedException"/> instead of silently ignoring LoRA.
+/// </summary>
+public interface ILoraCapableModelHandle : IModelHandle
+{
+    /// <summary>Returns a new immutable model handle with the specified LoRA checkpoint applied at <paramref name="strength"/>.</summary>
+    IModelHandle ApplyLora(string loraPath, float strength);
+}
 
 /// <summary>
 /// Base contract for all model family providers registered in <see cref="ModelFamilyRegistry"/> (AGENTS.md A-38, A-39).

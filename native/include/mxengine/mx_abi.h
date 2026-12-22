@@ -1050,6 +1050,62 @@ typedef struct mx_custom_op_desc {
 MX_API mx_status mx_register_custom_op(const char* op_name, mx_custom_op_fn fn);
 MX_API mx_status mx_plan_add_custom_op(mx_plan plan, const mx_custom_op_desc* desc);
 
+/* Plugin Native Op Library Loader (Audit D03): loads .dll/.so via platform dlopen and calls
+ *   extern "C" mx_status mx_plugin_register_ops(mx_status (*register_fn)(const char*, mx_custom_op_fn)); */
+typedef mx_status (*mx_register_custom_op_fn)(const char* op_name, mx_custom_op_fn fn);
+typedef mx_status (*mx_plugin_register_ops_fn)(mx_register_custom_op_fn register_fn);
+MX_API mx_status mx_load_native_op_library(const char* library_path);
+
+/* Plugin PTX Module & Kernel Launch C ABI (Audit D04, runs inside compiled Plans & CUDA Graphs) */
+typedef struct mx_ptx_kernel_desc {
+    uint32_t    struct_size;
+    uint32_t    abi_version;
+    const char* module_id;
+    const char* kernel_name;
+    uint32_t    grid_x;
+    uint32_t    grid_y;
+    uint32_t    grid_z;
+    uint32_t    block_x;
+    uint32_t    block_y;
+    uint32_t    block_z;
+    uint32_t    shared_mem_bytes;
+    int32_t     segment_id;
+    uint32_t    num_buffers;       /* up to 16 device buffer pointers passed as leading kernel args */
+    mx_buf      buffers[16];
+    const void* scalar_args;       /* optional packed trailing 32-bit/64-bit scalar arg bytes */
+    uint32_t    scalar_arg_count;  /* number of scalar args (up to 8) */
+    uint32_t    scalar_arg_sizes[8]; /* byte size of each scalar arg (4 or 8) */
+    uint64_t    reserved[4];
+} mx_ptx_kernel_desc;
+
+MX_API mx_status mx_ptx_module_load(mx_ctx ctx, const char* module_id, const void* ptx_bytes, uint64_t ptx_size);
+MX_API mx_status mx_plan_add_ptx_kernel(mx_plan plan, const mx_ptx_kernel_desc* desc);
+
+/* Dynamic Key-Padding-Masked FlashAttention-2 SDPA (Audit D13):
+ * masks keys at index >= *valid_seq_len_i32 (4-byte device int32) to -INF inside bucketed CUDA Graphs. */
+typedef struct mx_sdpa_masked_desc {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int32_t  dtype;
+    int32_t  seq_len;
+    int32_t  num_heads;
+    int32_t  head_dim;
+    int32_t  segment_id;
+    int32_t  reserved_i32;
+    mx_buf   q;
+    mx_buf   k;
+    mx_buf   v;
+    mx_buf   valid_seq_len_i32;   /* nullable; device int32 scalar */
+    mx_buf   out;
+    uint64_t reserved[4];
+} mx_sdpa_masked_desc;
+
+MX_API mx_status mx_plan_add_sdpa_masked(mx_plan plan, const mx_sdpa_masked_desc* desc);
+
+/* Device-to-device async copy & pure-GPU BF16 scaling (Audit D07, C-09) */
+MX_API mx_status mx_buf_copy_d2d_async(mx_ctx ctx, mx_buf dst_device, mx_buf src_device, uint64_t bytes);
+MX_API mx_status mx_sampler_scale_bf16(mx_ctx ctx, mx_buf src_bf16, mx_buf dst_bf16, float scale, int64_t count);
+
 #ifdef __cplusplus
 }
 #endif

@@ -145,7 +145,7 @@ internal static class ZImageHostService
 }
 
 /// <summary>Production GPU-backed Nunchaku SVDQuant INT4 Z-Image DiT handle wrapping <see cref="ZImageNunchakuSvdqPlan"/>.</summary>
-internal sealed class ZImageNunchakuDitModelHandle : IExecutableDiffusionHandle, IDisposable
+internal sealed class ZImageNunchakuDitModelHandle : ISampleableModelHandle, IDisposable
 {
     private readonly MxContextHandle _ctx;
     private readonly string _filePath;
@@ -165,16 +165,14 @@ internal sealed class ZImageNunchakuDitModelHandle : IExecutableDiffusionHandle,
     public LatentPayload Sample(
         IModelHandle wrappedModel,
         ConditioningPayload positive,
-        ConditioningPayload negative,
+        ConditioningPayload? negative,
         LatentPayload initialLatent,
         long seed,
         int steps,
         float cfgScale,
-        float shift,
-        float denoise,
-        string? uncondSkipLayers,
+        SamplerOptions options,
         CancellationToken cancellationToken) =>
-        ZImageHostService.Sample(_ctx, this, wrappedModel, positive, negative, initialLatent, seed, steps, cfgScale, shift, cancellationToken);
+        ZImageHostService.Sample(_ctx, this, wrappedModel, positive, negative ?? positive, initialLatent, seed, steps, cfgScale, options.Shift, cancellationToken);
 
     public ZImageNunchakuSvdqPlan Plan
     {
@@ -195,7 +193,7 @@ internal sealed class ZImageNunchakuDitModelHandle : IExecutableDiffusionHandle,
 }
 
 /// <summary>Production GPU-backed Z-Image / NitroFusion2 DiT handle wrapping <see cref="ZImageFullDitPlan"/>.</summary>
-internal sealed class ZImageDitModelHandle : IExecutableDiffusionHandle, IDisposable
+internal sealed class ZImageDitModelHandle : ISampleableModelHandle, IDisposable
 {
     private readonly MxContextHandle _ctx;
     private readonly string _filePath;
@@ -215,16 +213,14 @@ internal sealed class ZImageDitModelHandle : IExecutableDiffusionHandle, IDispos
     public LatentPayload Sample(
         IModelHandle wrappedModel,
         ConditioningPayload positive,
-        ConditioningPayload negative,
+        ConditioningPayload? negative,
         LatentPayload initialLatent,
         long seed,
         int steps,
         float cfgScale,
-        float shift,
-        float denoise,
-        string? uncondSkipLayers,
+        SamplerOptions options,
         CancellationToken cancellationToken) =>
-        ZImageHostService.Sample(_ctx, this, wrappedModel, positive, negative, initialLatent, seed, steps, cfgScale, shift, cancellationToken);
+        ZImageHostService.Sample(_ctx, this, wrappedModel, positive, negative ?? positive, initialLatent, seed, steps, cfgScale, options.Shift, cancellationToken);
 
     public ZImageFullDitPlan Plan
     {

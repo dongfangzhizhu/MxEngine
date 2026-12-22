@@ -115,6 +115,12 @@
           "MxEngine.Platform": "[0.1.0-dev, )"
         }
       },
+      "mxengine.gpumodeltestplugin": {
+        "type": "Project",
+        "dependencies": {
+          "MxEngine.Nodes.Sdk": "[0.1.0-dev, )"
+        }
+      },
       "mxengine.interop": {
         "type": "Project"
       },

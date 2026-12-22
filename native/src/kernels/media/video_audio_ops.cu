@@ -650,4 +650,125 @@ mx_status launch_conv3d_causal_bf16(
     return mx::detail::map_cuda_error(cudaGetLastError(), "conv3d_causal_bf16_kernel");
 }
 
+namespace {
+
+// Audit D10: Causal 3D im2col for a single temporal output slice t_idx -> col [K_col, H*W] BF16
+// where K_col = c_in * kt * kh * kw. Enables cuBLASLt BF16 Tensor Core GEMM across all c_out
+// simultaneously (reading input ONCE per temporal slice instead of c_out times!).
+__global__ void im2col_conv3d_causal_bf16_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    __nv_bfloat16* __restrict__ col,
+    int32_t c_in,
+    int32_t t_len,
+    int32_t t_idx,
+    int32_t h,
+    int32_t w_dim,
+    int32_t kt,
+    int32_t kh,
+    int32_t kw,
+    int32_t pad_h,
+    int32_t pad_w)
+{
+    const int32_t hw = h * w_dim;
+    const int32_t k_spatial = kh * kw;
+    const int32_t k_vol = kt * k_spatial;
+    const int32_t k_col = c_in * k_vol;
+    const int64_t total = static_cast<int64_t>(k_col) * hw;
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+
+    const int32_t k_row = static_cast<int32_t>(idx / hw);
+    const int32_t pos = static_cast<int32_t>(idx - static_cast<int64_t>(k_row) * hw);
+    const int32_t oy = pos / w_dim;
+    const int32_t ox = pos - oy * w_dim;
+
+    const int32_t ic = k_row / k_vol;
+    int32_t rem = k_row - ic * k_vol;
+    const int32_t dt = rem / k_spatial;
+    rem -= dt * k_spatial;
+    const int32_t dy = rem / kw;
+    const int32_t dx = rem - dy * kw;
+
+    const int32_t it = t_idx - (kt - 1) + dt;
+    const int32_t iy = oy - pad_h + dy;
+    const int32_t ix = ox - pad_w + dx;
+    if (it >= 0 && it < t_len && iy >= 0 && iy < h && ix >= 0 && ix < w_dim) {
+        col[idx] = x[((static_cast<int64_t>(ic) * t_len + it) * h + iy) * w_dim + ix];
+    } else {
+        col[idx] = __float2bfloat16(0.0f);
+    }
+}
+
+__global__ void add_bias_bf16_chw_kernel(
+    __nv_bfloat16* __restrict__ y,
+    const __nv_bfloat16* __restrict__ bias,
+    int32_t c_out,
+    int32_t hw)
+{
+    const int64_t total = static_cast<int64_t>(c_out) * hw;
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int32_t oc = static_cast<int32_t>(idx / hw);
+    y[idx] = __float2bfloat16(__bfloat162float(y[idx]) + __bfloat162float(bias[oc]));
+}
+
+__global__ void scale_bf16_kernel(
+    const __nv_bfloat16* __restrict__ src,
+    __nv_bfloat16* __restrict__ dst,
+    float scale,
+    int64_t count)
+{
+    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < count) {
+        dst[i] = __float2bfloat16(__bfloat162float(src[i]) * scale);
+    }
+}
+
+} // namespace
+
+mx_status launch_im2col_conv3d_causal_bf16(
+    cudaStream_t stream, const void* x_bf16, void* col_bf16,
+    int32_t c_in, int32_t t_len, int32_t t_idx, int32_t h, int32_t w_dim,
+    int32_t kt, int32_t kh, int32_t kw, int32_t pad_h, int32_t pad_w) noexcept
+{
+    const int64_t total = static_cast<int64_t>(c_in) * kt * kh * kw * h * w_dim;
+    if (total <= 0) return MX_ERR_INVALID_ARGUMENT;
+    constexpr int threads = 256;
+    const int blocks = static_cast<int>((total + threads - 1) / threads);
+    im2col_conv3d_causal_bf16_kernel<<<blocks, threads, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(x_bf16),
+        static_cast<__nv_bfloat16*>(col_bf16),
+        c_in, t_len, t_idx, h, w_dim, kt, kh, kw, pad_h, pad_w);
+    return mx::detail::map_cuda_error(cudaGetLastError(), "im2col_conv3d_causal_bf16_kernel");
+}
+
+mx_status launch_add_bias_bf16_chw(
+    cudaStream_t stream, void* y_bf16, const void* bias_bf16,
+    int32_t c_out, int32_t hw) noexcept
+{
+    const int64_t total = static_cast<int64_t>(c_out) * hw;
+    if (total <= 0) return MX_STATUS_OK;
+    constexpr int threads = 256;
+    const int blocks = static_cast<int>((total + threads - 1) / threads);
+    add_bias_bf16_chw_kernel<<<blocks, threads, 0, stream>>>(
+        static_cast<__nv_bfloat16*>(y_bf16),
+        static_cast<const __nv_bfloat16*>(bias_bf16),
+        c_out, hw);
+    return mx::detail::map_cuda_error(cudaGetLastError(), "add_bias_bf16_chw_kernel");
+}
+
+mx_status launch_scale_bf16(
+    cudaStream_t stream, const void* src_bf16, void* dst_bf16,
+    float scale, int64_t count) noexcept
+{
+    if (count <= 0) return MX_STATUS_OK;
+    constexpr int threads = 256;
+    const int blocks = static_cast<int>((count + threads - 1) / threads);
+    scale_bf16_kernel<<<blocks, threads, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(src_bf16),
+        static_cast<__nv_bfloat16*>(dst_bf16),
+        scale, count);
+    return mx::detail::map_cuda_error(cudaGetLastError(), "scale_bf16_kernel");
+}
+
 } // namespace mx::kernels

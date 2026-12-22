@@ -258,4 +258,82 @@ public sealed class ArchitectureRulesTests
         }
         Assert.True(nodeClasses >= 12, $"Expected >= 12 WebUI nodes extending MxNodeBase, found {nodeClasses}.");
     }
+
+    [Fact]
+    public void Rule_A03_AllPluginsOnlyReferenceNodesSdk()
+    {
+        string repoRoot = FindRepoRoot();
+        string[] roots = [Path.Combine(repoRoot, "plugins"), Path.Combine(repoRoot, "tests", "plugins")];
+        int checkedPlugins = 0;
+
+        foreach (string root in roots)
+        {
+            if (!Directory.Exists(root)) continue;
+            foreach (string csproj in Directory.EnumerateFiles(root, "*.csproj", SearchOption.AllDirectories))
+            {
+                if (csproj.Contains($"{Path.DirectorySeparatorChar}probe{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+                XDocument doc = XDocument.Load(csproj);
+                List<string> refs = doc.Descendants("ProjectReference")
+                    .Select(e => e.Attribute("Include")?.Value)
+                    .Where(v => !string.IsNullOrWhiteSpace(v))
+                    .Select(v => Path.GetFileNameWithoutExtension(v!.Replace('\\', '/')))
+                    .ToList();
+                // Plugins may only reference MxEngine.Nodes.Sdk (and optionally MxEngine.Plugins for IPluginEntry).
+                // They must NEVER reference Interop, Runtime, Engine, Worker, Server, or Models.* (AGENTS.md A-03).
+                Assert.Contains("MxEngine.Nodes.Sdk", refs);
+                foreach (string dep in refs)
+                {
+                    Assert.True(
+                        dep is "MxEngine.Nodes.Sdk" or "MxEngine.Plugins",
+                        $"Plugin '{Path.GetFileName(csproj)}' has forbidden dependency '{dep}'.");
+                }
+                if (Path.GetFileNameWithoutExtension(csproj) == "MxEngine.GpuModelTestPlugin" ||
+                    root.EndsWith($"{Path.DirectorySeparatorChar}plugins", StringComparison.OrdinalIgnoreCase) &&
+                    !root.Contains($"{Path.DirectorySeparatorChar}tests{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase))
+                {
+                    Assert.Equal(["MxEngine.Nodes.Sdk"], refs);
+                }
+                checkedPlugins++;
+            }
+        }
+
+        Assert.True(checkedPlugins >= 6, $"Expected at least 6 plugin projects, found {checkedPlugins}.");
+    }
+
+    [Fact]
+    public void Rule_A02_NodesSdkContainsNoModelFamilySpecificContracts()
+    {
+        string repoRoot = FindRepoRoot();
+        string sdkDir = Path.Combine(repoRoot, "src", "MxEngine.Nodes.Sdk");
+        string[] forbiddenTokens = ["AceMusic", "MossImage", "ZImage", "QwenImage", "LongCat", "MiniMax", "YuE2"];
+
+        foreach (string csFile in Directory.EnumerateFiles(sdkDir, "*.cs", SearchOption.AllDirectories))
+        {
+            if (csFile.Contains($"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}", StringComparison.Ordinal) ||
+                csFile.Contains($"{Path.DirectorySeparatorChar}bin{Path.DirectorySeparatorChar}", StringComparison.Ordinal))
+            {
+                continue;
+            }
+            string fileName = Path.GetFileName(csFile);
+            foreach (string token in forbiddenTokens)
+            {
+                Assert.DoesNotContain(token, fileName, StringComparison.OrdinalIgnoreCase);
+            }
+            // Check public type declarations (ignore XML doc comments mentioning examples)
+            foreach (string line in File.ReadLines(csFile))
+            {
+                string trimmed = line.Trim();
+                if (trimmed.StartsWith("public ", StringComparison.Ordinal))
+                {
+                    foreach (string token in forbiddenTokens)
+                    {
+                        Assert.DoesNotContain(token, trimmed, StringComparison.OrdinalIgnoreCase);
+                    }
+                }
+            }
+        }
+    }
 }

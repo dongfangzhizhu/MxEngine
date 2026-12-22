@@ -135,25 +135,25 @@ public static class Program
 
         // 4b. With CLIP registered (only possible by constructing GraphExecutor manually; Worker does not expose this).
         var registry = new PortTypeRegistry();
-        registry.Register(AceMusicPortTypes.Clip);
+        registry.Register(MusicPortTypes.Clip);
         var exec = new GraphExecutor(registry);
 
         var services = new Dictionary<Type, object>();
         TryExecute(exec, graph, services, "4b no services");
 
-        services[typeof(IAceMusicCheckpointLoader)] = new FakeCheckpointLoader();
-        TryExecute(exec, graph, services, "4c + IAceMusicCheckpointLoader");
+        services[typeof(IModelAssetLoader)] = new FakeAssetLoader();
+        TryExecute(exec, graph, services, "4c + IModelAssetLoader");
 
-        services[typeof(IAceMusicLlmService)] = new FakeLlmService();
-        TryExecute(exec, graph, services, "4d + IAceMusicLlmService");
+        services[typeof(IMusicPlanLlmService)] = new FakeLlmService();
+        TryExecute(exec, graph, services, "4d + IMusicPlanLlmService");
 
-        services[typeof(IAceMusicConditioningService)] = new FakeConditioningService();
-        TryExecute(exec, graph, services, "4e + IAceMusicConditioningService");
+        services[typeof(IMusicConditioningService)] = new FakeConditioningService();
+        TryExecute(exec, graph, services, "4e + IMusicConditioningService");
 
-        services[typeof(IAceMusicSamplerService)] = new FakeSamplerService();
-        TryExecute(exec, graph, services, "4f + IAceMusicSamplerService");
+        services[typeof(IMusicAudioSamplerService)] = new FakeSamplerService();
+        TryExecute(exec, graph, services, "4f + IMusicAudioSamplerService");
 
-        services[typeof(IAceMusicCheckpointLoader)] = new FakeCheckpointLoader(audioVae: true);
+        services[typeof(IModelAssetLoader)] = new FakeAssetLoader(audioVae: true);
         exec.ClearCache();
         TryExecute(exec, graph, services, "4g + audio-capable VAE, default format=mp3");
 
@@ -306,43 +306,49 @@ public static class Program
         public LatentPayload Encode(ImagePayload image) => throw new NotSupportedException();
     }
 
-    private sealed class FakeAudioVaeHandle : IVaeHandle, IAceMusicAudioVaeHandle
+    private sealed class FakeAudioVaeHandle : IVaeHandle, IAudioVaeHandle
     {
         public string Fingerprint => "probe-fake-audio-vae";
         public ImagePayload Decode(LatentPayload latent) => throw new NotSupportedException("image decode not used by ACE-Music");
+        public LatentPayload Encode(ImagePayload image) => throw new NotSupportedException();
         public AudioPayload DecodeAudio(LatentPayload latent) => new(48000, 2, new float[48000 * 2]);
     }
 
-    private sealed class FakeCheckpointHandle(IModelHandle model, ITextEncoderHandle clip, IVaeHandle vae) : IAceMusicCheckpointHandle
+    private sealed class FakeBundle(IModelHandle model, ITextEncoderHandle clip, IVaeHandle vae) : IModelBundle
     {
         public string Fingerprint => "probe-fake-ckpt";
-        public IModelHandle Model { get; } = model;
-        public ITextEncoderHandle Clip { get; } = clip;
-        public IVaeHandle Vae { get; } = vae;
+        public IReadOnlyDictionary<string, object> Components { get; } = new Dictionary<string, object>(StringComparer.Ordinal)
+        {
+            [ModelBundleRoles.DiffusionModel] = model,
+            [ModelBundleRoles.TextEncoder] = clip,
+            [ModelBundleRoles.Vae] = vae,
+        };
+        public IReadOnlyDictionary<string, object?> Metadata { get; } = new Dictionary<string, object?>();
+        public void Dispose() { }
     }
 
-    private sealed class FakeCheckpointLoader(bool audioVae = false) : IAceMusicCheckpointLoader
+    private sealed class FakeAssetLoader(bool audioVae = false) : IModelAssetLoader
     {
-        public IAceMusicCheckpointHandle LoadCheckpoint(string checkpointPath) =>
-            new FakeCheckpointHandle(
-                new FakeModelHandle(),
-                new FakeClipHandle(),
-                audioVae ? new FakeAudioVaeHandle() : new FakeVaeHandle(audio: false));
+        public IModelHandle LoadDiffusionModel(string filePath) => new FakeModelHandle();
+        public IVaeHandle LoadVae(string filePath) => audioVae ? new FakeAudioVaeHandle() : new FakeVaeHandle(audio: false);
+        public ITextEncoderHandle LoadTextEncoder(string filePath) => new FakeClipHandle();
+        public IModelBundle LoadBundle(string filePath) =>
+            new FakeBundle(new FakeModelHandle(), new FakeClipHandle(), audioVae ? new FakeAudioVaeHandle() : new FakeVaeHandle(audio: false));
     }
 
-    private sealed class FakeLlmService : IAceMusicLlmService
+    private sealed class FakeLlmService : IMusicPlanLlmService
     {
-        public (string Abc, string Plan) GenerateScore(ITextEncoderHandle clip, AceMusicScoreRequest request) =>
+        public (string Abc, string Plan) GenerateScore(ITextEncoderHandle clip, MusicScoreRequest request) =>
             ("X:1\nK:C\nCDEF|", "bpm: 172\nkey: A\nmetre: 4/4\nlanguage: ja");
     }
 
-    private sealed class FakeConditioningService : IAceMusicConditioningService
+    private sealed class FakeConditioningService : IMusicConditioningService
     {
-        public (ConditioningPayload Conditioning, float Seconds) Encode(ITextEncoderHandle clip, AceMusicConditioningRequest request) =>
+        public (ConditioningPayload Conditioning, float Seconds) Encode(ITextEncoderHandle clip, MusicConditioningRequest request) =>
             (new ConditioningPayload(4, 8, new ushort[32], new byte[] { 1, 1, 1, 1 }), 31.0f);
     }
 
-    private sealed class FakeSamplerService : IAceMusicSamplerService
+    private sealed class FakeSamplerService : IMusicAudioSamplerService
     {
         public LatentPayload Sample(IModelHandle model, ConditioningPayload positive, ConditioningPayload negative, LatentPayload latent,
             long seed, int steps, float cfg, string samplerName, string scheduler, float denoise, CancellationToken cancellationToken) => latent;

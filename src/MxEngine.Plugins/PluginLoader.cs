@@ -17,7 +17,10 @@ public sealed record ComfyNodeMapping(
     IReadOnlyDictionary<string, IReadOnlyList<string>>? When = null,
     string? ClassType = null);
 
-/// <summary>Versioned plugin manifest schema (<c>plugin.json</c>, AGENTS.md C-21, A-56, Audit P0-06).</summary>
+/// <summary>Resolved PTX module file declared in <c>plugin.json</c> <c>ptxModules</c> (Audit D04).</summary>
+public sealed record PluginPtxModule(string PluginId, string ModuleId, string FullPath);
+
+/// <summary>Versioned plugin manifest schema (<c>plugin.json</c>, AGENTS.md C-21, A-56, Audit P0-06, D03, D04, D06).</summary>
 public sealed record PluginManifest(
     int ManifestVersion,
     string PluginId,
@@ -37,7 +40,9 @@ public sealed record PluginManifest(
     string? Sha256 = null,
     string? Signature = null,
     string? SignerKeyId = null,
-    IReadOnlyList<string>? Permissions = null);
+    IReadOnlyList<string>? Permissions = null,
+    IReadOnlyList<string>? NativeOpLibraries = null,
+    IReadOnlyDictionary<string, string>? FileHashes = null);
 
 /// <summary>Host capabilities and security policy supplied to <see cref="PluginLoader"/> (Audit P0-06).</summary>
 public sealed class PluginLoadOptions
@@ -135,6 +140,8 @@ public sealed class LoadedPlugin : IDisposable
         IReadOnlyDictionary<Type, Func<IPluginServiceProvider, object>> serviceFactories,
         IReadOnlyDictionary<string, ComfyNodeMapping> comfyMappings,
         IReadOnlyList<IModelFamilyProvider> modelFamilyProviders,
+        IReadOnlyList<PluginPtxModule> resolvedPtxModules,
+        IReadOnlyList<string> resolvedNativeOpLibraries,
         AssemblyLoadContext alc)
     {
         Manifest = manifest;
@@ -145,6 +152,8 @@ public sealed class LoadedPlugin : IDisposable
         ServiceFactories = serviceFactories;
         ComfyMappings = comfyMappings;
         ModelFamilyProviders = modelFamilyProviders;
+        ResolvedPtxModules = resolvedPtxModules;
+        ResolvedNativeOpLibraries = resolvedNativeOpLibraries;
         _alc = alc;
     }
 
@@ -172,6 +181,12 @@ public sealed class LoadedPlugin : IDisposable
     /// <summary>Gets the model family providers registered by this plugin (E-06).</summary>
     public IReadOnlyList<IModelFamilyProvider> ModelFamilyProviders { get; }
 
+    /// <summary>Gets validated PTX module files declared in <c>plugin.json</c> <c>ptxModules</c> (Audit D04).</summary>
+    public IReadOnlyList<PluginPtxModule> ResolvedPtxModules { get; }
+
+    /// <summary>Gets validated native C++/CUDA op shared libraries declared in <c>plugin.json</c> <c>nativeOpLibraries</c> (Audit D03).</summary>
+    public IReadOnlyList<string> ResolvedNativeOpLibraries { get; }
+
     /// <inheritdoc />
     public void Dispose() => _alc.Unload();
 }
@@ -188,6 +203,8 @@ public sealed class PluginHost : IDisposable
     private readonly Dictionary<string, ComfyNodeMapping> _comfyMappings;
     private readonly Dictionary<string, string> _nodeOwners;
     private readonly List<IModelFamilyProvider> _modelFamilyProviders;
+    private readonly List<PluginPtxModule> _ptxModules;
+    private readonly List<string> _nativeOpLibraries;
 
     private PluginHost(
         List<LoadedPlugin> plugins,
@@ -196,7 +213,9 @@ public sealed class PluginHost : IDisposable
         Dictionary<Type, Func<IPluginServiceProvider, object>> serviceFactories,
         Dictionary<string, ComfyNodeMapping> comfyMappings,
         Dictionary<string, string> nodeOwners,
-        List<IModelFamilyProvider> modelFamilyProviders)
+        List<IModelFamilyProvider> modelFamilyProviders,
+        List<PluginPtxModule> ptxModules,
+        List<string> nativeOpLibraries)
     {
         _plugins = plugins;
         _nodeFactories = nodeFactories;
@@ -205,6 +224,8 @@ public sealed class PluginHost : IDisposable
         _comfyMappings = comfyMappings;
         _nodeOwners = nodeOwners;
         _modelFamilyProviders = modelFamilyProviders;
+        _ptxModules = ptxModules;
+        _nativeOpLibraries = nativeOpLibraries;
     }
 
     /// <summary>Gets the loaded plugins in load order.</summary>
@@ -221,6 +242,29 @@ public sealed class PluginHost : IDisposable
 
     /// <summary>Gets merged model family providers registered by all plugins (E-06).</summary>
     public IReadOnlyList<IModelFamilyProvider> ModelFamilyProviders => _modelFamilyProviders;
+
+    /// <summary>Gets all validated PTX modules declared across loaded plugins (Audit D04).</summary>
+    public IReadOnlyList<PluginPtxModule> ResolvedPtxModules => _ptxModules;
+
+    /// <summary>Gets all validated native op libraries declared across loaded plugins (Audit D03).</summary>
+    public IReadOnlyList<string> ResolvedNativeOpLibraries => _nativeOpLibraries;
+
+    /// <summary>
+    /// Loads every plugin-declared native C++/CUDA op library and PTX kernel module into <paramref name="gpuCompute"/>
+    /// (Audit D03, D04).
+    /// </summary>
+    public void LoadNativeExtensions(IGpuComputeService gpuCompute)
+    {
+        ArgumentNullException.ThrowIfNull(gpuCompute);
+        foreach (string libPath in _nativeOpLibraries)
+        {
+            gpuCompute.LoadNativeOpLibrary(libPath);
+        }
+        foreach (PluginPtxModule ptx in _ptxModules)
+        {
+            gpuCompute.LoadPtxModule(ptx.ModuleId, ptx.FullPath);
+        }
+    }
 
     /// <summary>
     /// Scans <paramref name="directories"/> for plugins. Each entry may either be a plugin directory containing
@@ -254,6 +298,9 @@ public sealed class PluginHost : IDisposable
             var comfyMappings = new Dictionary<string, ComfyNodeMapping>(StringComparer.Ordinal);
             var nodeOwners = new Dictionary<string, string>(StringComparer.Ordinal);
             var modelFamilyProviders = new List<IModelFamilyProvider>();
+            var ptxModules = new List<PluginPtxModule>();
+            var ptxModuleIds = new HashSet<string>(StringComparer.Ordinal);
+            var nativeOpLibraries = new List<string>();
 
             foreach (LoadedPlugin plugin in loaded)
             {
@@ -314,9 +361,21 @@ public sealed class PluginHost : IDisposable
                     }
                     modelFamilyProviders.Add(provider);
                 }
+                foreach (PluginPtxModule ptx in plugin.ResolvedPtxModules)
+                {
+                    if (!ptxModuleIds.Add(ptx.ModuleId))
+                    {
+                        throw new InvalidDataException($"Duplicate PTX module id '{ptx.ModuleId}' in plugin '{plugin.Manifest.PluginId}'.");
+                    }
+                    ptxModules.Add(ptx);
+                }
+                foreach (string libPath in plugin.ResolvedNativeOpLibraries)
+                {
+                    nativeOpLibraries.Add(libPath);
+                }
             }
 
-            return new PluginHost(loaded, nodeFactories, portTypes, serviceFactories, comfyMappings, nodeOwners, modelFamilyProviders);
+            return new PluginHost(loaded, nodeFactories, portTypes, serviceFactories, comfyMappings, nodeOwners, modelFamilyProviders, ptxModules, nativeOpLibraries);
         }
         catch
         {
@@ -488,9 +547,12 @@ public static class PluginLoader
             throw new FileNotFoundException($"Plugin entry assembly not found at '{dllPath}'.", dllPath);
         }
 
-        // Audit P0-06: enforce permission allow-list, SHA-256 integrity, and cryptographic signature BEFORE loading DLL.
+        // Audit P0-06, D03, D04, D06: resolve native/PTX paths, enforce permissions, and verify whole-directory
+        // SHA-256 + cryptographic signature BEFORE loading any assembly or native binary!
+        List<PluginPtxModule> resolvedPtx = ResolvePtxModules(manifest, pluginDirectory, rootDir);
+        List<string> resolvedNativeOps = ResolveNativeOpLibraries(manifest, pluginDirectory, rootDir);
         ValidatePermissions(manifest, options);
-        VerifyIntegrityAndSignature(manifest, dllPath, options);
+        VerifyIntegrityAndSignature(manifest, pluginDirectory, rootDir, dllPath, options);
 
         string dllDir = Path.GetDirectoryName(dllPath)!;
         string entryFileName = Path.GetFileName(dllPath);
@@ -534,6 +596,19 @@ public static class PluginLoader
                 entry.Configure(context);
             }
 
+            // Audit D01: auto-discover exported IModelFamilyProvider types so third-party model plugins
+            // only need to reference MxEngine.Nodes.Sdk (A-03) without even referencing MxEngine.Plugins!
+            foreach (Type providerType in asm.GetExportedTypes()
+                .Where(static t => t.IsClass && !t.IsAbstract &&
+                                   typeof(IModelFamilyProvider).IsAssignableFrom(t) &&
+                                   t.GetConstructor(Type.EmptyTypes) is not null)
+                .OrderBy(static t => t.FullName, StringComparer.Ordinal))
+            {
+                if (context.ModelFamilyProviders.Any(p => p.GetType() == providerType)) continue;
+                var provider = (IModelFamilyProvider)Activator.CreateInstance(providerType)!;
+                context.RegisterModelFamily(provider);
+            }
+
             if (manifest.Nodes is { Count: > 0 })
             {
                 var declared = new HashSet<string>(manifest.Nodes, StringComparer.Ordinal);
@@ -556,6 +631,8 @@ public static class PluginLoader
                 context.ServiceFactories,
                 manifest.ComfyMappings ?? new Dictionary<string, ComfyNodeMapping>(StringComparer.Ordinal),
                 context.ModelFamilyProviders,
+                resolvedPtx,
+                resolvedNativeOps,
                 alc);
         }
         catch
@@ -617,7 +694,57 @@ public static class PluginLoader
             Sha256: GetString(obj, "sha256", "entry_sha256", "entrySha256"),
             Signature: GetString(obj, "signature"),
             SignerKeyId: GetString(obj, "signerKeyId", "signer_key_id"),
-            Permissions: GetStringArray(obj, "permissions"));
+            Permissions: GetStringArray(obj, "permissions"),
+            NativeOpLibraries: GetStringArray(obj, "nativeOpLibraries", "native_op_libraries"),
+            FileHashes: ParseStringDictionary(obj, "fileHashes", "file_hashes"));
+    }
+
+    private static readonly HashSet<string> ExecutableOrAssetExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".dll", ".so", ".dylib", ".ptx", ".js", ".mjs", ".css", ".html",
+    };
+
+    private static List<PluginPtxModule> ResolvePtxModules(PluginManifest manifest, string pluginDirectory, string rootDirWithSep)
+    {
+        var result = new List<PluginPtxModule>();
+        if (manifest.PtxModules is not { Count: > 0 }) return result;
+        foreach (string rel in manifest.PtxModules)
+        {
+            if (string.IsNullOrWhiteSpace(rel)) continue;
+            string full = Path.GetFullPath(Path.Combine(pluginDirectory, rel));
+            if (!full.StartsWith(rootDirWithSep, PathComparison))
+            {
+                throw new UnauthorizedAccessException($"Plugin '{manifest.PluginId}' ptxModule '{rel}' escapes plugin directory.");
+            }
+            if (!File.Exists(full))
+            {
+                throw new FileNotFoundException($"Plugin '{manifest.PluginId}' PTX module not found at '{full}'.", full);
+            }
+            string moduleId = $"{manifest.PluginId}:{Path.GetFileNameWithoutExtension(full)}";
+            result.Add(new PluginPtxModule(manifest.PluginId, moduleId, full));
+        }
+        return result;
+    }
+
+    private static List<string> ResolveNativeOpLibraries(PluginManifest manifest, string pluginDirectory, string rootDirWithSep)
+    {
+        var result = new List<string>();
+        if (manifest.NativeOpLibraries is not { Count: > 0 }) return result;
+        foreach (string rel in manifest.NativeOpLibraries)
+        {
+            if (string.IsNullOrWhiteSpace(rel)) continue;
+            string full = Path.GetFullPath(Path.Combine(pluginDirectory, rel));
+            if (!full.StartsWith(rootDirWithSep, PathComparison))
+            {
+                throw new UnauthorizedAccessException($"Plugin '{manifest.PluginId}' nativeOpLibrary '{rel}' escapes plugin directory.");
+            }
+            if (!File.Exists(full))
+            {
+                throw new FileNotFoundException($"Plugin '{manifest.PluginId}' native op library not found at '{full}'.", full);
+            }
+            result.Add(full);
+        }
+        return result;
     }
 
     /// <summary>Computes the lowercase hex SHA-256 digest of <paramref name="filePath"/> (Audit P0-06).</summary>
@@ -629,9 +756,50 @@ public static class PluginLoader
         return Convert.ToHexString(hash).ToLowerInvariant();
     }
 
-    /// <summary>Builds the canonical UTF-8 payload signed by plugin publishers (Audit P0-06).</summary>
-    public static string BuildSignaturePayload(string pluginId, string version, string sha256Hex) =>
-        $"mxengine-plugin-v1\n{pluginId}\n{version}\n{sha256Hex.Trim().ToLowerInvariant()}";
+    /// <summary>
+    /// Computes SHA-256 digests for every executable/loadable/web asset file inside <paramref name="pluginDirectory"/>
+    /// (Audit D06 whole-directory manifest signing).
+    /// </summary>
+    public static Dictionary<string, string> ComputeDirectoryFileHashes(string pluginDirectory)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(pluginDirectory);
+        string root = Path.GetFullPath(pluginDirectory);
+        var map = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (string file in Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories))
+        {
+            if (!ExecutableOrAssetExtensions.Contains(Path.GetExtension(file))) continue;
+            string rel = NormalizeRelPath(Path.GetRelativePath(root, file));
+            map[rel] = ComputeFileSha256Hex(file);
+        }
+        return map;
+    }
+
+    private static string NormalizeRelPath(string rel) =>
+        rel.Replace('\\', '/').TrimStart('.', '/');
+
+    /// <summary>Builds the canonical UTF-8 payload signed by plugin publishers (Audit P0-06, D06).</summary>
+    public static string BuildSignaturePayload(
+        string pluginId,
+        string version,
+        string sha256Hex,
+        IReadOnlyDictionary<string, string>? fileHashes = null)
+    {
+        var sb = new StringBuilder();
+        sb.Append("mxengine-plugin-v1\n")
+          .Append(pluginId).Append('\n')
+          .Append(version).Append('\n')
+          .Append(sha256Hex.Trim().ToLowerInvariant());
+        if (fileHashes is { Count: > 0 })
+        {
+            foreach (KeyValuePair<string, string> kv in fileHashes
+                .Select(static kv => new KeyValuePair<string, string>(NormalizeRelPath(kv.Key), kv.Value.Trim().ToLowerInvariant()))
+                .OrderBy(static kv => kv.Key, StringComparer.Ordinal))
+            {
+                sb.Append('\n').Append(kv.Key).Append('=').Append(kv.Value);
+            }
+        }
+        return sb.ToString();
+    }
 
     /// <summary>
     /// Verifies a Base64 plugin signature against an ECDSA (P-256/P-384) or RSA-PSS (SHA-256) SubjectPublicKeyInfo PEM.
@@ -700,9 +868,20 @@ public static class PluginLoader
             throw new UnauthorizedAccessException(
                 $"Plugin '{manifest.PluginId}' declares PTX modules but 'native.ptx' permission is not allowed.");
         }
+
+        if (manifest.NativeOpLibraries is { Count: > 0 } && !options.AllowedPermissions.Contains("native.ops"))
+        {
+            throw new UnauthorizedAccessException(
+                $"Plugin '{manifest.PluginId}' declares native op libraries but 'native.ops' permission is not allowed.");
+        }
     }
 
-    private static void VerifyIntegrityAndSignature(PluginManifest manifest, string dllPath, PluginLoadOptions? options)
+    private static void VerifyIntegrityAndSignature(
+        PluginManifest manifest,
+        string pluginDirectory,
+        string rootDirWithSep,
+        string dllPath,
+        PluginLoadOptions? options)
     {
         bool requireHash = options?.RequireIntegrityHash == true || options?.RequireSignedPlugins == true;
         bool hasDeclaredHash = !string.IsNullOrWhiteSpace(manifest.Sha256);
@@ -723,6 +902,55 @@ public static class PluginLoader
             {
                 throw new UnauthorizedAccessException(
                     $"Plugin '{manifest.PluginId}' SHA-256 integrity mismatch for '{Path.GetFileName(dllPath)}' (expected {expected}, actual {actualSha256}).");
+            }
+        }
+
+        // Audit D06: whole-directory integrity check — every sidecar DLL, native op lib, PTX module, and
+        // web asset (.js/.mjs/.css/.html) in the plugin directory MUST be hash-verified; unlisted files are rejected!
+        bool enforceDirHashes = requireHash || manifest.FileHashes is { Count: > 0 };
+        if (enforceDirHashes)
+        {
+            var normalizedDeclared = new Dictionary<string, string>(StringComparer.Ordinal);
+            if (manifest.FileHashes is { Count: > 0 })
+            {
+                foreach ((string rawRel, string rawHash) in manifest.FileHashes)
+                {
+                    string rel = NormalizeRelPath(rawRel);
+                    string full = Path.GetFullPath(Path.Combine(pluginDirectory, rel));
+                    if (!full.StartsWith(rootDirWithSep, PathComparison))
+                    {
+                        throw new UnauthorizedAccessException(
+                            $"Plugin '{manifest.PluginId}' fileHashes entry '{rawRel}' escapes plugin directory.");
+                    }
+                    if (!File.Exists(full))
+                    {
+                        throw new UnauthorizedAccessException(
+                            $"Plugin '{manifest.PluginId}' fileHashes entry '{rawRel}' is missing on disk.");
+                    }
+                    string actual = ComputeFileSha256Hex(full);
+                    string expected = rawHash.Trim().ToLowerInvariant();
+                    if (!CryptographicOperations.FixedTimeEquals(
+                        Encoding.ASCII.GetBytes(actual),
+                        Encoding.ASCII.GetBytes(expected)))
+                    {
+                        throw new UnauthorizedAccessException(
+                            $"Plugin '{manifest.PluginId}' SHA-256 mismatch for file '{rel}' (expected {expected}, actual {actual}).");
+                    }
+                    normalizedDeclared[rel] = expected;
+                }
+            }
+
+            string entryRel = NormalizeRelPath(Path.GetRelativePath(Path.GetFullPath(pluginDirectory), dllPath));
+            foreach (string fileOnDisk in Directory.EnumerateFiles(pluginDirectory, "*", SearchOption.AllDirectories))
+            {
+                if (!ExecutableOrAssetExtensions.Contains(Path.GetExtension(fileOnDisk))) continue;
+                string rel = NormalizeRelPath(Path.GetRelativePath(Path.GetFullPath(pluginDirectory), fileOnDisk));
+                if (string.Equals(rel, entryRel, PathComparison) && hasDeclaredHash) continue;
+                if (!normalizedDeclared.ContainsKey(rel))
+                {
+                    throw new UnauthorizedAccessException(
+                        $"Plugin '{manifest.PluginId}' contains unlisted executable/web asset '{rel}' not covered by manifest fileHashes (Audit D06).");
+                }
             }
         }
 
@@ -749,7 +977,7 @@ public static class PluginLoader
             }
 
             actualSha256 ??= ComputeFileSha256Hex(dllPath);
-            string payload = BuildSignaturePayload(manifest.PluginId, manifest.Version, actualSha256);
+            string payload = BuildSignaturePayload(manifest.PluginId, manifest.Version, actualSha256, manifest.FileHashes);
             if (!VerifyPluginSignature(payload, manifest.Signature!, pem))
             {
                 throw new UnauthorizedAccessException(

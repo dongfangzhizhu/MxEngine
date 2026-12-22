@@ -55,7 +55,7 @@ internal static class QwenImageHostService
 }
 
 /// <summary>Production GPU-backed Qwen-Image 2.1 DiT handle wrapping <see cref="QwenImage21FullDitPlan"/>.</summary>
-internal sealed class QwenImage21DitModelHandle : IExecutableDiffusionHandle, IDisposable
+internal sealed class QwenImage21DitModelHandle : ISampleableModelHandle, IDisposable
 {
     private readonly MxContextHandle _ctx;
     private readonly string _filePath;
@@ -75,16 +75,14 @@ internal sealed class QwenImage21DitModelHandle : IExecutableDiffusionHandle, ID
     public LatentPayload Sample(
         IModelHandle wrappedModel,
         ConditioningPayload positive,
-        ConditioningPayload negative,
+        ConditioningPayload? negative,
         LatentPayload initialLatent,
         long seed,
         int steps,
         float cfgScale,
-        float shift,
-        float denoise,
-        string? uncondSkipLayers,
+        SamplerOptions options,
         CancellationToken cancellationToken) =>
-        QwenImageHostService.Sample(this, wrappedModel, positive, negative, initialLatent, seed, steps, cfgScale, shift, cancellationToken);
+        QwenImageHostService.Sample(this, wrappedModel, positive, negative ?? positive, initialLatent, seed, steps, cfgScale, options.Shift, cancellationToken);
 
     public QwenImage21FullDitPlan Plan
     {

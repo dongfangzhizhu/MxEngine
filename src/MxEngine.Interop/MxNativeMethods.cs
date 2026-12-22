@@ -623,6 +623,34 @@ public static partial class MxNativeMethods
     private static partial MxStatus NativeSamplerEulerStep(
         MxContextHandle context, IntPtr xF32, IntPtr vCondBf16, IntPtr vUncondBf16, float cfgScale, float dt, long count);
 
+    [LibraryImport(LibraryName, EntryPoint = "mx_buf_copy_d2d_async")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativeBufCopyD2DAsync(MxContextHandle context, IntPtr dstDevice, IntPtr srcDevice, ulong bytes);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_sampler_scale_bf16")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativeSamplerScaleBf16(MxContextHandle context, IntPtr srcBf16, IntPtr dstBf16, float scale, long count);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_load_native_op_library", StringMarshalling = StringMarshalling.Utf8)]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativeLoadNativeOpLibrary(string libraryPath);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_ptx_module_load", StringMarshalling = StringMarshalling.Utf8)]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativePtxModuleLoad(MxContextHandle context, string moduleId, IntPtr ptxBytes, ulong ptxSize);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_plan_add_custom_op")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativePlanAddCustomOp(MxPlanHandle plan, in MxCustomOpDesc desc);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_plan_add_ptx_kernel")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativePlanAddPtxKernel(MxPlanHandle plan, in MxPtxKernelDesc desc);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_plan_add_sdpa_masked")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativePlanAddSdpaMasked(MxPlanHandle plan, in MxSdpaMaskedDesc desc);
+
     [LibraryImport(LibraryName, EntryPoint = "mx_plan_compile")]
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
     private static partial MxStatus NativePlanCompile(MxPlanHandle plan, int enableCudaGraph);
@@ -895,6 +923,111 @@ public static partial class MxNativeMethods
     public static MxStatus SamplerEulerStep(
         MxContextHandle context, IntPtr xF32, IntPtr vCondBf16, IntPtr vUncondBf16, float cfgScale, float dt, long count) =>
         NativeSamplerEulerStep(context, xF32, vCondBf16, vUncondBf16, cfgScale, dt, count);
+
+    /// <summary>Copies bytes asynchronously between two device buffers on the context stream (Audit D07, C-09).</summary>
+    public static MxStatus BufCopyD2DAsync(MxContextHandle context, IntPtr dstDevice, IntPtr srcDevice, ulong bytes) =>
+        NativeBufCopyD2DAsync(context, dstDevice, srcDevice, bytes);
+
+    /// <summary>Scales a BF16 device buffer in-place or out-of-place on GPU (Audit D07, C-09).</summary>
+    public static MxStatus SamplerScaleBf16(MxContextHandle context, IntPtr srcBf16, IntPtr dstBf16, float scale, long count) =>
+        NativeSamplerScaleBf16(context, srcBf16, dstBf16, scale, count);
+
+    /// <summary>Appends a dynamic key-padding-masked FlashAttention-2 SDPA op (Audit D13).</summary>
+    public static MxStatus PlanAddSdpaMasked(MxPlanHandle plan, in MxSdpaMaskedDesc desc) =>
+        NativePlanAddSdpaMasked(plan, in desc);
+
+    /// <summary>Dynamically loads a plugin native C++/CUDA op library and invokes <c>mx_plugin_register_ops</c> (Audit D03).</summary>
+    public static MxStatus LoadNativeOpLibrary(string libraryPath)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(libraryPath);
+        return NativeLoadNativeOpLibrary(libraryPath);
+    }
+
+    /// <summary>Loads a PTX module into the active CUDA context via CUDA Driver API (Audit D04).</summary>
+    public static unsafe MxStatus PtxModuleLoad(MxContextHandle context, string moduleId, ReadOnlySpan<byte> ptxBytes)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(moduleId);
+        if (ptxBytes.IsEmpty) return MxStatus.InvalidArgument;
+        fixed (byte* ptr = ptxBytes)
+        {
+            return NativePtxModuleLoad(context, moduleId, (IntPtr)ptr, (ulong)ptxBytes.Length);
+        }
+    }
+
+    /// <summary>Appends a registered custom native op to a Plan (Audit D03).</summary>
+    public static unsafe MxStatus PlanAddCustomOp(
+        MxPlanHandle plan,
+        string opName,
+        ReadOnlySpan<IntPtr> buffers,
+        ReadOnlySpan<byte> userData = default,
+        int segmentId = 0)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(opName);
+        if (buffers.Length > 16) return MxStatus.InvalidArgument;
+        byte[] nameUtf8 = System.Text.Encoding.UTF8.GetBytes(opName + "\0");
+        fixed (byte* namePtr = nameUtf8)
+        fixed (byte* dataPtr = userData)
+        {
+            var desc = new MxCustomOpDesc
+            {
+                StructSize = (uint)Marshal.SizeOf<MxCustomOpDesc>(),
+                AbiVersion = ExpectedAbiVersion,
+                OpName = (IntPtr)namePtr,
+                SegmentId = segmentId,
+                NumBuffers = (uint)buffers.Length,
+                UserData = userData.IsEmpty ? IntPtr.Zero : (IntPtr)dataPtr,
+                UserDataSize = (ulong)userData.Length,
+            };
+            for (int i = 0; i < buffers.Length; i++) desc.Buffers[i] = buffers[i].ToInt64();
+            return NativePlanAddCustomOp(plan, in desc);
+        }
+    }
+
+    /// <summary>Appends a PTX kernel launch op to a Plan (captured inside CUDA Graphs, Audit D04).</summary>
+    public static unsafe MxStatus PlanAddPtxKernel(
+        MxPlanHandle plan,
+        string moduleId,
+        string kernelName,
+        uint gridX, uint gridY, uint gridZ,
+        uint blockX, uint blockY, uint blockZ,
+        uint sharedMemBytes,
+        ReadOnlySpan<IntPtr> buffers,
+        ReadOnlySpan<byte> scalarArgs = default,
+        ReadOnlySpan<uint> scalarArgSizes = default,
+        int segmentId = 0)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(moduleId);
+        ArgumentException.ThrowIfNullOrWhiteSpace(kernelName);
+        if (buffers.Length > 16 || scalarArgSizes.Length > 8) return MxStatus.InvalidArgument;
+        byte[] modUtf8 = System.Text.Encoding.UTF8.GetBytes(moduleId + "\0");
+        byte[] fnUtf8 = System.Text.Encoding.UTF8.GetBytes(kernelName + "\0");
+        fixed (byte* modPtr = modUtf8)
+        fixed (byte* fnPtr = fnUtf8)
+        fixed (byte* scalarPtr = scalarArgs)
+        {
+            var desc = new MxPtxKernelDesc
+            {
+                StructSize = (uint)Marshal.SizeOf<MxPtxKernelDesc>(),
+                AbiVersion = ExpectedAbiVersion,
+                ModuleId = (IntPtr)modPtr,
+                KernelName = (IntPtr)fnPtr,
+                GridX = gridX,
+                GridY = gridY,
+                GridZ = gridZ,
+                BlockX = blockX,
+                BlockY = blockY,
+                BlockZ = blockZ,
+                SharedMemBytes = sharedMemBytes,
+                SegmentId = segmentId,
+                NumBuffers = (uint)buffers.Length,
+                ScalarArgs = scalarArgs.IsEmpty ? IntPtr.Zero : (IntPtr)scalarPtr,
+                ScalarArgCount = (uint)scalarArgSizes.Length,
+            };
+            for (int i = 0; i < buffers.Length; i++) desc.Buffers[i] = buffers[i].ToInt64();
+            for (int i = 0; i < scalarArgSizes.Length; i++) desc.ScalarArgSizes[i] = scalarArgSizes[i];
+            return NativePlanAddPtxKernel(plan, in desc);
+        }
+    }
 
     /// <summary>Compiles a Plan and optionally captures a CUDA Graph.</summary>
     public static MxStatus PlanCompile(MxPlanHandle plan, bool enableCudaGraph = true) =>

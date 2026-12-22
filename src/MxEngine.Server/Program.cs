@@ -18,13 +18,7 @@ public static class Program
     {
         string listenPrefix = FindArg(args, "--listen") ?? "http://127.0.0.1:8188/";
         string workerExe = FindArg(args, "--worker") ?? "dotnet";
-        string workerArgs = FindArg(args, "--worker-args") ?? "MxEngine.Worker.dll --ipc";
-        string? pluginsDir = FindArg(args, "--plugins-dir");
-        if (!string.IsNullOrWhiteSpace(pluginsDir) &&
-            !workerArgs.Contains("--plugins-dir", StringComparison.OrdinalIgnoreCase))
-        {
-            workerArgs += $" --plugins-dir \"{pluginsDir.Replace("\"", "\\\"")}\"";
-        }
+        string workerArgs = BuildWorkerArguments(args);
         string wwwroot = Path.Combine(AppContext.BaseDirectory, "wwwroot");
         string workflowsDir = FindArg(args, "--workflows-dir") ?? Path.Combine(Directory.GetCurrentDirectory(), "workflows");
         string outputsDir = FindArg(args, "--outputs-dir") ?? Path.Combine(Directory.GetCurrentDirectory(), "outputs");
@@ -50,6 +44,43 @@ public static class Program
         Console.WriteLine($"MxEngine.Server + WebUI listening on {listenPrefix} (wwwroot={wwwroot}, workflows={workflowsDir}, outputs={outputsDir})");
         await server.WaitUntilStoppedAsync(cts.Token).ConfigureAwait(false);
         return 0;
+    }
+
+    /// <summary>
+    /// Builds Worker CLI arguments, forwarding <c>--plugins-dir</c> AND all plugin security enforcement flags
+    /// (<c>--require-plugin-hashes</c>, <c>--require-signed-plugins</c>, <c>--trusted-plugin-keys</c>,
+    /// <c>--allowed-plugin-permissions</c>) from <c>MxEngine.Server</c> to <c>MxEngine.Worker</c> (Audit D06).
+    /// </summary>
+    public static string BuildWorkerArguments(string[] args)
+    {
+        ArgumentNullException.ThrowIfNull(args);
+        string workerArgs = FindArg(args, "--worker-args") ?? "MxEngine.Worker.dll --ipc";
+
+        void AppendValueFlag(string flag)
+        {
+            string? val = FindArg(args, flag);
+            if (!string.IsNullOrWhiteSpace(val) &&
+                !workerArgs.Contains(flag, StringComparison.OrdinalIgnoreCase))
+            {
+                workerArgs += $" {flag} \"{val.Replace("\"", "\\\"")}\"";
+            }
+        }
+
+        void AppendSwitchFlag(string flag)
+        {
+            if (args.Contains(flag, StringComparer.OrdinalIgnoreCase) &&
+                !workerArgs.Contains(flag, StringComparison.OrdinalIgnoreCase))
+            {
+                workerArgs += $" {flag}";
+            }
+        }
+
+        AppendValueFlag("--plugins-dir");
+        AppendSwitchFlag("--require-plugin-hashes");
+        AppendSwitchFlag("--require-signed-plugins");
+        AppendValueFlag("--trusted-plugin-keys");
+        AppendValueFlag("--allowed-plugin-permissions");
+        return workerArgs;
     }
 
     private static string? FindArg(string[] args, string flag)

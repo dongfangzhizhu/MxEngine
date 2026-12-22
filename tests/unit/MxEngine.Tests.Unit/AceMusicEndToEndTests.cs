@@ -48,10 +48,9 @@ public sealed class AceMusicEndToEndTests
         {
             [typeof(IModelAssetLoader)] = host,
             [typeof(IDiffusionSamplerService)] = host,
-            [typeof(IAceMusicCheckpointLoader)] = host,
-            [typeof(IAceMusicLlmService)] = host,
-            [typeof(IAceMusicConditioningService)] = host,
-            [typeof(IAceMusicSamplerService)] = host,
+            [typeof(IMusicPlanLlmService)] = host,
+            [typeof(IMusicConditioningService)] = host,
+            [typeof(IMusicAudioSamplerService)] = host,
             [typeof(IMediaCodecService)] = new DefaultMediaCodecService(),
         };
 
@@ -89,11 +88,13 @@ public sealed class AceMusicEndToEndTests
 
         using MxContextHandle ctx = CreateContext();
         using var host = new MossImageHostServices(ctx);
-        IAceMusicCheckpointHandle ckpt = host.LoadCheckpoint(checkpoint);
-        Assert.Equal("ace_music_v1_flash", ckpt.Model.ArchitectureId);
-        Assert.NotNull(ckpt.Fingerprint);
+        IModelBundle bundle = host.LoadBundle(checkpoint);
+        IModelHandle model = Assert.IsAssignableFrom<IModelHandle>(bundle.Components[ModelBundleRoles.DiffusionModel]);
+        ITextEncoderHandle clip = Assert.IsAssignableFrom<ITextEncoderHandle>(bundle.Components[ModelBundleRoles.TextEncoder]);
+        Assert.Equal("ace_music_v1_flash", model.ArchitectureId);
+        Assert.NotNull(bundle.Fingerprint);
 
-        var request = new AceMusicScoreRequest(
+        var request = new MusicScoreRequest(
             Caption: "upbeat pop",
             Lyrics: "la la la",
             MaxDurationSeconds: 1.0f,
@@ -112,7 +113,7 @@ public sealed class AceMusicEndToEndTests
             AbcPenaltyWindow: 100,
             LoopDepth: 2);
         Stopwatch sw = Stopwatch.StartNew();
-        (string abc, string plan) = host.GenerateScore(ckpt.Clip, request);
+        (string abc, string plan) = host.GenerateScore(clip, request);
         sw.Stop();
         _output.WriteLine($"GenerateScore took {sw.Elapsed.TotalSeconds:F1}s; plan length={plan.Length}, abc length={abc.Length}");
         _output.WriteLine("--- plan ---\n" + plan);
@@ -123,7 +124,7 @@ public sealed class AceMusicEndToEndTests
 
         // plan_mode other than generate is rejected explicitly.
         Assert.Throws<NotSupportedException>(() =>
-            host.GenerateScore(ckpt.Clip, request with { PlanMode = "use supplied plan" }));
+            host.GenerateScore(clip, request with { PlanMode = "use supplied plan" }));
     }
 
     [Fact]
@@ -145,7 +146,7 @@ public sealed class AceMusicEndToEndTests
             using var host = new MossImageHostServices(ctx);
 
             var portRegistry = new PortTypeRegistry();
-            portRegistry.Register(AceMusicPortTypes.Clip);
+            portRegistry.Register(MusicPortTypes.Clip);
             var executor = new GraphExecutor(portRegistry);
 
             var nodes = new List<GraphNodeInstance>
@@ -220,8 +221,8 @@ public sealed class AceMusicEndToEndTests
 
             ConditioningPayload cond = Assert.IsType<ConditioningPayload>(result.Outputs["enc"]["conditioning"]);
             float seconds = Assert.IsType<float>(result.Outputs["enc"]["seconds"]);
-            int[] codes = Assert.IsType<int[]>(cond.Metadata![AceMusicContractKeys.AudioCodes]);
-            _output.WriteLine($"TextEncode: promptTokens={cond.SequenceLength}, lyricTokens={cond.ExtraTensors![AceMusicContractKeys.LyricsHidden].Shape[0]}, codes={codes.Length}, seconds={seconds:F2}");
+            int[] codes = Assert.IsType<int[]>(cond.Metadata![MusicContractKeys.AudioCodes]);
+            _output.WriteLine($"TextEncode: promptTokens={cond.SequenceLength}, lyricTokens={cond.ExtraTensors![MusicContractKeys.LyricsHidden].Shape[0]}, codes={codes.Length}, seconds={seconds:F2}");
             Assert.InRange(codes.Length, 1, 25);
             Assert.Equal(codes.Length / 25.0f, seconds, 3);
 

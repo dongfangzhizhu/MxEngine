@@ -225,4 +225,28 @@ MX_API mx_status mx_buf_copy_d2h_async(
         "cudaMemcpyAsync(D2H)");
 }
 
+MX_API mx_status mx_buf_copy_d2d_async(
+    mx_ctx ctx,
+    mx_buf dst_device,
+    mx_buf src_device,
+    uint64_t bytes) {
+    mx::detail::set_last_error("");
+    if (ctx == nullptr || dst_device == nullptr || src_device == nullptr) {
+        mx::detail::set_last_error("null argument to mx_buf_copy_d2d_async");
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    if (dst_device->owner != ctx || src_device->owner != ctx ||
+        dst_device->pool == MX_POOL_PINNED_STAGING || src_device->pool == MX_POOL_PINNED_STAGING) {
+        mx::detail::set_last_error("D2D copy requires device buffers belonging to ctx");
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    if (bytes > dst_device->size_bytes || bytes > src_device->size_bytes) {
+        mx::detail::set_last_error("D2D copy exceeds buffer bounds");
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    return mx::detail::map_cuda_error(
+        cudaMemcpyAsync(dst_device->ptr, src_device->ptr, static_cast<size_t>(bytes), cudaMemcpyDeviceToDevice, ctx->compute_stream),
+        "cudaMemcpyAsync(D2D)");
+}
+
 } // extern "C"

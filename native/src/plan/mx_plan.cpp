@@ -88,6 +88,8 @@ enum class PlanOpKind : int32_t {
     GqaSdpa = 58,
     SvdqInt4DequantBf16 = 59,
     CustomOp = 60,
+    PtxKernel = 61,
+    SdpaMasked = 62,
 };
 
 struct CompiledPlanOp {
@@ -151,6 +153,20 @@ struct CompiledPlanOp {
     uint32_t custom_num_buffers = 0;
     std::array<void*, 16> custom_device_ptrs{};
     std::vector<uint8_t> custom_user_data;
+
+    // Audit D04: PTX kernel launch payload bound at plan-build time
+    void* ptx_function = nullptr;
+    uint32_t ptx_grid[3] = { 1, 1, 1 };
+    uint32_t ptx_block[3] = { 1, 1, 1 };
+    uint32_t ptx_shared_mem = 0;
+    uint32_t ptx_num_buffers = 0;
+    std::array<void*, 16> ptx_device_ptrs{};
+    uint32_t ptx_scalar_count = 0;
+    std::array<uint32_t, 8> ptx_scalar_offsets{};
+    std::vector<uint8_t> ptx_scalar_bytes;
+
+    // Audit D13: dynamic key-padding-masked SDPA
+    mx_sdpa_masked_desc sdpa_masked{};
 
     cublasLtMatmulDesc_t op_desc = nullptr;
     cublasLtMatrixLayout_t layout_a = nullptr;
@@ -882,15 +898,66 @@ mx_status execute_ops_eager(mx_plan_t* plan) noexcept {
                 nvtxRangePop();
                 break;
             case PlanOpKind::Conv3dCausal:
-                nvtxRangePushA("video.conv3d_causal");
-                st = mx::kernels::launch_conv3d_causal_bf16(
-                    stream, op.conv3d_causal.x->ptr, op.conv3d_causal.weight->ptr,
-                    op.conv3d_causal.bias ? op.conv3d_causal.bias->ptr : nullptr,
-                    op.conv3d_causal.y->ptr,
-                    op.conv3d_causal.c_in, op.conv3d_causal.c_out,
-                    op.conv3d_causal.t_len, op.conv3d_causal.h, op.conv3d_causal.w,
-                    op.conv3d_causal.kt, op.conv3d_causal.kh, op.conv3d_causal.kw,
-                    op.conv3d_causal.pad_h, op.conv3d_causal.pad_w);
+                nvtxRangePushA(op.conv_use_gemm ? "video.conv3d_causal.cublaslt_bf16" : "video.conv3d_causal");
+                if (op.conv_use_gemm && plan->conv_im2col_buf != nullptr) {
+                    // Audit D10: causal 3D im2col + cuBLASLt BF16 Tensor Core GEMM across all c_out simultaneously
+                    const int32_t hw = op.conv3d_causal.h * op.conv3d_causal.w;
+                    const float alpha = 1.0f;
+                    const float beta = 0.0f;
+                    auto* y_base = static_cast<uint16_t*>(op.conv3d_causal.y->ptr);
+                    for (int32_t t = 0; t < op.conv3d_causal.t_len; ++t) {
+                        st = mx::kernels::launch_im2col_conv3d_causal_bf16(
+                            stream,
+                            op.conv3d_causal.x->ptr,
+                            plan->conv_im2col_buf->ptr,
+                            op.conv3d_causal.c_in,
+                            op.conv3d_causal.t_len,
+                            t,
+                            op.conv3d_causal.h,
+                            op.conv3d_causal.w,
+                            op.conv3d_causal.kt,
+                            op.conv3d_causal.kh,
+                            op.conv3d_causal.kw,
+                            op.conv3d_causal.pad_h,
+                            op.conv3d_causal.pad_w);
+                        if (st != MX_STATUS_OK) break;
+                        void* y_slice = static_cast<void*>(y_base + static_cast<int64_t>(t) * hw);
+                        cublasStatus_t cst = cublasLtMatmul(
+                            plan->ctx->cublas_lt,
+                            op.op_desc,
+                            &alpha,
+                            plan->conv_im2col_buf->ptr, op.layout_a,
+                            op.conv3d_causal.weight->ptr, op.layout_b,
+                            &beta,
+                            y_slice, op.layout_c,
+                            y_slice, op.layout_c,
+                            op.has_algo ? &op.algo : nullptr,
+                            plan->workspace_buf ? plan->workspace_buf->ptr : nullptr,
+                            static_cast<size_t>(plan->workspace_bytes),
+                            stream);
+                        if (cst != CUBLAS_STATUS_SUCCESS) {
+                            st = mx::detail::map_cublas_error(cst, "conv3d_causal cublasLtMatmul");
+                            break;
+                        }
+                    }
+                    if (st == MX_STATUS_OK && op.conv3d_causal.bias != nullptr) {
+                        st = mx::kernels::launch_add_bias_bf16_chw(
+                            stream,
+                            op.conv3d_causal.y->ptr,
+                            op.conv3d_causal.bias->ptr,
+                            op.conv3d_causal.c_out,
+                            op.conv3d_causal.t_len * hw);
+                    }
+                } else {
+                    st = mx::kernels::launch_conv3d_causal_bf16(
+                        stream, op.conv3d_causal.x->ptr, op.conv3d_causal.weight->ptr,
+                        op.conv3d_causal.bias ? op.conv3d_causal.bias->ptr : nullptr,
+                        op.conv3d_causal.y->ptr,
+                        op.conv3d_causal.c_in, op.conv3d_causal.c_out,
+                        op.conv3d_causal.t_len, op.conv3d_causal.h, op.conv3d_causal.w,
+                        op.conv3d_causal.kt, op.conv3d_causal.kh, op.conv3d_causal.kw,
+                        op.conv3d_causal.pad_h, op.conv3d_causal.pad_w);
+                }
                 nvtxRangePop();
                 break;
             case PlanOpKind::CustomOp:
@@ -904,6 +971,55 @@ mx_status execute_ops_eager(mx_plan_t* plan) noexcept {
                         op.custom_num_buffers,
                         op.custom_device_ptrs.data());
                 }
+                nvtxRangePop();
+                break;
+            case PlanOpKind::PtxKernel: {
+                nvtxRangePushA("plan.ptx_kernel");
+                const auto& drv = mx::platform::get_cuda_driver_api();
+                if (!drv.is_ready() || op.ptx_function == nullptr) {
+                    st = MX_ERR_UNSUPPORTED;
+                } else {
+                    std::array<void*, 24> kernel_params{};
+                    uint32_t p = 0;
+                    for (uint32_t i = 0; i < op.ptx_num_buffers; ++i) {
+                        kernel_params[p++] = const_cast<void**>(&op.ptx_device_ptrs[i]);
+                    }
+                    for (uint32_t i = 0; i < op.ptx_scalar_count; ++i) {
+                        kernel_params[p++] = const_cast<uint8_t*>(op.ptx_scalar_bytes.data() + op.ptx_scalar_offsets[i]);
+                    }
+                    const int32_t cu_res = drv.launch_kernel(
+                        op.ptx_function,
+                        op.ptx_grid[0], op.ptx_grid[1], op.ptx_grid[2],
+                        op.ptx_block[0], op.ptx_block[1], op.ptx_block[2],
+                        op.ptx_shared_mem,
+                        static_cast<void*>(stream),
+                        kernel_params.data(),
+                        nullptr);
+                    if (cu_res != 0) {
+                        char errbuf[128];
+                        std::snprintf(errbuf, sizeof(errbuf), "cuLaunchKernel failed with CUresult=%d", cu_res);
+                        mx::detail::set_last_error(errbuf);
+                        st = MX_ERR_CUDA_RECOVERABLE;
+                    }
+                }
+                nvtxRangePop();
+                break;
+            }
+            case PlanOpKind::SdpaMasked:
+                nvtxRangePushA("attn.sdpa_masked");
+                st = mx::kernels::launch_sdpa(
+                    stream,
+                    op.sdpa_masked.dtype,
+                    op.sdpa_masked.q->ptr,
+                    op.sdpa_masked.k->ptr,
+                    op.sdpa_masked.v->ptr,
+                    op.sdpa_masked.out->ptr,
+                    op.sdpa_masked.seq_len,
+                    op.sdpa_masked.num_heads,
+                    op.sdpa_masked.head_dim,
+                    op.sdpa_masked.valid_seq_len_i32
+                        ? static_cast<const int32_t*>(op.sdpa_masked.valid_seq_len_i32->ptr)
+                        : nullptr);
                 nvtxRangePop();
                 break;
         }
@@ -1894,6 +2010,20 @@ MX_API mx_status mx_plan_compile(mx_plan plan, int32_t enable_cuda_graph) {
             op.conv_use_gemm = true;
             const uint64_t needed = static_cast<uint64_t>(strip_h) * row_bytes;
             if (needed > max_im2col_bytes) max_im2col_bytes = needed;
+        } else if (op.kind == PlanOpKind::Conv3dCausal) {
+            // Audit D10: evaluate im2col + cuBLASLt BF16 Tensor Core eligibility per temporal slice
+            const uint64_t k_col = static_cast<uint64_t>(op.conv3d_causal.c_in) *
+                                   static_cast<uint64_t>(op.conv3d_causal.kt) *
+                                   static_cast<uint64_t>(op.conv3d_causal.kh) *
+                                   static_cast<uint64_t>(op.conv3d_causal.kw);
+            const uint64_t hw = static_cast<uint64_t>(op.conv3d_causal.h) *
+                                static_cast<uint64_t>(op.conv3d_causal.w);
+            const uint64_t needed = k_col * hw * 2ULL; // BF16
+            if (needed > 0 && needed <= kMaxIm2ColBudget) {
+                has_gemm = true;
+                op.conv_use_gemm = true;
+                if (needed > max_im2col_bytes) max_im2col_bytes = needed;
+            }
         } else if (op.kind == PlanOpKind::VaeAttn && op.vae_attn.spatial_len >= 256) {
             has_gemm = true;
             int32_t bq = 512;
@@ -1950,6 +2080,46 @@ MX_API mx_status mx_plan_compile(mx_plan plan, int32_t enable_cuda_graph) {
             const size_t ws = static_cast<size_t>(plan->workspace_bytes);
             cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws));
 
+            cublasLtMatmulHeuristicResult_t heur{};
+            int returned = 0;
+            cst = cublasLtMatmulAlgoGetHeuristic(
+                plan->ctx->cublas_lt, op.op_desc,
+                op.layout_a, op.layout_b, op.layout_c, op.layout_c,
+                pref, 1, &heur, &returned);
+            cublasLtMatmulPreferenceDestroy(pref);
+            if (cst != CUBLAS_STATUS_SUCCESS || returned == 0) {
+                op.destroy();
+                op.conv_use_gemm = false;
+            } else {
+                op.algo = heur.algo;
+                op.has_algo = true;
+            }
+            continue;
+        }
+        if (op.kind == PlanOpKind::Conv3dCausal && op.conv_use_gemm) {
+            // Audit D10: BF16 Tensor Core GEMM for causal 3D Conv:
+            // Y_t^T [H*W, c_out] (ld = T*H*W) = Col^T [H*W, K_col] @ W^T [K_col, c_out]
+            const uint64_t m_cm = static_cast<uint64_t>(op.conv3d_causal.h) * static_cast<uint64_t>(op.conv3d_causal.w);
+            const uint64_t n_cm = static_cast<uint64_t>(op.conv3d_causal.c_out);
+            const uint64_t k_cm = static_cast<uint64_t>(op.conv3d_causal.c_in) *
+                                  static_cast<uint64_t>(op.conv3d_causal.kt) *
+                                  static_cast<uint64_t>(op.conv3d_causal.kh) *
+                                  static_cast<uint64_t>(op.conv3d_causal.kw);
+            const int64_t ldc = static_cast<int64_t>(op.conv3d_causal.t_len) * static_cast<int64_t>(m_cm);
+
+            cublasStatus_t cst = cublasLtMatmulDescCreate(&op.op_desc, CUBLAS_COMPUTE_32F, CUDA_R_32F);
+            if (cst != CUBLAS_STATUS_SUCCESS) return mx::detail::map_cublas_error(cst, "conv3d op_desc");
+            cublasOperation_t op_n = CUBLAS_OP_N;
+            cublasLtMatmulDescSetAttribute(op.op_desc, CUBLASLT_MATMUL_DESC_TRANSA, &op_n, sizeof(op_n));
+            cublasLtMatmulDescSetAttribute(op.op_desc, CUBLASLT_MATMUL_DESC_TRANSB, &op_n, sizeof(op_n));
+            cublasLtMatrixLayoutCreate(&op.layout_a, CUDA_R_16BF, m_cm, k_cm, static_cast<int64_t>(m_cm));
+            cublasLtMatrixLayoutCreate(&op.layout_b, CUDA_R_16BF, k_cm, n_cm, static_cast<int64_t>(k_cm));
+            cublasLtMatrixLayoutCreate(&op.layout_c, CUDA_R_16BF, m_cm, n_cm, ldc);
+
+            cublasLtMatmulPreference_t pref = nullptr;
+            cublasLtMatmulPreferenceCreate(&pref);
+            const size_t ws = static_cast<size_t>(plan->workspace_bytes);
+            cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws));
             cublasLtMatmulHeuristicResult_t heur{};
             int returned = 0;
             cst = cublasLtMatmulAlgoGetHeuristic(
@@ -2215,6 +2385,171 @@ MX_API mx_status mx_plan_add_custom_op(mx_plan plan, const mx_custom_op_desc* de
     }
     plan->ops.push_back(std::move(op));
     return MX_STATUS_OK;
+}
+
+MX_API mx_status mx_load_native_op_library(const char* library_path) {
+    mx::detail::set_last_error("");
+    if (library_path == nullptr || library_path[0] == '\0') {
+        mx::detail::set_last_error("library_path is null or empty");
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    void* lib = mx::platform::dl_open(library_path);
+    if (lib == nullptr) {
+        mx::detail::set_last_error("failed to load native op library");
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    auto reg_entry = reinterpret_cast<mx_plugin_register_ops_fn>(
+        mx::platform::dl_sym(lib, "mx_plugin_register_ops"));
+    if (reg_entry == nullptr) {
+        mx::platform::dl_close(lib);
+        mx::detail::set_last_error("native op library missing exported symbol 'mx_plugin_register_ops'");
+        return MX_ERR_UNSUPPORTED;
+    }
+    mx_status st = reg_entry(&mx_register_custom_op);
+    if (st != MX_STATUS_OK) {
+        mx::platform::dl_close(lib);
+        return st;
+    }
+    // Keep library mapped for process lifetime so registered custom op function pointers remain valid.
+    static std::mutex s_lib_mu;
+    static std::vector<void*> s_loaded_libs;
+    std::lock_guard<std::mutex> lock(s_lib_mu);
+    s_loaded_libs.push_back(lib);
+    return MX_STATUS_OK;
+}
+
+MX_API mx_status mx_ptx_module_load(mx_ctx ctx, const char* module_id, const void* ptx_bytes, uint64_t ptx_size) {
+    mx::detail::set_last_error("");
+    if (ctx == nullptr || module_id == nullptr || module_id[0] == '\0' || ptx_bytes == nullptr || ptx_size == 0) {
+        mx::detail::set_last_error("invalid arguments to mx_ptx_module_load");
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    const auto& drv = mx::platform::get_cuda_driver_api();
+    if (!drv.is_ready()) {
+        mx::detail::set_last_error("CUDA driver API unavailable for PTX module loading");
+        return MX_ERR_UNSUPPORTED;
+    }
+    mx_status st = mx::detail::map_cuda_error(cudaSetDevice(ctx->device_index), "cudaSetDevice(ptx)");
+    if (st != MX_STATUS_OK) return st;
+
+    // Ensure NUL-terminated PTX source buffer
+    std::string ptx_src(static_cast<const char*>(ptx_bytes), static_cast<size_t>(ptx_size));
+    void* mod = nullptr;
+    const int32_t cu_res = drv.module_load_data_ex(&mod, ptx_src.c_str(), 0u, nullptr, nullptr);
+    if (cu_res != 0 || mod == nullptr) {
+        char errbuf[160];
+        std::snprintf(errbuf, sizeof(errbuf), "cuModuleLoadDataEx failed for '%s' (CUresult=%d)", module_id, cu_res);
+        mx::detail::set_last_error(errbuf);
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+
+    std::lock_guard<std::mutex> lock(ctx->ptx_mutex);
+    auto it = ctx->ptx_modules.find(module_id);
+    if (it != ctx->ptx_modules.end() && it->second != nullptr) {
+        drv.module_unload(it->second);
+    }
+    ctx->ptx_modules[module_id] = mod;
+    return MX_STATUS_OK;
+}
+
+MX_API mx_status mx_plan_add_ptx_kernel(mx_plan plan, const mx_ptx_kernel_desc* desc) {
+    mx_status st = validate_plan_add(plan, desc, "mx_ptx_kernel_desc ABI mismatch");
+    if (st != MX_STATUS_OK) return st;
+    if (desc->module_id == nullptr || desc->module_id[0] == '\0' ||
+        desc->kernel_name == nullptr || desc->kernel_name[0] == '\0' ||
+        desc->grid_x == 0 || desc->grid_y == 0 || desc->grid_z == 0 ||
+        desc->block_x == 0 || desc->block_y == 0 || desc->block_z == 0 ||
+        desc->num_buffers > 16 || desc->scalar_arg_count > 8) {
+        mx::detail::set_last_error("invalid mx_ptx_kernel_desc arguments");
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    const auto& drv = mx::platform::get_cuda_driver_api();
+    if (!drv.is_ready()) {
+        mx::detail::set_last_error("CUDA driver API unavailable");
+        return MX_ERR_UNSUPPORTED;
+    }
+
+    void* mod = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(plan->ctx->ptx_mutex);
+        auto it = plan->ctx->ptx_modules.find(desc->module_id);
+        if (it != plan->ctx->ptx_modules.end()) mod = it->second;
+    }
+    if (mod == nullptr) {
+        mx::detail::set_last_error("PTX module_id not loaded in context");
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+
+    void* func = nullptr;
+    const int32_t cu_res = drv.module_get_function(&func, mod, desc->kernel_name);
+    if (cu_res != 0 || func == nullptr) {
+        char errbuf[160];
+        std::snprintf(errbuf, sizeof(errbuf), "cuModuleGetFunction failed for '%s' (CUresult=%d)", desc->kernel_name, cu_res);
+        mx::detail::set_last_error(errbuf);
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+
+    CompiledPlanOp op{};
+    op.kind = PlanOpKind::PtxKernel;
+    op.segment_id = desc->segment_id;
+    op.ptx_function = func;
+    op.ptx_grid[0] = desc->grid_x;
+    op.ptx_grid[1] = desc->grid_y;
+    op.ptx_grid[2] = desc->grid_z;
+    op.ptx_block[0] = desc->block_x;
+    op.ptx_block[1] = desc->block_y;
+    op.ptx_block[2] = desc->block_z;
+    op.ptx_shared_mem = desc->shared_mem_bytes;
+    op.ptx_num_buffers = desc->num_buffers;
+    for (uint32_t i = 0; i < desc->num_buffers; ++i) {
+        op.ptx_device_ptrs[i] = desc->buffers[i] ? desc->buffers[i]->ptr : nullptr;
+    }
+    op.ptx_scalar_count = desc->scalar_arg_count;
+    if (desc->scalar_arg_count > 0) {
+        if (desc->scalar_args == nullptr) {
+            mx::detail::set_last_error("scalar_args is null when scalar_arg_count > 0");
+            return MX_ERR_INVALID_ARGUMENT;
+        }
+        uint32_t offset = 0;
+        for (uint32_t i = 0; i < desc->scalar_arg_count; ++i) {
+            const uint32_t sz = desc->scalar_arg_sizes[i];
+            if (sz == 0 || sz > 16) {
+                mx::detail::set_last_error("invalid scalar_arg_sizes entry (must be 1..16)");
+                return MX_ERR_INVALID_ARGUMENT;
+            }
+            op.ptx_scalar_offsets[i] = offset;
+            offset += sz;
+        }
+        const auto* bytes = static_cast<const uint8_t*>(desc->scalar_args);
+        op.ptx_scalar_bytes.assign(bytes, bytes + offset);
+    }
+    plan->ops.push_back(std::move(op));
+    return MX_STATUS_OK;
+}
+
+MX_API mx_status mx_plan_add_sdpa_masked(mx_plan plan, const mx_sdpa_masked_desc* desc) {
+    mx_status st = validate_plan_add(plan, desc, "mx_sdpa_masked_desc ABI mismatch");
+    if (st != MX_STATUS_OK) return st;
+    if (desc->seq_len <= 0 || desc->num_heads <= 0 || desc->head_dim <= 0 ||
+        desc->q == nullptr || desc->k == nullptr || desc->v == nullptr || desc->out == nullptr) {
+        mx::detail::set_last_error("invalid sdpa_masked args");
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    CompiledPlanOp op{};
+    op.kind = PlanOpKind::SdpaMasked;
+    op.segment_id = desc->segment_id;
+    op.sdpa_masked = *desc;
+    plan->ops.push_back(std::move(op));
+    return MX_STATUS_OK;
+}
+
+MX_API mx_status mx_sampler_scale_bf16(mx_ctx ctx, mx_buf src_bf16, mx_buf dst_bf16, float scale, int64_t count) {
+    mx::detail::set_last_error("");
+    if (ctx == nullptr || src_bf16 == nullptr || dst_bf16 == nullptr || count <= 0) {
+        mx::detail::set_last_error("invalid arguments to mx_sampler_scale_bf16");
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    return mx::kernels::launch_scale_bf16(ctx->compute_stream, src_bf16->ptr, dst_bf16->ptr, scale, count);
 }
 
 MX_API mx_status mx_plan_destroy(mx_plan plan) {

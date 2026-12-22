@@ -11,10 +11,9 @@ namespace MxEngine.Worker;
 /// (bounded LRU cache), autoregressive plan/ABC generation, text conditioning, ab3 sampling and audio VAE decoding.
 /// Decoupled from <see cref="MossImageHostServices"/> so ACE-Music is a self-contained family service.
 /// </summary>
-public sealed class AceMusicHostService : IAceMusicCheckpointLoader, IAceMusicLlmService, IAceMusicConditioningService, IAceMusicSamplerService, IDisposable
+public sealed class AceMusicHostService : IMusicPlanLlmService, IMusicConditioningService, IMusicAudioSamplerService, IDisposable
 {
     private readonly IModelAssetLoader _bundleLoader;
-    private readonly BoundedLruCache<string, AceMusicCheckpointHandle> _aceCheckpoints = new(capacity: 1, StringComparer.Ordinal);
     private bool _disposed;
 
     /// <summary>Creates a standalone ACE-Music host service backed by <paramref name="bundleLoader"/>.</summary>
@@ -44,51 +43,16 @@ public sealed class AceMusicHostService : IAceMusicCheckpointLoader, IAceMusicLl
     internal static IVaeHandle CreateVaeHandle(MxContextHandle ctx, ModelFamilyLoadContext context) =>
         new AceMusicAudioVaeHandle(ctx, context.FilePath);
 
-    /// <inheritdoc />
-    public IAceMusicCheckpointHandle LoadCheckpoint(string checkpointPath)
+    /// <summary>Loads the combined checkpoint via the standard <see cref="IModelAssetLoader.LoadBundle"/> contract.</summary>
+    public IModelBundle LoadCheckpoint(string checkpointPath)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentException.ThrowIfNullOrWhiteSpace(checkpointPath);
-
-        string key = Path.GetFullPath(checkpointPath);
-        if (_aceCheckpoints.TryGet(key, out AceMusicCheckpointHandle? cached))
-        {
-            return cached;
-        }
-
-        return _aceCheckpoints.GetOrAdd(key, fullPath =>
-        {
-            IModelBundle bundle = _bundleLoader.LoadBundle(fullPath);
-            try
-            {
-                if (!bundle.Components.TryGetValue(ModelBundleRoles.DiffusionModel, out object? modelObj) ||
-                    modelObj is not IModelHandle model)
-                {
-                    throw new InvalidDataException("ACE-Music checkpoint bundle is missing the diffusion_model component.");
-                }
-                if (!bundle.Components.TryGetValue(ModelBundleRoles.TextEncoder, out object? clipObj) ||
-                    clipObj is not ITextEncoderHandle clip)
-                {
-                    throw new InvalidDataException("ACE-Music checkpoint bundle is missing the text_encoder component.");
-                }
-                if (!bundle.Components.TryGetValue(ModelBundleRoles.Vae, out object? vaeObj) ||
-                    vaeObj is not IVaeHandle vae)
-                {
-                    throw new InvalidDataException("ACE-Music checkpoint bundle is missing the vae component.");
-                }
-
-                return new AceMusicCheckpointHandle(bundle, model, clip, vae);
-            }
-            catch
-            {
-                bundle.Dispose();
-                throw;
-            }
-        });
+        return _bundleLoader.LoadBundle(checkpointPath);
     }
 
     /// <inheritdoc />
-    public (string Abc, string Plan) GenerateScore(ITextEncoderHandle clip, AceMusicScoreRequest request)
+    public (string Abc, string Plan) GenerateScore(ITextEncoderHandle clip, MusicScoreRequest request)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentNullException.ThrowIfNull(request);
@@ -97,7 +61,7 @@ public sealed class AceMusicHostService : IAceMusicCheckpointLoader, IAceMusicLl
     }
 
     /// <inheritdoc />
-    public (ConditioningPayload Conditioning, float Seconds) Encode(ITextEncoderHandle clip, AceMusicConditioningRequest request)
+    public (ConditioningPayload Conditioning, float Seconds) Encode(ITextEncoderHandle clip, MusicConditioningRequest request)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentNullException.ThrowIfNull(request);
@@ -239,7 +203,7 @@ public sealed class AceMusicHostService : IAceMusicCheckpointLoader, IAceMusicLl
     private static (ushort[] Lyrics, int Length) ReadAceLyricsHidden(ConditioningPayload cond)
     {
         if (cond.ExtraTensors is not null &&
-            cond.ExtraTensors.TryGetValue(AceMusicContractKeys.LyricsHidden, out TensorPayload? tensor) &&
+            cond.ExtraTensors.TryGetValue(MusicContractKeys.LyricsHidden, out TensorPayload? tensor) &&
             tensor.Bf16Data is not null &&
             tensor.Shape.Count == 2)
         {
@@ -258,7 +222,7 @@ public sealed class AceMusicHostService : IAceMusicCheckpointLoader, IAceMusicLl
     private static int[] ReadAceAudioCodes(ConditioningPayload cond)
     {
         if (cond.Metadata is not null &&
-            cond.Metadata.TryGetValue(AceMusicContractKeys.AudioCodes, out object? raw) &&
+            cond.Metadata.TryGetValue(MusicContractKeys.AudioCodes, out object? raw) &&
             raw is not null)
         {
             int[]? codes = raw switch
@@ -292,21 +256,6 @@ public sealed class AceMusicHostService : IAceMusicCheckpointLoader, IAceMusicLl
     {
         if (_disposed) return;
         _disposed = true;
-        _aceCheckpoints.Dispose();
-    }
-
-    private sealed class AceMusicCheckpointHandle(
-        IModelBundle bundle,
-        IModelHandle model,
-        ITextEncoderHandle clip,
-        IVaeHandle vae) : IAceMusicCheckpointHandle, IDisposable
-    {
-        public string Fingerprint => bundle.Fingerprint;
-        public IModelHandle Model => model;
-        public ITextEncoderHandle Clip => clip;
-        public IVaeHandle Vae => vae;
-        /// <inheritdoc />
-    public void Dispose() => bundle.Dispose();
     }
 
     private sealed class AceMusicDiTHandle : IModelHandle, IDisposable
@@ -342,7 +291,7 @@ public sealed class AceMusicHostService : IAceMusicCheckpointLoader, IAceMusicLl
         }
     }
 
-    private sealed class AceMusicAudioVaeHandle : IVaeHandle, IAceMusicAudioVaeHandle, IDisposable
+    private sealed class AceMusicAudioVaeHandle : IVaeHandle, IAudioVaeHandle, IDisposable
     {
         private readonly MxContextHandle _ctx;
         private readonly ResidentWeightStore _weights;
@@ -358,7 +307,7 @@ public sealed class AceMusicHostService : IAceMusicCheckpointLoader, IAceMusicLl
         public string Fingerprint => _weights.ModelFingerprint;
 
         public ImagePayload Decode(LatentPayload latent) =>
-            throw new NotSupportedException("ACE-Music audio VAE only supports audio decoding (use IAceMusicAudioVaeHandle.DecodeAudio).");
+            throw new NotSupportedException("ACE-Music audio VAE only supports audio decoding (use IAudioVaeHandle.DecodeAudio).");
 
         public LatentPayload Encode(ImagePayload image) =>
             throw new NotSupportedException("ACE-Music audio VAE does not support image encoding.");
@@ -442,7 +391,7 @@ public sealed class AceMusicHostService : IAceMusicCheckpointLoader, IAceMusicLl
             return new ConditioningPayload(len, AceQwen35Encoder.Hidden, hidden, mask);
         }
 
-        public (string Abc, string Plan) GenerateScore(AceMusicScoreRequest r)
+        public (string Abc, string Plan) GenerateScore(MusicScoreRequest r)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             ArgumentNullException.ThrowIfNull(r);
@@ -471,7 +420,7 @@ public sealed class AceMusicHostService : IAceMusicCheckpointLoader, IAceMusicLl
             return (result.Abc, result.Plan);
         }
 
-        public (ConditioningPayload Conditioning, float Seconds) EncodeConditioning(AceMusicConditioningRequest r)
+        public (ConditioningPayload Conditioning, float Seconds) EncodeConditioning(MusicConditioningRequest r)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             ArgumentNullException.ThrowIfNull(r);
@@ -508,17 +457,17 @@ public sealed class AceMusicHostService : IAceMusicCheckpointLoader, IAceMusicLl
             Array.Fill(mask, (byte)1);
             var metadata = new Dictionary<string, object?>(StringComparer.Ordinal)
             {
-                [AceMusicContractKeys.AudioCodes] = result.AudioCodes,
-                [AceMusicContractKeys.Seconds] = result.Seconds,
-                [AceMusicContractKeys.Plan] = result.Plan,
-                [AceMusicContractKeys.PromptText] = result.PromptText,
-                [AceMusicContractKeys.LyricText] = result.LyricText,
-                [AceMusicContractKeys.PromptTokens] = promptLen,
-                [AceMusicContractKeys.LyricTokens] = lyricLen,
+                [MusicContractKeys.AudioCodes] = result.AudioCodes,
+                [MusicContractKeys.Seconds] = result.Seconds,
+                [MusicContractKeys.Plan] = result.Plan,
+                [MusicContractKeys.PromptText] = result.PromptText,
+                [MusicContractKeys.LyricText] = result.LyricText,
+                [MusicContractKeys.PromptTokens] = promptLen,
+                [MusicContractKeys.LyricTokens] = lyricLen,
             };
             var extras = new Dictionary<string, TensorPayload>(StringComparer.Ordinal)
             {
-                [AceMusicContractKeys.LyricsHidden] = new TensorPayload(
+                [MusicContractKeys.LyricsHidden] = new TensorPayload(
                     "bf16",
                     [lyricLen, AceQwen35Encoder.Hidden],
                     [AceQwen35Encoder.Hidden, 1],

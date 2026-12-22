@@ -104,7 +104,8 @@ mx_status launch_sdpa(
     void* out,
     int32_t seq_len,
     int32_t num_heads,
-    int32_t head_dim) noexcept;
+    int32_t head_dim,
+    const int32_t* valid_seq_len_ptr = nullptr) noexcept;
 
 mx_status launch_fwht256(
     cudaStream_t stream,
@@ -588,5 +589,34 @@ mx_status launch_svdq_int4_dequant_bf16(
     int32_t rows,
     int32_t cols,
     int32_t group_size) noexcept;
+
+mx_status launch_im2col_conv3d_causal_bf16(
+    cudaStream_t stream,
+    const void* x_bf16,
+    void* col_bf16,
+    int32_t c_in,
+    int32_t t_len,
+    int32_t t_idx,
+    int32_t h,
+    int32_t w_dim,
+    int32_t kt,
+    int32_t kh,
+    int32_t kw,
+    int32_t pad_h,
+    int32_t pad_w) noexcept;
+
+mx_status launch_add_bias_bf16_chw(
+    cudaStream_t stream,
+    void* y_bf16,
+    const void* bias_bf16,
+    int32_t c_out,
+    int32_t hw) noexcept;
+
+mx_status launch_scale_bf16(
+    cudaStream_t stream,
+    const void* src_bf16,
+    void* dst_bf16,
+    float scale,
+    int64_t count) noexcept;
 
 } // namespace mx::kernels

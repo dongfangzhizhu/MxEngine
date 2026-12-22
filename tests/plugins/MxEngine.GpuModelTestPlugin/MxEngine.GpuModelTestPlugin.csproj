@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <AssemblyName>MxEngine.GpuModelTestPlugin</AssemblyName>
+    <RootNamespace>MxEngine.GpuModelTestPlugin</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- Strictly obeys AGENTS.md A-03: references ONLY the public MxEngine.Nodes.Sdk!
+         Zero references to MxEngine.Interop, MxEngine.Runtime, MxEngine.Worker, MxEngine.Plugins, or MxEngine.Models.* -->
+    <ProjectReference Include="..\..\..\src\MxEngine.Nodes.Sdk\MxEngine.Nodes.Sdk.csproj" Private="false" />
+  </ItemGroup>
+</Project>

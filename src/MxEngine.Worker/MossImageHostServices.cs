@@ -21,45 +21,23 @@ public readonly record struct HostHandleCacheStats(
     long BundleEvictions);
 
 /// <summary>
-/// Internal polymorphic sampling contract implemented by each standalone model-family diffusion handle
-/// (Audit P2-03), eliminating per-family <c>if/switch</c> dispatch chains from <see cref="MossImageHostServices"/>.
-/// </summary>
-internal interface IExecutableDiffusionHandle : IModelHandle
-{
-    LatentPayload Sample(
-        IModelHandle wrappedModel,
-        ConditioningPayload positive,
-        ConditioningPayload negative,
-        LatentPayload initialLatent,
-        long seed,
-        int steps,
-        float cfgScale,
-        float shift,
-        float denoise,
-        string? uncondSkipLayers,
-        CancellationToken cancellationToken);
-}
-
-/// <summary>
 /// Composition-root multi-family host runtime services bridging <c>MxEngine.Nodes.Sdk</c> contracts
-/// (<see cref="IModelAssetLoader"/>, <see cref="IDiffusionSamplerService"/>) to standalone family services
-/// (AGENTS.md A-01..A-03, A-40, A-44, Audit P0-05, P2-03). Detects the model family from checkpoint headers
-/// and manages GPU handles through bounded LRU pools so switching checkpoints deterministically evicts and
-/// disposes prior VRAM allocations.
+/// (<see cref="IModelAssetLoader"/>, <see cref="IDiffusionSamplerService"/>, <see cref="IGpuComputeService"/>)
+/// to standalone family services and third-party plugins (AGENTS.md A-01..A-03, A-40, A-44, Audit D01..D05, D08).
 /// </summary>
 public sealed class MossImageHostServices
     : IModelAssetLoader,
       IDiffusionSamplerService,
-      IAceMusicCheckpointLoader,
-      IAceMusicLlmService,
-      IAceMusicConditioningService,
-      IAceMusicSamplerService,
+      IMusicPlanLlmService,
+      IMusicConditioningService,
+      IMusicAudioSamplerService,
       IDisposable
 {
     private readonly MxContextHandle _ctx;
     private readonly BpeTokenizer? _tokenizer;
     private readonly ModelFamilyRegistry _registry;
     private readonly AceMusicHostService _aceMusic;
+    private readonly CudaGpuComputeService _gpuCompute;
     // Audit P0-05: bounded fingerprint-keyed LRU caches replace the unbounded _ownedResources list
     // so switching checkpoints deterministically evicts & disposes prior VRAM handles before loading new ones.
     private readonly BoundedLruCache<string, IModelHandle> _diffusionCache;
@@ -99,6 +77,7 @@ public sealed class MossImageHostServices
         _textEncoderCache = new BoundedLruCache<string, ITextEncoderHandle>(textEncoderCacheCapacity, StringComparer.Ordinal);
         _audioEncoderCache = new BoundedLruCache<string, IAudioEncoderHandle>(audioEncoderCacheCapacity, StringComparer.Ordinal);
         _bundleCache = new BoundedLruCache<string, CompositeModelBundle>(capacity: 1, StringComparer.Ordinal);
+        _gpuCompute = new CudaGpuComputeService(_ctx);
         _aceMusic = new AceMusicHostService(this);
         _registry = BuiltInModelFamilies.CreateRegistry(this);
         if (pluginProviders is not null)
@@ -109,6 +88,9 @@ public sealed class MossImageHostServices
 
     /// <summary>Gets the model family registry (built-in providers plus any registered plugin providers, E-06).</summary>
     public ModelFamilyRegistry ModelFamilies => _registry;
+
+    /// <summary>Gets the host GPU compute service exposed to third-party plugins (Audit D01, D03, D04).</summary>
+    public IGpuComputeService GpuCompute => _gpuCompute;
 
     /// <summary>Gets current GPU handle cache residency and eviction counters (Audit P0-05).</summary>
     public HostHandleCacheStats CacheStats => new(
@@ -152,7 +134,7 @@ public sealed class MossImageHostServices
         {
             _loraCache.Clear();
         }
-        return _diffusionCache.GetOrAdd(cacheKey, _ => provider.CreateHandle(new ModelFamilyLoadContext(filePath, probe)));
+        return _diffusionCache.GetOrAdd(cacheKey, _ => provider.CreateHandle(new ModelFamilyLoadContext(filePath, probe, _gpuCompute)));
     }
 
     /// <summary>Materializes the built-in diffusion family handle selected by the registry (E-06).</summary>
@@ -206,7 +188,7 @@ public sealed class MossImageHostServices
                 $"Unrecognized VAE checkpoint '{Path.GetFileName(filePath)}' (expected FLUX.2, Wan 2.1, MiniMax Sol/Audio VAE, or Flux-style image VAE).");
         }
 
-        return _vaeCache.GetOrAdd(cacheKey, _ => provider.CreateHandle(new ModelFamilyLoadContext(filePath, probe)));
+        return _vaeCache.GetOrAdd(cacheKey, _ => provider.CreateHandle(new ModelFamilyLoadContext(filePath, probe, _gpuCompute)));
     }
 
     /// <summary>Materializes the built-in VAE handle selected by the registry (E-06).</summary>
@@ -253,7 +235,7 @@ public sealed class MossImageHostServices
                 $"Unrecognized text encoder checkpoint '{Path.GetFileName(filePath)}' (expected Qwen3.5, UMT5-XXL, or Qwen3-VL).");
         }
 
-        return _textEncoderCache.GetOrAdd(cacheKey, _ => provider.CreateHandle(new ModelFamilyLoadContext(filePath, probe)));
+        return _textEncoderCache.GetOrAdd(cacheKey, _ => provider.CreateHandle(new ModelFamilyLoadContext(filePath, probe, _gpuCompute)));
     }
 
     /// <summary>Materializes the built-in text encoder handle selected by the registry (E-06).</summary>
@@ -304,7 +286,7 @@ public sealed class MossImageHostServices
                 $"Unrecognized audio encoder checkpoint '{Path.GetFileName(filePath)}' (expected Whisper-Large-V3 or SheetSage2).");
         }
 
-        return _audioEncoderCache.GetOrAdd(cacheKey, _ => provider.CreateHandle(new ModelFamilyLoadContext(filePath, probe)));
+        return _audioEncoderCache.GetOrAdd(cacheKey, _ => provider.CreateHandle(new ModelFamilyLoadContext(filePath, probe, _gpuCompute)));
     }
 
     /// <summary>Materializes the built-in audio encoder handle selected by the registry (E-06).</summary>
@@ -338,13 +320,10 @@ public sealed class MossImageHostServices
         AceMusicHostService.CreateVaeHandle(_ctx, context);
 
     /// <inheritdoc />
-    public IAceMusicCheckpointHandle LoadCheckpoint(string checkpointPath) => _aceMusic.LoadCheckpoint(checkpointPath);
+    public (string Abc, string Plan) GenerateScore(ITextEncoderHandle clip, MusicScoreRequest request) => _aceMusic.GenerateScore(clip, request);
 
     /// <inheritdoc />
-    public (string Abc, string Plan) GenerateScore(ITextEncoderHandle clip, AceMusicScoreRequest request) => _aceMusic.GenerateScore(clip, request);
-
-    /// <inheritdoc />
-    public (ConditioningPayload Conditioning, float Seconds) Encode(ITextEncoderHandle clip, AceMusicConditioningRequest request) => _aceMusic.Encode(clip, request);
+    public (ConditioningPayload Conditioning, float Seconds) Encode(ITextEncoderHandle clip, MusicConditioningRequest request) => _aceMusic.Encode(clip, request);
 
     /// <inheritdoc />
     public LatentPayload Sample(
@@ -378,7 +357,7 @@ public sealed class MossImageHostServices
         var owned = new List<IDisposable>();
         try
         {
-            var context = new ModelFamilyLoadContext(filePath, probe);
+            var context = new ModelFamilyLoadContext(filePath, probe, _gpuCompute);
             if (_registry.DetectDiffusionModel(probe) is { } diffusion)
             {
                 IModelHandle handle = diffusion.CreateHandle(context);
@@ -484,21 +463,18 @@ public sealed class MossImageHostServices
                 $"LoRA overlay is not supported for kernel-verified family '{kv.FamilyId}' ({kv.ArchitectureId}) in this build.");
         }
 
-        if (baseModel is ZImageDitModelHandle or ZImageNunchakuDitModelHandle or QwenImage21DitModelHandle)
+        // Audit D05 & D08: polymorphic LoRA dispatch via public ILoraCapableModelHandle (supports third-party
+        // plugin models cleanly and rejects models without genuine LoRA support instead of silently ignoring it!).
+        if (baseModel is ILoraCapableModelHandle loraCapable)
         {
-            return new ConfiguredModelHandle(
-                baseModel,
-                "lora_overlay",
-                new Dictionary<string, object?>
-                {
-                    ["lora_path"] = loraPath,
-                    ["lora_strength"] = strength,
-                });
+            return loraCapable.ApplyLora(loraPath, strength);
         }
 
         if (baseModel is not MossImageDitModelHandle ditHandle)
         {
-            throw new InvalidOperationException($"Unsupported base model handle type for LoRA: {baseModel.GetType().Name}");
+            throw new NotSupportedException(
+                $"Model handle '{baseModel.ArchitectureId}' ({baseModel.GetType().Name}) does not implement ILoraCapableModelHandle; " +
+                "silent LoRA drop is prohibited (AGENTS.md C-18, Audit D05/D08).");
         }
 
         string cacheKey = $"{ditHandle.Fingerprint}|{Path.GetFullPath(loraPath)}|{strength:F4}";
@@ -528,11 +504,12 @@ public sealed class MossImageHostServices
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentNullException.ThrowIfNull(model);
 
-        // Audit P2-03: polymorphic dispatch via IExecutableDiffusionHandle; no per-family if/switch chain.
+        // Audit D01, D05, P2-03: polymorphic dispatch via public ISampleableModelHandle (works for built-in AND third-party plugin models!).
         IModelHandle effectiveModel = UnwrapModel(model);
-        if (effectiveModel is IExecutableDiffusionHandle executable)
+        if (effectiveModel is ISampleableModelHandle sampleable)
         {
-            return executable.Sample(model, positive, negative, initialLatent, seed, steps, cfgScale, shift, denoise, uncondSkipLayers, cancellationToken);
+            var opts = new SamplerOptions(Shift: shift, Denoise: denoise, UncondSkipLayers: uncondSkipLayers);
+            return sampleable.Sample(model, positive, negative, initialLatent, seed, steps, cfgScale, opts, cancellationToken);
         }
         if (effectiveModel is KernelVerifiedModelHandle kv)
         {

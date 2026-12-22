@@ -20,7 +20,7 @@ public sealed class AceMusicCheckpointLoaderNode : NodeBase
     public override IReadOnlyList<PortDescriptor> Outputs { get; } =
     [
         new("model", PortTypes.Model),
-        new("clip", AceMusicPortTypes.Clip),
+        new("clip", MusicPortTypes.Clip),
         new("vae", PortTypes.Vae),
     ];
 
@@ -28,14 +28,13 @@ public sealed class AceMusicCheckpointLoaderNode : NodeBase
     protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)
     {
         string path = context.GetInput<string>("ckpt_name");
-        // No SDK contract can load a single checkpoint into (DiT, text-encoder bundle, audio VAE).
-        IAceMusicCheckpointLoader loader = context.GetRequiredService<IAceMusicCheckpointLoader>();
-        IAceMusicCheckpointHandle ckpt = loader.LoadCheckpoint(path);
+        IModelAssetLoader loader = context.GetRequiredService<IModelAssetLoader>();
+        IModelBundle bundle = loader.LoadBundle(path);
         return new Dictionary<string, object?>(StringComparer.Ordinal)
         {
-            ["model"] = ckpt.Model,
-            ["clip"] = ckpt.Clip,
-            ["vae"] = ckpt.Vae,
+            ["model"] = bundle.Components[ModelBundleRoles.DiffusionModel],
+            ["clip"] = bundle.Components[ModelBundleRoles.TextEncoder],
+            ["vae"] = bundle.Components[ModelBundleRoles.Vae],
         };
     }
 }
@@ -109,7 +108,7 @@ public sealed class AceMusicGenerateAbcNode : NodeBase
     /// <inheritdoc />
     public override IReadOnlyList<PortDescriptor> Inputs { get; } =
     [
-        new("clip", AceMusicPortTypes.Clip),
+        new("clip", MusicPortTypes.Clip),
         new("caption", PortTypes.Text, DefaultValue: ""),
         new("lyrics", PortTypes.Text, DefaultValue: ""),
         new("duration", PortTypes.Number, DefaultValue: 31.0f),
@@ -139,7 +138,7 @@ public sealed class AceMusicGenerateAbcNode : NodeBase
     protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)
     {
         ITextEncoderHandle clip = context.GetInput<ITextEncoderHandle>("clip");
-        var request = new AceMusicScoreRequest(
+        var request = new MusicScoreRequest(
             Caption: context.GetInput<string>("caption"),
             Lyrics: context.GetInput<string>("lyrics"),
             MaxDurationSeconds: context.GetInput<float>("duration"),
@@ -158,8 +157,7 @@ public sealed class AceMusicGenerateAbcNode : NodeBase
             AbcPenaltyWindow: context.GetInput<int>("abc_penalty_window"),
             LoopDepth: context.GetInput<int>("loop_depth"));
 
-        // Requires an autoregressive LLM decode service: absent from SDK and from the Worker service dictionary.
-        IAceMusicLlmService llm = context.GetRequiredService<IAceMusicLlmService>();
+        IMusicPlanLlmService llm = context.GetRequiredService<IMusicPlanLlmService>();
         (string abc, string plan) = llm.GenerateScore(clip, request);
         return new Dictionary<string, object?>(StringComparer.Ordinal)
         {
@@ -181,7 +179,7 @@ public sealed class AceMusicTextEncodeNode : NodeBase
     /// <inheritdoc />
     public override IReadOnlyList<PortDescriptor> Inputs { get; } =
     [
-        new("clip", AceMusicPortTypes.Clip),
+        new("clip", MusicPortTypes.Clip),
         new("caption", PortTypes.Text, DefaultValue: ""),
         new("lyrics", PortTypes.Text, DefaultValue: ""),
         new("duration", PortTypes.Number, DefaultValue: 31.0f),
@@ -213,7 +211,7 @@ public sealed class AceMusicTextEncodeNode : NodeBase
     protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)
     {
         ITextEncoderHandle clip = context.GetInput<ITextEncoderHandle>("clip");
-        var request = new AceMusicConditioningRequest(
+        var request = new MusicConditioningRequest(
             Caption: context.GetInput<string>("caption"),
             Lyrics: context.GetInput<string>("lyrics"),
             MaxDurationSeconds: context.GetInput<float>("duration"),
@@ -234,7 +232,7 @@ public sealed class AceMusicTextEncodeNode : NodeBase
             AbcPenaltyWindow: context.GetInput<int>("abc_penalty_window"),
             LoopDepth: context.GetInput<int>("loop_depth"));
 
-        IAceMusicConditioningService svc = context.GetRequiredService<IAceMusicConditioningService>();
+        IMusicConditioningService svc = context.GetRequiredService<IMusicConditioningService>();
         (ConditioningPayload conditioning, float seconds) = svc.Encode(clip, request);
         return new Dictionary<string, object?>(StringComparer.Ordinal)
         {
@@ -308,7 +306,7 @@ public sealed class AceMusicConditioningZeroOutNode : NodeBase
             foreach ((string key, TensorPayload tensor) in c.ExtraTensors)
             {
                 // Zero hidden-state tensors (e.g. lyrics_hidden) but keep structural tensors intact.
-                bool isHidden = string.Equals(key, AceMusicContractKeys.LyricsHidden, StringComparison.Ordinal);
+                bool isHidden = string.Equals(key, MusicContractKeys.LyricsHidden, StringComparison.Ordinal);
                 TensorPayload copy = isHidden && tensor.Bf16Data is not null
                     ? tensor with { Bf16Data = new ushort[tensor.Bf16Data.Length] }
                     : tensor;
@@ -356,7 +354,7 @@ public sealed class AceMusicKSamplerNode : NodeBase
     /// <inheritdoc />
     protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)
     {
-        IAceMusicSamplerService sampler = context.GetRequiredService<IAceMusicSamplerService>();
+        IMusicAudioSamplerService sampler = context.GetRequiredService<IMusicAudioSamplerService>();
         LatentPayload result = sampler.Sample(
             context.GetInput<IModelHandle>("model"),
             context.GetInput<ConditioningPayload>("positive"),
@@ -396,11 +394,10 @@ public sealed class AceMusicVaeDecodeAudioNode : NodeBase
     {
         LatentPayload latent = context.GetInput<LatentPayload>("latent");
         IVaeHandle vae = context.GetInput<IVaeHandle>("vae");
-        if (vae is not IAceMusicAudioVaeHandle audioVae)
+        if (vae is not IAudioVaeHandle audioVae)
         {
             throw new NotSupportedException(
-                $"VAE handle '{vae.Fingerprint}' does not implement {nameof(IAceMusicAudioVaeHandle)}. " +
-                "SDK IVaeHandle.Decode only returns ImagePayload and has no audio decode contract.");
+                $"VAE handle '{vae.Fingerprint}' does not implement {nameof(IAudioVaeHandle)}.");
         }
         AudioPayload audio = audioVae.DecodeAudio(latent);
         return new Dictionary<string, object?>(StringComparer.Ordinal) { ["audio"] = audio };

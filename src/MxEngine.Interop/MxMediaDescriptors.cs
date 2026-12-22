@@ -141,4 +141,72 @@ public struct MxConv3dCausalDesc
     public ulong Reserved2;
     public ulong Reserved3;
 }
+
+/// <summary>C ABI descriptor for <c>mx_sdpa_masked_desc</c> (Audit D13).</summary>
+[StructLayout(LayoutKind.Sequential)]
+public struct MxSdpaMaskedDesc
+{
+    public uint StructSize;
+    public uint AbiVersion;
+    public MxDType DType;
+    public int SeqLen;
+    public int NumHeads;
+    public int HeadDim;
+    public int SegmentId;
+    public int ReservedI32;
+    public IntPtr Q;
+    public IntPtr K;
+    public IntPtr V;
+    public IntPtr ValidSeqLenI32;
+    public IntPtr Out;
+    public ulong Reserved0;
+    public ulong Reserved1;
+    public ulong Reserved2;
+    public ulong Reserved3;
+}
+
+/// <summary>C ABI descriptor for <c>mx_custom_op_desc</c> (Audit D03).</summary>
+[StructLayout(LayoutKind.Sequential)]
+public unsafe struct MxCustomOpDesc
+{
+    public uint StructSize;
+    public uint AbiVersion;
+    public IntPtr OpName;
+    public int SegmentId;
+    public uint NumBuffers;
+    public fixed long Buffers[16];
+    public IntPtr UserData;
+    public ulong UserDataSize;
+    public ulong Reserved0;
+    public ulong Reserved1;
+    public ulong Reserved2;
+    public ulong Reserved3;
+}
+
+/// <summary>C ABI descriptor for <c>mx_ptx_kernel_desc</c> (Audit D04).</summary>
+[StructLayout(LayoutKind.Sequential)]
+public unsafe struct MxPtxKernelDesc
+{
+    public uint StructSize;
+    public uint AbiVersion;
+    public IntPtr ModuleId;
+    public IntPtr KernelName;
+    public uint GridX;
+    public uint GridY;
+    public uint GridZ;
+    public uint BlockX;
+    public uint BlockY;
+    public uint BlockZ;
+    public uint SharedMemBytes;
+    public int SegmentId;
+    public uint NumBuffers;
+    public fixed long Buffers[16];
+    public IntPtr ScalarArgs;
+    public uint ScalarArgCount;
+    public fixed uint ScalarArgSizes[8];
+    public ulong Reserved0;
+    public ulong Reserved1;
+    public ulong Reserved2;
+    public ulong Reserved3;
+}
 #pragma warning restore CS1591

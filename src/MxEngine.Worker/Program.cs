@@ -189,7 +189,11 @@ public static class Program
                                 BpeTokenizer? tok = !string.IsNullOrWhiteSpace(jobReq.T2I.TokenizerDir) && Directory.Exists(jobReq.T2I.TokenizerDir)
                                     ? BpeTokenizer.LoadFromDirectory(jobReq.T2I.TokenizerDir)
                                     : null;
-                                host ??= new MossImageHostServices(ctx, tok, pluginHost?.ModelFamilyProviders);
+                                if (host is null)
+                                {
+                                    host = new MossImageHostServices(ctx, tok, pluginHost?.ModelFamilyProviders);
+                                    pluginHost?.LoadNativeExtensions(host.GpuCompute);
+                                }
                                 jobResp = ExecuteT2I(ctx, host, executor, pluginHost, jobReq.RequestId, jobReq.T2I, progressCallback, jobCts.Token);
                             }
                         }
@@ -209,9 +213,10 @@ public static class Program
                                 BpeTokenizer? tok = ctx is not null && !string.IsNullOrWhiteSpace(tokDir) && Directory.Exists(tokDir)
                                     ? BpeTokenizer.LoadFromDirectory(tokDir)
                                     : null;
-                                if (ctx is not null)
+                                if (ctx is not null && host is null)
                                 {
-                                    host ??= new MossImageHostServices(ctx, tok, pluginHost?.ModelFamilyProviders);
+                                    host = new MossImageHostServices(ctx, tok, pluginHost?.ModelFamilyProviders);
+                                    pluginHost?.LoadNativeExtensions(host.GpuCompute);
                                 }
                                 jobResp = ExecuteDynamicWorkflow(ctx, host, executor, pluginHost, jobReq.RequestId, jobReq.WorkflowJson, modelsDir, progressCallback, jobCts.Token);
                             }
@@ -517,12 +522,12 @@ public static class Program
         };
         if (host is not null)
         {
+            services[typeof(IGpuComputeService)] = host.GpuCompute;
             services[typeof(IModelAssetLoader)] = host;
             services[typeof(IDiffusionSamplerService)] = host;
-            services[typeof(IAceMusicCheckpointLoader)] = host;
-            services[typeof(IAceMusicLlmService)] = host;
-            services[typeof(IAceMusicConditioningService)] = host;
-            services[typeof(IAceMusicSamplerService)] = host;
+            services[typeof(IMusicPlanLlmService)] = host;
+            services[typeof(IMusicConditioningService)] = host;
+            services[typeof(IMusicAudioSamplerService)] = host;
         }
         if (pluginHost is not null)
         {

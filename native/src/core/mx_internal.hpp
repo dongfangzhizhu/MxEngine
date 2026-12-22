@@ -1,6 +1,7 @@
 #pragma once
 
 #include "mxengine/mx_abi.h"
+#include "platform/mx_platform.hpp"
 
 #include <cublasLt.h>
 #include <cuda_runtime.h>
@@ -8,6 +9,8 @@
 #include <atomic>
 #include <cstdint>
 #include <mutex>
+#include <string>
+#include <unordered_map>
 
 namespace mx::detail {
 
@@ -41,7 +44,21 @@ struct mx_ctx_t {
     uint64_t total_alloc_calls = 0;
     uint64_t total_free_calls = 0;
 
+    // Audit D04: loaded PTX CUDA driver modules keyed by module_id
+    std::mutex ptx_mutex;
+    std::unordered_map<std::string, void*> ptx_modules;
+
     ~mx_ctx_t() {
+        const auto& drv = mx::platform::get_cuda_driver_api();
+        if (drv.module_unload != nullptr) {
+            cudaSetDevice(device_index);
+            for (auto& kv : ptx_modules) {
+                if (kv.second != nullptr) {
+                    drv.module_unload(kv.second);
+                }
+            }
+            ptx_modules.clear();
+        }
         if (cublas_lt != nullptr) {
             cublasLtDestroy(cublas_lt);
             cublas_lt = nullptr;

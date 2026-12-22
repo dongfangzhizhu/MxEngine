@@ -31,6 +31,7 @@
     <ProjectReference Include="..\..\..\src\MxEngine.Worker\MxEngine.Worker.csproj" />
     <ProjectReference Include="..\..\..\plugins\ace-music\MxEngine.Plugins.AceMusic.csproj" />
     <ProjectReference Include="..\..\plugins\MxEngine.TestPlugin\MxEngine.TestPlugin.csproj" />
+    <ProjectReference Include="..\..\plugins\MxEngine.GpuModelTestPlugin\MxEngine.GpuModelTestPlugin.csproj" />
     <ProjectReference Include="..\..\..\plugins\z-image\MxEngine.Plugins.ZImage.csproj" />
     <ProjectReference Include="..\..\..\plugins\qwen-image\MxEngine.Plugins.QwenImage.csproj" />
     <ProjectReference Include="..\..\..\plugins\yue2\MxEngine.Plugins.YuE2.csproj" />

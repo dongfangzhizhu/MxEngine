@@ -115,10 +115,15 @@ __global__ __launch_bounds__(128) void sdpa_flash_mma_bf16_d128_kernel(
     __nv_bfloat16* __restrict__ out,
     int seq_len,
     int num_heads,
-    float inv_sqrt_d) {
+    float inv_sqrt_d,
+    const int32_t* __restrict__ valid_seq_len_ptr) {
     constexpr int Br = 64;
     constexpr int Bc = 32;
     constexpr int D = 128;
+
+    const int eff_kv_len = (valid_seq_len_ptr != nullptr)
+        ? max(1, min(seq_len, *valid_seq_len_ptr))
+        : seq_len;
 
     const int q_tile_start = blockIdx.x * Br;
     const int head = blockIdx.y;
@@ -178,14 +183,14 @@ __global__ __launch_bounds__(128) void sdpa_flash_mma_bf16_d128_kernel(
     __shared__ __nv_bfloat16 s_K[Bc][kSmemStride];
     __shared__ __nv_bfloat16 s_V[Bc][kSmemStride];
 
-    for (int kv_start = 0; kv_start < seq_len; kv_start += Bc) {
+    for (int kv_start = 0; kv_start < eff_kv_len; kv_start += Bc) {
         // Cooperative load K[Bc, 128] and V[Bc, 128] into shared memory
         // 128 threads * 32 elems = 4096 bf16s (each thread loads 4 uint4 = 32 bf16s)
         for (int idx = tid; idx < Bc * (D / 8); idx += 128) {
             const int r = idx / (D / 8);
             const int c8 = (idx % (D / 8)) * 8;
             const int g_row = kv_start + r;
-            if (g_row < seq_len) {
+            if (g_row < eff_kv_len) {
                 const uint4 kv_k = *reinterpret_cast<const uint4*>(
                     k + static_cast<size_t>(g_row) * stride_s + head_off + c8);
                 const uint4 kv_v = *reinterpret_cast<const uint4*>(
@@ -230,10 +235,10 @@ __global__ __launch_bounds__(128) void sdpa_flash_mma_bf16_d128_kernel(
         for (int nt = 0; nt < 4; ++nt) {
             const int col0 = kv_start + nt * 8 + lane_in_grp * 2;
             const int col1 = col0 + 1;
-            s_acc[nt][0] = (col0 < seq_len) ? (s_acc[nt][0] * inv_sqrt_d) : -FLT_MAX;
-            s_acc[nt][1] = (col1 < seq_len) ? (s_acc[nt][1] * inv_sqrt_d) : -FLT_MAX;
-            s_acc[nt][2] = (col0 < seq_len) ? (s_acc[nt][2] * inv_sqrt_d) : -FLT_MAX;
-            s_acc[nt][3] = (col1 < seq_len) ? (s_acc[nt][3] * inv_sqrt_d) : -FLT_MAX;
+            s_acc[nt][0] = (col0 < eff_kv_len) ? (s_acc[nt][0] * inv_sqrt_d) : -FLT_MAX;
+            s_acc[nt][1] = (col1 < eff_kv_len) ? (s_acc[nt][1] * inv_sqrt_d) : -FLT_MAX;
+            s_acc[nt][2] = (col0 < eff_kv_len) ? (s_acc[nt][2] * inv_sqrt_d) : -FLT_MAX;
+            s_acc[nt][3] = (col1 < eff_kv_len) ? (s_acc[nt][3] * inv_sqrt_d) : -FLT_MAX;
             tile_max_r0 = fmaxf(tile_max_r0, fmaxf(s_acc[nt][0], s_acc[nt][1]));
             tile_max_r1 = fmaxf(tile_max_r1, fmaxf(s_acc[nt][2], s_acc[nt][3]));
         }
@@ -342,12 +347,17 @@ __global__ __launch_bounds__(128) void sdpa_online_warp_kernel(
     int seq_len,
     int num_heads,
     int head_dim,
-    float inv_sqrt_d) {
+    float inv_sqrt_d,
+    const int32_t* __restrict__ valid_seq_len_ptr) {
     const int warp_in_block = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int global_warp = blockIdx.x * (blockDim.x >> 5) + warp_in_block;
     const int total_rows = seq_len * num_heads;
     if (global_warp >= total_rows) return;
+
+    const int eff_kv_len = (valid_seq_len_ptr != nullptr)
+        ? max(1, min(seq_len, *valid_seq_len_ptr))
+        : seq_len;
 
     const int h = global_warp % num_heads;
     const int s_q = global_warp / num_heads;
@@ -366,7 +376,7 @@ __global__ __launch_bounds__(128) void sdpa_online_warp_kernel(
     float m_i = -FLT_MAX;
     float l_i = 0.0f;
 
-    for (int s_k = 0; s_k < seq_len; ++s_k) {
+    for (int s_k = 0; s_k < eff_kv_len; ++s_k) {
         const size_t kv_base = (static_cast<size_t>(s_k) * num_heads + h) * head_dim;
         float dot = 0.0f;
         #pragma unroll
@@ -415,7 +425,8 @@ mx_status launch_sdpa(
     void* out,
     int32_t seq_len,
     int32_t num_heads,
-    int32_t head_dim) noexcept {
+    int32_t head_dim,
+    const int32_t* valid_seq_len_ptr) noexcept {
     if (seq_len <= 0 || num_heads <= 0 || head_dim <= 0 || head_dim > 256 ||
         q == nullptr || k == nullptr || v == nullptr || out == nullptr) {
         mx::detail::set_last_error("invalid arguments to launch_sdpa (head_dim must be 1..256)");
@@ -423,7 +434,7 @@ mx_status launch_sdpa(
     }
     const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(head_dim));
 
-    // P-08 #2: Dispatch FlashAttention-2 BF16 Tensor Core kernel for head_dim == 128
+    // P-08 #2 + Audit D13: Dispatch FlashAttention-2 BF16 Tensor Core kernel with dynamic key-padding mask
     if (dtype == MX_DTYPE_BF16 && head_dim == 128) {
         nvtxRangePushA("attn.sdpa.flash_mma_bf16_d128");
         const dim3 grid(static_cast<unsigned int>((seq_len + 63) / 64), static_cast<unsigned int>(num_heads));
@@ -433,7 +444,7 @@ mx_status launch_sdpa(
             static_cast<const __nv_bfloat16*>(k),
             static_cast<const __nv_bfloat16*>(v),
             static_cast<__nv_bfloat16*>(out),
-            seq_len, num_heads, inv_sqrt_d);
+            seq_len, num_heads, inv_sqrt_d, valid_seq_len_ptr);
         cudaError_t err = cudaGetLastError();
         nvtxRangePop();
         return mx::detail::map_cuda_error(err, "sdpa_flash_mma_bf16_d128_kernel");
@@ -451,24 +462,24 @@ mx_status launch_sdpa(
             sdpa_online_warp_kernel<float, 4><<<grid, block, 0, stream>>>(
                 static_cast<const float*>(q), static_cast<const float*>(k),
                 static_cast<const float*>(v), static_cast<float*>(out),
-                seq_len, num_heads, head_dim, inv_sqrt_d);
+                seq_len, num_heads, head_dim, inv_sqrt_d, valid_seq_len_ptr);
         } else {
             sdpa_online_warp_kernel<float, 8><<<grid, block, 0, stream>>>(
                 static_cast<const float*>(q), static_cast<const float*>(k),
                 static_cast<const float*>(v), static_cast<float*>(out),
-                seq_len, num_heads, head_dim, inv_sqrt_d);
+                seq_len, num_heads, head_dim, inv_sqrt_d, valid_seq_len_ptr);
         }
     } else if (dtype == MX_DTYPE_BF16) {
         if (head_dim <= 128) {
             sdpa_online_warp_kernel<__nv_bfloat16, 4><<<grid, block, 0, stream>>>(
                 static_cast<const __nv_bfloat16*>(q), static_cast<const __nv_bfloat16*>(k),
                 static_cast<const __nv_bfloat16*>(v), static_cast<__nv_bfloat16*>(out),
-                seq_len, num_heads, head_dim, inv_sqrt_d);
+                seq_len, num_heads, head_dim, inv_sqrt_d, valid_seq_len_ptr);
         } else {
             sdpa_online_warp_kernel<__nv_bfloat16, 8><<<grid, block, 0, stream>>>(
                 static_cast<const __nv_bfloat16*>(q), static_cast<const __nv_bfloat16*>(k),
                 static_cast<const __nv_bfloat16*>(v), static_cast<__nv_bfloat16*>(out),
-                seq_len, num_heads, head_dim, inv_sqrt_d);
+                seq_len, num_heads, head_dim, inv_sqrt_d, valid_seq_len_ptr);
         }
     } else {
         nvtxRangePop();
