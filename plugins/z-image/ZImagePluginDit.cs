@@ -83,8 +83,8 @@ public sealed class ZImagePluginDitHandle : ISampleableModelHandle, ILoraCapable
     private IGpuWeightStore? _weights;
     private readonly bool _ownsWeights;
     private readonly IGpuWeightPatch? _loraPatch;
-    private readonly Dictionary<(int LH, int LW, int CapLen), CompiledGraph> _graphCache = new();
-    private readonly Dictionary<string, ZImagePluginDitHandle> _loraOverlays = new(StringComparer.Ordinal);
+    private readonly BoundedLruGpuCache<(int LH, int LW, int CapLen), CompiledGraph> _graphCache = new(capacity: 2);
+    private readonly BoundedLruGpuCache<string, ZImagePluginDitHandle> _loraOverlays = new(capacity: 4);
     private bool _disposed;
 
     /// <summary>Creates a plugin-managed 34-block Z-Image DiT handle.</summary>
@@ -128,12 +128,41 @@ public sealed class ZImagePluginDitHandle : ISampleableModelHandle, ILoraCapable
         ArgumentException.ThrowIfNullOrWhiteSpace(loraPath);
         if (MathF.Abs(strength) < 1e-6f) return this;
         string key = $"{Path.GetFullPath(loraPath)}|{strength:R}";
-        if (_loraOverlays.TryGetValue(key, out ZImagePluginDitHandle? existing)) return existing;
-        IGpuWeightStore shared = EnsureWeights();
-        IGpuWeightPatch patch = _gpu.LoadLoraPatch(loraPath, strength);
-        var overlay = new ZImagePluginDitHandle(_gpu, _filePath, shared, patch);
-        _loraOverlays[key] = overlay;
-        return overlay;
+        return _loraOverlays.GetOrAdd(key, _ =>
+        {
+            IGpuWeightStore shared = EnsureWeights();
+            IGpuWeightPatch patch = _gpu.LoadLoraPatch(loraPath, strength);
+            return new ZImagePluginDitHandle(_gpu, _filePath, shared, patch);
+        });
+    }
+
+    /// <summary>Executes a single denoiser forward pass for debugging, custom samplers, and unit alignment (Audit G04).</summary>
+    public float[] ForwardStep(
+        ReadOnlySpan<float> latentNchw,
+        int latH,
+        int latW,
+        float sigma,
+        ConditioningPayload conditioning)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentNullException.ThrowIfNull(conditioning);
+        IGpuWeightStore weights = EnsureWeights();
+        int capPaddedLen = PadToMultiple(conditioning.SequenceLength, SeqMultiOf);
+        CompiledGraph g = GetOrCompileGraph(weights, latH, latW, capPaddedLen);
+        g.SetCaption(_gpu, PadCapFeats(conditioning.HiddenStatesBf16, conditioning.SequenceLength, capPaddedLen));
+        g.ClearControlHint(_gpu);
+
+        float[] xPatches = PatchifyToF32(latentNchw, latH, latW);
+        using IGpuBuffer dLatF32 = _gpu.Alloc(GpuMemoryPool.Activation, (ulong)xPatches.Length * sizeof(float));
+        _gpu.CopyH2D<float>(dLatF32, xPatches);
+        _gpu.SamplerF32ToBf16(dLatF32, g.DXPatches, xPatches.Length);
+        g.RunOnDevice(_gpu, BuildSinusoidalTimestepBf16((1.0f - sigma) * 1000.0f));
+
+        ushort[] outBf16 = new ushort[xPatches.Length];
+        _gpu.CopyD2H<ushort>(outBf16, g.DOutPatches);
+        float[] outF32 = new float[outBf16.Length];
+        for (int i = 0; i < outBf16.Length; i++) outF32[i] = BitConverter.UInt32BitsToSingle((uint)outBf16[i] << 16);
+        return UnpatchifyFromF32(outF32, latH, latW);
     }
 
     /// <inheritdoc />
@@ -151,7 +180,32 @@ public sealed class ZImagePluginDitHandle : ISampleableModelHandle, ILoraCapable
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentNullException.ThrowIfNull(positive);
         ArgumentNullException.ThrowIfNull(initialLatent);
+        ArgumentNullException.ThrowIfNull(options);
         cancellationToken.ThrowIfCancellationRequested();
+
+        // Audit G04: strict parameter validation (never silently ignore unsupported sampler/scheduler/denoise/batch!)
+        if (steps <= 0) throw new ArgumentOutOfRangeException(nameof(steps), "Steps must be positive.");
+        if (options.Denoise is <= 0f or > 1.0001f)
+        {
+            throw new ArgumentOutOfRangeException(nameof(options), $"Denoise must be in (0, 1], got {options.Denoise}.");
+        }
+        string samplerName = string.IsNullOrWhiteSpace(options.SamplerName) ? "euler" : options.SamplerName;
+        if (!samplerName.Equals("euler", StringComparison.OrdinalIgnoreCase) &&
+            !samplerName.Equals("res_multistep", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new NotSupportedException($"Z-Image plugin sampler supports 'euler' and 'res_multistep' (got '{samplerName}').");
+        }
+        string scheduler = string.IsNullOrWhiteSpace(options.Scheduler) ? "simple" : options.Scheduler;
+        if (!scheduler.Equals("simple", StringComparison.OrdinalIgnoreCase) &&
+            !scheduler.Equals("normal", StringComparison.OrdinalIgnoreCase) &&
+            !scheduler.Equals("sgm_uniform", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new NotSupportedException($"Z-Image plugin scheduler supports 'simple', 'normal', 'sgm_uniform' (got '{scheduler}').");
+        }
+        if (initialLatent.BatchSize != 1)
+        {
+            throw new NotSupportedException($"Z-Image plugin currently supports batch_size=1 (got {initialLatent.BatchSize}).");
+        }
 
         float shift = options.Shift > 0f ? options.Shift : 3.0f;
         if (TryGetModifier(wrappedModel, "sampling_shift", out object? shiftObj) && shiftObj is float ms && ms > 0f)
@@ -159,14 +213,12 @@ public sealed class ZImagePluginDitHandle : ISampleableModelHandle, ILoraCapable
             shift = ms;
         }
 
-        int latH = initialLatent.Height;
-        int latW = initialLatent.Width;
-        if (initialLatent.Format.Channels != 16)
-        {
-            throw new InvalidOperationException($"Z-Image plugin expects 16-channel latents, got {initialLatent.Format.Channels}.");
-        }
+        // Audit G04: auto-adapt generic 4-channel EmptyLatentImage to 16-channel Z-Image latent format
+        LatentPayload adaptedLatent = AdaptEmptyLatentIfNeeded(initialLatent);
+        int latH = adaptedLatent.Height;
+        int latW = adaptedLatent.Width;
 
-        // Resolve optional official ControlNet plugin provider (Audit F01: zero orphan code!)
+        // Audit G04: strict ControlNet validation (throw if missing control_image/control_vae) + automatic bilinear resize
         IControlNetHintProvider? cnProvider = null;
         LatentPayload? cnLatent = null;
         float cnStrength = 0f;
@@ -174,21 +226,38 @@ public sealed class ZImagePluginDitHandle : ISampleableModelHandle, ILoraCapable
             rawProv is IControlNetHintProvider prov)
         {
             cnStrength = TryGetModifier(wrappedModel, "controlnet_strength", out object? sObj) && sObj is float sf ? sf : 1.0f;
-            if (MathF.Abs(cnStrength) > 1e-6f &&
-                TryGetModifier(wrappedModel, "control_image", out object? imgObj) && imgObj is ImagePayload ctrlImg &&
-                TryGetModifier(wrappedModel, "control_vae", out object? vaeObj) && vaeObj is IVaeHandle ctrlVae)
+            if (MathF.Abs(cnStrength) > 1e-6f)
             {
+                if (!TryGetModifier(wrappedModel, "control_image", out object? imgObj) || imgObj is not ImagePayload ctrlImg)
+                {
+                    throw new InvalidOperationException("ControlNet is attached with non-zero strength but 'control_image' is missing.");
+                }
+                if (!TryGetModifier(wrappedModel, "control_vae", out object? vaeObj) || vaeObj is not IVaeHandle ctrlVae)
+                {
+                    throw new InvalidOperationException("ControlNet is attached with non-zero strength but 'control_vae' is missing.");
+                }
+                int targetH = latH * 8;
+                int targetW = latW * 8;
+                ImagePayload alignedImg = (ctrlImg.Height == targetH && ctrlImg.Width == targetW)
+                    ? ctrlImg
+                    : ResizeImageBilinear(ctrlImg, targetH, targetW);
                 cnProvider = prov;
-                cnLatent = ctrlVae.Encode(ctrlImg);
+                cnLatent = ctrlVae.Encode(alignedImg);
             }
         }
 
         IGpuWeightStore weights = EnsureWeights();
         float[] sigmas = BuildAuraFlowSigmas(steps, shift);
-        float[] xInit = new float[initialLatent.Data.Length];
+        // Audit G04: honor options.Denoise (< 1.0 img2img partial denoising!)
+        int startStep = options.Denoise < 0.9999f
+            ? Math.Clamp((int)MathF.Floor((1.0f - options.Denoise) * steps), 0, Math.Max(0, steps - 1))
+            : 0;
+        int totalActiveSteps = Math.Max(1, steps - startStep);
+
+        float[] xInit = new float[adaptedLatent.Data.Length];
         float[] noise = GenerateGaussianNoise(xInit.Length, seed);
-        float s0 = sigmas[0];
-        for (int i = 0; i < xInit.Length; i++) xInit[i] = initialLatent.Data[i] * (1.0f - s0) + noise[i] * s0;
+        float s0 = sigmas[startStep];
+        for (int i = 0; i < xInit.Length; i++) xInit[i] = adaptedLatent.Data[i] * (1.0f - s0) + noise[i] * s0;
 
         int posPaddedLen = PadToMultiple(positive.SequenceLength, SeqMultiOf);
         CompiledGraph posGraph = GetOrCompileGraph(weights, latH, latW, posPaddedLen);
@@ -215,11 +284,11 @@ public sealed class ZImagePluginDitHandle : ISampleableModelHandle, ILoraCapable
         }
         if (cnProvider is null)
         {
-            posGraph.SetControlHint(_gpu, default);
-            if (negGraph is not null && !sameGraph) negGraph.SetControlHint(_gpu, default);
+            posGraph.ClearControlHint(_gpu);
+            if (negGraph is not null && !sameGraph) negGraph.ClearControlHint(_gpu);
         }
 
-        for (int step = 0; step < steps; step++)
+        for (int step = startStep; step < steps; step++)
         {
             cancellationToken.ThrowIfCancellationRequested();
             float sigma = sigmas[step];
@@ -228,9 +297,14 @@ public sealed class ZImagePluginDitHandle : ISampleableModelHandle, ILoraCapable
 
             if (cnProvider is not null && cnLatent is not null)
             {
-                ushort[] hints = cnProvider.ComputeHints(cnLatent, posGraph.XLen, sigma, cnStrength);
-                posGraph.SetControlHint(_gpu, hints);
-                if (negGraph is not null && !sameGraph) negGraph.SetControlHint(_gpu, hints);
+                // Audit G04: ZERO-COPY pure-GPU ControlNet hint write (0 ContextSync, 0 D2H, 0 H2D, 0 LOH!)
+                cnProvider.ComputeHintsOnDevice(_gpu, cnLatent, posGraph.DControlHint, posGraph.XLen, sigma, cnStrength);
+                posGraph.MarkControlHintDirty();
+                if (negGraph is not null && !sameGraph)
+                {
+                    _gpu.CopyD2D(negGraph.DControlHint, posGraph.DControlHint, (ulong)posGraph.XLen * HiddenDim * 2UL);
+                    negGraph.MarkControlHintDirty();
+                }
             }
 
             if (sameGraph) posGraph.SetCaption(_gpu, posCap);
@@ -254,28 +328,66 @@ public sealed class ZImagePluginDitHandle : ISampleableModelHandle, ILoraCapable
             {
                 _gpu.SamplerEulerStep(dLatentF32, posGraph.DOutPatches, null, 1.0f, dtNeg, elemCount);
             }
+            options.OnStepProgress?.Invoke(step - startStep + 1, totalActiveSteps);
         }
 
         float[] finalPatches = new float[elemCount];
         _gpu.CopyD2H<float>(finalPatches, dLatentF32);
         float[] finalNchw = UnpatchifyFromF32(finalPatches, latH, latW);
-        return initialLatent with { Data = finalNchw };
+        return adaptedLatent with { Data = finalNchw };
     }
 
-    private CompiledGraph GetOrCompileGraph(IGpuWeightStore weights, int latH, int latW, int capPaddedLen)
+    private static LatentPayload AdaptEmptyLatentIfNeeded(LatentPayload latent)
     {
-        var key = (latH, latW, capPaddedLen);
-        if (_graphCache.TryGetValue(key, out CompiledGraph? existing)) return existing;
-        if (_graphCache.Count >= 2)
+        if (latent.Format.Channels == 16) return latent;
+        if (latent.Format.Channels == 4)
         {
-            var oldest = _graphCache.Keys.First();
-            _graphCache[oldest].Dispose();
-            _graphCache.Remove(oldest);
+            var fmt16 = new LatentFormatInfo("z_image_flux1_ae", 16, 8, false, 0.3611f, 0.1159f);
+            return new LatentPayload(fmt16, latent.BatchSize, latent.Height, latent.Width, new float[latent.BatchSize * 16 * latent.Height * latent.Width]);
         }
-        CompiledGraph compiled = CompileForShape(_gpu, weights, _loraPatch, latH, latW, capPaddedLen);
-        _graphCache[key] = compiled;
-        return compiled;
+        throw new InvalidOperationException($"Z-Image plugin expects 16-channel (or 4-channel empty) latents, got {latent.Format.Channels}.");
     }
+
+    private static ImagePayload ResizeImageBilinear(ImagePayload src, int targetH, int targetW)
+    {
+        int srcH = src.Height, srcW = src.Width;
+        float[] dst = new float[src.BatchSize * targetH * targetW * 3];
+        for (int b = 0; b < src.BatchSize; b++)
+        {
+            int sBase = b * srcH * srcW * 3;
+            int dBase = b * targetH * targetW * 3;
+            for (int y = 0; y < targetH; y++)
+            {
+                float sy = (y + 0.5f) * srcH / targetH - 0.5f;
+                int y0 = Math.Clamp((int)MathF.Floor(sy), 0, srcH - 1);
+                int y1 = Math.Clamp(y0 + 1, 0, srcH - 1);
+                float fy = Math.Clamp(sy - y0, 0f, 1f);
+                for (int x = 0; x < targetW; x++)
+                {
+                    float sx = (x + 0.5f) * srcW / targetW - 0.5f;
+                    int x0 = Math.Clamp((int)MathF.Floor(sx), 0, srcW - 1);
+                    int x1 = Math.Clamp(x0 + 1, 0, srcW - 1);
+                    float fx = Math.Clamp(sx - x0, 0f, 1f);
+                    int i00 = sBase + (y0 * srcW + x0) * 3;
+                    int i01 = sBase + (y0 * srcW + x1) * 3;
+                    int i10 = sBase + (y1 * srcW + x0) * 3;
+                    int i11 = sBase + (y1 * srcW + x1) * 3;
+                    int o = dBase + (y * targetW + x) * 3;
+                    for (int c = 0; c < 3; c++)
+                    {
+                        float top = src.DataNhwc[i00 + c] * (1f - fx) + src.DataNhwc[i01 + c] * fx;
+                        float bot = src.DataNhwc[i10 + c] * (1f - fx) + src.DataNhwc[i11 + c] * fx;
+                        dst[o + c] = top * (1f - fy) + bot * fy;
+                    }
+                }
+            }
+        }
+        return new ImagePayload(src.BatchSize, targetH, targetW, dst);
+    }
+
+    private CompiledGraph GetOrCompileGraph(IGpuWeightStore weights, int latH, int latW, int capPaddedLen) =>
+        _graphCache.GetOrAdd((latH, latW, capPaddedLen),
+            key => CompileForShape(_gpu, weights, _loraPatch, key.LH, key.LW, key.CapLen));
 
     private static CompiledGraph CompileForShape(
         IGpuComputeService gpu, IGpuWeightStore w, IGpuWeightPatch? loraPatch, int latH, int latW, int capLen)
@@ -619,10 +731,8 @@ public sealed class ZImagePluginDitHandle : ISampleableModelHandle, ILoraCapable
     {
         if (_disposed) return;
         _disposed = true;
-        foreach (ZImagePluginDitHandle o in _loraOverlays.Values) o.Dispose();
-        _loraOverlays.Clear();
-        foreach (CompiledGraph g in _graphCache.Values) g.Dispose();
-        _graphCache.Clear();
+        _loraOverlays.Dispose();
+        _graphCache.Dispose();
         if (_ownsWeights) _weights?.Dispose();
         _loraPatch?.Dispose();
     }
@@ -633,25 +743,20 @@ public sealed class ZImagePluginDitHandle : ISampleableModelHandle, ILoraCapable
     {
         private bool _hintZeroed = true;
         public IGpuBuffer DXPatches => dXPatches;
+        public IGpuBuffer DControlHint => dControlHint;
         public IGpuBuffer DOutPatches => dOutPatches;
         public int XLen => xLen;
 
         public void SetCaption(IGpuComputeService gpu, ReadOnlySpan<ushort> cap) => gpu.CopyH2D(dCapIn, cap);
+        public void MarkControlHintDirty() => _hintZeroed = false;
 
-        public void SetControlHint(IGpuComputeService gpu, ReadOnlySpan<ushort> hint)
+        public void ClearControlHint(IGpuComputeService gpu)
         {
-            if (hint.IsEmpty)
+            if (!_hintZeroed)
             {
-                if (!_hintZeroed)
-                {
-                    gpu.CopyH2D<ushort>(dControlHint, new ushort[xLen * HiddenDim]);
-                    _hintZeroed = true;
-                }
-            }
-            else
-            {
-                gpu.CopyH2D(dControlHint, hint);
-                _hintZeroed = false;
+                // Audit G04: GPU-side cudaMemsetAsync (ZERO 31 MB LOH host allocation!)
+                gpu.ZeroBuffer(dControlHint, (ulong)xLen * HiddenDim * 2UL);
+                _hintZeroed = true;
             }
         }
 

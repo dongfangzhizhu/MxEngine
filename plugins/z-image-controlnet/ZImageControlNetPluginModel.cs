@@ -177,6 +177,29 @@ public sealed class ZImageControlNetPluginModel : IDisposable
     public ushort[] ForwardHints(ushort[] controlPatchesBf16, ushort[] adalnInputBf16, float strength = 1.0f) =>
         ForwardHintsScaled(controlPatchesBf16.AsSpan(), adalnInputBf16.AsSpan(), strength);
 
+    /// <summary>Executes the compiled 8-block CUDA Graph and writes scaled BF16 control hints directly into <paramref name="dstHintBf16"/> on GPU (ZERO D2H, ZERO ContextSync, Audit G04).</summary>
+    public void ForwardHintsToDevice(
+        ReadOnlySpan<ushort> controlPatchesBf16,
+        ReadOnlySpan<ushort> adalnInputBf16,
+        IGpuBuffer dstHintBf16,
+        float strength = 1.0f,
+        bool uploadPatches = true)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (uploadPatches) _gpu.CopyH2D(_dControlPatches, controlPatchesBf16);
+        _gpu.CopyH2D(_dAdaIn, adalnInputBf16);
+        _plan.Run();
+        int count = _seqLen * HiddenDim;
+        if (MathF.Abs(strength - 1.0f) > 1e-6f)
+        {
+            _gpu.SamplerScaleBf16(_dHintOut, dstHintBf16, strength, count);
+        }
+        else
+        {
+            _gpu.CopyD2D(dstHintBf16, _dHintOut, (ulong)count * 2UL);
+        }
+    }
+
     /// <summary>Executes the compiled 8-block CUDA Graph and returns scaled BF16 control hints.</summary>
     public ushort[] ForwardHintsScaled(ReadOnlySpan<ushort> controlPatchesBf16, ReadOnlySpan<ushort> adalnInputBf16, float strength = 1.0f)
     {
@@ -247,6 +270,7 @@ public sealed class ZImageControlNetPluginHintProvider : IControlNetHintProvider
     private readonly string _patchPath;
     private ZImageControlNetPluginModel? _cachedModel;
     private (int HTok, int WTok, int PaddedSeq) _cachedShape;
+    private LatentPayload? _uploadedLatentRef;
     private bool _disposed;
 
     /// <summary>Creates a production ControlNet Union hint provider backed by <see cref="ZImageControlNetPluginModel"/>.</summary>
@@ -259,25 +283,55 @@ public sealed class ZImageControlNetPluginHintProvider : IControlNetHintProvider
     /// <inheritdoc />
     public string PatchPath => _patchPath;
 
+    private ZImageControlNetPluginModel EnsureModel(LatentPayload controlLatent, int paddedSeqLen, out bool shapeChanged)
+    {
+        int hTok = Math.Max(1, controlLatent.Height / 2);
+        int wTok = Math.Max(1, controlLatent.Width / 2);
+        var shape = (hTok, wTok, paddedSeqLen);
+        shapeChanged = _cachedModel is null || _cachedShape != shape;
+        if (shapeChanged)
+        {
+            _cachedModel?.Dispose();
+            _cachedModel = ZImageControlNetPluginModel.LoadAndCompile(_gpu, _patchPath, hTok, wTok, paddedSeqLen, enableCudaGraph: true);
+            _cachedShape = shape;
+            _uploadedLatentRef = null;
+        }
+        return _cachedModel!;
+    }
+
+    /// <inheritdoc />
+    public void ComputeHintsOnDevice(
+        IGpuComputeService gpu,
+        LatentPayload controlLatent,
+        IGpuBuffer dstHintBf16,
+        int paddedSeqLen,
+        float sigma,
+        float strength)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentNullException.ThrowIfNull(controlLatent);
+        ArgumentNullException.ThrowIfNull(dstHintBf16);
+
+        ZImageControlNetPluginModel model = EnsureModel(controlLatent, paddedSeqLen, out bool shapeChanged);
+        bool needUpload = shapeChanged || !ReferenceEquals(_uploadedLatentRef, controlLatent);
+        ushort[] patches = needUpload
+            ? PatchifyControlLatent(controlLatent.Data, controlLatent.Height, controlLatent.Width, paddedSeqLen)
+            : [];
+        ushort[] adaIn = BuildSinusoidalTimestepBf16((1.0f - sigma) * 1000.0f);
+        model.ForwardHintsToDevice(patches, adaIn, dstHintBf16, strength, uploadPatches: needUpload);
+        _uploadedLatentRef = controlLatent;
+    }
+
     /// <inheritdoc />
     public ushort[] ComputeHints(LatentPayload controlLatent, int paddedSeqLen, float sigma, float strength)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentNullException.ThrowIfNull(controlLatent);
 
-        int hTok = Math.Max(1, controlLatent.Height / 2);
-        int wTok = Math.Max(1, controlLatent.Width / 2);
-        var shape = (hTok, wTok, paddedSeqLen);
-        if (_cachedModel is null || _cachedShape != shape)
-        {
-            _cachedModel?.Dispose();
-            _cachedModel = ZImageControlNetPluginModel.LoadAndCompile(_gpu, _patchPath, hTok, wTok, paddedSeqLen, enableCudaGraph: true);
-            _cachedShape = shape;
-        }
-
+        ZImageControlNetPluginModel model = EnsureModel(controlLatent, paddedSeqLen, out _);
         ushort[] patches = PatchifyControlLatent(controlLatent.Data, controlLatent.Height, controlLatent.Width, paddedSeqLen);
         ushort[] adaIn = BuildSinusoidalTimestepBf16((1.0f - sigma) * 1000.0f);
-        return _cachedModel.ForwardHintsScaled(patches, adaIn, strength);
+        return model.ForwardHintsScaled(patches, adaIn, strength);
     }
 
     private static ushort[] PatchifyControlLatent(ReadOnlySpan<float> nchw, int latH, int latW, int paddedSeqLen)

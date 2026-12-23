@@ -1,0 +1,22 @@
+{
+  "manifestVersion": 1,
+  "pluginId": "com.mxengine.sd15-vae",
+  "version": "0.1.0",
+  "entryAssembly": "bin/Release/net8.0/MxEngine.Plugins.Sd15Vae.dll",
+  "description": "Standalone Stable Diffusion 1.5 AutoencoderKL (Encoder + Decoder) model family implemented 100% as a pure MxEngine.Nodes.Sdk GPU plugin with zero core model code.",
+  "format_version": 1,
+  "id": "com.mxengine.sd15-vae",
+  "sdkVersionRange": ">=0.1.0 <1.0.0",
+  "hostVersionRange": ">=0.1.0 <1.0.0",
+  "nodes": [
+    "sd15.vae_loader"
+  ],
+  "requiredCapabilities": [
+    "cuda.sm_89"
+  ],
+  "permissions": [
+    "nodes.register",
+    "model_family.register"
+  ],
+  "license": "Apache-2.0"
+}

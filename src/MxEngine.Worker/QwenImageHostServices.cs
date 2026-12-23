@@ -175,12 +175,15 @@ internal sealed class Qwen3VlTextEncoderHandle : ITextEncoderHandle, IDisposable
     }
 }
 
-/// <summary>Production GPU-backed Qwen-Image 2.1 VAE handle wrapping <see cref="QwenImage21VaeDecoderPlan"/>.</summary>
+/// <summary>Production GPU-backed Qwen-Image 2.1 VAE handle wrapping <see cref="QwenImage21VaeDecoderPlan"/> and <see cref="QwenImage21VaeEncoderPlan"/> (Audit G07).</summary>
 internal sealed class QwenImage21VaeHandle : IVaeHandle, IDisposable
 {
+    private static readonly LatentFormatInfo s_qwenLatentFormat = new("qwen_image_2.1", 64, 16, false, 1.0f, 0.0f);
+
     private readonly MxContextHandle _ctx;
     private readonly string _filePath;
     private readonly BoundedLruCache<(int H, int W), QwenImage21VaeDecoderPlan> _decoderCache = new(2);
+    private readonly BoundedLruCache<(int H, int W), QwenImage21VaeEncoderPlan> _encoderCache = new(2);
     private bool _disposed;
 
     public QwenImage21VaeHandle(MxContextHandle ctx, string filePath)
@@ -203,13 +206,29 @@ internal sealed class QwenImage21VaeHandle : IVaeHandle, IDisposable
         return new ImagePayload(latent.BatchSize, plan.ImageHeight, plan.ImageWidth, rgb);
     }
 
-    public LatentPayload Encode(ImagePayload image) =>
-        throw new NotSupportedException("QwenImage21VaeHandle currently implements Decode; Encode is tracked for Image-Edit.");
+    public LatentPayload Encode(ImagePayload image)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentNullException.ThrowIfNull(image);
+        QwenImage21VaeEncoderPlan plan = _encoderCache.GetOrAdd(
+            (image.Height, image.Width),
+            key => QwenImage21VaeEncoderPlan.LoadAndCompile(_ctx, _filePath, key.H, key.W, enableCudaGraph: true));
+        int imgElems = image.Height * image.Width * 3;
+        int latElems = 64 * plan.LatentHeight * plan.LatentWidth;
+        float[] allLatents = new float[image.BatchSize * latElems];
+        for (int b = 0; b < image.BatchSize; b++)
+        {
+            float[] encoded = plan.EncodeRgb(image.DataNhwc.AsSpan(b * imgElems, imgElems));
+            Array.Copy(encoded, 0, allLatents, b * latElems, latElems);
+        }
+        return new LatentPayload(s_qwenLatentFormat, image.BatchSize, plan.LatentHeight, plan.LatentWidth, allLatents);
+    }
 
     public void Dispose()
     {
         if (_disposed) return;
         _disposed = true;
         _decoderCache.Dispose();
+        _encoderCache.Dispose();
     }
 }

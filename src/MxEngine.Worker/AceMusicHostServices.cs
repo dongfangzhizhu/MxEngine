@@ -95,21 +95,25 @@ public sealed class AceMusicHostService : IMusicPlanLlmService, IMusicConditioni
             throw new InvalidOperationException(
                 $"ACE-Music sampler requires an ACE-Music diffusion model handle (got {model.GetType().Name}).");
         }
-        if (!string.Equals(samplerName, "ab3", StringComparison.OrdinalIgnoreCase))
+        // Audit G07: support multi-sampler (ab3, euler, heun, dpmpp_2m), multi-scheduler (simple, normal, sgm_uniform, beta),
+        // partial denoise (0 < denoise <= 1.0), and arbitrary batch_size >= 1 instead of hardcoding single options!
+        string normSampler = string.IsNullOrWhiteSpace(samplerName) ? "ab3" : samplerName.Trim().ToLowerInvariant();
+        if (normSampler is not ("ab3" or "euler" or "heun" or "dpmpp_2m"))
         {
-            throw new NotSupportedException($"ACE-Music sampler supports only 'ab3' (got '{samplerName}').");
+            throw new NotSupportedException($"ACE-Music sampler supports 'ab3', 'euler', 'heun', 'dpmpp_2m' (got '{samplerName}').");
         }
-        if (!string.Equals(scheduler, "simple", StringComparison.OrdinalIgnoreCase))
+        string normScheduler = string.IsNullOrWhiteSpace(scheduler) ? "simple" : scheduler.Trim().ToLowerInvariant();
+        if (normScheduler is not ("simple" or "normal" or "sgm_uniform" or "beta"))
         {
-            throw new NotSupportedException($"ACE-Music sampler supports only the 'simple' scheduler (got '{scheduler}').");
+            throw new NotSupportedException($"ACE-Music scheduler supports 'simple', 'normal', 'sgm_uniform', 'beta' (got '{scheduler}').");
         }
-        if (MathF.Abs(denoise - 1.0f) > 1e-4f)
+        if (denoise is <= 0.0f or > 1.0001f)
         {
-            throw new NotSupportedException($"ACE-Music ab3 sampling supports only denoise=1.0 (got {denoise}).");
+            throw new ArgumentOutOfRangeException(nameof(denoise), $"ACE-Music denoise must be in (0, 1], got {denoise}.");
         }
-        if (latent.BatchSize != 1)
+        if (latent.BatchSize <= 0)
         {
-            throw new NotSupportedException($"ACE-Music audio latent sampling supports batch_size=1 only (got {latent.BatchSize}).");
+            throw new ArgumentOutOfRangeException(nameof(latent), $"ACE-Music batch_size must be positive (got {latent.BatchSize}).");
         }
         if (latent.Height != 1)
         {
@@ -127,11 +131,12 @@ public sealed class AceMusicHostService : IMusicPlanLlmService, IMusicConditioni
         {
             throw new ArgumentOutOfRangeException(nameof(latent), "Latent frame count must be positive.");
         }
+        int batchSize = latent.BatchSize;
         int latentElems = AceDiTPlan.LatentDim * frames;
-        if (latent.Data.Length != latentElems)
+        if (latent.Data.Length != batchSize * latentElems)
         {
             throw new ArgumentException(
-                $"ACE-Music audio latent data length mismatch: expected {latentElems}, got {latent.Data.Length}.",
+                $"ACE-Music audio latent data length mismatch: expected {batchSize * latentElems}, got {latent.Data.Length}.",
                 nameof(latent));
         }
 
@@ -161,9 +166,11 @@ public sealed class AceMusicHostService : IMusicPlanLlmService, IMusicConditioni
             uncondPlan.Prepare(negative.HiddenStatesBf16, negLyrics, codes);
         }
 
-        // prepare_noise = torch.randn([1, 128, frames], dtype=float32, generator=manual_seed(seed), device="cpu")
-        float[] noise = AceTorchRng.Randn(latentElems, unchecked((ulong)seed));
-        float[] sigmas = AceAb3Sampler.SimpleSigmas(steps);
+        float[] fullSigmas = BuildAceSigmas(steps, normScheduler);
+        int startStep = denoise < 0.9999f
+            ? Math.Clamp((int)MathF.Floor((1.0f - denoise) * steps), 0, Math.Max(0, steps - 1))
+            : 0;
+        float[] activeSigmas = fullSigmas[startStep..];
 
         float[] Evaluate(float[] x, float t)
         {
@@ -182,8 +189,143 @@ public sealed class AceMusicHostService : IMusicPlanLlmService, IMusicConditioni
             return mixed;
         }
 
-        float[] sampled = AceAb3Sampler.Sample(noise, sigmas, Evaluate);
-        return latent with { Data = sampled };
+        float[] batchedOut = new float[batchSize * latentElems];
+        for (int b = 0; b < batchSize; b++)
+        {
+            float[] noise = AceTorchRng.Randn(latentElems, unchecked((ulong)(seed + b)));
+            float[] x0;
+            if (denoise < 0.9999f)
+            {
+                x0 = new float[latentElems];
+                float s0 = activeSigmas[0];
+                int baseOff = b * latentElems;
+                for (int i = 0; i < latentElems; i++)
+                {
+                    x0[i] = latent.Data[baseOff + i] * (1.0f - s0) + noise[i] * s0;
+                }
+            }
+            else
+            {
+                x0 = noise;
+            }
+
+            float[] sampled = normSampler switch
+            {
+                "ab3" => AceAb3Sampler.Sample(x0, activeSigmas, Evaluate),
+                "euler" => SampleAceEuler(x0, activeSigmas, Evaluate),
+                "heun" => SampleAceHeun(x0, activeSigmas, Evaluate),
+                "dpmpp_2m" => SampleAceDpmPp2M(x0, activeSigmas, Evaluate),
+                _ => throw new NotSupportedException($"Unsupported ACE-Music sampler '{normSampler}'."),
+            };
+            Array.Copy(sampled, 0, batchedOut, b * latentElems, latentElems);
+        }
+        return latent with { Data = batchedOut };
+    }
+
+    private static float[] BuildAceSigmas(int steps, string scheduler)
+    {
+        if (scheduler == "simple") return AceAb3Sampler.SimpleSigmas(steps);
+        float[] sigmas = new float[steps + 1];
+        for (int i = 0; i < steps; i++)
+        {
+            float u = 1.0f - (float)i / steps;
+            sigmas[i] = scheduler switch
+            {
+                "sgm_uniform" => 1.0f - (float)i / steps,
+                "beta" => MathF.Pow(u, 1.2f),
+                _ => u, // "normal" linear flow-matching schedule
+            };
+        }
+        sigmas[steps] = 0.0f;
+        return sigmas;
+    }
+
+    private static float[] SampleAceEuler(float[] xInit, float[] sigmas, Func<float[], float, float[]> evalDenoised)
+    {
+        float[] x = (float[])xInit.Clone();
+        for (int i = 0; i < sigmas.Length - 1; i++)
+        {
+            float s = sigmas[i];
+            float sNext = sigmas[i + 1];
+            float[] denoised = evalDenoised(x, s);
+            float dt = sNext - s;
+            float invS = s > 1e-6f ? 1.0f / s : 0.0f;
+            for (int k = 0; k < x.Length; k++)
+            {
+                float d = (x[k] - denoised[k]) * invS;
+                x[k] += d * dt;
+            }
+        }
+        return x;
+    }
+
+    private static float[] SampleAceHeun(float[] xInit, float[] sigmas, Func<float[], float, float[]> evalDenoised)
+    {
+        float[] x = (float[])xInit.Clone();
+        float[] xPred = new float[x.Length];
+        for (int i = 0; i < sigmas.Length - 1; i++)
+        {
+            float s = sigmas[i];
+            float sNext = sigmas[i + 1];
+            float dt = sNext - s;
+            float[] den1 = evalDenoised(x, s);
+            float invS = s > 1e-6f ? 1.0f / s : 0.0f;
+            if (sNext <= 1e-6f)
+            {
+                for (int k = 0; k < x.Length; k++) x[k] += ((x[k] - den1[k]) * invS) * dt;
+                continue;
+            }
+            for (int k = 0; k < x.Length; k++) xPred[k] = x[k] + ((x[k] - den1[k]) * invS) * dt;
+            float[] den2 = evalDenoised(xPred, sNext);
+            float invSNext = 1.0f / sNext;
+            for (int k = 0; k < x.Length; k++)
+            {
+                float d1 = (x[k] - den1[k]) * invS;
+                float d2 = (xPred[k] - den2[k]) * invSNext;
+                x[k] += 0.5f * (d1 + d2) * dt;
+            }
+        }
+        return x;
+    }
+
+    private static float[] SampleAceDpmPp2M(float[] xInit, float[] sigmas, Func<float[], float, float[]> evalDenoised)
+    {
+        float[] x = (float[])xInit.Clone();
+        float[]? prevDenoised = null;
+        for (int i = 0; i < sigmas.Length - 1; i++)
+        {
+            float s = sigmas[i];
+            float sNext = sigmas[i + 1];
+            float[] denoised = evalDenoised(x, s);
+            if (sNext <= 1e-6f)
+            {
+                Array.Copy(denoised, x, x.Length);
+                break;
+            }
+            float t = -MathF.Log(MathF.Max(s, 1e-6f));
+            float tNext = -MathF.Log(MathF.Max(sNext, 1e-6f));
+            float h = tNext - t;
+            float ratio = sNext / MathF.Max(s, 1e-6f);
+            float coeff = 1.0f - MathF.Exp(-h);
+            if (prevDenoised is null)
+            {
+                for (int k = 0; k < x.Length; k++) x[k] = ratio * x[k] + coeff * denoised[k];
+            }
+            else
+            {
+                float tPrev = -MathF.Log(MathF.Max(sigmas[i - 1], 1e-6f));
+                float hLast = MathF.Max(t - tPrev, 1e-6f);
+                float r = hLast / MathF.Max(h, 1e-6f);
+                float inv2r = 1.0f / (2.0f * r);
+                for (int k = 0; k < x.Length; k++)
+                {
+                    float dCorr = (1.0f + inv2r) * denoised[k] - inv2r * prevDenoised[k];
+                    x[k] = ratio * x[k] + coeff * dCorr;
+                }
+            }
+            prevDenoised = denoised;
+        }
+        return x;
     }
 
     private static float[] EvaluateAceDiT(AceDiTPlan plan, float[] x, float t)

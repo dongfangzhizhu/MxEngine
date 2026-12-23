@@ -58,7 +58,8 @@ public sealed partial class CudaGpuComputeService
 
         internal ResidentWeightStore Inner => _inner;
         public string Fingerprint => _inner.ModelFingerprint;
-        public IReadOnlyCollection<string> TensorNames => _inner.Header.Tensors.Keys.ToList();
+        public IReadOnlyCollection<string> TensorNames =>
+            _inner.Header.Tensors.Keys.Where(_inner.HasWeight).ToList();
         public bool HasWeight(string name) => _inner.HasWeight(name);
 
         public IGpuBuffer GetWeight(string name)

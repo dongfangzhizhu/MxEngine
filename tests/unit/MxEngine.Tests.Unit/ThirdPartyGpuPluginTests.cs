@@ -1522,6 +1522,122 @@ public sealed class ThirdPartyGpuPluginTests
         }
     }
 
+    [Fact]
+    public void BrandNewNonBuiltInPlugin_Sd15AutoencoderKl_AndQwen21PluginVae_RunEncodeDecodeOnRealGpu()
+    {
+        // Audit G03 & G07:
+        // 1. Brand-new non-built-in model family (SD 1.5 AutoencoderKL in plugins/sd15-vae/, ZERO lines in src/MxEngine.Models.*)
+        //    executes FULL Encode + Decode round-trip on real diffusion_pytorch_model.safetensors via IGpuComputeService ONLY!
+        // 2. Qwen-Image 2.1 VAE plugin (plugins/qwen-image/) executes FULL Encode + Decode on real qwen_image_2.1_vae_bf16.safetensors!
+        string repoRoot = GpuTestSupport.FindRepoRoot()!;
+        string sd15VaePath = @"C:\AI_Models\MuseTalk\sd-vae\diffusion_pytorch_model.safetensors";
+        string qwenVaePath = File.Exists(@"D:\AI\convert\minimax\h3-models\qwen21\vae.safetensors")
+            ? @"D:\AI\convert\minimax\h3-models\qwen21\vae.safetensors"
+            : @"E:\baskup\ComfyUI_Qwen-Image-2.1\ComfyUI\models\vae\qwen_image_2.1_vae_bf16.safetensors";
+        if (!File.Exists(sd15VaePath) || !File.Exists(qwenVaePath))
+        {
+            _output.WriteLine("Skipping real SD15/Qwen21 VAE GPU test (local weights not present).");
+            return;
+        }
+
+        MxNativeMethods.SetNativeLibrarySearchPath(GpuTestSupport.ResolveNativeLib());
+        var ctxOpts = new MxCtxOptions
+        {
+            StructSize = (uint)Marshal.SizeOf<MxCtxOptions>(),
+            AbiVersion = MxNativeMethods.ExpectedAbiVersion,
+            DeviceIndex = 0,
+            VramBudgetBytes = 8UL * 1024UL * 1024UL * 1024UL,
+        };
+        Assert.Equal(MxStatus.Ok, MxNativeMethods.ContextCreate(in ctxOpts, out MxContextHandle ctx));
+        using (ctx)
+        using (PluginHost ph = PluginHost.LoadFromDirectories([
+            Path.Combine(repoRoot, "plugins", "sd15-vae"),
+            Path.Combine(repoRoot, "plugins", "qwen-image"),
+        ]))
+        {
+            var gpu = new CudaGpuComputeService(ctx);
+            ModelFamilyRegistry reg = BuiltInModelFamilies.CreateRegistry(host: null);
+            reg.RegisterRange(ph.ModelFamilyProviders);
+
+            // Synthetic smooth test image 128x128 RGB [0, 1]
+            const int h = 128, w = 128;
+            float[] imgData = new float[h * w * 3];
+            for (int y = 0; y < h; y++)
+                for (int x = 0; x < w; x++)
+                {
+                    int o = (y * w + x) * 3;
+                    imgData[o + 0] = 0.5f + 0.35f * MathF.Sin(x * 0.08f) * MathF.Cos(y * 0.06f);
+                    imgData[o + 1] = 0.5f + 0.35f * MathF.Cos(x * 0.05f + y * 0.07f);
+                    imgData[o + 2] = 0.5f + 0.30f * MathF.Sin((x + y) * 0.04f);
+                }
+            var testImg = new ImagePayload(1, h, w, imgData);
+
+            // 1. Brand-new SD 1.5 AutoencoderKL (ZERO code in src/MxEngine.Models.*!)
+            CheckpointProbe sd15Probe = BuildCheckpointProbe(sd15VaePath);
+            IVaeFamilyProvider? sd15Prov = reg.DetectVae(sd15Probe);
+            Assert.NotNull(sd15Prov);
+            Assert.Equal("sd15_autoencoder_kl_plugin", sd15Prov!.FamilyId);
+            IVaeHandle sd15Vae = sd15Prov.CreateHandle(new ModelFamilyLoadContext(sd15VaePath, sd15Probe, gpu));
+            using (sd15Vae as IDisposable)
+            {
+                LatentPayload lat = sd15Vae.Encode(testImg);
+                Assert.Equal(4, lat.Format.Channels);
+                Assert.Equal(h / 8, lat.Height);
+                Assert.Equal(w / 8, lat.Width);
+                ImagePayload recon = sd15Vae.Decode(lat);
+                Assert.Equal(h, recon.Height);
+                Assert.Equal(w, recon.Width);
+                (double psnr, double cos) = ComputePsnrAndCosine(imgData, recon.DataNhwc);
+                _output.WriteLine($"[Audit G03 Brand-New Non-Built-In SD 1.5 VAE Plugin] 128x128 Encode->Decode PSNR={psnr:F2} dB, cos={cos:F6}");
+                Assert.True(psnr > 25.0 && cos > 0.99, $"SD15 VAE round-trip quality too low: PSNR={psnr:F2}, cos={cos:F6}");
+            }
+
+            // 2. Official Qwen-Image 2.1 VAE Plugin (BOTH Encode + Decode, ZERO NotSupportedException!)
+            CheckpointProbe qwenProbe = BuildCheckpointProbe(qwenVaePath);
+            IVaeFamilyProvider? qwenProv = reg.DetectVae(qwenProbe);
+            Assert.NotNull(qwenProv);
+            Assert.Equal("qwen_image_21_vae_plugin", qwenProv!.FamilyId);
+            IVaeHandle qwenVae = qwenProv.CreateHandle(new ModelFamilyLoadContext(qwenVaePath, qwenProbe, gpu));
+            using (qwenVae as IDisposable)
+            {
+                LatentPayload qLat = qwenVae.Encode(testImg);
+                Assert.Equal(64, qLat.Format.Channels);
+                Assert.Equal(h / 16, qLat.Height);
+                Assert.Equal(w / 16, qLat.Width);
+                Assert.All(qLat.Data, v => Assert.True(float.IsFinite(v)));
+
+                ImagePayload qRecon = qwenVae.Decode(qLat);
+                Assert.Equal(h, qRecon.Height);
+                Assert.Equal(w, qRecon.Width);
+                Assert.All(qRecon.DataNhwc, v => Assert.True(float.IsFinite(v)));
+                _output.WriteLine($"[Audit G03/G07 Qwen-Image 2.1 Plugin VAE Encode+Decode] 128x128 -> [64,{qLat.Height},{qLat.Width}] -> 128x128 RGB OK!");
+            }
+        }
+    }
+
+    private static (double Psnr, double Cosine) ComputePsnrAndCosine(float[] a, float[] b)
+    {
+        double mse = 0, dot = 0, na = 0, nb = 0;
+        for (int i = 0; i < a.Length; i++)
+        {
+            double d = a[i] - b[i];
+            mse += d * d;
+            dot += a[i] * b[i];
+            na += a[i] * a[i];
+            nb += b[i] * b[i];
+        }
+        mse /= a.Length;
+        double psnr = mse > 1e-12 ? 10.0 * Math.Log10(1.0 / mse) : 99.0;
+        double cos = dot / (Math.Sqrt(na) * Math.Sqrt(nb) + 1e-12);
+        return (psnr, cos);
+    }
+
+    private static CheckpointProbe BuildCheckpointProbe(string safeTensorsPath)
+    {
+        MxEngine.Formats.SafeTensorsHeader hdr = MxEngine.Formats.SafeTensorsReader.ReadHeader(safeTensorsPath);
+        return new CheckpointProbe(safeTensorsPath, Path.GetFileName(safeTensorsPath), hdr.Tensors.Keys.ToList());
+    }
+
     private static void WriteMinimalTwoLayerSafeTensors(string path)
     {
         byte[] w0 = new byte[4096];
