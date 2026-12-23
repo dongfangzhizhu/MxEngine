@@ -28,6 +28,26 @@ public sealed partial class CudaGpuComputeService
             Check(MxNativeMethods.PlanAddDequantGguf(Plan, in desc), $"PlanAddDequantGguf({quantType})");
         }
 
+        public void AddVaeResShortcut(IGpuBuffer x, IGpuBuffer y, int mode, int cIn, int cOut, int hIn, int wIn, int factorS, int factorT, int segmentId = 0)
+        {
+            var desc = new MxVaeResShortcutDesc
+            {
+                StructSize = (uint)Marshal.SizeOf<MxVaeResShortcutDesc>(),
+                AbiVersion = MxNativeMethods.ExpectedAbiVersion,
+                Mode = mode,
+                CIn = cIn,
+                COut = cOut,
+                HIn = hIn,
+                WIn = wIn,
+                FactorS = factorS,
+                FactorT = factorT,
+                SegmentId = segmentId,
+                X = Unwrap(x).NativeHandle,
+                Y = Unwrap(y).NativeHandle,
+            };
+            Check(MxNativeMethods.PlanAddVaeResShortcut(Plan, in desc), $"PlanAddVaeResShortcut(mode={mode})");
+        }
+
         public void AddDequantFp8(
             IGpuBuffer srcFp8, IGpuBuffer? scaleF32, IGpuBuffer outBf16,
             int rows, int cols, GpuDType fp8DType = GpuDType.Fp8E4M3, int scaleMode = 0, int segmentId = 0)

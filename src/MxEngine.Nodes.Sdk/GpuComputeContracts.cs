@@ -421,6 +421,9 @@ public interface IGpuPlanBuilder : IDisposable
     /// <summary>Appends a single-head spatial self-attention op for VAE mid-blocks.</summary>
     void AddVaeAttn(IGpuBuffer q, IGpuBuffer k, IGpuBuffer v, IGpuBuffer y, int c, int spatialLen, int segmentId = 0);
 
+    /// <summary>Appends a Wan 2.2 / Qwen-Image 2.1 residual VAE stage shortcut (mode 0 = AvgDown2D, mode 1 = DupUp2D).</summary>
+    void AddVaeResShortcut(IGpuBuffer x, IGpuBuffer y, int mode, int cIn, int cOut, int hIn, int wIn, int factorS, int factorT, int segmentId = 0);
+
     /// <summary>Converts NCHW FP32 [-1, 1] VAE output to NHWC FP32 [0, 1] sRGB image.</summary>
     void AddNchwToNhwc(IGpuBuffer xNchw, IGpuBuffer yNhwc, int h, int w, int segmentId = 0);
 

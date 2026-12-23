@@ -294,6 +294,18 @@ mx_status launch_vae_spatial_attn(
     int32_t c,
     int32_t spatial_len) noexcept;
 
+mx_status launch_vae_res_shortcut(
+    cudaStream_t stream,
+    const float* x,
+    float* y,
+    int32_t mode,
+    int32_t c_in,
+    int32_t c_out,
+    int32_t h_in,
+    int32_t w_in,
+    int32_t factor_s,
+    int32_t factor_t) noexcept;
+
 mx_status launch_nchw_to_nhwc_rgb01(
     cudaStream_t stream,
     const float* x_nchw,

@@ -154,6 +154,44 @@ public struct MxUpsample2xDesc
     public ulong Reserved3;
 }
 
+/// <summary>Wan 2.2 / Qwen-Image 2.1 residual VAE stage shortcut descriptor matching <c>mx_vae_res_shortcut_desc</c>.</summary>
+[StructLayout(LayoutKind.Sequential)]
+public struct MxVaeResShortcutDesc
+{
+    /// <summary>Size of this struct in bytes.</summary>
+    public uint StructSize;
+    /// <summary>Expected ABI version.</summary>
+    public uint AbiVersion;
+    /// <summary>0 = AvgDown2D, 1 = DupUp2D.</summary>
+    public int Mode;
+    /// <summary>Input channel count.</summary>
+    public int CIn;
+    /// <summary>Output channel count.</summary>
+    public int COut;
+    /// <summary>Input height.</summary>
+    public int HIn;
+    /// <summary>Input width.</summary>
+    public int WIn;
+    /// <summary>Spatial factor (1 or 2).</summary>
+    public int FactorS;
+    /// <summary>Temporal factor (1 or 2).</summary>
+    public int FactorT;
+    /// <summary>Plan segment index.</summary>
+    public int SegmentId;
+    /// <summary>Input FP32 [CIn, HIn, WIn] buffer.</summary>
+    public IntPtr X;
+    /// <summary>Output FP32 [COut, HOut, WOut] buffer.</summary>
+    public IntPtr Y;
+    /// <summary>Reserved padding.</summary>
+    public ulong Reserved0;
+    /// <summary>Reserved padding.</summary>
+    public ulong Reserved1;
+    /// <summary>Reserved padding.</summary>
+    public ulong Reserved2;
+    /// <summary>Reserved padding.</summary>
+    public ulong Reserved3;
+}
+
 /// <summary>VAE single-head spatial self-attention descriptor matching <c>mx_vae_attn_desc</c>.</summary>
 [StructLayout(LayoutKind.Sequential)]
 public struct MxVaeAttnDesc

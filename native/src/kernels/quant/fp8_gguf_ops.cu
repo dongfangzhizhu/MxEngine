@@ -117,43 +117,112 @@ __device__ __forceinline__ uint8_t encode_fp8_e4m3fn(float x) {
     return static_cast<uint8_t>((sign << 7) | (static_cast<uint32_t>(exp_biased) << 3) | static_cast<uint32_t>(mant));
 }
 
-// Deterministic single-block absmax reduction for dynamic per-tensor FP8 scale (zero atomics, N-03)
-__global__ __launch_bounds__(256) void fp8_absmax_scale_bf16_kernel(
+// Fast deterministic multi-SM vectorized absmax reduction for dynamic per-tensor FP8 scale:
+// atomicMax on unsigned int bit-representation of nonnegative IEEE-754 floats is strictly monotonic,
+// associative, and commutative (100% bit-exact regardless of block arrival order, saturating all SMs).
+__global__ __launch_bounds__(256) void fp8_absmax_bf16_grid_kernel(
     const __nv_bfloat16* __restrict__ src,
-    float* __restrict__ out_scale_f32,
+    unsigned int* __restrict__ out_max_bits,
     int64_t total)
 {
-    __shared__ float smem[256];
+    __shared__ float smem[8];
     float local_max = 0.0f;
-    for (int64_t idx = threadIdx.x; idx < total; idx += 256) {
-        const float v = fabsf(__bfloat162float(src[idx]));
-        if (v > local_max) local_max = v;
-    }
-    smem[threadIdx.x] = local_max;
-    __syncthreads();
-    for (int stride = 128; stride > 0; stride >>= 1) {
-        if (threadIdx.x < stride && smem[threadIdx.x + stride] > smem[threadIdx.x]) {
-            smem[threadIdx.x] = smem[threadIdx.x + stride];
+
+    const int64_t tid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    const int64_t vec_count = total >> 3; // 8 BF16 elements = 16 bytes (uint4)
+    const uint4* __restrict__ src_vec = reinterpret_cast<const uint4*>(src);
+
+    if ((reinterpret_cast<uintptr_t>(src) & 15u) == 0u) {
+        for (int64_t v = tid; v < vec_count; v += stride) {
+            const uint4 pack = src_vec[v];
+            const __nv_bfloat162* pairs = reinterpret_cast<const __nv_bfloat162*>(&pack);
+#pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                const float2 f = __bfloat1622float2(pairs[p]);
+                local_max = fmaxf(local_max, fmaxf(fabsf(f.x), fabsf(f.y)));
+            }
         }
-        __syncthreads();
+        for (int64_t idx = (vec_count << 3) + tid; idx < total; idx += stride) {
+            local_max = fmaxf(local_max, fabsf(__bfloat162float(src[idx])));
+        }
+    } else {
+        for (int64_t idx = tid; idx < total; idx += stride) {
+            local_max = fmaxf(local_max, fabsf(__bfloat162float(src[idx])));
+        }
     }
+
+    // Warp reduction
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        local_max = fmaxf(local_max, __shfl_down_sync(0xFFFFFFFFu, local_max, offset));
+    }
+    const int lane = threadIdx.x & 31;
+    const int wid = threadIdx.x >> 5;
+    if (lane == 0) smem[wid] = local_max;
+    __syncthreads();
+
+    if (wid == 0) {
+        float bm = (lane < 8) ? smem[lane] : 0.0f;
+        for (int offset = 4; offset > 0; offset >>= 1) {
+            bm = fmaxf(bm, __shfl_down_sync(0xFFFFFFFFu, bm, offset));
+        }
+        if (lane == 0 && bm > 0.0f) {
+            atomicMax(out_max_bits, __float_as_uint(bm));
+        }
+    }
+}
+
+__global__ __launch_bounds__(32) void fp8_absmax_finalize_kernel(float* __restrict__ out_scale_f32)
+{
     if (threadIdx.x == 0) {
-        const float s = smem[0] / 448.0f;
+        const float absmax = out_scale_f32[0];
+        const float s = absmax / 448.0f;
         out_scale_f32[0] = (s > 1e-12f) ? s : 1.0f;
     }
 }
 
-__global__ __launch_bounds__(256) void quant_bf16_to_fp8_e4m3_kernel(
+__device__ __forceinline__ uint16_t pack_two_fp8_e4m3fn(float a, float b) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
+    uint16_t out;
+    // Hardware Ada/Hopper 2x FP32 -> 2x OCP FP8 E4M3FN conversion (single PTX instruction)
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(out) : "f"(a), "f"(b));
+    return out;
+#else
+    return static_cast<uint16_t>(encode_fp8_e4m3fn(a)) |
+           (static_cast<uint16_t>(encode_fp8_e4m3fn(b)) << 8);
+#endif
+}
+
+__global__ __launch_bounds__(256) void quant_bf16_to_fp8_e4m3_vec4_kernel(
     const __nv_bfloat16* __restrict__ src,
     const float* __restrict__ scale_f32,
     uint8_t* __restrict__ out_fp8,
     int64_t total)
 {
-    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (idx >= total) return;
     const float inv_scale = 1.0f / scale_f32[0];
-    const float v = __bfloat162float(src[idx]) * inv_scale;
-    out_fp8[idx] = encode_fp8_e4m3fn(v);
+    const int64_t tid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t vec4_count = total >> 2;
+
+    if (tid < vec4_count &&
+        (reinterpret_cast<uintptr_t>(src) & 7u) == 0u &&
+        (reinterpret_cast<uintptr_t>(out_fp8) & 3u) == 0u) {
+        const uint2 pack = reinterpret_cast<const uint2*>(src)[tid];
+        const __nv_bfloat162* pairs = reinterpret_cast<const __nv_bfloat162*>(&pack);
+        const float2 f0 = __bfloat1622float2(pairs[0]);
+        const float2 f1 = __bfloat1622float2(pairs[1]);
+        const uint16_t lo = pack_two_fp8_e4m3fn(f0.x * inv_scale, f0.y * inv_scale);
+        const uint16_t hi = pack_two_fp8_e4m3fn(f1.x * inv_scale, f1.y * inv_scale);
+        reinterpret_cast<uint32_t*>(out_fp8)[tid] = static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16);
+    } else if (tid < vec4_count) {
+        const int64_t base = tid << 2;
+        for (int j = 0; j < 4; ++j) {
+            out_fp8[base + j] = encode_fp8_e4m3fn(__bfloat162float(src[base + j]) * inv_scale);
+        }
+    }
+    const int64_t tail_idx = (vec4_count << 2) + tid;
+    if (tail_idx < total) {
+        out_fp8[tail_idx] = encode_fp8_e4m3fn(__bfloat162float(src[tail_idx]) * inv_scale);
+    }
 }
 
 // GGUF Q8_0 block (32 elements = 34 bytes: fp16 d + int8 qs[32])
@@ -566,22 +635,38 @@ mx_status launch_quant_bf16_to_fp8_e4m3(
     if (!src_bf16 || !out_fp8 || !out_scale_f32 || rows <= 0 || cols <= 0) return MX_ERR_INVALID_ARGUMENT;
     nvtxRangePushA("quant.quant_bf16_to_fp8_e4m3");
     const int64_t total = static_cast<int64_t>(rows) * cols;
-    fp8_absmax_scale_bf16_kernel<<<1, 256, 0, stream>>>(
-        static_cast<const __nv_bfloat16*>(src_bf16), out_scale_f32, total);
-    cudaError_t err = cudaGetLastError();
+    cudaError_t err = cudaMemsetAsync(out_scale_f32, 0, sizeof(float), stream);
     if (err != cudaSuccess) {
         nvtxRangePop();
-        return mx::detail::map_cuda_error(err, "fp8_absmax_scale_bf16_kernel");
+        return mx::detail::map_cuda_error(err, "cudaMemsetAsync(fp8_scale)");
     }
-    const dim3 grid(static_cast<unsigned int>((total + 255) / 256));
-    quant_bf16_to_fp8_e4m3_kernel<<<grid, 256, 0, stream>>>(
+    const int64_t vec8 = (total + 7) >> 3;
+    const unsigned int reduce_blocks = static_cast<unsigned int>(vec8 < 256 ? 1 : ((vec8 + 255) / 256 < 256 ? (vec8 + 255) / 256 : 256));
+    fp8_absmax_bf16_grid_kernel<<<reduce_blocks, 256, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(src_bf16),
+        reinterpret_cast<unsigned int*>(out_scale_f32),
+        total);
+    err = cudaGetLastError();
+    if (err != cudaSuccess) {
+        nvtxRangePop();
+        return mx::detail::map_cuda_error(err, "fp8_absmax_bf16_grid_kernel");
+    }
+    fp8_absmax_finalize_kernel<<<1, 32, 0, stream>>>(out_scale_f32);
+    err = cudaGetLastError();
+    if (err != cudaSuccess) {
+        nvtxRangePop();
+        return mx::detail::map_cuda_error(err, "fp8_absmax_finalize_kernel");
+    }
+    const int64_t vec4 = (total + 3) >> 2;
+    const dim3 grid(static_cast<unsigned int>((vec4 + 255) / 256));
+    quant_bf16_to_fp8_e4m3_vec4_kernel<<<grid, 256, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(src_bf16),
         out_scale_f32,
         static_cast<uint8_t*>(out_fp8),
         total);
     err = cudaGetLastError();
     nvtxRangePop();
-    return mx::detail::map_cuda_error(err, "quant_bf16_to_fp8_e4m3_kernel");
+    return mx::detail::map_cuda_error(err, "quant_bf16_to_fp8_e4m3_vec4_kernel");
 }
 
 mx_status launch_wan_time_unshuffle_2x_bf16(

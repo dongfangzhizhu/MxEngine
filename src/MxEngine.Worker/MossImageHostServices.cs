@@ -709,7 +709,14 @@ public sealed class MossImageHostServices
         CancellationToken cancellationToken)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentNullException.ThrowIfNull(model);
         ArgumentNullException.ThrowIfNull(options);
+        // Preserve full SamplerOptions (including OnStepProgress, SamplerName, Scheduler, Extra) for plugin/sampleable models!
+        IModelHandle effectiveModel = UnwrapModel(model);
+        if (effectiveModel is ISampleableModelHandle sampleable)
+        {
+            return sampleable.Sample(model, positive, negative, initialLatent, seed, steps, cfgScale, options, cancellationToken);
+        }
         if (!options.IsDefaultEulerSimple)
         {
             throw new NotSupportedException(

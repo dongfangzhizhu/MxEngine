@@ -1193,6 +1193,25 @@ MX_API mx_status mx_plan_add_time_unshuffle_2x(mx_plan plan, const mx_time_unshu
 MX_API mx_status mx_plan_add_fp8_gemm(mx_plan plan, const mx_fp8_gemm_desc* desc);
 MX_API mx_status mx_plan_add_quant_fp8(mx_plan plan, const mx_quant_fp8_desc* desc);
 
+/* Wan 2.2 / Qwen-Image 2.1 residual VAE stage shortcut (mode 0 = AvgDown2D, mode 1 = DupUp2D, T=1 image fast-path) */
+typedef struct mx_vae_res_shortcut_desc {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int32_t  mode;                /* 0 = AvgDown2D, 1 = DupUp2D */
+    int32_t  c_in;
+    int32_t  c_out;
+    int32_t  h_in;
+    int32_t  w_in;
+    int32_t  factor_s;            /* 1 or 2 */
+    int32_t  factor_t;            /* 1 or 2 */
+    int32_t  segment_id;
+    mx_buf   x;                   /* F32 [c_in, h_in, w_in] */
+    mx_buf   y;                   /* F32 [c_out, h_out, w_out] */
+    uint64_t reserved[4];
+} mx_vae_res_shortcut_desc;
+
+MX_API mx_status mx_plan_add_vae_res_shortcut(mx_plan plan, const mx_vae_res_shortcut_desc* desc);
+
 /* Async GPU zero-fill (zero host allocation) & general FP32 sampler linear combination (Audit G04, G05) */
 MX_API mx_status mx_buf_memset_zero_async(mx_ctx ctx, mx_buf dst_device, uint64_t bytes);
 MX_API mx_status mx_sampler_linear_combine_f32(

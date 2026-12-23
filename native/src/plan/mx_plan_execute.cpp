@@ -246,6 +246,19 @@ mx_status execute_ops_eager(mx_plan_t* plan) noexcept {
                         op.upsample2x.c, op.upsample2x.h, op.upsample2x.w);
                 }
                 break;
+            case PlanOpKind::VaeResShortcut:
+                st = mx::kernels::launch_vae_res_shortcut(
+                    stream,
+                    static_cast<const float*>(op.vae_res_shortcut.x->ptr),
+                    static_cast<float*>(op.vae_res_shortcut.y->ptr),
+                    op.vae_res_shortcut.mode,
+                    op.vae_res_shortcut.c_in,
+                    op.vae_res_shortcut.c_out,
+                    op.vae_res_shortcut.h_in,
+                    op.vae_res_shortcut.w_in,
+                    op.vae_res_shortcut.factor_s,
+                    op.vae_res_shortcut.factor_t);
+                break;
             case PlanOpKind::VaeAttn: {
                 if (op.attn_use_gemm) {
                     const int32_t c = op.vae_attn.c;

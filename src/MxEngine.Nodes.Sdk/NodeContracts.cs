@@ -542,20 +542,44 @@ public sealed class NodeExecutionContext
     /// <summary>Reads a required strongly-typed input port value.</summary>
     public T GetInput<T>(string name)
     {
-        if (!_inputs.TryGetValue(name, out object? val) || val is not T typed)
+        if (TryGetInput<T>(name, out T typed))
         {
-            throw new InvalidOperationException($"Missing or invalid input port '{name}' (expected {typeof(T).Name}).");
+            return typed;
         }
-        return typed;
+        throw new InvalidOperationException($"Missing or invalid input port '{name}' (expected {typeof(T).Name}).");
     }
 
     /// <summary>Attempts to read an optional strongly-typed input port value.</summary>
     public bool TryGetInput<T>(string name, out T value)
     {
-        if (_inputs.TryGetValue(name, out object? val) && val is T typed)
+        if (_inputs.TryGetValue(name, out object? val) && val is not null)
         {
-            value = typed;
-            return true;
+            if (val is T typed)
+            {
+                value = typed;
+                return true;
+            }
+            // Safe numeric coercion for JSON/IPC scalar round-trips (e.g. int 2 -> float 2.0f, int -> long, double -> float)
+            if (typeof(T) == typeof(float) && val is int or long or double or decimal)
+            {
+                value = (T)(object)Convert.ToSingle(val, System.Globalization.CultureInfo.InvariantCulture);
+                return true;
+            }
+            if (typeof(T) == typeof(double) && val is int or long or float or decimal)
+            {
+                value = (T)(object)Convert.ToDouble(val, System.Globalization.CultureInfo.InvariantCulture);
+                return true;
+            }
+            if (typeof(T) == typeof(long) && val is int iVal)
+            {
+                value = (T)(object)(long)iVal;
+                return true;
+            }
+            if (typeof(T) == typeof(int) && val is long lVal && lVal is >= int.MinValue and <= int.MaxValue)
+            {
+                value = (T)(object)(int)lVal;
+                return true;
+            }
         }
         value = default!;
         return false;

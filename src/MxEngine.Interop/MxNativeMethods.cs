@@ -643,6 +643,10 @@ public static partial class MxNativeMethods
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
     private static partial MxStatus NativePlanAddQuantFp8(MxPlanHandle plan, in MxQuantFp8Desc desc);
 
+    [LibraryImport(LibraryName, EntryPoint = "mx_plan_add_vae_res_shortcut")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativePlanAddVaeResShortcut(MxPlanHandle plan, in MxVaeResShortcutDesc desc);
+
     [LibraryImport(LibraryName, EntryPoint = "mx_buf_memset_zero_async")]
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
     private static partial MxStatus NativeBufMemsetZeroAsync(MxContextHandle context, IntPtr dstDevice, ulong bytes);
@@ -993,6 +997,10 @@ public static partial class MxNativeMethods
     /// <summary>Appends a dynamic BF16→FP8 E4M3FN absmax quantization op (Audit G02).</summary>
     public static MxStatus PlanAddQuantFp8(MxPlanHandle plan, in MxQuantFp8Desc desc) =>
         NativePlanAddQuantFp8(plan, in desc);
+
+    /// <summary>Appends a Wan 2.2 / Qwen-Image 2.1 residual VAE stage shortcut op (AvgDown2D or DupUp2D).</summary>
+    public static MxStatus PlanAddVaeResShortcut(MxPlanHandle plan, in MxVaeResShortcutDesc desc) =>
+        NativePlanAddVaeResShortcut(plan, in desc);
 
     /// <summary>Zero-fills a GPU device buffer asynchronously on the compute stream with zero host allocation (Audit G04).</summary>
     public static MxStatus BufMemsetZeroAsync(MxContextHandle context, IntPtr dstDevice, ulong bytes) =>

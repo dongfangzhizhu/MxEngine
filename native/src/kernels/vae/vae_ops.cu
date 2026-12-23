@@ -139,6 +139,54 @@ __global__ __launch_bounds__(256) void groupnorm_nchw_kernel(
     }
 }
 
+// Channel-wise spatial RMSNorm (Wan 2.1 / Qwen-Image 2.1 VAE RMS_norm):
+// One block (128 threads) per spatial pixel p in [0, H*W).
+// y[c, p] = silu_if(x[c, p] / sqrt(mean_c(x[:, p]^2) + eps) * weight[c] + bias[c])
+__global__ __launch_bounds__(128) void rmsnorm_nchw_kernel(
+    const float* __restrict__ x,
+    const float* __restrict__ weight,
+    const float* __restrict__ bias,
+    float* __restrict__ y,
+    int C,
+    int hw,
+    float eps,
+    int apply_silu) {
+    const int p = blockIdx.x;
+    if (p >= hw) return;
+
+    float sum_sq = 0.0f;
+    for (int c = threadIdx.x; c < C; c += 128) {
+        const float v = x[static_cast<size_t>(c) * hw + p];
+        sum_sq += v * v;
+    }
+    sum_sq = warp_sum(sum_sq);
+
+    __shared__ float s_sq[4];
+    const int lane = threadIdx.x & 31;
+    const int wid = threadIdx.x >> 5;
+    if (lane == 0) s_sq[wid] = sum_sq;
+    __syncthreads();
+
+    if (wid == 0) {
+        float tq = (lane < 4) ? s_sq[lane] : 0.0f;
+        tq = warp_sum(tq);
+        if (lane == 0) {
+            s_sq[0] = rsqrtf(tq / static_cast<float>(C) + eps);
+        }
+    }
+    __syncthreads();
+
+    const float inv_rms = s_sq[0];
+    for (int c = threadIdx.x; c < C; c += 128) {
+        const size_t idx = static_cast<size_t>(c) * hw + p;
+        float v = x[idx] * inv_rms * weight[c] + bias[c];
+        if (apply_silu) {
+            v = v / (1.0f + expf(-v));
+        }
+        y[idx] = v;
+    }
+}
+
 __global__ __launch_bounds__(256) void conv2d_nchw_kernel(
     const float* __restrict__ x,      // [C_in, H, W]
     const float* __restrict__ weight, // [C_out, C_in, K, K]
@@ -268,19 +316,26 @@ __global__ __launch_bounds__(256) void vae_spatial_attn_kernel(
     float m_i = -FLT_MAX;
     float l_i = 0.0f;
 
-    // Max C = 512 => 2 channels per thread in a 256-thread block
-    float q0 = (threadIdx.x < C) ? q[static_cast<size_t>(threadIdx.x) * S + sq] : 0.0f;
-    float q1 = (threadIdx.x + 256 < C) ? q[static_cast<size_t>(threadIdx.x + 256) * S + sq] : 0.0f;
-    float acc0 = 0.0f;
-    float acc1 = 0.0f;
+    // Support up to C = 2048 (8 channels/thread in a 256-thread block: covers FLUX 512, Qwen2.1 768/1152, etc.)
+    const int n_chunks = (C + 255) >> 8;
+    float q_reg[8];
+    float acc[8];
+#pragma unroll
+    for (int k_it = 0; k_it < 8; ++k_it) {
+        const int c = threadIdx.x + (k_it << 8);
+        q_reg[k_it] = (c < C) ? q[static_cast<size_t>(c) * S + sq] : 0.0f;
+        acc[k_it] = 0.0f;
+    }
 
     const int lane = threadIdx.x & 31;
     const int wid = threadIdx.x >> 5;
 
     for (int sk = 0; sk < S; ++sk) {
         float dot = 0.0f;
-        if (threadIdx.x < C) dot += q0 * k[static_cast<size_t>(threadIdx.x) * S + sk];
-        if (threadIdx.x + 256 < C) dot += q1 * k[static_cast<size_t>(threadIdx.x + 256) * S + sk];
+        for (int k_it = 0; k_it < n_chunks; ++k_it) {
+            const int c = threadIdx.x + (k_it << 8);
+            if (c < C) dot += q_reg[k_it] * k[static_cast<size_t>(c) * S + sk];
+        }
 
         dot = warp_sum(dot);
         if (lane == 0) s_partial[wid] = dot;
@@ -299,17 +354,80 @@ __global__ __launch_bounds__(256) void vae_spatial_attn_kernel(
         l_i = l_i * alpha + p;
         m_i = m_new;
 
-        if (threadIdx.x < C) {
-            acc0 = acc0 * alpha + p * v[static_cast<size_t>(threadIdx.x) * S + sk];
-        }
-        if (threadIdx.x + 256 < C) {
-            acc1 = acc1 * alpha + p * v[static_cast<size_t>(threadIdx.x + 256) * S + sk];
+        for (int k_it = 0; k_it < n_chunks; ++k_it) {
+            const int c = threadIdx.x + (k_it << 8);
+            if (c < C) {
+                acc[k_it] = acc[k_it] * alpha + p * v[static_cast<size_t>(c) * S + sk];
+            }
         }
     }
 
     const float inv_l = 1.0f / l_i;
-    if (threadIdx.x < C) out[static_cast<size_t>(threadIdx.x) * S + sq] = acc0 * inv_l;
-    if (threadIdx.x + 256 < C) out[static_cast<size_t>(threadIdx.x + 256) * S + sq] = acc1 * inv_l;
+    for (int k_it = 0; k_it < n_chunks; ++k_it) {
+        const int c = threadIdx.x + (k_it << 8);
+        if (c < C) out[static_cast<size_t>(c) * S + sq] = acc[k_it] * inv_l;
+    }
+}
+
+// Wan 2.2 / Qwen-Image 2.1 residual VAE stage shortcut (T=1 single-frame):
+// mode 0 = AvgDown2D: [c_in, h_in, w_in] -> [c_out, h_in/fs, w_in/fs]
+// mode 1 = DupUp2D:   [c_in, h_in, w_in] -> [c_out, h_in*fs, w_in*fs] (first_chunk keeps sub_t = factor_t - 1)
+__global__ __launch_bounds__(256) void vae_res_shortcut_kernel(
+    const float* __restrict__ x,
+    float* __restrict__ y,
+    int mode,
+    int c_in,
+    int c_out,
+    int h_in,
+    int w_in,
+    int factor_s,
+    int factor_t) {
+    const int h_out = (mode == 0) ? (h_in / factor_s) : (h_in * factor_s);
+    const int w_out = (mode == 0) ? (w_in / factor_s) : (w_in * factor_s);
+    const size_t out_hw = static_cast<size_t>(h_out) * w_out;
+    const size_t in_hw = static_cast<size_t>(h_in) * w_in;
+    const size_t total = static_cast<size_t>(c_out) * out_hw;
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+
+    const int oc = static_cast<int>(idx / out_hw);
+    const int rem = static_cast<int>(idx % out_hw);
+    const int oy = rem / w_out;
+    const int ox = rem % w_out;
+    const int fs2 = factor_s * factor_s;
+    const int factor = factor_t * fs2;
+
+    if (mode == 0) {
+        // AvgDown3D (T=1, causal pad_t = factor_t - 1 zeros before frame 0)
+        const int group_size = (c_in * factor) / c_out;
+        float sum = 0.0f;
+        const int base_flat = oc * group_size;
+        for (int g = 0; g < group_size; ++g) {
+            const int flat = base_flat + g;
+            const int ic = flat / factor;
+            const int r = flat % factor;
+            const int sub_t = r / fs2;
+            if (factor_t == 2 && sub_t == 0) {
+                continue; // zero-padded temporal slot
+            }
+            const int sr = r % fs2;
+            const int sy = sr / factor_s;
+            const int sx = sr % factor_s;
+            sum += x[static_cast<size_t>(ic) * in_hw + (oy * factor_s + sy) * w_in + (ox * factor_s + sx)];
+        }
+        y[idx] = sum / static_cast<float>(group_size);
+    } else {
+        // DupUp3D (T=1, first_chunk keeps sub_t = factor_t - 1)
+        const int repeats = (c_out * factor) / c_in;
+        const int ih = oy / factor_s;
+        const int sy = oy % factor_s;
+        const int iw = ox / factor_s;
+        const int sx = ox % factor_s;
+        const int sub_t = factor_t - 1;
+        const int flat = ((oc * factor_t + sub_t) * factor_s + sy) * factor_s + sx;
+        const int ic = flat / repeats;
+        y[idx] = x[static_cast<size_t>(ic) * in_hw + ih * w_in + iw];
+    }
 }
 
 __global__ __launch_bounds__(256) void im2col_nchw_k3p1_strip_kernel(
@@ -634,7 +752,19 @@ mx_status launch_groupnorm_nchw(
     int32_t num_groups,
     float eps,
     int32_t apply_silu) noexcept {
-    if (c <= 0 || h <= 0 || w <= 0 || num_groups <= 0 || (c % num_groups) != 0 || !x || !weight || !bias || !y) {
+    if (c <= 0 || h <= 0 || w <= 0 || num_groups < 0 || !x || !weight || !bias || !y) {
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    if (num_groups == 0) {
+        nvtxRangePushA(apply_silu ? "vae.rmsnorm_silu" : "vae.rmsnorm");
+        const int hw = h * w;
+        rmsnorm_nchw_kernel<<<static_cast<unsigned int>(hw), 128, 0, stream>>>(
+            x, weight, bias, y, c, hw, eps, apply_silu);
+        cudaError_t err = cudaGetLastError();
+        nvtxRangePop();
+        return mx::detail::map_cuda_error(err, "rmsnorm_nchw_kernel");
+    }
+    if ((c % num_groups) != 0) {
         return MX_ERR_INVALID_ARGUMENT;
     }
     nvtxRangePushA(apply_silu ? "vae.groupnorm_silu" : "vae.groupnorm");
@@ -712,7 +842,7 @@ mx_status launch_vae_spatial_attn(
     float* out,
     int32_t c,
     int32_t spatial_len) noexcept {
-    if (c <= 0 || c > 512 || spatial_len <= 0 || !q || !k || !v || !out) return MX_ERR_INVALID_ARGUMENT;
+    if (c <= 0 || c > 2048 || spatial_len <= 0 || !q || !k || !v || !out) return MX_ERR_INVALID_ARGUMENT;
     nvtxRangePushA("vae.spatial_attn");
     const float inv_sqrt_c = 1.0f / std::sqrt(static_cast<float>(c));
     vae_spatial_attn_kernel<<<static_cast<unsigned int>(spatial_len), 256, 0, stream>>>(
@@ -720,6 +850,39 @@ mx_status launch_vae_spatial_attn(
     cudaError_t err = cudaGetLastError();
     nvtxRangePop();
     return mx::detail::map_cuda_error(err, "vae_spatial_attn_kernel");
+}
+
+mx_status launch_vae_res_shortcut(
+    cudaStream_t stream,
+    const float* x,
+    float* y,
+    int32_t mode,
+    int32_t c_in,
+    int32_t c_out,
+    int32_t h_in,
+    int32_t w_in,
+    int32_t factor_s,
+    int32_t factor_t) noexcept {
+    if ((mode != 0 && mode != 1) || c_in <= 0 || c_out <= 0 || h_in <= 0 || w_in <= 0 ||
+        (factor_s != 1 && factor_s != 2) || (factor_t != 1 && factor_t != 2) || !x || !y) {
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    const int32_t factor = factor_t * factor_s * factor_s;
+    if (mode == 0 && ((h_in % factor_s) != 0 || (w_in % factor_s) != 0 || ((c_in * factor) % c_out) != 0)) {
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    if (mode == 1 && (((c_out * factor) % c_in) != 0)) {
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    const int32_t h_out = (mode == 0) ? (h_in / factor_s) : (h_in * factor_s);
+    const int32_t w_out = (mode == 0) ? (w_in / factor_s) : (w_in * factor_s);
+    const size_t total = static_cast<size_t>(c_out) * h_out * w_out;
+    nvtxRangePushA(mode == 0 ? "vae.avg_down_2d" : "vae.dup_up_2d");
+    const dim3 grid(static_cast<unsigned int>((total + 255) / 256));
+    vae_res_shortcut_kernel<<<grid, 256, 0, stream>>>(x, y, mode, c_in, c_out, h_in, w_in, factor_s, factor_t);
+    cudaError_t err = cudaGetLastError();
+    nvtxRangePop();
+    return mx::detail::map_cuda_error(err, "vae_res_shortcut_kernel");
 }
 
 mx_status launch_nchw_to_nhwc_rgb01(

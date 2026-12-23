@@ -99,6 +99,7 @@ enum class PlanOpKind : int32_t {
     TimeUnshuffle2x = 65,
     Fp8Gemm = 66,
     QuantFp8 = 67,
+    VaeResShortcut = 68,
 };
 
 struct CompiledPlanOp {
@@ -123,6 +124,7 @@ struct CompiledPlanOp {
     mx_conv2d_desc conv2d{};
     mx_upsample2x_desc upsample2x{};
     mx_vae_attn_desc vae_attn{};
+    mx_vae_res_shortcut_desc vae_res_shortcut{};
     mx_nchw_to_nhwc_desc nchw_to_nhwc{};
     mx_fwht256_quant_i8_desc fwht_qi8{};
     mx_fwht256_quant_i8_rmsnorm_desc fwht_qi8_rmsnorm{};

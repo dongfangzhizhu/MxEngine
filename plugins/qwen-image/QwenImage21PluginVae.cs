@@ -192,7 +192,7 @@ public sealed class QwenImage21PluginVaeHandle : IVaeHandle, IDisposable
             IGpuBuffer dIn = AllocF32(64L * h0 * w0);
             IGpuBuffer dOut = AllocF32(4L * h4 * w4);
             long maxElems = Math.Max(Math.Max(1152L * h2 * w2, 576L * h3 * w3), 288L * h4 * w4);
-            IGpuBuffer dCur = AllocF32(maxElems), dTmp1 = AllocF32(maxElems), dTmp2 = AllocF32(maxElems), dShort = AllocF32(maxElems);
+            IGpuBuffer dCur = AllocF32(maxElems), dTmp1 = AllocF32(maxElems), dTmp2 = AllocF32(maxElems), dShort = AllocF32(maxElems), dStageSkip = AllocF32(maxElems);
             IGpuBuffer dZeroBias = AllocF32(1152);
             gpu.ZeroBuffer(dZeroBias, 1152UL * sizeof(float));
 
@@ -200,8 +200,23 @@ public sealed class QwenImage21PluginVaeHandle : IVaeHandle, IDisposable
             using IGpuPlanBuilder pb = gpu.CreatePlanBuilder();
             void Conv(int seg, int ci, int co, int h, int ww, int k, int pad, IGpuBuffer x, string p, IGpuBuffer y) =>
                 pb.AddConv2d(x, w[$"{p}.weight"], w.TryGetValue($"{p}.bias", out IGpuBuffer? b) ? b : dZeroBias, y, ci, co, h, ww, k, pad, seg);
-            void Norm(int seg, int c, int h, int ww, IGpuBuffer x, string gk, IGpuBuffer y) =>
-                pb.AddGroupNorm(x, w[gk], dZeroBias, y, c, h, ww, (c % 32) == 0 ? 32 : ((c % 16) == 0 ? 16 : 8), applySilu: true, eps: 1e-6f, segmentId: seg);
+            void Norm(int seg, int c, int h, int ww, IGpuBuffer x, string gk, IGpuBuffer y, bool silu = true) =>
+                pb.AddGroupNorm(x, w[gk], dZeroBias, y, c, h, ww, numGroups: 0, applySilu: silu, eps: 1e-12f, segmentId: seg);
+            void MidAttn(int seg, int c, int h, int ww, string normKey, string qkvPrefix, string projPrefix)
+            {
+                if (!w.ContainsKey($"{qkvPrefix}.weight")) return;
+                int hw = h * ww;
+                IGpuBuffer dQkv = AllocF32(3L * c * hw);
+                ulong partBytes = (ulong)c * (ulong)hw * sizeof(float);
+                IGpuBuffer dQ = gpu.Slice(dQkv, 0, partBytes); owned.Add(dQ);
+                IGpuBuffer dK = gpu.Slice(dQkv, partBytes, partBytes); owned.Add(dK);
+                IGpuBuffer dV = gpu.Slice(dQkv, 2 * partBytes, partBytes); owned.Add(dV);
+                Norm(seg, c, h, ww, dCur, normKey, dTmp1, silu: false);
+                Conv(seg, c, 3 * c, h, ww, 1, 0, dTmp1, qkvPrefix, dQkv);
+                pb.AddVaeAttn(dQ, dK, dV, dTmp2, c, hw, seg);
+                Conv(seg, c, c, h, ww, 1, 0, dTmp2, projPrefix, dTmp1);
+                pb.AddResidual(dCur, dTmp1, dCur, (long)c * hw, seg, GpuDType.F32);
+            }
             void ResBlock(int seg, int ci, int co, int h, int ww, string comfyP, string diffP)
             {
                 string p = diff ? diffP : comfyP;
@@ -222,27 +237,39 @@ public sealed class QwenImage21PluginVaeHandle : IVaeHandle, IDisposable
             Conv(0, 64, 64, h0, w0, 1, 0, dIn, diff ? "post_quant_conv" : "conv2", dTmp1);
             Conv(0, 64, 1152, h0, w0, 3, 1, dTmp1, diff ? "decoder.conv_in" : "decoder.conv1", dCur);
             ResBlock(0, 1152, 1152, h0, w0, "decoder.middle.0", "decoder.mid_block.resnets.0");
+            MidAttn(0, 1152, h0, w0,
+                diff ? "decoder.mid_block.attentions.0.norm.gamma" : "decoder.middle.1.norm.gamma",
+                diff ? "decoder.mid_block.attentions.0.to_qkv" : "decoder.middle.1.to_qkv",
+                diff ? "decoder.mid_block.attentions.0.proj" : "decoder.middle.1.proj");
             ResBlock(0, 1152, 1152, h0, w0, "decoder.middle.2", "decoder.mid_block.resnets.1");
 
+            pb.AddVaeResShortcut(dCur, dStageSkip, mode: 1, 1152, 1152, h0, w0, factorS: 2, factorT: 2, segmentId: 1);
             ResBlock(1, 1152, 1152, h0, w0, "decoder.upsamples.0.upsamples.0", "decoder.up_blocks.0.resnets.0");
             ResBlock(1, 1152, 1152, h0, w0, "decoder.upsamples.0.upsamples.1", "decoder.up_blocks.0.resnets.1");
             ResBlock(1, 1152, 1152, h0, w0, "decoder.upsamples.0.upsamples.2", "decoder.up_blocks.0.resnets.2");
             Up(1, 1152, h0, w0, "decoder.upsamples.0.upsamples.3.resample.1", "decoder.up_blocks.0.upsampler.resample.1");
+            pb.AddResidual(dCur, dStageSkip, dCur, 1152L * h1 * w1, 1, GpuDType.F32);
 
+            pb.AddVaeResShortcut(dCur, dStageSkip, mode: 1, 1152, 1152, h1, w1, factorS: 2, factorT: 2, segmentId: 2);
             ResBlock(2, 1152, 1152, h1, w1, "decoder.upsamples.1.upsamples.0", "decoder.up_blocks.1.resnets.0");
             ResBlock(2, 1152, 1152, h1, w1, "decoder.upsamples.1.upsamples.1", "decoder.up_blocks.1.resnets.1");
             ResBlock(2, 1152, 1152, h1, w1, "decoder.upsamples.1.upsamples.2", "decoder.up_blocks.1.resnets.2");
             Up(2, 1152, h1, w1, "decoder.upsamples.1.upsamples.3.resample.1", "decoder.up_blocks.1.upsampler.resample.1");
+            pb.AddResidual(dCur, dStageSkip, dCur, 1152L * h2 * w2, 2, GpuDType.F32);
 
+            pb.AddVaeResShortcut(dCur, dStageSkip, mode: 1, 1152, 576, h2, w2, factorS: 2, factorT: 2, segmentId: 3);
             ResBlock(3, 1152, 576, h2, w2, "decoder.upsamples.2.upsamples.0", "decoder.up_blocks.2.resnets.0");
             ResBlock(3, 576, 576, h2, w2, "decoder.upsamples.2.upsamples.1", "decoder.up_blocks.2.resnets.1");
             ResBlock(3, 576, 576, h2, w2, "decoder.upsamples.2.upsamples.2", "decoder.up_blocks.2.resnets.2");
             Up(3, 576, h2, w2, "decoder.upsamples.2.upsamples.3.resample.1", "decoder.up_blocks.2.upsampler.resample.1");
+            pb.AddResidual(dCur, dStageSkip, dCur, 576L * h3 * w3, 3, GpuDType.F32);
 
+            pb.AddVaeResShortcut(dCur, dStageSkip, mode: 1, 576, 288, h3, w3, factorS: 2, factorT: 1, segmentId: 4);
             ResBlock(4, 576, 288, h3, w3, "decoder.upsamples.3.upsamples.0", "decoder.up_blocks.3.resnets.0");
             ResBlock(4, 288, 288, h3, w3, "decoder.upsamples.3.upsamples.1", "decoder.up_blocks.3.resnets.1");
             ResBlock(4, 288, 288, h3, w3, "decoder.upsamples.3.upsamples.2", "decoder.up_blocks.3.resnets.2");
             Up(4, 288, h3, w3, "decoder.upsamples.3.upsamples.3.resample.1", "decoder.up_blocks.3.upsampler.resample.1");
+            pb.AddResidual(dCur, dStageSkip, dCur, 288L * h4 * w4, 4, GpuDType.F32);
 
             ResBlock(5, 288, 144, h4, w4, "decoder.upsamples.4.upsamples.0", "decoder.up_blocks.4.resnets.0");
             ResBlock(5, 144, 144, h4, w4, "decoder.upsamples.4.upsamples.1", "decoder.up_blocks.4.resnets.1");
@@ -269,7 +296,7 @@ public sealed class QwenImage21PluginVaeHandle : IVaeHandle, IDisposable
             IGpuBuffer dIn = AllocF32(4L * h4 * w4);
             IGpuBuffer dOut = AllocF32(128L * h0 * w0);
             long maxElems = Math.Max(Math.Max(96L * h4 * w4, 192L * h3 * w3), Math.Max(384L * h2 * w2, 768L * h1 * w1));
-            IGpuBuffer dCur = AllocF32(maxElems), dTmp1 = AllocF32(maxElems), dTmp2 = AllocF32(maxElems), dShort = AllocF32(maxElems);
+            IGpuBuffer dCur = AllocF32(maxElems), dTmp1 = AllocF32(maxElems), dTmp2 = AllocF32(maxElems), dShort = AllocF32(maxElems), dStageSkip = AllocF32(maxElems);
             IGpuBuffer dZeroBias = AllocF32(1024);
             gpu.ZeroBuffer(dZeroBias, 1024UL * sizeof(float));
 
@@ -277,8 +304,23 @@ public sealed class QwenImage21PluginVaeHandle : IVaeHandle, IDisposable
             using IGpuPlanBuilder pb = gpu.CreatePlanBuilder();
             void Conv(int seg, int ci, int co, int h, int ww, int k, int pad, IGpuBuffer x, string p, IGpuBuffer y) =>
                 pb.AddConv2d(x, w[$"{p}.weight"], w.TryGetValue($"{p}.bias", out IGpuBuffer? b) ? b : dZeroBias, y, ci, co, h, ww, k, pad, seg);
-            void Norm(int seg, int c, int h, int ww, IGpuBuffer x, string gk, IGpuBuffer y) =>
-                pb.AddGroupNorm(x, w[gk], dZeroBias, y, c, h, ww, (c % 32) == 0 ? 32 : ((c % 16) == 0 ? 16 : 8), applySilu: true, eps: 1e-6f, segmentId: seg);
+            void Norm(int seg, int c, int h, int ww, IGpuBuffer x, string gk, IGpuBuffer y, bool silu = true) =>
+                pb.AddGroupNorm(x, w[gk], dZeroBias, y, c, h, ww, numGroups: 0, applySilu: silu, eps: 1e-12f, segmentId: seg);
+            void MidAttn(int seg, int c, int h, int ww, string normKey, string qkvPrefix, string projPrefix)
+            {
+                if (!w.ContainsKey($"{qkvPrefix}.weight")) return;
+                int hw = h * ww;
+                IGpuBuffer dQkv = AllocF32(3L * c * hw);
+                ulong partBytes = (ulong)c * (ulong)hw * sizeof(float);
+                IGpuBuffer dQ = gpu.Slice(dQkv, 0, partBytes); owned.Add(dQ);
+                IGpuBuffer dK = gpu.Slice(dQkv, partBytes, partBytes); owned.Add(dK);
+                IGpuBuffer dV = gpu.Slice(dQkv, 2 * partBytes, partBytes); owned.Add(dV);
+                Norm(seg, c, h, ww, dCur, normKey, dTmp1, silu: false);
+                Conv(seg, c, 3 * c, h, ww, 1, 0, dTmp1, qkvPrefix, dQkv);
+                pb.AddVaeAttn(dQ, dK, dV, dTmp2, c, hw, seg);
+                Conv(seg, c, c, h, ww, 1, 0, dTmp2, projPrefix, dTmp1);
+                pb.AddResidual(dCur, dTmp1, dCur, (long)c * hw, seg, GpuDType.F32);
+            }
             void ResBlock(int seg, int ci, int co, int h, int ww, string comfyP, string diffP)
             {
                 string p = diff ? diffP : comfyP;
@@ -302,25 +344,39 @@ public sealed class QwenImage21PluginVaeHandle : IVaeHandle, IDisposable
             }
 
             Conv(0, 4, 96, h4, w4, 3, 1, dIn, diff ? "encoder.conv_in" : "encoder.conv1", dCur);
+            pb.AddVaeResShortcut(dCur, dStageSkip, mode: 0, 96, 96, h4, w4, factorS: 2, factorT: 1, segmentId: 1);
             ResBlock(1, 96, 96, h4, w4, "encoder.downsamples.0.downsamples.0", "encoder.down_blocks.0.resnets.0");
             ResBlock(1, 96, 96, h4, w4, "encoder.downsamples.0.downsamples.1", "encoder.down_blocks.0.resnets.1");
             Down(1, 96, h4, w4, "encoder.downsamples.0.downsamples.2.resample.1", "encoder.down_blocks.0.downsampler.resample.1");
+            pb.AddResidual(dCur, dStageSkip, dCur, 96L * h3 * w3, 1, GpuDType.F32);
 
+            pb.AddVaeResShortcut(dCur, dStageSkip, mode: 0, 96, 192, h3, w3, factorS: 2, factorT: 2, segmentId: 2);
             ResBlock(2, 96, 192, h3, w3, "encoder.downsamples.1.downsamples.0", "encoder.down_blocks.1.resnets.0");
             ResBlock(2, 192, 192, h3, w3, "encoder.downsamples.1.downsamples.1", "encoder.down_blocks.1.resnets.1");
             Down(2, 192, h3, w3, "encoder.downsamples.1.downsamples.2.resample.1", "encoder.down_blocks.1.downsampler.resample.1");
+            pb.AddResidual(dCur, dStageSkip, dCur, 192L * h2 * w2, 2, GpuDType.F32);
 
+            pb.AddVaeResShortcut(dCur, dStageSkip, mode: 0, 192, 384, h2, w2, factorS: 2, factorT: 2, segmentId: 3);
             ResBlock(3, 192, 384, h2, w2, "encoder.downsamples.2.downsamples.0", "encoder.down_blocks.2.resnets.0");
             ResBlock(3, 384, 384, h2, w2, "encoder.downsamples.2.downsamples.1", "encoder.down_blocks.2.resnets.1");
             Down(3, 384, h2, w2, "encoder.downsamples.2.downsamples.2.resample.1", "encoder.down_blocks.2.downsampler.resample.1");
+            pb.AddResidual(dCur, dStageSkip, dCur, 384L * h1 * w1, 3, GpuDType.F32);
 
+            pb.AddVaeResShortcut(dCur, dStageSkip, mode: 0, 384, 768, h1, w1, factorS: 2, factorT: 2, segmentId: 4);
             ResBlock(4, 384, 768, h1, w1, "encoder.downsamples.3.downsamples.0", "encoder.down_blocks.3.resnets.0");
             ResBlock(4, 768, 768, h1, w1, "encoder.downsamples.3.downsamples.1", "encoder.down_blocks.3.resnets.1");
             Down(4, 768, h1, w1, "encoder.downsamples.3.downsamples.2.resample.1", "encoder.down_blocks.3.downsampler.resample.1");
+            pb.AddResidual(dCur, dStageSkip, dCur, 768L * h0 * w0, 4, GpuDType.F32);
 
+            pb.AddVaeResShortcut(dCur, dStageSkip, mode: 0, 768, 768, h0, w0, factorS: 1, factorT: 1, segmentId: 5);
             ResBlock(5, 768, 768, h0, w0, "encoder.downsamples.4.downsamples.0", "encoder.down_blocks.4.resnets.0");
             ResBlock(5, 768, 768, h0, w0, "encoder.downsamples.4.downsamples.1", "encoder.down_blocks.4.resnets.1");
+            pb.AddResidual(dCur, dStageSkip, dCur, 768L * h0 * w0, 5, GpuDType.F32);
             ResBlock(5, 768, 768, h0, w0, "encoder.middle.0", "encoder.mid_block.resnets.0");
+            MidAttn(5, 768, h0, w0,
+                diff ? "encoder.mid_block.attentions.0.norm.gamma" : "encoder.middle.1.norm.gamma",
+                diff ? "encoder.mid_block.attentions.0.to_qkv" : "encoder.middle.1.to_qkv",
+                diff ? "encoder.mid_block.attentions.0.proj" : "encoder.middle.1.proj");
             ResBlock(5, 768, 768, h0, w0, "encoder.middle.2", "encoder.mid_block.resnets.1");
             Norm(5, 768, h0, w0, dCur, diff ? "encoder.norm_out.gamma" : "encoder.head.0.gamma", dTmp1);
             Conv(5, 768, 128, h0, w0, 3, 1, dTmp1, diff ? "encoder.conv_out" : "encoder.head.2", dTmp2);

@@ -126,6 +126,7 @@ public sealed class QwenImage21VaeDecoderPlan : IDisposable
             IntPtr dTmp1 = AllocF32(maxElems);
             IntPtr dTmp2 = AllocF32(maxElems);
             IntPtr dShort = AllocF32(maxElems);
+            IntPtr dStageSkip = AllocF32(maxElems);
 
             IntPtr dZeroBias = AllocF32(1152);
             ConvRotPlanOps.Check(MxNativeMethods.CopySpanH2DAsync<float>(ctx, dZeroBias, new float[1152]), "H2D(ZeroBias)");
@@ -153,7 +154,7 @@ public sealed class QwenImage21VaeDecoderPlan : IDisposable
 
             void AddNorm(int seg, int c, int h, int w, IntPtr x, string gammaKey, IntPtr y, bool silu)
             {
-                int groups = (c % 32) == 0 ? 32 : ((c % 16) == 0 ? 16 : 8);
+                // Qwen-Image 2.1 / Wan 2.1 VAE uses channel-wise spatial RMS_norm (num_groups = 0).
                 var d = new MxGroupNormDesc
                 {
                     StructSize = (uint)Marshal.SizeOf<MxGroupNormDesc>(),
@@ -161,16 +162,16 @@ public sealed class QwenImage21VaeDecoderPlan : IDisposable
                     C = c,
                     H = h,
                     W = w,
-                    NumGroups = groups,
+                    NumGroups = 0,
                     ApplySilu = silu ? 1 : 0,
                     SegmentId = seg,
-                    Eps = 1e-6f,
+                    Eps = 1e-12f,
                     X = x,
                     Weight = weightsF32[gammaKey],
                     Bias = dZeroBias,
                     Y = y,
                 };
-                ConvRotPlanOps.Check(MxNativeMethods.PlanAddGroupNorm(plan, in d), $"qvae.gn({gammaKey})");
+                ConvRotPlanOps.Check(MxNativeMethods.PlanAddGroupNorm(plan, in d), $"qvae.rmsnorm({gammaKey})");
             }
 
             void AddRes(int seg, long count, IntPtr a, IntPtr b, IntPtr dst)
@@ -223,35 +224,82 @@ public sealed class QwenImage21VaeDecoderPlan : IDisposable
                 AddConv(seg, c, c, h * 2, w * 2, 3, 1, dTmp1, resamplePrefix, dCur);
             }
 
-            // Segment 0: conv2 (64->64 1x1) + decoder.conv1 (64->1152 3x3) + middle blocks
+            // Segment 0: conv2 (64->64 1x1) + decoder.conv1 (64->1152 3x3) + middle blocks (ResBlock + SelfAttn + ResBlock)
             AddConv(0, 64, 64, h0, w0, 1, 0, dLatentIn, "conv2", dTmp1);
             AddConv(0, 64, 1152, h0, w0, 3, 1, dTmp1, "decoder.conv1", dCur);
             AddResBlock(0, 1152, 1152, h0, w0, "decoder.middle.0");
+            if (weightsF32.ContainsKey("decoder.middle.1.to_qkv.weight"))
+            {
+                int midC = 1152, midHw = h0 * w0;
+                IntPtr dQkv = AllocF32(3L * midC * midHw);
+                AddNorm(0, midC, h0, w0, dCur, "decoder.middle.1.norm.gamma", dTmp1, silu: false);
+                AddConv(0, midC, 3 * midC, h0, w0, 1, 0, dTmp1, "decoder.middle.1.to_qkv", dQkv);
+                ulong strideBytes = (ulong)midC * (ulong)midHw * sizeof(float);
+                ConvRotPlanOps.Check(MxNativeMethods.BufSlice(ctx, dQkv, 0, strideBytes, out IntPtr dQ), "BufSlice(qvae.mid.q)");
+                ConvRotPlanOps.Check(MxNativeMethods.BufSlice(ctx, dQkv, strideBytes, strideBytes, out IntPtr dK), "BufSlice(qvae.mid.k)");
+                ConvRotPlanOps.Check(MxNativeMethods.BufSlice(ctx, dQkv, 2 * strideBytes, strideBytes, out IntPtr dV), "BufSlice(qvae.mid.v)");
+                owned.Add(dQ); owned.Add(dK); owned.Add(dV);
+                var attnDesc = new MxVaeAttnDesc
+                {
+                    StructSize = (uint)Marshal.SizeOf<MxVaeAttnDesc>(),
+                    AbiVersion = MxNativeMethods.ExpectedAbiVersion,
+                    C = midC,
+                    SpatialLen = midHw,
+                    SegmentId = 0,
+                    Q = dQ,
+                    K = dK,
+                    V = dV,
+                    Out = dTmp2,
+                };
+                ConvRotPlanOps.Check(MxNativeMethods.PlanAddVaeAttn(plan, in attnDesc), "qvae.mid_attn");
+                AddConv(0, midC, midC, h0, w0, 1, 0, dTmp2, "decoder.middle.1.proj", dTmp1);
+                AddRes(0, (long)midC * midHw, dCur, dTmp1, dCur);
+            }
             AddResBlock(0, 1152, 1152, h0, w0, "decoder.middle.2");
 
-            // Stage 0: 1152, upsample h0->h1
+            void AddDupUpShortcut(int seg, int cIn, int cOut, int hIn, int wIn, int fs, int ft)
+            {
+                var d = new MxVaeResShortcutDesc
+                {
+                    StructSize = (uint)Marshal.SizeOf<MxVaeResShortcutDesc>(),
+                    AbiVersion = MxNativeMethods.ExpectedAbiVersion,
+                    Mode = 1, CIn = cIn, COut = cOut, HIn = hIn, WIn = wIn, FactorS = fs, FactorT = ft, SegmentId = seg,
+                    X = dCur, Y = dStageSkip,
+                };
+                ConvRotPlanOps.Check(MxNativeMethods.PlanAddVaeResShortcut(plan, in d), $"qvae.dupup({cIn}->{cOut})");
+            }
+
+            // Stage 0 (is_residual=true): 1152 -> 1152, upsample h0->h1 (fs=2, ft=2)
+            AddDupUpShortcut(1, 1152, 1152, h0, w0, fs: 2, ft: 2);
             AddResBlock(1, 1152, 1152, h0, w0, "decoder.upsamples.0.upsamples.0");
             AddResBlock(1, 1152, 1152, h0, w0, "decoder.upsamples.0.upsamples.1");
             AddResBlock(1, 1152, 1152, h0, w0, "decoder.upsamples.0.upsamples.2");
             AddUpsample(1, 1152, h0, w0, "decoder.upsamples.0.upsamples.3.resample.1");
+            AddRes(1, (long)1152 * h1 * w1, dCur, dStageSkip, dCur);
 
-            // Stage 1: 1152, upsample h1->h2
+            // Stage 1 (is_residual=true): 1152 -> 1152, upsample h1->h2 (fs=2, ft=2)
+            AddDupUpShortcut(2, 1152, 1152, h1, w1, fs: 2, ft: 2);
             AddResBlock(2, 1152, 1152, h1, w1, "decoder.upsamples.1.upsamples.0");
             AddResBlock(2, 1152, 1152, h1, w1, "decoder.upsamples.1.upsamples.1");
             AddResBlock(2, 1152, 1152, h1, w1, "decoder.upsamples.1.upsamples.2");
             AddUpsample(2, 1152, h1, w1, "decoder.upsamples.1.upsamples.3.resample.1");
+            AddRes(2, (long)1152 * h2 * w2, dCur, dStageSkip, dCur);
 
-            // Stage 2: 1152->576, upsample h2->h3
+            // Stage 2 (is_residual=true): 1152 -> 576, upsample h2->h3 (fs=2, ft=2)
+            AddDupUpShortcut(3, 1152, 576, h2, w2, fs: 2, ft: 2);
             AddResBlock(3, 1152, 576, h2, w2, "decoder.upsamples.2.upsamples.0");
             AddResBlock(3, 576, 576, h2, w2, "decoder.upsamples.2.upsamples.1");
             AddResBlock(3, 576, 576, h2, w2, "decoder.upsamples.2.upsamples.2");
             AddUpsample(3, 576, h2, w2, "decoder.upsamples.2.upsamples.3.resample.1");
+            AddRes(3, (long)576 * h3 * w3, dCur, dStageSkip, dCur);
 
-            // Stage 3: 576->288, upsample h3->h4
+            // Stage 3 (is_residual=true): 576 -> 288, upsample h3->h4 (fs=2, ft=1)
+            AddDupUpShortcut(4, 576, 288, h3, w3, fs: 2, ft: 1);
             AddResBlock(4, 576, 288, h3, w3, "decoder.upsamples.3.upsamples.0");
             AddResBlock(4, 288, 288, h3, w3, "decoder.upsamples.3.upsamples.1");
             AddResBlock(4, 288, 288, h3, w3, "decoder.upsamples.3.upsamples.2");
             AddUpsample(4, 288, h3, w3, "decoder.upsamples.3.upsamples.3.resample.1");
+            AddRes(4, (long)288 * h4 * w4, dCur, dStageSkip, dCur);
 
             // Stage 4: 288->144 + head (144->4 RGBA)
             AddResBlock(5, 288, 144, h4, w4, "decoder.upsamples.4.upsamples.0");

@@ -21,7 +21,8 @@ MX_API mx_status mx_plan_add_vae_unpatchify(mx_plan plan, const mx_vae_unpatch_d
 MX_API mx_status mx_plan_add_groupnorm(mx_plan plan, const mx_groupnorm_desc* desc) {
     mx_status st = validate_plan_add(plan, desc, "mx_groupnorm_desc ABI mismatch");
     if (st != MX_STATUS_OK) return st;
-    if (desc->c <= 0 || desc->h <= 0 || desc->w <= 0 || desc->num_groups <= 0 || !desc->x || !desc->weight || !desc->bias || !desc->y) return MX_ERR_INVALID_ARGUMENT;
+    if (desc->c <= 0 || desc->h <= 0 || desc->w <= 0 || desc->num_groups < 0 || !desc->x || !desc->weight || !desc->bias || !desc->y) return MX_ERR_INVALID_ARGUMENT;
+    if (desc->num_groups > 0 && (desc->c % desc->num_groups) != 0) return MX_ERR_INVALID_ARGUMENT;
     CompiledPlanOp op{};
     op.kind = PlanOpKind::GroupNorm;
     op.segment_id = desc->segment_id;
@@ -498,6 +499,21 @@ MX_API mx_status mx_plan_add_quant_fp8(mx_plan plan, const mx_quant_fp8_desc* de
     op.kind = PlanOpKind::QuantFp8;
     op.segment_id = desc->segment_id;
     op.quant_fp8 = *desc;
+    plan->ops.push_back(op);
+    return MX_STATUS_OK;
+}
+
+MX_API mx_status mx_plan_add_vae_res_shortcut(mx_plan plan, const mx_vae_res_shortcut_desc* desc) {
+    mx_status st = validate_plan_add(plan, desc, "mx_vae_res_shortcut_desc abi mismatch");
+    if (st != MX_STATUS_OK) return st;
+    if ((desc->mode != 0 && desc->mode != 1) || desc->c_in <= 0 || desc->c_out <= 0 ||
+        desc->h_in <= 0 || desc->w_in <= 0 || (desc->factor_s != 1 && desc->factor_s != 2) ||
+        (desc->factor_t != 1 && desc->factor_t != 2) || !desc->x || !desc->y)
+        return MX_ERR_INVALID_ARGUMENT;
+    CompiledPlanOp op{};
+    op.kind = PlanOpKind::VaeResShortcut;
+    op.segment_id = desc->segment_id;
+    op.vae_res_shortcut = *desc;
     plan->ops.push_back(op);
     return MX_STATUS_OK;
 }

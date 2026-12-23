@@ -1155,17 +1155,34 @@ public static class Program
                             {
                                 throw new KeyNotFoundException($"Node '{typeId}' not found in sandboxed plugin '{pluginId}'.");
                             }
+                            NodeBase node = factory();
+                            var portTypes = new Dictionary<string, string>(StringComparer.Ordinal);
+                            foreach (PortDescriptor pd in node.Descriptor.Inputs)
+                            {
+                                portTypes[pd.Name] = pd.PortType;
+                            }
                             var inputs = new Dictionary<string, object?>(StringComparer.Ordinal);
                             if (req["inputs"] is JsonObject inObj)
                             {
                                 foreach (KeyValuePair<string, JsonNode?> kv in inObj)
                                 {
-                                    inputs[kv.Key] = SandboxPayloadCodec.DeserializeValue(
+                                    object? val = SandboxPayloadCodec.DeserializeValue(
                                         kv.Value,
                                         hid => handleTable.TryGetValue(hid, out object? obj) ? obj : null);
+                                    if (val is not null && portTypes.TryGetValue(kv.Key, out string? pt))
+                                    {
+                                        if (string.Equals(pt, "FLOAT", StringComparison.OrdinalIgnoreCase) && val is IConvertible cf)
+                                            val = Convert.ToSingle(cf, System.Globalization.CultureInfo.InvariantCulture);
+                                        else if (string.Equals(pt, "INT", StringComparison.OrdinalIgnoreCase) && val is IConvertible ci && val is not long)
+                                            val = Convert.ToInt32(ci, System.Globalization.CultureInfo.InvariantCulture);
+                                        else if (string.Equals(pt, "BOOL", StringComparison.OrdinalIgnoreCase) && val is IConvertible cb)
+                                            val = Convert.ToBoolean(cb, System.Globalization.CultureInfo.InvariantCulture);
+                                        else if (string.Equals(pt, "STRING", StringComparison.OrdinalIgnoreCase) && val is not string)
+                                            val = Convert.ToString(val, System.Globalization.CultureInfo.InvariantCulture);
+                                    }
+                                    inputs[kv.Key] = val;
                                 }
                             }
-                            NodeBase node = factory();
                             IReadOnlyDictionary<string, object?> outputs = node.Execute(
                                 new NodeExecutionContext(inputs, resolvedServices));
                             var outObj = new JsonObject();
