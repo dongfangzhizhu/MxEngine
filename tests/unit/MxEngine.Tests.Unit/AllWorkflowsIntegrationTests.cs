@@ -53,11 +53,12 @@ public sealed class AllWorkflowsIntegrationTests
         string pluginsRoot = Path.Combine(repoRoot, "plugins");
         Assert.True(Directory.Exists(pluginsRoot), $"Expected plugins dir at {pluginsRoot}");
 
-        // 1. Direct PluginHost load of all 6 plugins together
+        // 1. Direct PluginHost load of all 7 plugins together (incl. standalone non-built-in sd15-vae, Audit G03)
         using (PluginHost host = PluginHost.LoadFromDirectories([pluginsRoot]))
         {
-            Assert.Equal(6, host.Plugins.Count);
-            Assert.True(host.NodeFactories.Count >= 29, $"Expected >=29 plugin nodes, got {host.NodeFactories.Count}");
+            Assert.Equal(7, host.Plugins.Count);
+            Assert.True(host.NodeFactories.Count >= 30, $"Expected >=30 plugin nodes, got {host.NodeFactories.Count}");
+            Assert.Contains(host.Plugins, p => p.Manifest.PluginId == "com.mxengine.sd15-vae");
             // Verify conditional 'when' mappings coexist across families (ace-music + yue2; qwen-image + z-image)
             Assert.Contains(host.ComfyMappings.Values, m => m.ClassType == "CheckpointLoaderSimple" && m.TypeId == "ace_music.checkpoint_loader");
             Assert.Contains(host.ComfyMappings.Values, m => m.ClassType == "CheckpointLoaderSimple" && m.TypeId == "yue2.checkpoint_loader");
@@ -83,6 +84,7 @@ public sealed class AllWorkflowsIntegrationTests
         Assert.NotNull(resp.ComfyMappings);
         Assert.Contains(resp.Nodes!, n => n.TypeId == "ace_music.checkpoint_loader");
         Assert.Contains(resp.Nodes!, n => n.TypeId == "z_image.unet_loader");
+        Assert.Contains(resp.Nodes!, n => n.TypeId == "sd15.vae_loader");
         Assert.Contains(resp.Nodes!, n => n.TypeId == "z_image_controlnet.patch_loader");
         Assert.Contains(resp.Nodes!, n => n.TypeId == "z_image_nunchaku.dit_loader");
         Assert.Contains(resp.Nodes!, n => n.TypeId == "qwen_image.unet_loader");
