@@ -117,6 +117,7 @@ public sealed class MxHttpServer : IDisposable
     private readonly ServerSecurityOptions _security;
     private readonly ServerRateLimiter _rateLimiter;
     private readonly ServerRateLimiter.StreamTicketStore _streamTickets = new();
+    private readonly AuthSessionStore _sessions = new();
     private readonly HttpListener _listener = new();
     private readonly CancellationTokenSource _cts = new();
     private readonly SemaphoreSlim _catalogCacheLock = new(1, 1);
@@ -246,10 +247,34 @@ public sealed class MxHttpServer : IDisposable
                 return;
             }
 
-            // Audit P1-05, D14, E02:
-            // - Standard API routes require Header-Only API key (Authorization: Bearer or X-API-Key; ?api_key= ALWAYS rejected!)
+            // Audit G06: public auth status check (never leaks secrets; lets WebUI show accurate lock badge)
+            if (method == "GET" && path == "/api/v1/auth/status")
+            {
+                bool authReq = !string.IsNullOrEmpty(_security.ApiKey);
+                bool authed = !authReq ||
+                    ServerRateLimiter.IsAuthorized(_security.ApiKey, ctx.Request.Headers["Authorization"], ctx.Request.Headers["X-API-Key"]) ||
+                    _sessions.IsValid(ExtractSessionCookie(ctx.Request));
+                await WriteJsonAsync(ctx.Response, 200, new { auth_required = authReq, authenticated = authed }, ct).ConfigureAwait(false);
+                return;
+            }
+
+            // Audit G06: logout revokes the HttpOnly session cookie even if already expired
+            if (method == "POST" && path == "/api/v1/auth/logout")
+            {
+                string? sid = ExtractSessionCookie(ctx.Request);
+                if (!string.IsNullOrEmpty(sid)) _sessions.Revoke(sid);
+                string secureAttr = ctx.Request.IsSecureConnection ? "; Secure" : string.Empty;
+                ctx.Response.Headers.Add("Set-Cookie", $"mx_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0{secureAttr}");
+                await WriteJsonAsync(ctx.Response, 200, new { logged_out = true }, ct).ConfigureAwait(false);
+                return;
+            }
+
+            // Audit P1-05, D14, E02, G06:
+            // - Standard API routes accept Header-Only API key (Authorization: Bearer or X-API-Key) OR a server-issued
+            //   HttpOnly; SameSite=Strict session cookie (mx_session) created via POST /api/v1/auth/session.
+            //   Query-string ?api_key= is ALWAYS rejected!
             // - Browser streaming endpoints (/ws, /api/v1/events) ALSO accept a short-lived single-use ?ticket=
-            //   issued by POST /api/v1/auth/stream-ticket so browser WebSocket/EventSource work with --api-key enabled!
+            //   issued by POST /api/v1/auth/stream-ticket.
             bool isStreamingRoute = method == "GET" && path is "/ws" or "/api/v1/events";
             bool isProtectedRoute = path.StartsWith("/api/", StringComparison.Ordinal) ||
                 path is "/prompt" or "/queue" or "/history" or "/object_info" or "/ws" ||
@@ -262,9 +287,11 @@ public sealed class MxHttpServer : IDisposable
                     _security.ApiKey,
                     ctx.Request.Headers["Authorization"],
                     ctx.Request.Headers["X-API-Key"]);
-                bool ticketAuthed = !headerAuthed && isStreamingRoute &&
+                bool sessionAuthed = !headerAuthed &&
+                    (string.IsNullOrEmpty(_security.ApiKey) || _sessions.IsValid(ExtractSessionCookie(ctx.Request)));
+                bool ticketAuthed = !headerAuthed && !sessionAuthed && isStreamingRoute &&
                     _streamTickets.TryConsumeTicket(ctx.Request.QueryString["ticket"]);
-                if (!headerAuthed && !ticketAuthed)
+                if (!headerAuthed && !sessionAuthed && !ticketAuthed)
                 {
                     await WriteJsonAsync(
                         ctx.Response,
@@ -272,12 +299,44 @@ public sealed class MxHttpServer : IDisposable
                         new
                         {
                             error = isStreamingRoute
-                                ? "Unauthorized: provide Authorization/X-API-Key header or a single-use ?ticket= from POST /api/v1/auth/stream-ticket."
-                                : "Unauthorized: valid API key required via Authorization or X-API-Key header.",
+                                ? "Unauthorized: provide Authorization/X-API-Key header, an HttpOnly mx_session cookie, or a single-use ?ticket=."
+                                : "Unauthorized: valid API key header or HttpOnly mx_session cookie required.",
                         },
                         ct).ConfigureAwait(false);
                     return;
                 }
+            }
+
+            // Audit G06: exchange a one-time X-API-Key header for an XSS-safe HttpOnly; SameSite=Strict session cookie!
+            if (method == "POST" && path == "/api/v1/auth/session")
+            {
+                bool remember = false;
+                if (ctx.Request.HasEntityBody)
+                {
+                    using var sr = new StreamReader(ctx.Request.InputStream, Encoding.UTF8, leaveOpen: true);
+                    char[] buf = new char[4096];
+                    int nRead = await sr.ReadAsync(buf.AsMemory(0, buf.Length), ct).ConfigureAwait(false);
+                    string rawBody = new(buf, 0, nRead);
+                    if (!string.IsNullOrWhiteSpace(rawBody))
+                    {
+                        try
+                        {
+                            using JsonDocument doc = JsonDocument.Parse(rawBody);
+                            if (doc.RootElement.TryGetProperty("remember", out JsonElement remEl) && remEl.ValueKind == JsonValueKind.True)
+                            {
+                                remember = true;
+                            }
+                        }
+                        catch (JsonException) { }
+                    }
+                }
+                int ttlSeconds = remember ? 86400 : 1800;
+                string token = _sessions.CreateSession(TimeSpan.FromSeconds(ttlSeconds));
+                string secureAttr = ctx.Request.IsSecureConnection ? "; Secure" : string.Empty;
+                string maxAgeAttr = remember ? $"; Max-Age={ttlSeconds}" : string.Empty;
+                ctx.Response.Headers.Add("Set-Cookie", $"mx_session={token}; HttpOnly; SameSite=Strict; Path=/{maxAgeAttr}{secureAttr}");
+                await WriteJsonAsync(ctx.Response, 200, new { authenticated = true, expires_in_seconds = ttlSeconds }, ct).ConfigureAwait(false);
+                return;
             }
 
             // Audit E02: short-lived single-use stream ticket exchange for browser WebSocket (/ws) & SSE (/api/v1/events)
@@ -915,5 +974,79 @@ public sealed class MxHttpServer : IDisposable
         _queue.Dispose();
         _catalogCacheLock.Dispose();
         _cts.Dispose();
+    }
+
+    private static string? ExtractSessionCookie(HttpListenerRequest request)
+    {
+        string? rawCookie = request.Headers["Cookie"];
+        if (string.IsNullOrWhiteSpace(rawCookie)) return null;
+        foreach (string part in rawCookie.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            int eq = part.IndexOf('=');
+            if (eq > 0 && part[..eq].Trim().Equals("mx_session", StringComparison.Ordinal))
+            {
+                return part[(eq + 1)..].Trim();
+            }
+        }
+        return null;
+    }
+
+    private sealed class AuthSessionStore
+    {
+        private const int MaxSessions = 1024;
+        private readonly object _lock = new();
+        private readonly Dictionary<string, DateTimeOffset> _sessions = new(StringComparer.Ordinal);
+
+        public string CreateSession(TimeSpan ttl)
+        {
+            byte[] buf = System.Security.Cryptography.RandomNumberGenerator.GetBytes(32);
+            string token = Convert.ToHexString(buf).ToLowerInvariant();
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            lock (_lock)
+            {
+                PruneExpiredLocked(now);
+                if (_sessions.Count >= MaxSessions)
+                {
+                    string oldest = _sessions.OrderBy(static kv => kv.Value).First().Key;
+                    _sessions.Remove(oldest);
+                }
+                _sessions[token] = now.Add(ttl);
+            }
+            return token;
+        }
+
+        public bool IsValid(string? token)
+        {
+            if (string.IsNullOrWhiteSpace(token)) return false;
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            lock (_lock)
+            {
+                if (!_sessions.TryGetValue(token, out DateTimeOffset exp)) return false;
+                if (exp <= now)
+                {
+                    _sessions.Remove(token);
+                    return false;
+                }
+                return true;
+            }
+        }
+
+        public void Revoke(string token)
+        {
+            lock (_lock) _sessions.Remove(token);
+        }
+
+        private void PruneExpiredLocked(DateTimeOffset now)
+        {
+            List<string>? expired = null;
+            foreach (KeyValuePair<string, DateTimeOffset> kv in _sessions)
+            {
+                if (kv.Value <= now) (expired ??= []).Add(kv.Key);
+            }
+            if (expired is not null)
+            {
+                foreach (string k in expired) _sessions.Remove(k);
+            }
+        }
     }
 }

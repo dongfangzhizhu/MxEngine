@@ -79,20 +79,20 @@
 
     <div id="context-menu" class="context-menu" style="display:none"></div>
 
-    <!-- Audit F07: Built-in API Key Authentication Modal for --api-key protected servers -->
+    <!-- Audit F07, G06: Built-in API Key Authentication Modal exchanging key for HttpOnly; SameSite=Strict session cookie -->
     <div id="auth-modal" class="modal-backdrop" style="display:none" role="dialog" aria-modal="true" aria-labelledby="auth-modal-title">
         <div class="modal-card">
             <h3 id="auth-modal-title">🔑 Server API Key Authentication</h3>
-            <p class="modal-desc">This MxEngine server requires an API key (<code>X-API-Key</code>). Your key is exchanged for short-lived single-use stream tickets for live SSE/WebSocket progress.</p>
+            <p class="modal-desc">This MxEngine server requires an API key. Your key is exchanged once over <code>POST /api/v1/auth/session</code> for an XSS-safe <code>HttpOnly; SameSite=Strict</code> session cookie — never stored in browser Web Storage.</p>
             <label for="auth-api-key-input" class="modal-label">API Key</label>
             <input id="auth-api-key-input" type="password" class="modal-input" placeholder="Paste your --api-key value..." autocomplete="off">
             <label class="modal-checkbox">
-                <input id="auth-remember-key" type="checkbox" checked>
-                <span>Remember in this browser (<code>localStorage</code>); uncheck for current tab only (<code>sessionStorage</code>)</span>
+                <input id="auth-remember-key" type="checkbox">
+                <span>Keep <code>HttpOnly</code> session active for 24 hours (unchecked = browser session only, 30 min TTL)</span>
             </label>
             <div id="auth-modal-error" class="auth-err" style="display:none"></div>
             <div class="modal-actions">
-                <button id="btn-auth-clear" class="btn btn-sm" type="button">Clear Key</button>
+                <button id="btn-auth-clear" class="btn btn-sm" type="button">Sign Out</button>
                 <button id="btn-auth-cancel" class="btn btn-sm" type="button">Cancel</button>
                 <button id="btn-auth-submit" class="btn btn-primary btn-sm" type="button">Authenticate &amp; Reconnect</button>
             </div>

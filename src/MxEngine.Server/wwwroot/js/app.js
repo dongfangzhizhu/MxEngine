@@ -44,16 +44,9 @@ function registerDynamicNodes(entries) {
     }
 }
 
-function getStoredApiKey() {
-    return (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('mxengine_api_key'))
-        || (typeof localStorage !== 'undefined' && localStorage.getItem('mxengine_api_key'))
-        || '';
-}
-
-function getAuthHeaders(extra = {}) {
-    const key = getStoredApiKey();
-    return key ? { ...extra, 'X-API-Key': key } : { ...extra };
-}
+// Audit G06: NEVER persist API keys in browser Web Storage!
+// Authentication uses server-issued HttpOnly; SameSite=Strict session cookies (POST /api/v1/auth/session).
+let isSessionAuthenticated = false;
 
 function updateApiKeyButtonState(state = null) {
     const btn = document.getElementById('btn-api-key');
@@ -62,9 +55,9 @@ function updateApiKeyButtonState(state = null) {
     if (state === 'needed') {
         btn.classList.add('auth-needed');
         btn.textContent = '⚠ Auth Required';
-    } else if (getStoredApiKey()) {
+    } else if (isSessionAuthenticated) {
         btn.classList.add('authed');
-        btn.textContent = '🔒 API Key';
+        btn.textContent = '🔒 Authenticated';
     } else {
         btn.textContent = '🔑 API Key';
     }
@@ -75,7 +68,7 @@ function openAuthModal(reason = '') {
     const input = document.getElementById('auth-api-key-input');
     const errEl = document.getElementById('auth-modal-error');
     if (!modal || !input) return;
-    input.value = getStoredApiKey();
+    input.value = '';
     if (errEl) {
         errEl.textContent = reason;
         errEl.style.display = reason ? 'block' : 'none';
@@ -86,19 +79,32 @@ function openAuthModal(reason = '') {
 
 function closeAuthModal() {
     const modal = document.getElementById('auth-modal');
+    const input = document.getElementById('auth-api-key-input');
+    if (input) input.value = '';
     if (modal) modal.style.display = 'none';
 }
 
-// Audit F07: centralized authenticated fetch that injects X-API-Key on EVERY API call and opens
-// the login modal automatically if the server returns 401 Unauthorized.
+// Audit F07, G06: centralized authenticated fetch relying on HttpOnly SameSite=Strict cookie;
+// automatically prompts for API key if the server returns 401 Unauthorized.
 async function apiFetch(url, options = {}) {
-    const opts = { ...options, headers: getAuthHeaders(options.headers || {}) };
+    const opts = { ...options, credentials: 'same-origin' };
     const resp = await fetch(url, opts);
     if (resp.status === 401) {
+        isSessionAuthenticated = false;
         updateApiKeyButtonState('needed');
         openAuthModal('Authentication required (HTTP 401). Please enter the server --api-key.');
     }
     return resp;
+}
+
+async function refreshAuthStatus() {
+    try {
+        const r = await fetch('/api/v1/auth/status', { credentials: 'same-origin' });
+        if (!r.ok) return;
+        const st = await r.json();
+        isSessionAuthenticated = Boolean(st.authenticated);
+        updateApiKeyButtonState(st.auth_required && !st.authenticated ? 'needed' : null);
+    } catch { /* offline */ }
 }
 
 async function loadNodeCatalog() {
@@ -125,24 +131,13 @@ const runBtn = document.getElementById('btn-run');
 let activeWorkflowName = 'moss_8step_dmd';
 const runHistory = [];
 
-// Audit P3-01, E02: real-time SSE progress stream using single-use short-TTL stream ticket when --api-key is enabled
+// Audit P3-01, E02, G06: real-time SSE progress stream authenticated via HttpOnly SameSite=Strict session cookie
 let activeEventSource = null;
 async function connectProgressEvents() {
     if (typeof EventSource === 'undefined') return;
     try {
         activeEventSource?.close();
-        let eventsUrl = '/api/v1/events';
-        const authHeaders = getAuthHeaders();
-        if (authHeaders['X-API-Key']) {
-            const tr = await fetch('/api/v1/auth/stream-ticket', { method: 'POST', headers: authHeaders });
-            if (tr.ok) {
-                const td = await tr.json();
-                if (td && td.ticket) {
-                    eventsUrl = `/api/v1/events?ticket=${encodeURIComponent(td.ticket)}`;
-                }
-            }
-        }
-        activeEventSource = new EventSource(eventsUrl);
+        activeEventSource = new EventSource('/api/v1/events', { withCredentials: true });
         activeEventSource.addEventListener('progress', (e) => {
             try {
                 const evt = JSON.parse(e.data);
@@ -689,13 +684,13 @@ document.getElementById('file-import').addEventListener('change', async (e) => {
 
 document.getElementById('btn-api-key')?.addEventListener('click', () => openAuthModal());
 document.getElementById('btn-auth-cancel')?.addEventListener('click', () => closeAuthModal());
-document.getElementById('btn-auth-clear')?.addEventListener('click', () => {
-    try { sessionStorage.removeItem('mxengine_api_key'); } catch {}
-    try { localStorage.removeItem('mxengine_api_key'); } catch {}
-    const input = document.getElementById('auth-api-key-input');
-    if (input) input.value = '';
+document.getElementById('btn-auth-clear')?.addEventListener('click', async () => {
+    try {
+        await fetch('/api/v1/auth/logout', { method: 'POST', credentials: 'same-origin' });
+    } catch { /* ignore */ }
+    isSessionAuthenticated = false;
     updateApiKeyButtonState();
-    log('Cleared stored API key.');
+    log('Signed out and revoked HttpOnly session cookie.');
     closeAuthModal();
 });
 document.getElementById('btn-auth-submit')?.addEventListener('click', async () => {
@@ -708,32 +703,33 @@ document.getElementById('btn-auth-submit')?.addEventListener('click', async () =
         return;
     }
     try {
-        const probe = await fetch('/api/v1/auth/stream-ticket', {
+        const res = await fetch('/api/v1/auth/session', {
             method: 'POST',
-            headers: { 'X-API-Key': key },
+            credentials: 'same-origin',
+            headers: { 'X-API-Key': key, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ remember: Boolean(remember && remember.checked) }),
         });
-        if (probe.status === 401) {
+        if (res.status === 401) {
             if (errEl) { errEl.textContent = 'Invalid API key (HTTP 401 Unauthorized).'; errEl.style.display = 'block'; }
             return;
         }
-        try { sessionStorage.removeItem('mxengine_api_key'); } catch {}
-        try { localStorage.removeItem('mxengine_api_key'); } catch {}
-        if (remember && remember.checked) {
-            localStorage.setItem('mxengine_api_key', key);
-        } else {
-            sessionStorage.setItem('mxengine_api_key', key);
+        if (!res.ok) {
+            if (errEl) { errEl.textContent = `Authentication failed (HTTP ${res.status}).`; errEl.style.display = 'block'; }
+            return;
         }
+        isSessionAuthenticated = true;
         closeAuthModal();
         updateApiKeyButtonState();
         await connectProgressEvents();
         await loadNodeCatalog();
         renderPalette();
         await refreshSavedWorkflows();
-        log('Authenticated with server API key and reconnected live stream.');
+        log('Authenticated via HttpOnly; SameSite=Strict session cookie and reconnected live stream.');
     } catch (err) {
         if (errEl) { errEl.textContent = `Connection failed: ${err.message}`; errEl.style.display = 'block'; }
     }
 });
+refreshAuthStatus();
 
 document.getElementById('btn-restart').addEventListener('click', async () => {
     log('Restarting isolated GPU Worker...');

@@ -303,8 +303,39 @@ public sealed class ServerApiAndIpcTests
             Assert.NotNull(persistedHistory[promptId]);
             Assert.Equal("success", persistedHistory[promptId]!["status"]!["status_str"]!.GetValue<string>());
 
-            // Audit F07: verify WebUI static assets include the built-in API key authentication modal,
-            // toolbar button, and centralized apiFetch() helper (no F12 console hack required!).
+            // Audit G06: verify server-issued HttpOnly; SameSite=Strict session cookie flow (ZERO localStorage API key!)
+            var cookieJar = new System.Net.CookieContainer();
+            using var cookieHttp = new HttpClient(new SocketsHttpHandler { UseProxy = false, CookieContainer = cookieJar, UseCookies = true })
+            {
+                BaseAddress = new Uri(baseUrl2),
+            };
+            using (var loginReq = new HttpRequestMessage(HttpMethod.Post, "/api/v1/auth/session"))
+            {
+                loginReq.Headers.Add("X-API-Key", apiKey);
+                loginReq.Content = new StringContent("{\"remember\":false}", Encoding.UTF8, "application/json");
+                using HttpResponseMessage loginResp = await cookieHttp.SendAsync(loginReq);
+                Assert.Equal(HttpStatusCode.OK, loginResp.StatusCode);
+                string setCookie = string.Join(";", loginResp.Headers.GetValues("Set-Cookie"));
+                Assert.Contains("mx_session=", setCookie, StringComparison.Ordinal);
+                Assert.Contains("HttpOnly", setCookie, StringComparison.OrdinalIgnoreCase);
+                Assert.Contains("SameSite=Strict", setCookie, StringComparison.OrdinalIgnoreCase);
+            }
+            // Subsequent protected API call works with ZERO X-API-Key header using the HttpOnly cookie!
+            using (HttpResponseMessage cookieNodesResp = await cookieHttp.GetAsync("/api/v1/nodes"))
+            {
+                Assert.Equal(HttpStatusCode.OK, cookieNodesResp.StatusCode);
+            }
+            // Logout revokes the server-side session token immediately!
+            using (HttpResponseMessage logoutResp = await cookieHttp.PostAsync("/api/v1/auth/logout", new StringContent("")))
+            {
+                Assert.Equal(HttpStatusCode.OK, logoutResp.StatusCode);
+            }
+            using (HttpResponseMessage postLogoutResp = await cookieHttp.GetAsync("/api/v1/nodes"))
+            {
+                Assert.Equal(HttpStatusCode.Unauthorized, postLogoutResp.StatusCode);
+            }
+
+            // Audit F07, G06: verify WebUI static assets include the built-in auth modal and NEVER store API keys in localStorage/sessionStorage!
             string repoRoot = GpuTestSupport.FindRepoRoot()!;
             string webIndex = File.ReadAllText(Path.Combine(repoRoot, "src", "MxEngine.Server", "wwwroot", "index.html"));
             string webAppJs = File.ReadAllText(Path.Combine(repoRoot, "src", "MxEngine.Server", "wwwroot", "js", "app.js"));
@@ -313,7 +344,10 @@ public sealed class ServerApiAndIpcTests
             Assert.Contains("id=\"auth-api-key-input\"", webIndex, StringComparison.Ordinal);
             Assert.Contains("id=\"btn-auth-submit\"", webIndex, StringComparison.Ordinal);
             Assert.Contains("async function apiFetch(", webAppJs, StringComparison.Ordinal);
-            Assert.Contains("/api/v1/auth/stream-ticket", webAppJs, StringComparison.Ordinal);
+            Assert.Contains("/api/v1/auth/session", webAppJs, StringComparison.Ordinal);
+            Assert.DoesNotContain("localStorage", webAppJs, StringComparison.Ordinal);
+            Assert.DoesNotContain("mxengine_api_key", webAppJs, StringComparison.Ordinal);
+            Assert.DoesNotContain("localStorage", webIndex, StringComparison.Ordinal);
         }
         finally
         {
