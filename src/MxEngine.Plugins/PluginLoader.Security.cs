@@ -64,9 +64,53 @@ public static partial class PluginLoader
         return sb.ToString();
     }
 
+    // Standard DER prefix for SubjectPublicKeyInfo Ed25519 (OID 1.3.101.112)
+    private static readonly byte[] s_ed25519SpkiPrefix = [0x30, 0x2A, 0x30, 0x05, 0x06, 0x03, 0x2B, 0x65, 0x70, 0x03, 0x21, 0x00];
+
     /// <summary>
-    /// Verifies a Base64 plugin or license signature against an Ed25519 (RFC-8032 SPKI PEM or <c>ed25519:&lt;b64&gt;</c>),
-    /// ECDSA (P-256/P-384), or RSA-PSS (SHA-256) SubjectPublicKeyInfo PEM (Audit H08).
+    /// Optional audited native OS Ed25519 verifier delegate (bound by the host to OpenSSL 3 <c>EVP_PKEY_ED25519</c>
+    /// via <c>mx_crypto_ed25519_verify</c>; Audit I03 — ZERO hand-rolled elliptic-curve math!).
+    /// </summary>
+    public static Func<byte[], byte[], byte[], bool>? NativeEd25519Verifier { get; set; }
+
+    private static bool TryParseEd25519PublicKey(string keyText, out byte[] pub32)
+    {
+        pub32 = Array.Empty<byte>();
+        string trimmed = keyText.Trim();
+        if (trimmed.StartsWith("ed25519:", StringComparison.OrdinalIgnoreCase))
+        {
+            try
+            {
+                byte[] raw = Convert.FromBase64String(trimmed["ed25519:".Length..].Trim());
+                if (raw.Length == 32) { pub32 = raw; return true; }
+            }
+            catch (FormatException) { }
+            return false;
+        }
+        if (trimmed.Contains("BEGIN PUBLIC KEY", StringComparison.Ordinal))
+        {
+            string b64 = string.Concat(trimmed
+                .Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
+                .Where(static l => !l.StartsWith("-----", StringComparison.Ordinal)));
+            try
+            {
+                byte[] der = Convert.FromBase64String(b64);
+                if (der.Length == s_ed25519SpkiPrefix.Length + 32 &&
+                    der.AsSpan(0, s_ed25519SpkiPrefix.Length).SequenceEqual(s_ed25519SpkiPrefix))
+                {
+                    pub32 = der.AsSpan(s_ed25519SpkiPrefix.Length, 32).ToArray();
+                    return true;
+                }
+            }
+            catch (FormatException) { }
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Verifies a Base64 plugin or license signature using ONLY audited OS cryptography (Audit I03):
+    /// native OS OpenSSL 3 <c>EVP_PKEY_ED25519</c> (when configured), or .NET 8 BCL OS-backed
+    /// ECDSA (P-256/P-384, Windows CNG / OpenSSL 3) and RSA-PSS (SHA-256, Windows CNG / OpenSSL 3).
     /// </summary>
     public static bool VerifyPluginSignature(string payload, string base64Signature, string publicKeyPem)
     {
@@ -88,9 +132,11 @@ public static partial class PluginLoader
         }
 
         byte[] data = Encoding.UTF8.GetBytes(payload);
-        if (Ed25519Crypto.TryParsePublicKey(publicKeyPem, out byte[] ed25519Pub))
+        if (TryParseEd25519PublicKey(publicKeyPem, out byte[] ed25519Pub))
         {
-            return Ed25519Crypto.Verify(ed25519Pub, data, sigBytes);
+            return NativeEd25519Verifier is not null &&
+                   sigBytes.Length == 64 &&
+                   NativeEd25519Verifier(ed25519Pub, data, sigBytes);
         }
 
         try

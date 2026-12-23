@@ -432,4 +432,102 @@ public sealed partial class CudaGpuComputeService
         }
     }
 
+    /// <summary>
+    /// Production encrypted weight store (<c>.mxenc</c> / <c>MXENC001</c>) that streams ciphertext from disk directly into
+    /// native OS AEAD decryption (Windows CNG AES-256-GCM / Linux OpenSSL 3) → GPU VRAM → instant plaintext wipe,
+    /// ensuring decrypted weights NEVER touch disk or the .NET managed heap (Audit I03).
+    /// </summary>
+    private sealed class CudaEncryptedWeightStore : IGpuWeightStore
+    {
+        private readonly Dictionary<string, CudaGpuBuffer> _buffers;
+        private readonly Dictionary<string, GpuTensorInfo> _infos;
+        private bool _disposed;
+
+        private CudaEncryptedWeightStore(string fingerprint, Dictionary<string, CudaGpuBuffer> buffers, Dictionary<string, GpuTensorInfo> infos, ulong totalVram)
+        {
+            Fingerprint = fingerprint;
+            _buffers = buffers;
+            _infos = infos;
+            TotalVramBytes = totalVram;
+        }
+
+        public static CudaEncryptedWeightStore LoadFromMxEnc(
+            MxContextHandle ctx,
+            string filePath,
+            ReadOnlySpan<byte> key32,
+            Func<string, bool>? tensorFilter)
+        {
+            if (key32.Length != 32) throw new ArgumentException("Encrypted weight container requires a 32-byte key.", nameof(key32));
+            EncryptedWeightHeader header = EncryptedWeightContainer.ReadHeader(filePath);
+            int alg = string.Equals(header.Algorithm, "chacha20-poly1305", StringComparison.OrdinalIgnoreCase) ? 1 : 0;
+
+            var buffers = new Dictionary<string, CudaGpuBuffer>(StringComparer.Ordinal);
+            var infos = new Dictionary<string, GpuTensorInfo>(StringComparer.Ordinal);
+            ulong totalVram = 0;
+
+            try
+            {
+                using FileStream fs = File.OpenRead(filePath);
+                foreach (EncryptedTensorEntry entry in header.Tensors)
+                {
+                    if (tensorFilter is not null && !tensorFilter(entry.Name)) continue;
+                    ulong sizeBytes = checked((ulong)entry.ByteLength);
+                    Check(MxNativeMethods.BufAlloc(ctx, MxMemPool.Weight, sizeBytes, out IntPtr dPtr), $"BufAlloc(MxEnc:{entry.Name})");
+                    var gpuBuf = new CudaGpuBuffer(ctx, dPtr, sizeBytes, GpuMemoryPool.Weight, ownsHandle: true);
+                    buffers[entry.Name] = gpuBuf;
+
+                    byte[] cipher = new byte[checked((int)sizeBytes)];
+                    fs.Seek(header.DataBaseOffset + entry.CipherOffset, SeekOrigin.Begin);
+                    fs.ReadExactly(cipher);
+                    byte[] nonce = Convert.FromBase64String(entry.NonceBase64);
+                    byte[] tag = Convert.FromBase64String(entry.TagBase64);
+
+                    // Stream ciphertext straight into audited OS native AEAD decrypt -> VRAM -> SecureZeroMemory wipe!
+                    Check(MxNativeMethods.BufUploadEncryptedAead(ctx, dPtr, alg, cipher, key32, nonce, tag), $"BufUploadEncryptedAead({entry.Name})");
+
+                    infos[entry.Name] = new GpuTensorInfo(entry.Name, ParseDType(entry.DType), entry.Shape, sizeBytes);
+                    totalVram += sizeBytes;
+                }
+                return new CudaEncryptedWeightStore(header.Fingerprint, buffers, infos, totalVram);
+            }
+            catch
+            {
+                foreach (CudaGpuBuffer b in buffers.Values) b.Dispose();
+                throw;
+            }
+        }
+
+        private static GpuDType ParseDType(string dt) => dt.ToUpperInvariant() switch
+        {
+            "F32" => GpuDType.F32,
+            "F16" => GpuDType.F16,
+            "BF16" => GpuDType.Bf16,
+            "I8" => GpuDType.I8,
+            "U8" => GpuDType.U8,
+            "I32" => GpuDType.I32,
+            "I64" => GpuDType.I64,
+            "F8_E4M3" => GpuDType.Fp8E4M3,
+            "F8_E5M2" => GpuDType.Fp8E5M2,
+            _ => GpuDType.U8,
+        };
+
+        public string Fingerprint { get; }
+        public ulong TotalVramBytes { get; }
+        public IReadOnlyCollection<string> TensorNames => _buffers.Keys;
+        public bool HasWeight(string name) => _buffers.ContainsKey(name);
+        public IGpuBuffer GetWeight(string name) =>
+            _buffers.TryGetValue(name, out CudaGpuBuffer? b) ? b : throw new KeyNotFoundException($"Encrypted weight '{name}' not found.");
+        public GpuTensorInfo GetTensorInfo(string name) =>
+            _infos.TryGetValue(name, out GpuTensorInfo? info) ? info : throw new KeyNotFoundException($"Encrypted weight info '{name}' not found.");
+
+        public void Dispose()
+        {
+            if (_disposed) return;
+            _disposed = true;
+            foreach (CudaGpuBuffer b in _buffers.Values) b.Dispose();
+            _buffers.Clear();
+            _infos.Clear();
+        }
+    }
+
 }

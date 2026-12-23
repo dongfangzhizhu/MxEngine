@@ -1,5 +1,6 @@
 #include "mxengine/mx_abi.h"
 
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -871,9 +872,59 @@ int main() {
         mx_buf_free(ctx, dcu); mx_buf_free(ctx, dbu); mx_buf_free(ctx, dau);
         mx_buf_free(ctx, dc); mx_buf_free(ctx, ds); mx_buf_free(ctx, db); mx_buf_free(ctx, da);
 
-        std::printf("Fused W8A16 Blockwise FP8 + Unaligned Fallback + W4A16 AWQ/GPTQ (H04): w8=%s unaligned=%s w4=%s\n",
+        std::printf("Fused W8A16 Blockwise FP8 + Unaligned Fallback + W4A16 AWQ/GPTQ (H04/I01 MMA): w8=%s unaligned=%s w4=%s\n",
             w8_ok ? "PASSED" : "FAILED", unaligned_ok ? "PASSED" : "FAILED", w4_ok ? "PASSED" : "FAILED");
         if (!w8_ok || !unaligned_ok || !w4_ok) return fail("H04 fused quant GEMM", MX_ERR_INTERNAL_BUG);
+
+        // Audit I01: Measure real 4096x4096x4096 Tensor Core MMA TFLOPS on GPU!
+        constexpr int BM = 4096, BN = 4096, BK = 4096;
+        mx_buf dA4k = nullptr, dBfp8_4k = nullptr, dS_4k = nullptr, dC_4k = nullptr, dQw_4k = nullptr, dSc_4k = nullptr;
+        mx_buf_alloc(ctx, MX_POOL_ACTIVATION, static_cast<uint64_t>(BM) * BK * 2, &dA4k);
+        mx_buf_alloc(ctx, MX_POOL_WEIGHT, static_cast<uint64_t>(BN) * BK, &dBfp8_4k);
+        mx_buf_alloc(ctx, MX_POOL_WEIGHT, static_cast<uint64_t>(BN / 128) * (BK / 128) * sizeof(float), &dS_4k);
+        mx_buf_alloc(ctx, MX_POOL_ACTIVATION, static_cast<uint64_t>(BM) * BN * 2, &dC_4k);
+        mx_buf_alloc(ctx, MX_POOL_WEIGHT, static_cast<uint64_t>(BN) * (BK / 8) * sizeof(uint32_t), &dQw_4k);
+        mx_buf_alloc(ctx, MX_POOL_WEIGHT, static_cast<uint64_t>(BN) * (BK / 128) * 2, &dSc_4k);
+
+        mx_plan pW8 = nullptr, pW4 = nullptr;
+        mx_plan_create(ctx, &pW8);
+        mx_fused_w8a16_fp8_gemm_desc bW8{};
+        bW8.struct_size = sizeof(bW8); bW8.abi_version = MX_ABI_VERSION;
+        bW8.fp8_dtype = MX_DTYPE_FP8_E4M3; bW8.scale_mode = 3;
+        bW8.m = BM; bW8.n = BN; bW8.k = BK; bW8.alpha = 1.0f; bW8.beta = 0.0f;
+        bW8.a_bf16 = dA4k; bW8.b_fp8 = dBfp8_4k; bW8.b_scale_f32 = dS_4k; bW8.c_bf16 = dC_4k;
+        mx_plan_add_fused_w8a16_fp8_gemm(pW8, &bW8);
+        mx_plan_compile(pW8, 1);
+
+        mx_plan_create(ctx, &pW4);
+        mx_w4a16_gemm_desc bW4{};
+        bW4.struct_size = sizeof(bW4); bW4.abi_version = MX_ABI_VERSION;
+        bW4.format = 0; bW4.group_size = 128; bW4.m = BM; bW4.n = BN; bW4.k = BK;
+        bW4.a_bf16 = dA4k; bW4.qweight_u32 = dQw_4k; bW4.scales_bf16 = dSc_4k; bW4.c_bf16 = dC_4k;
+        mx_plan_add_w4a16_gemm(pW4, &bW4);
+        mx_plan_compile(pW4, 1);
+
+        for (int i = 0; i < 3; ++i) { mx_plan_run(pW8); mx_plan_run(pW4); }
+        mx_ctx_sync(ctx);
+        auto t0 = std::chrono::high_resolution_clock::now();
+        for (int i = 0; i < 20; ++i) mx_plan_run(pW8);
+        mx_ctx_sync(ctx);
+        auto t1 = std::chrono::high_resolution_clock::now();
+        for (int i = 0; i < 20; ++i) mx_plan_run(pW4);
+        mx_ctx_sync(ctx);
+        auto t2 = std::chrono::high_resolution_clock::now();
+
+        const double flops = 2.0 * BM * BN * BK;
+        const double ms_w8 = std::chrono::duration<double, std::milli>(t1 - t0).count() / 20.0;
+        const double ms_w4 = std::chrono::duration<double, std::milli>(t2 - t1).count() / 20.0;
+        const double tf_w8 = (flops / (ms_w8 * 1e-3)) / 1e12;
+        const double tf_w4 = (flops / (ms_w4 * 1e-3)) / 1e12;
+        std::printf("I01 Tensor Core MMA 4096^3: W8A16-Blockwise-FP8=%.3f ms (%.1f TFLOPS) | W4A16-AWQ=%.3f ms (%.1f TFLOPS)\n",
+            ms_w8, tf_w8, ms_w4, tf_w4);
+
+        mx_plan_destroy(pW4); mx_plan_destroy(pW8);
+        mx_buf_free(ctx, dSc_4k); mx_buf_free(ctx, dQw_4k); mx_buf_free(ctx, dC_4k);
+        mx_buf_free(ctx, dS_4k); mx_buf_free(ctx, dBfp8_4k); mx_buf_free(ctx, dA4k);
     }
 
     // 14) Audit H03 + H02: Dual-stream zero-host-block offload prefetch + Multi-GPU P2P/NCCL AllReduce
@@ -888,6 +939,7 @@ int main() {
         if ((st = mx_ctx_prefetch_h2d_async(ctx, d_b, h_src.data(), 1024 * sizeof(float))) != MX_STATUS_OK) return fail("prefetch b", st);
         if ((st = mx_ctx_compute_wait_h2d(ctx)) != MX_STATUS_OK) return fail("compute_wait_h2d", st);
         if ((st = mx_ctx_h2d_wait_compute(ctx)) != MX_STATUS_OK) return fail("h2d_wait_compute", st);
+        mx_ctx_sync(ctx);
 
         int32_t devs[2] = { 0, 0 };
         mx_comm comm = nullptr;

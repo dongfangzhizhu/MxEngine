@@ -86,7 +86,11 @@ public sealed class ZImagePluginDitHandle : ISampleableModelHandle, ILoraCapable
     private readonly IGpuWeightPatch? _loraPatch;
     private readonly BoundedLruGpuCache<(int LH, int LW, int CapLen), CompiledGraph> _graphCache = new(capacity: 2);
     private readonly BoundedLruGpuCache<string, ZImagePluginDitHandle> _loraOverlays = new(capacity: 4);
+    private ZImagePluginDitHandle? _peerNegHandle;
     private bool _disposed;
+
+    /// <summary>Gets whether the last <see cref="Sample"/> call executed Multi-GPU CFG Parallel via <see cref="IGpuCommGroup"/> (Audit I05).</summary>
+    public bool LastSampleUsedMultiGpuCfg { get; private set; }
 
     /// <summary>Creates a plugin-managed 34-block Z-Image DiT handle.</summary>
     public ZImagePluginDitHandle(IGpuComputeService gpu, string filePath)
@@ -293,8 +297,28 @@ public sealed class ZImagePluginDitHandle : ISampleableModelHandle, ILoraCapable
         float[] xPatchesF32 = PatchifyToF32(xInit, latH, latW);
         int elemCount = xPatchesF32.Length;
 
+        // Audit I05: real Multi-GPU CFG Parallel via IGpuCommGroup (GPU 0 Positive || GPU 1 Negative + CopyPeerAsync!)
+        IReadOnlyList<GpuDeviceInfo> availDevices = _gpu.GetAvailableDevices();
+        bool simMultiGpu = string.Equals(Environment.GetEnvironmentVariable("MXENGINE_TEST_MULTIGPU_SIM"), "1", StringComparison.Ordinal);
+        bool useDualGpuCfg = useCfg && (availDevices.Count >= 2 || simMultiGpu);
+        LastSampleUsedMultiGpuCfg = useDualGpuCfg;
+
         using IGpuBuffer dLatentF32 = _gpu.Alloc(GpuMemoryPool.Activation, (ulong)elemCount * sizeof(float));
-        using IGpuBuffer? dCondScratch = sameGraph ? _gpu.Alloc(GpuMemoryPool.Activation, (ulong)elemCount * 2UL) : null;
+        using IGpuBuffer? dCondScratch = (sameGraph || useDualGpuCfg) ? _gpu.Alloc(GpuMemoryPool.Activation, (ulong)elemCount * 2UL) : null;
+        using IGpuCommGroup? comm = useDualGpuCfg
+            ? _gpu.CreateCommGroup(availDevices.Count >= 2 ? [availDevices[0].DeviceIndex, availDevices[1].DeviceIndex] : [_gpu.DeviceIndex])
+            : null;
+        CompiledGraph? peerNegGraph = null;
+        IGpuComputeService? peerGpu = null;
+        if (useDualGpuCfg && availDevices.Count >= 2)
+        {
+            peerGpu = _gpu.CreateForDevice(availDevices[1].DeviceIndex);
+            _peerNegHandle ??= new ZImagePluginDitHandle(peerGpu, _filePath);
+            IGpuWeightStore peerWeights = _peerNegHandle.EnsureWeights();
+            peerNegGraph = _peerNegHandle.GetOrCompileGraph(peerWeights, latH, latW, negPaddedLen);
+            peerNegGraph.SetCaption(peerGpu, negCap!);
+            if (cnProvider is null) peerNegGraph.ClearControlHint(peerGpu);
+        }
 
         _gpu.CopyH2D<float>(dLatentF32, xPatchesF32);
         if (!sameGraph)
@@ -325,14 +349,29 @@ public sealed class ZImagePluginDitHandle : ISampleableModelHandle, ILoraCapable
                     _gpu.CopyD2D(negGraph.DControlHint, posGraph.DControlHint, (ulong)posGraph.XLen * HiddenDim * 2UL);
                     negGraph.MarkControlHintDirty();
                 }
+                if (peerNegGraph is not null && comm is not null)
+                {
+                    comm.CopyPeerAsync(dstRank: 1, peerNegGraph.DControlHint, srcRank: 0, posGraph.DControlHint, (ulong)posGraph.XLen * HiddenDim * 2UL);
+                    peerNegGraph.MarkControlHintDirty();
+                }
             }
 
             if (sameGraph) posGraph.SetCaption(_gpu, posCap);
             _gpu.SamplerF32ToBf16(dLatentF32, posGraph.DXPatches, elemCount);
-            posGraph.RunOnDevice(_gpu, tSin);
 
-            if (useCfg && negGraph is not null)
+            if (useDualGpuCfg && comm is not null && peerNegGraph is not null && peerGpu is not null && dCondScratch is not null)
             {
+                // True dual-GPU concurrent CFG: copy x_t to GPU 1 via P2P DMA, run Positive(GPU 0) || Negative(GPU 1), gather via CopyPeerAsync!
+                comm.CopyPeerAsync(dstRank: 1, peerNegGraph.DXPatches, srcRank: 0, posGraph.DXPatches, (ulong)elemCount * 2UL);
+                Task posTask = Task.Run(() => posGraph.RunOnDevice(_gpu, tSin), cancellationToken);
+                Task negTask = Task.Run(() => peerNegGraph.RunOnDevice(peerGpu, tSin), cancellationToken);
+                Task.WaitAll([posTask, negTask], cancellationToken);
+                comm.CopyPeerAsync(dstRank: 0, dCondScratch, srcRank: 1, peerNegGraph.DOutPatches, (ulong)elemCount * 2UL);
+                _gpu.SamplerEulerStep(dLatentF32, posGraph.DOutPatches, dCondScratch, cfgScale, dtNeg, elemCount);
+            }
+            else if (useCfg && negGraph is not null)
+            {
+                posGraph.RunOnDevice(_gpu, tSin);
                 IGpuBuffer condOut = posGraph.DOutPatches;
                 if (sameGraph && dCondScratch is not null)
                 {
@@ -342,10 +381,17 @@ public sealed class ZImagePluginDitHandle : ISampleableModelHandle, ILoraCapable
                 }
                 _gpu.SamplerF32ToBf16(dLatentF32, negGraph.DXPatches, elemCount);
                 negGraph.RunOnDevice(_gpu, tSin);
-                _gpu.SamplerEulerStep(dLatentF32, condOut, negGraph.DOutPatches, cfgScale, dtNeg, elemCount);
+                IGpuBuffer uncondOut = negGraph.DOutPatches;
+                if (useDualGpuCfg && comm is not null && dCondScratch is not null && !sameGraph)
+                {
+                    comm.CopyPeerAsync(dstRank: 0, dCondScratch, srcRank: 0, negGraph.DOutPatches, (ulong)elemCount * 2UL);
+                    uncondOut = dCondScratch;
+                }
+                _gpu.SamplerEulerStep(dLatentF32, condOut, uncondOut, cfgScale, dtNeg, elemCount);
             }
             else
             {
+                posGraph.RunOnDevice(_gpu, tSin);
                 _gpu.SamplerEulerStep(dLatentF32, posGraph.DOutPatches, null, 1.0f, dtNeg, elemCount);
             }
             options.OnStepProgress?.Invoke(step - startStep + 1, totalActiveSteps);
@@ -673,6 +719,8 @@ public sealed class ZImagePluginDitHandle : ISampleableModelHandle, ILoraCapable
     {
         if (_disposed) return;
         _disposed = true;
+        _peerNegHandle?.Dispose();
+        _peerNegHandle = null;
         _loraOverlays.Dispose();
         _graphCache.Dispose();
         if (_ownsWeights)

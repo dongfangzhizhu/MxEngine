@@ -1,213 +1,295 @@
 #include "core/mx_internal.hpp"
 
+#include <cuda_runtime.h>
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
 
 #if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
+#include <bcrypt.h>
+#else
+#include <dlfcn.h>
 #endif
 
 namespace {
 
-// Guaranteed compiler-resistant memory wipe so decrypted plaintext weights NEVER linger in host RAM (Audit H08)
+// Secure memory wipe that cannot be optimized out by compiler (Audit H08, I03).
 void secure_wipe(void* ptr, size_t len) noexcept {
     if (!ptr || len == 0) return;
 #if defined(_WIN32)
     SecureZeroMemory(ptr, len);
 #else
     volatile uint8_t* p = static_cast<volatile uint8_t*>(ptr);
-    while (len--) *p++ = 0;
+    for (size_t i = 0; i < len; ++i) p[i] = 0;
 #endif
 }
 
-// Self-contained RFC-8439 ChaCha20 + Poly1305 AEAD (zero external crypto dependency, AGENTS.md C-04)
-inline uint32_t rotl32(uint32_t v, int n) noexcept { return (v << n) | (v >> (32 - n)); }
-
-inline uint32_t load_le32(const uint8_t* p) noexcept {
-    return static_cast<uint32_t>(p[0]) |
-           (static_cast<uint32_t>(p[1]) << 8) |
-           (static_cast<uint32_t>(p[2]) << 16) |
-           (static_cast<uint32_t>(p[3]) << 24);
-}
-
-inline void store_le32(uint8_t* p, uint32_t v) noexcept {
-    p[0] = static_cast<uint8_t>(v & 0xFFu);
-    p[1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
-    p[2] = static_cast<uint8_t>((v >> 16) & 0xFFu);
-    p[3] = static_cast<uint8_t>((v >> 24) & 0xFFu);
-}
-
-inline void qr(uint32_t& a, uint32_t& b, uint32_t& c, uint32_t& d) noexcept {
-    a += b; d ^= a; d = rotl32(d, 16);
-    c += d; b ^= c; b = rotl32(b, 12);
-    a += b; d ^= a; d = rotl32(d, 8);
-    c += d; b ^= c; b = rotl32(b, 7);
-}
-
-void chacha20_block(const uint8_t key[32], uint32_t counter, const uint8_t nonce[12], uint8_t out[64]) noexcept {
-    uint32_t state[16] = {
-        0x61707865u, 0x3320646eu, 0x79622d32u, 0x6b206574u,
-        load_le32(key + 0),  load_le32(key + 4),  load_le32(key + 8),  load_le32(key + 12),
-        load_le32(key + 16), load_le32(key + 20), load_le32(key + 24), load_le32(key + 28),
-        counter, load_le32(nonce + 0), load_le32(nonce + 4), load_le32(nonce + 8)
-    };
-    uint32_t w[16];
-    std::memcpy(w, state, sizeof(w));
-    for (int i = 0; i < 10; ++i) {
-        qr(w[0], w[4], w[8],  w[12]);
-        qr(w[1], w[5], w[9],  w[13]);
-        qr(w[2], w[6], w[10], w[14]);
-        qr(w[3], w[7], w[11], w[15]);
-        qr(w[0], w[5], w[10], w[15]);
-        qr(w[1], w[6], w[11], w[12]);
-        qr(w[2], w[7], w[8],  w[13]);
-        qr(w[3], w[4], w[9],  w[14]);
-    }
-    for (int i = 0; i < 16; ++i) store_le32(out + i * 4, w[i] + state[i]);
-    secure_wipe(state, sizeof(state));
-    secure_wipe(w, sizeof(w));
-}
-
-// RFC-8439 Poly1305 (radix 2^26, portable 64-bit arithmetic)
-struct Poly1305State {
-    uint32_t r[5]{};
-    uint32_t h[5]{};
-    uint32_t pad[4]{};
+// ============================================================================
+// Audited OS Cryptography Dynamic Bindings (Audit I03 — ZERO hand-rolled crypto!)
+//   - Windows: FIPS-140-2 Windows CNG (bcrypt.dll) for AES-256-GCM;
+//              optional dynamic OpenSSL 3 / libsodium for ChaCha20-Poly1305 & Ed25519.
+//   - Linux:   System OpenSSL 3 (libcrypto.so.3) for AES-256-GCM,
+//              ChaCha20-Poly1305, and constant-time EVP_PKEY_ED25519.
+// ============================================================================
+struct OpenSslApi {
+    bool loaded = false;
+    void* (*evp_cipher_ctx_new)() = nullptr;
+    void  (*evp_cipher_ctx_free)(void*) = nullptr;
+    const void* (*evp_aes_256_gcm)() = nullptr;
+    const void* (*evp_chacha20_poly1305)() = nullptr;
+    int   (*evp_decrypt_init_ex)(void*, const void*, void*, const uint8_t*, const uint8_t*) = nullptr;
+    int   (*evp_cipher_ctx_ctrl)(void*, int, int, void*) = nullptr;
+    int   (*evp_decrypt_update)(void*, uint8_t*, int*, const uint8_t*, int) = nullptr;
+    int   (*evp_decrypt_final_ex)(void*, uint8_t*, int*) = nullptr;
+    void* (*evp_pkey_new_raw_pub)(int, void*, const uint8_t*, size_t) = nullptr;
+    void  (*evp_pkey_free)(void*) = nullptr;
+    void* (*evp_md_ctx_new)() = nullptr;
+    void  (*evp_md_ctx_free)(void*) = nullptr;
+    int   (*evp_digest_verify_init)(void*, void**, const void*, void*, void*) = nullptr;
+    int   (*evp_digest_verify)(void*, const uint8_t*, size_t, const uint8_t*, size_t) = nullptr;
+    void  (*openssl_cleanse)(void*, size_t) = nullptr;
 };
 
-void poly1305_init(Poly1305State& st, const uint8_t key32[32]) noexcept {
-    st.r[0] = (load_le32(key32 + 0)) & 0x3ffffffu;
-    st.r[1] = (load_le32(key32 + 3) >> 2) & 0x3ffff03u;
-    st.r[2] = (load_le32(key32 + 6) >> 4) & 0x3ffc0ffu;
-    st.r[3] = (load_le32(key32 + 9) >> 6) & 0x3f03fffu;
-    st.r[4] = (load_le32(key32 + 12) >> 8) & 0x00fffffu;
-    std::memset(st.h, 0, sizeof(st.h));
-    st.pad[0] = load_le32(key32 + 16);
-    st.pad[1] = load_le32(key32 + 20);
-    st.pad[2] = load_le32(key32 + 24);
-    st.pad[3] = load_le32(key32 + 28);
+static const OpenSslApi& get_openssl() noexcept {
+    static OpenSslApi api = []() {
+        OpenSslApi a{};
+#if defined(_WIN32)
+        HMODULE lib = LoadLibraryA("libcrypto-3-x64.dll");
+        if (!lib) lib = LoadLibraryA("libcrypto-3.dll");
+        auto sym = [&](const char* name) -> void* { return lib ? reinterpret_cast<void*>(GetProcAddress(lib, name)) : nullptr; };
+#else
+        void* lib = dlopen("libcrypto.so.3", RTLD_LAZY | RTLD_LOCAL);
+        if (!lib) lib = dlopen("libcrypto.so", RTLD_LAZY | RTLD_LOCAL);
+        auto sym = [&](const char* name) -> void* { return lib ? dlsym(lib, name) : nullptr; };
+#endif
+        if (!lib) return a;
+        a.evp_cipher_ctx_new = reinterpret_cast<void* (*)()>(sym("EVP_CIPHER_CTX_new"));
+        a.evp_cipher_ctx_free = reinterpret_cast<void (*)(void*)>(sym("EVP_CIPHER_CTX_free"));
+        a.evp_aes_256_gcm = reinterpret_cast<const void* (*)()>(sym("EVP_aes_256_gcm"));
+        a.evp_chacha20_poly1305 = reinterpret_cast<const void* (*)()>(sym("EVP_chacha20_poly1305"));
+        a.evp_decrypt_init_ex = reinterpret_cast<int (*)(void*, const void*, void*, const uint8_t*, const uint8_t*)>(sym("EVP_DecryptInit_ex"));
+        a.evp_cipher_ctx_ctrl = reinterpret_cast<int (*)(void*, int, int, void*)>(sym("EVP_CIPHER_CTX_ctrl"));
+        a.evp_decrypt_update = reinterpret_cast<int (*)(void*, uint8_t*, int*, const uint8_t*, int)>(sym("EVP_DecryptUpdate"));
+        a.evp_decrypt_final_ex = reinterpret_cast<int (*)(void*, uint8_t*, int*)>(sym("EVP_DecryptFinal_ex"));
+        a.evp_pkey_new_raw_pub = reinterpret_cast<void* (*)(int, void*, const uint8_t*, size_t)>(sym("EVP_PKEY_new_raw_public_key"));
+        a.evp_pkey_free = reinterpret_cast<void (*)(void*)>(sym("EVP_PKEY_free"));
+        a.evp_md_ctx_new = reinterpret_cast<void* (*)()>(sym("EVP_MD_CTX_new"));
+        a.evp_md_ctx_free = reinterpret_cast<void (*)(void*)>(sym("EVP_MD_CTX_free"));
+        a.evp_digest_verify_init = reinterpret_cast<int (*)(void*, void**, const void*, void*, void*)>(sym("EVP_DigestVerifyInit"));
+        a.evp_digest_verify = reinterpret_cast<int (*)(void*, const uint8_t*, size_t, const uint8_t*, size_t)>(sym("EVP_DigestVerify"));
+        a.openssl_cleanse = reinterpret_cast<void (*)(void*, size_t)>(sym("OPENSSL_cleanse"));
+        a.loaded = (a.evp_cipher_ctx_new && a.evp_cipher_ctx_free && a.evp_aes_256_gcm &&
+                    a.evp_decrypt_init_ex && a.evp_cipher_ctx_ctrl && a.evp_decrypt_update && a.evp_decrypt_final_ex);
+        return a;
+    }();
+    return api;
 }
 
-void poly1305_block(Poly1305State& st, const uint8_t* m, size_t len, bool is_final_partial) noexcept {
-    uint8_t tmp[16]{};
-    const uint8_t* src = m;
-    uint32_t hibit = 1u << 24;
-    if (len < 16) {
-        std::memcpy(tmp, m, len);
-        tmp[len] = 1;
-        src = tmp;
-        hibit = is_final_partial ? 0u : (1u << 24);
-    }
-
-    uint32_t h0 = st.h[0] + (load_le32(src + 0) & 0x3ffffffu);
-    uint32_t h1 = st.h[1] + ((load_le32(src + 3) >> 2) & 0x3ffffffu);
-    uint32_t h2 = st.h[2] + ((load_le32(src + 6) >> 4) & 0x3ffffffu);
-    uint32_t h3 = st.h[3] + ((load_le32(src + 9) >> 6) & 0x3ffffffu);
-    uint32_t h4 = st.h[4] + ((load_le32(src + 12) >> 8) | hibit);
-
-    uint32_t r0 = st.r[0], r1 = st.r[1], r2 = st.r[2], r3 = st.r[3], r4 = st.r[4];
-    uint32_t s1 = r1 * 5, s2 = r2 * 5, s3 = r3 * 5, s4 = r4 * 5;
-
-    uint64_t d0 = (uint64_t)h0 * r0 + (uint64_t)h1 * s4 + (uint64_t)h2 * s3 + (uint64_t)h3 * s2 + (uint64_t)h4 * s1;
-    uint64_t d1 = (uint64_t)h0 * r1 + (uint64_t)h1 * r0 + (uint64_t)h2 * s4 + (uint64_t)h3 * s3 + (uint64_t)h4 * s2;
-    uint64_t d2 = (uint64_t)h0 * r2 + (uint64_t)h1 * r1 + (uint64_t)h2 * r0 + (uint64_t)h3 * s4 + (uint64_t)h4 * s3;
-    uint64_t d3 = (uint64_t)h0 * r3 + (uint64_t)h1 * r2 + (uint64_t)h2 * r1 + (uint64_t)h3 * r0 + (uint64_t)h4 * s4;
-    uint64_t d4 = (uint64_t)h0 * r4 + (uint64_t)h1 * r3 + (uint64_t)h2 * r2 + (uint64_t)h3 * r1 + (uint64_t)h4 * r0;
-
-    uint32_t c = static_cast<uint32_t>(d0 >> 26); h0 = static_cast<uint32_t>(d0) & 0x3ffffffu;
-    d1 += c; c = static_cast<uint32_t>(d1 >> 26); h1 = static_cast<uint32_t>(d1) & 0x3ffffffu;
-    d2 += c; c = static_cast<uint32_t>(d2 >> 26); h2 = static_cast<uint32_t>(d2) & 0x3ffffffu;
-    d3 += c; c = static_cast<uint32_t>(d3 >> 26); h3 = static_cast<uint32_t>(d3) & 0x3ffffffu;
-    d4 += c; c = static_cast<uint32_t>(d4 >> 26); h4 = static_cast<uint32_t>(d4) & 0x3ffffffu;
-    h0 += c * 5; c = h0 >> 26; h0 &= 0x3ffffffu;
-    h1 += c;
-
-    st.h[0] = h0; st.h[1] = h1; st.h[2] = h2; st.h[3] = h3; st.h[4] = h4;
-}
-
-void poly1305_finish(Poly1305State& st, uint8_t tag[16]) noexcept {
-    uint32_t h0 = st.h[0], h1 = st.h[1], h2 = st.h[2], h3 = st.h[3], h4 = st.h[4];
-    uint32_t c = h1 >> 26; h1 &= 0x3ffffffu;
-    h2 += c; c = h2 >> 26; h2 &= 0x3ffffffu;
-    h3 += c; c = h3 >> 26; h3 &= 0x3ffffffu;
-    h4 += c; c = h4 >> 26; h4 &= 0x3ffffffu;
-    h0 += c * 5; c = h0 >> 26; h0 &= 0x3ffffffu;
-    h1 += c;
-
-    uint32_t g0 = h0 + 5; c = g0 >> 26; g0 &= 0x3ffffffu;
-    uint32_t g1 = h1 + c; c = g1 >> 26; g1 &= 0x3ffffffu;
-    uint32_t g2 = h2 + c; c = g2 >> 26; g2 &= 0x3ffffffu;
-    uint32_t g3 = h3 + c; c = g3 >> 26; g3 &= 0x3ffffffu;
-    uint32_t g4 = h4 + c - (1u << 26);
-
-    uint32_t mask = (g4 >> 31) - 1u;
-    g0 &= mask; g1 &= mask; g2 &= mask; g3 &= mask; g4 &= mask;
-    mask = ~mask;
-    h0 = (h0 & mask) | g0; h1 = (h1 & mask) | g1; h2 = (h2 & mask) | g2; h3 = (h3 & mask) | g3; h4 = (h4 & mask) | g4;
-
-    h0 = (h0) | (h1 << 26);
-    h1 = (h1 >> 6) | (h2 << 20);
-    h2 = (h2 >> 12) | (h3 << 14);
-    h3 = (h3 >> 18) | (h4 << 8);
-
-    uint64_t f = (uint64_t)h0 + st.pad[0]; h0 = static_cast<uint32_t>(f);
-    f = (uint64_t)h1 + st.pad[1] + (f >> 32); h1 = static_cast<uint32_t>(f);
-    f = (uint64_t)h2 + st.pad[2] + (f >> 32); h2 = static_cast<uint32_t>(f);
-    f = (uint64_t)h3 + st.pad[3] + (f >> 32); h3 = static_cast<uint32_t>(f);
-
-    store_le32(tag + 0, h0);
-    store_le32(tag + 4, h1);
-    store_le32(tag + 8, h2);
-    store_le32(tag + 12, h3);
-    secure_wipe(&st, sizeof(st));
-}
-
-bool verify_poly1305_aead_tag(
-    const uint8_t key[32],
-    const uint8_t nonce[12],
+#if defined(_WIN32)
+mx_status decrypt_aes256_gcm_cng_to_vram(
+    mx_ctx ctx,
+    mx_buf dst_device,
     const uint8_t* ciphertext,
-    uint64_t ct_len,
-    const uint8_t expected_tag[16]) noexcept
+    uint64_t bytes,
+    const uint8_t* key32,
+    const uint8_t* nonce12,
+    const uint8_t* tag16) noexcept
 {
-    uint8_t otk[64]{};
-    chacha20_block(key, 0u, nonce, otk);
-    Poly1305State poly{};
-    poly1305_init(poly, otk);
-    secure_wipe(otk, sizeof(otk));
-
-    // AAD is empty; stream ciphertext in 16-byte blocks with zero-padding to 16-byte boundary (RFC-8439 §2.8)
-    uint64_t off = 0;
-    while (off + 16 <= ct_len) {
-        poly1305_block(poly, ciphertext + off, 16, false);
-        off += 16;
+    BCRYPT_ALG_HANDLE alg = nullptr;
+    BCRYPT_KEY_HANDLE key = nullptr;
+    NTSTATUS nts = BCryptOpenAlgorithmProvider(&alg, BCRYPT_AES_ALGORITHM, nullptr, 0);
+    if (nts != 0) {
+        mx::detail::set_last_error("Windows CNG BCryptOpenAlgorithmProvider(AES) failed");
+        return MX_ERR_INTERNAL_BUG;
     }
-    if (off < ct_len) {
-        uint8_t padded[16]{};
-        std::memcpy(padded, ciphertext + off, static_cast<size_t>(ct_len - off));
-        poly1305_block(poly, padded, 16, false);
+    nts = BCryptSetProperty(
+        alg, BCRYPT_CHAINING_MODE,
+        reinterpret_cast<PUCHAR>(const_cast<wchar_t*>(BCRYPT_CHAIN_MODE_GCM)),
+        static_cast<ULONG>(sizeof(BCRYPT_CHAIN_MODE_GCM)), 0);
+    if (nts != 0) {
+        BCryptCloseAlgorithmProvider(alg, 0);
+        mx::detail::set_last_error("Windows CNG BCryptSetProperty(GCM) failed");
+        return MX_ERR_INTERNAL_BUG;
+    }
+    nts = BCryptGenerateSymmetricKey(alg, &key, nullptr, 0, const_cast<PUCHAR>(key32), 32, 0);
+    if (nts != 0) {
+        BCryptCloseAlgorithmProvider(alg, 0);
+        mx::detail::set_last_error("Windows CNG BCryptGenerateSymmetricKey failed");
+        return MX_ERR_INTERNAL_BUG;
     }
 
-    uint8_t lens[16]{}; // aad_len (8B LE = 0) || ct_len (8B LE)
-    for (int i = 0; i < 8; ++i) lens[8 + i] = static_cast<uint8_t>((ct_len >> (i * 8)) & 0xFFu);
-    poly1305_block(poly, lens, 16, false);
+    // Allocate non-pageable pinned plaintext staging buffer (never hits pagefile or .NET managed heap!)
+    void* pinned_plain = nullptr;
+    cudaError_t ce = cudaHostAlloc(&pinned_plain, static_cast<size_t>(bytes), cudaHostAllocDefault);
+    if (ce != cudaSuccess) {
+        BCryptDestroyKey(key);
+        BCryptCloseAlgorithmProvider(alg, 0);
+        return mx::detail::map_cuda_error(ce, "cudaHostAlloc(cng_aes_gcm)");
+    }
 
-    uint8_t actual_tag[16]{};
-    poly1305_finish(poly, actual_tag);
+    BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO auth{};
+    BCRYPT_INIT_AUTH_MODE_INFO(auth);
+    auth.pbNonce = const_cast<PUCHAR>(nonce12);
+    auth.cbNonce = 12;
+    auth.pbTag = const_cast<PUCHAR>(tag16);
+    auth.cbTag = 16;
 
-    uint8_t diff = 0;
-    for (int i = 0; i < 16; ++i) diff |= static_cast<uint8_t>(actual_tag[i] ^ expected_tag[i]);
-    secure_wipe(actual_tag, sizeof(actual_tag));
-    return diff == 0;
+    ULONG out_len = 0;
+    nts = BCryptDecrypt(
+        key,
+        const_cast<PUCHAR>(ciphertext),
+        static_cast<ULONG>(bytes),
+        &auth,
+        nullptr, 0,
+        static_cast<PUCHAR>(pinned_plain),
+        static_cast<ULONG>(bytes),
+        &out_len,
+        0);
+
+    BCryptDestroyKey(key);
+    BCryptCloseAlgorithmProvider(alg, 0);
+
+    if (nts != 0 || out_len != static_cast<ULONG>(bytes)) {
+        secure_wipe(pinned_plain, static_cast<size_t>(bytes));
+        cudaFreeHost(pinned_plain);
+        mx::detail::set_last_error("Windows CNG AES-256-GCM authentication tag verification failed (tampered or wrong key)");
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+
+    ce = cudaMemcpyAsync(dst_device->ptr, pinned_plain, static_cast<size_t>(bytes), cudaMemcpyHostToDevice, ctx->compute_stream);
+    cudaError_t se = (ce == cudaSuccess) ? cudaStreamSynchronize(ctx->compute_stream) : ce;
+    secure_wipe(pinned_plain, static_cast<size_t>(bytes));
+    cudaFreeHost(pinned_plain);
+    if (se != cudaSuccess) {
+        return mx::detail::map_cuda_error(se, "cudaMemcpyAsync(cng_aes_gcm)");
+    }
+    return MX_STATUS_OK;
+}
+#endif
+
+mx_status decrypt_openssl_aead_to_vram(
+    mx_ctx ctx,
+    mx_buf dst_device,
+    int32_t alg,
+    const uint8_t* ciphertext,
+    uint64_t bytes,
+    const uint8_t* key32,
+    const uint8_t* nonce12,
+    const uint8_t* tag16) noexcept
+{
+    const OpenSslApi& ssl = get_openssl();
+    if (!ssl.loaded) {
+        mx::detail::set_last_error("OpenSSL 3 libcrypto is not installed on this host");
+        return MX_ERR_UNSUPPORTED;
+    }
+    const void* cipher = (alg == 1) ? (ssl.evp_chacha20_poly1305 ? ssl.evp_chacha20_poly1305() : nullptr)
+                                    : ssl.evp_aes_256_gcm();
+    if (!cipher) {
+        mx::detail::set_last_error("Requested AEAD cipher is not supported by OpenSSL libcrypto");
+        return MX_ERR_UNSUPPORTED;
+    }
+
+    void* pinned_plain = nullptr;
+    cudaError_t ce = cudaHostAlloc(&pinned_plain, static_cast<size_t>(bytes), cudaHostAllocDefault);
+    if (ce != cudaSuccess) {
+        return mx::detail::map_cuda_error(ce, "cudaHostAlloc(openssl_aead)");
+    }
+
+    // OpenSSL EVP_CTRL_AEAD_SET_IVLEN = 0x9, EVP_CTRL_AEAD_SET_TAG = 0x11
+    constexpr int kEvpCtrlAeadSetIvlen = 0x9;
+    constexpr int kEvpCtrlAeadSetTag = 0x11;
+    void* evp = ssl.evp_cipher_ctx_new();
+    bool ok = false;
+    if (evp) {
+        int out_len = 0;
+        int fin_len = 0;
+        if (ssl.evp_decrypt_init_ex(evp, cipher, nullptr, nullptr, nullptr) == 1 &&
+            ssl.evp_cipher_ctx_ctrl(evp, kEvpCtrlAeadSetIvlen, 12, nullptr) == 1 &&
+            ssl.evp_decrypt_init_ex(evp, nullptr, nullptr, key32, nonce12) == 1)
+        {
+            uint64_t off = 0;
+            bool upd_ok = true;
+            while (off < bytes) {
+                int chunk = static_cast<int>(std::min<uint64_t>(bytes - off, 1ULL << 30));
+                int written = 0;
+                if (ssl.evp_decrypt_update(evp, static_cast<uint8_t*>(pinned_plain) + off, &written, ciphertext + off, chunk) != 1) {
+                    upd_ok = false;
+                    break;
+                }
+                off += static_cast<uint64_t>(chunk);
+                out_len += written;
+            }
+            if (upd_ok &&
+                ssl.evp_cipher_ctx_ctrl(evp, kEvpCtrlAeadSetTag, 16, const_cast<uint8_t*>(tag16)) == 1 &&
+                ssl.evp_decrypt_final_ex(evp, static_cast<uint8_t*>(pinned_plain) + off, &fin_len) == 1)
+            {
+                ok = true;
+            }
+        }
+        ssl.evp_cipher_ctx_free(evp);
+    }
+
+    if (!ok) {
+        if (ssl.openssl_cleanse) ssl.openssl_cleanse(pinned_plain, static_cast<size_t>(bytes));
+        else secure_wipe(pinned_plain, static_cast<size_t>(bytes));
+        cudaFreeHost(pinned_plain);
+        mx::detail::set_last_error("OpenSSL 3 AEAD authentication tag verification failed (tampered or wrong key)");
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+
+    ce = cudaMemcpyAsync(dst_device->ptr, pinned_plain, static_cast<size_t>(bytes), cudaMemcpyHostToDevice, ctx->compute_stream);
+    cudaError_t se = (ce == cudaSuccess) ? cudaStreamSynchronize(ctx->compute_stream) : ce;
+    if (ssl.openssl_cleanse) ssl.openssl_cleanse(pinned_plain, static_cast<size_t>(bytes));
+    else secure_wipe(pinned_plain, static_cast<size_t>(bytes));
+    cudaFreeHost(pinned_plain);
+    if (se != cudaSuccess) {
+        return mx::detail::map_cuda_error(se, "cudaMemcpyAsync(openssl_aead)");
+    }
+    return MX_STATUS_OK;
 }
 
 } // namespace
 
 extern "C" {
 
-// Audit H08: Authenticated ChaCha20-Poly1305 streaming weight decryptor.
-// Verifies Poly1305 tag first (constant-time), then decrypts in 4 MiB non-pageable pinned chunks
-// directly into GPU VRAM via cudaMemcpyAsync and immediately wipes every plaintext byte via SecureZeroMemory.
+MX_API mx_status mx_buf_upload_encrypted_aead(
+    mx_ctx ctx,
+    mx_buf dst_device,
+    int32_t alg,
+    const uint8_t* ciphertext,
+    uint64_t bytes,
+    const uint8_t* key32,
+    const uint8_t* nonce12,
+    const uint8_t* tag16)
+{
+    mx::detail::set_last_error("");
+    if (!ctx || !dst_device || !ciphertext || !key32 || !nonce12 || !tag16 || bytes == 0) {
+        mx::detail::set_last_error("invalid arguments to mx_buf_upload_encrypted_aead");
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    if (bytes > dst_device->size_bytes) {
+        mx::detail::set_last_error("encrypted payload exceeds destination GPU buffer size");
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    if (alg != 0 && alg != 1) {
+        mx::detail::set_last_error("mx_buf_upload_encrypted_aead supports alg=0 (AES-256-GCM) or alg=1 (ChaCha20-Poly1305)");
+        return MX_ERR_UNSUPPORTED;
+    }
+
+#if defined(_WIN32)
+    if (alg == 0) {
+        return decrypt_aes256_gcm_cng_to_vram(ctx, dst_device, ciphertext, bytes, key32, nonce12, tag16);
+    }
+    return decrypt_openssl_aead_to_vram(ctx, dst_device, alg, ciphertext, bytes, key32, nonce12, tag16);
+#else
+    return decrypt_openssl_aead_to_vram(ctx, dst_device, alg, ciphertext, bytes, key32, nonce12, tag16);
+#endif
+}
+
 MX_API mx_status mx_buf_upload_encrypted_chacha20(
     mx_ctx ctx,
     mx_buf dst_device,
@@ -217,67 +299,51 @@ MX_API mx_status mx_buf_upload_encrypted_chacha20(
     const uint8_t* nonce12,
     const uint8_t* tag16)
 {
+    return mx_buf_upload_encrypted_aead(ctx, dst_device, /*alg=1 ChaCha20-Poly1305*/ 1, ciphertext, bytes, key32, nonce12, tag16);
+}
+
+MX_API mx_status mx_crypto_ed25519_verify(
+    const uint8_t* pubkey32,
+    const uint8_t* msg,
+    uint64_t msg_len,
+    const uint8_t* sig64,
+    int32_t* out_valid)
+{
     mx::detail::set_last_error("");
-    if (!ctx || !dst_device || !ciphertext || !key32 || !nonce12 || !tag16 || bytes == 0) {
-        mx::detail::set_last_error("mx_buf_upload_encrypted_chacha20: invalid argument");
+    if (!pubkey32 || !sig64 || !out_valid || (msg_len > 0 && !msg)) {
+        mx::detail::set_last_error("invalid arguments to mx_crypto_ed25519_verify");
         return MX_ERR_INVALID_ARGUMENT;
     }
-    if (dst_device->owner != ctx || dst_device->pool == MX_POOL_PINNED_STAGING || bytes > dst_device->size_bytes) {
-        mx::detail::set_last_error("mx_buf_upload_encrypted_chacha20: destination buffer invalid or too small");
-        return MX_ERR_INVALID_ARGUMENT;
+    *out_valid = 0;
+
+    const OpenSslApi& ssl = get_openssl();
+    if (!ssl.loaded || !ssl.evp_pkey_new_raw_pub || !ssl.evp_md_ctx_new || !ssl.evp_digest_verify_init || !ssl.evp_digest_verify) {
+        mx::detail::set_last_error("OpenSSL 3 EVP_PKEY_ED25519 not available on this host");
+        return MX_ERR_UNSUPPORTED;
     }
 
-    if (!verify_poly1305_aead_tag(key32, nonce12, ciphertext, bytes, tag16)) {
-        mx::detail::set_last_error("mx_buf_upload_encrypted_chacha20: Poly1305 authentication tag mismatch (tampered or wrong key)");
-        return MX_ERR_INVALID_ARGUMENT;
+    // OpenSSL NID_ED25519 = 1087
+    constexpr int kEvpPkeyEd25519 = 1087;
+    void* pkey = ssl.evp_pkey_new_raw_pub(kEvpPkeyEd25519, nullptr, pubkey32, 32);
+    if (!pkey) {
+        mx::detail::set_last_error("OpenSSL rejected invalid Ed25519 public key");
+        return MX_STATUS_OK; // out_valid remains 0
+    }
+    void* mdctx = ssl.evp_md_ctx_new();
+    if (!mdctx) {
+        ssl.evp_pkey_free(pkey);
+        return MX_ERR_RESOURCE_EXHAUSTED;
     }
 
-    mx_status st = mx::detail::map_cuda_error(cudaSetDevice(ctx->device_index), "cudaSetDevice(enc_upload)");
-    if (st != MX_STATUS_OK) return st;
-
-    constexpr uint64_t kChunkBytes = 4ULL * 1024ULL * 1024ULL; // 4 MiB non-pageable pinned chunk
-    const uint64_t alloc_chunk = std::min<uint64_t>(bytes, kChunkBytes);
-    uint8_t* pinned_plain = nullptr;
-    st = mx::detail::map_cuda_error(
-        cudaHostAlloc(&pinned_plain, static_cast<size_t>(alloc_chunk), cudaHostAllocDefault),
-        "cudaHostAlloc(enc_plain_chunk)");
-    if (st != MX_STATUS_OK) return st;
-
-    uint8_t keystream[64]{};
-    uint32_t block_counter = 1u; // RFC-8439: counter 0 is Poly1305 OTK, encryption starts at counter 1
-    uint64_t offset = 0;
-
-    while (offset < bytes) {
-        const uint64_t chunk = std::min<uint64_t>(alloc_chunk, bytes - offset);
-        uint64_t pos = 0;
-        while (pos < chunk) {
-            chacha20_block(key32, block_counter++, nonce12, keystream);
-            const uint64_t n = std::min<uint64_t>(64ULL, chunk - pos);
-            for (uint64_t j = 0; j < n; ++j) {
-                pinned_plain[pos + j] = static_cast<uint8_t>(ciphertext[offset + pos + j] ^ keystream[j]);
-            }
-            pos += n;
-        }
-        st = mx::detail::map_cuda_error(
-            cudaMemcpyAsync(
-                static_cast<uint8_t*>(dst_device->ptr) + offset,
-                pinned_plain,
-                static_cast<size_t>(chunk),
-                cudaMemcpyHostToDevice,
-                ctx->compute_stream),
-            "cudaMemcpyAsync(enc_weight_chunk)");
-        if (st == MX_STATUS_OK) {
-            st = mx::detail::map_cuda_error(cudaStreamSynchronize(ctx->compute_stream), "sync(enc_weight_chunk)");
-        }
-        // Immediately wipe non-pageable plaintext chunk before next chunk or exit!
-        secure_wipe(pinned_plain, static_cast<size_t>(chunk));
-        if (st != MX_STATUS_OK) break;
-        offset += chunk;
+    if (ssl.evp_digest_verify_init(mdctx, nullptr, nullptr, nullptr, pkey) == 1 &&
+        ssl.evp_digest_verify(mdctx, sig64, 64, msg, static_cast<size_t>(msg_len)) == 1)
+    {
+        *out_valid = 1;
     }
 
-    secure_wipe(keystream, sizeof(keystream));
-    cudaFreeHost(pinned_plain);
-    return st;
+    ssl.evp_md_ctx_free(mdctx);
+    ssl.evp_pkey_free(pkey);
+    return MX_STATUS_OK;
 }
 
 } // extern "C"

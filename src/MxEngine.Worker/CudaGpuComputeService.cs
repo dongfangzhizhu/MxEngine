@@ -170,8 +170,27 @@ public sealed partial class CudaGpuComputeService : IGpuComputeService, IHostNat
     public IGpuWeightStore LoadSafeTensors(string filePath, Func<string, bool>? tensorFilter = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(filePath);
+        // Audit I03: automatically detect and stream-decrypt versioned .mxenc (MXENC001) commercial weight containers!
+        if (EncryptedWeightContainer.IsEncryptedContainer(filePath))
+        {
+            string? keyHex = Environment.GetEnvironmentVariable("MXENGINE_WEIGHT_KEY_HEX");
+            if (string.IsNullOrWhiteSpace(keyHex))
+            {
+                throw new UnauthorizedAccessException(
+                    $"Encrypted weight container '{Path.GetFileName(filePath)}' requires a 32-byte key via LoadEncryptedSafeTensors(...) or MXENGINE_WEIGHT_KEY_HEX.");
+            }
+            byte[] key32 = Convert.FromHexString(keyHex.Trim());
+            return LoadEncryptedSafeTensors(filePath, key32, tensorFilter);
+        }
         ResidentWeightStore store = ResidentWeightStore.LoadFromSafeTensors(_ctx, filePath, tensorFilter: tensorFilter);
         return new CudaGpuWeightStore(_ctx, store);
+    }
+
+    /// <inheritdoc />
+    public IGpuWeightStore LoadEncryptedSafeTensors(string filePath, ReadOnlySpan<byte> key32, Func<string, bool>? tensorFilter = null)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(filePath);
+        return CudaEncryptedWeightStore.LoadFromMxEnc(_ctx, filePath, key32, tensorFilter);
     }
 
     /// <inheritdoc />
@@ -291,9 +310,14 @@ public sealed partial class CudaGpuComputeService : IGpuComputeService, IHostNat
     }
 
     /// <inheritdoc />
+    public void UploadEncryptedWeightAead(
+        IGpuBuffer dst, ReadOnlySpan<byte> ciphertext, ReadOnlySpan<byte> key32, ReadOnlySpan<byte> nonce12, ReadOnlySpan<byte> tag16, int algorithm = 0) =>
+        Check(MxNativeMethods.BufUploadEncryptedAead(_ctx, Unwrap(dst).NativeHandle, algorithm, ciphertext, key32, nonce12, tag16), "BufUploadEncryptedAead");
+
+    /// <inheritdoc />
     public void UploadEncryptedWeightChaCha20(
         IGpuBuffer dst, ReadOnlySpan<byte> ciphertext, ReadOnlySpan<byte> key32, ReadOnlySpan<byte> nonce12, ReadOnlySpan<byte> tag16) =>
-        Check(MxNativeMethods.BufUploadEncryptedChaCha20(_ctx, Unwrap(dst).NativeHandle, ciphertext, key32, nonce12, tag16), "BufUploadEncryptedChaCha20");
+        UploadEncryptedWeightAead(dst, ciphertext, key32, nonce12, tag16, algorithm: 1);
 
     private sealed class CudaGpuCommGroup : IGpuCommGroup
     {

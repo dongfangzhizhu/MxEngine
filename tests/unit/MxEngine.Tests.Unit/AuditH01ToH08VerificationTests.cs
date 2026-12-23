@@ -28,6 +28,7 @@ namespace MxEngine.Tests.Unit;
 ///   <item>H08: Pure-.NET RFC-8032 Ed25519 signing + <see cref="PluginLoadOptions.DefaultProduction"/> + native ChaCha20-Poly1305 encrypted GPU weight upload.</item>
 /// </list>
 /// </summary>
+[Collection("GpuExclusive")]
 public sealed class AuditH01ToH08VerificationTests
 {
     private readonly ITestOutputHelper _output;
@@ -337,16 +338,16 @@ public sealed class AuditH01ToH08VerificationTests
     }
 
     [Fact]
-    public void H08_Ed25519Signing_DefaultProductionPreset_AndNativeChaCha20EncryptedWeightUpload()
+    public void H08_OsBackedSigning_DefaultProductionPreset_AndNativeAeadEncryptedWeightContainer()
     {
-        // 1. Pure-.NET RFC-8032 Ed25519 keygen + SPKI PEM + PluginLoader.VerifyPluginSignature
-        (byte[] seed, byte[] pub, string pem) = Ed25519Crypto.GenerateKeyPair();
+        // 1. Audited OS-backed ECDSA P-256 SPKI PEM (Windows CNG / OpenSSL 3; Audit I03 — ZERO hand-rolled crypto!)
+        using var ecdsa = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        string pem = ecdsa.ExportSubjectPublicKeyInfoPem();
         string payload = PluginLoader.BuildSignaturePayload("com.vendor.pro-model", "1.0.0", "deadbeef");
-        byte[] sig = Ed25519Crypto.Sign(seed, Encoding.UTF8.GetBytes(payload));
+        byte[] sig = ecdsa.SignData(Encoding.UTF8.GetBytes(payload), HashAlgorithmName.SHA256);
         string sigB64 = Convert.ToBase64String(sig);
 
         Assert.True(PluginLoader.VerifyPluginSignature(payload, sigB64, pem));
-        Assert.True(PluginLoader.VerifyPluginSignature(payload, sigB64, $"ed25519:{Convert.ToBase64String(pub)}"));
         Assert.False(PluginLoader.VerifyPluginSignature(payload + "!", sigB64, pem));
 
         PluginLoadOptions prod = PluginLoadOptions.DefaultProduction(new Dictionary<string, string> { ["vendor-key"] = pem });
@@ -354,7 +355,7 @@ public sealed class AuditH01ToH08VerificationTests
         Assert.True(prod.RequireIntegrityHash);
         Assert.True(prod.RequireSignedPlugins);
 
-        // 2. Native ChaCha20-Poly1305 AEAD encrypted weight upload straight to GPU VRAM + tamper rejection!
+        // 2. Native OS AES-256-GCM (Windows CNG bcrypt.dll / Linux OpenSSL 3) streaming VRAM upload + tamper rejection!
         using MxContextHandle ctx = CreateGpuContext();
         var gpu = new CudaGpuComputeService(ctx);
         byte[] plainBytes = new byte[4096];
@@ -364,24 +365,82 @@ public sealed class AuditH01ToH08VerificationTests
         byte[] nonce = RandomNumberGenerator.GetBytes(12);
         byte[] ciphertext = new byte[plainBytes.Length];
         byte[] tag = new byte[16];
-        using (var aead = new ChaCha20Poly1305(key))
+        using (var aes = new AesGcm(key, 16))
         {
-            aead.Encrypt(nonce, plainBytes, ciphertext, tag);
+            aes.Encrypt(nonce, plainBytes, ciphertext, tag);
         }
 
         using IGpuBuffer dWeight = gpu.Alloc(GpuMemoryPool.Weight, (ulong)plainBytes.Length);
-        gpu.UploadEncryptedWeightChaCha20(dWeight, ciphertext, key, nonce, tag);
+        gpu.UploadEncryptedWeightAead(dWeight, ciphertext, key, nonce, tag, algorithm: 0);
 
         byte[] gpuResult = new byte[plainBytes.Length];
         gpu.CopyD2H<byte>(gpuResult, dWeight);
         Assert.Equal(plainBytes, gpuResult);
 
-        // Tamper 1 bit in tag -> native Poly1305 check MUST reject!
+        // Tamper 1 bit in GCM tag -> native OS AEAD authentication MUST reject!
         byte[] badTag = (byte[])tag.Clone();
         badTag[0] ^= 0x01;
-        Assert.Throws<InvalidOperationException>(() => gpu.UploadEncryptedWeightChaCha20(dWeight, ciphertext, key, nonce, badTag));
+        Assert.Throws<InvalidOperationException>(() => gpu.UploadEncryptedWeightAead(dWeight, ciphertext, key, nonce, badTag, algorithm: 0));
 
-        _output.WriteLine("[H08 Commercial Plugin Security] Ed25519 SPKI PEM=OK, DefaultProduction()=OK, Native ChaCha20-Poly1305 VRAM Upload & Tamper Rejection=OK!");
+        // 3. Full production .mxenc encrypted weight container round-trip via CudaGpuComputeService.LoadSafeTensors!
+        string tmpDir = Path.Combine(Path.GetTempPath(), $"mx_i03_mxenc_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmpDir);
+        try
+        {
+            string plainPath = Path.Combine(tmpDir, "tiny.safetensors");
+            string encPath = Path.Combine(tmpDir, "tiny.mxenc");
+            float[] origVals = [1.25f, -2.5f, 3.75f, 4.5f, 0.0f, -0.125f, 7.0f, 8.5f];
+            WriteTinySafeTensorsF32(plainPath, "proj.weight", [2, 4], origVals);
+
+            MxEngine.Formats.EncryptedWeightContainer.EncryptSafeTensors(plainPath, encPath, key);
+            Assert.True(MxEngine.Formats.EncryptedWeightContainer.IsEncryptedContainer(encPath));
+
+            // Load via explicit LoadEncryptedSafeTensors
+            using (IGpuWeightStore encStore = gpu.LoadEncryptedSafeTensors(encPath, key))
+            {
+                Assert.True(encStore.HasWeight("proj.weight"));
+                IGpuBuffer wBuf = encStore.GetWeight("proj.weight");
+                float[] readBack = new float[origVals.Length];
+                gpu.CopyD2H<float>(readBack, wBuf);
+                Assert.Equal(origVals, readBack);
+            }
+
+            // Load transparently via production LoadSafeTensors + MXENGINE_WEIGHT_KEY_HEX
+            string? prevKey = Environment.GetEnvironmentVariable("MXENGINE_WEIGHT_KEY_HEX");
+            try
+            {
+                Environment.SetEnvironmentVariable("MXENGINE_WEIGHT_KEY_HEX", Convert.ToHexString(key));
+                using IGpuWeightStore autoStore = gpu.LoadSafeTensors(encPath);
+                float[] autoReadBack = new float[origVals.Length];
+                gpu.CopyD2H<float>(autoReadBack, autoStore.GetWeight("proj.weight"));
+                Assert.Equal(origVals, autoReadBack);
+            }
+            finally
+            {
+                Environment.SetEnvironmentVariable("MXENGINE_WEIGHT_KEY_HEX", prevKey);
+            }
+        }
+        finally
+        {
+            try { Directory.Delete(tmpDir, recursive: true); } catch { }
+        }
+
+        _output.WriteLine("[H08/I03 OS Crypto & .mxenc] OS ECDSA P-256=OK, DefaultProduction()=OK, Native OS AES-256-GCM VRAM Upload & Tamper Rejection=OK, Production .mxenc LoadSafeTensors=OK!");
+    }
+
+    private static void WriteTinySafeTensorsF32(string path, string tensorName, long[] shape, float[] data)
+    {
+        byte[] rawBytes = new byte[data.Length * sizeof(float)];
+        Buffer.BlockCopy(data, 0, rawBytes, 0, rawBytes.Length);
+        string shapeJson = "[" + string.Join(",", shape) + "]";
+        string header = $"{{\"{tensorName}\":{{\"dtype\":\"F32\",\"shape\":{shapeJson},\"data_offsets\":[0,{rawBytes.Length}]}}}}";
+        byte[] headerBytes = Encoding.UTF8.GetBytes(header);
+        using FileStream fs = File.Create(path);
+        Span<byte> lenBuf = stackalloc byte[8];
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt64LittleEndian(lenBuf, (ulong)headerBytes.Length);
+        fs.Write(lenBuf);
+        fs.Write(headerBytes);
+        fs.Write(rawBytes);
     }
 
     private static int ReserveFreePort()

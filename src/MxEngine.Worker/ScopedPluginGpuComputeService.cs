@@ -94,9 +94,14 @@ public sealed partial class CudaGpuComputeService
             Check(MxNativeMethods.BufImportIpcHandle(_ctx, handle64, sizeBytes, out IntPtr view), "BufImportIpcHandle");
             return new CudaGpuBuffer(_ctx, view, sizeBytes, GpuMemoryPool.Activation, ownsHandle: true);
         }
+        public IGpuWeightStore LoadEncryptedSafeTensors(string filePath, ReadOnlySpan<byte> key32, Func<string, bool>? tensorFilter = null) =>
+            CudaEncryptedWeightStore.LoadFromMxEnc(_ctx, filePath, key32, tensorFilter);
+        public void UploadEncryptedWeightAead(
+            IGpuBuffer dst, ReadOnlySpan<byte> ciphertext, ReadOnlySpan<byte> key32, ReadOnlySpan<byte> nonce12, ReadOnlySpan<byte> tag16, int algorithm = 0) =>
+            Check(MxNativeMethods.BufUploadEncryptedAead(_ctx, Unwrap(dst).NativeHandle, algorithm, ciphertext, key32, nonce12, tag16), "BufUploadEncryptedAead");
         public void UploadEncryptedWeightChaCha20(
             IGpuBuffer dst, ReadOnlySpan<byte> ciphertext, ReadOnlySpan<byte> key32, ReadOnlySpan<byte> nonce12, ReadOnlySpan<byte> tag16) =>
-            Check(MxNativeMethods.BufUploadEncryptedChaCha20(_ctx, Unwrap(dst).NativeHandle, ciphertext, key32, nonce12, tag16), "BufUploadEncryptedChaCha20");
+            UploadEncryptedWeightAead(dst, ciphertext, key32, nonce12, tag16, algorithm: 1);
         public GpuVramStatus GetVramStatus() => _getVram();
         public ulong RequestVramHeadroom(ulong requiredBytes) => _requestHeadroom(requiredBytes);
         public IGpuBuffer Alloc(GpuMemoryPool pool, ulong sizeBytes) => _alloc(pool, sizeBytes);

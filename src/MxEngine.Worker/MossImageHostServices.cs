@@ -65,6 +65,29 @@ public sealed class MossImageHostServices
         }
     }
 
+    static MossImageHostServices()
+    {
+        // Audit I03: bind PluginLoader Ed25519 verification to audited native OS OpenSSL 3 EVP_PKEY_ED25519
+        if (PluginLoader.NativeEd25519Verifier is null)
+        {
+            PluginLoader.NativeEd25519Verifier = static (pub32, msg, sig64) =>
+            {
+                try
+                {
+                    return MxNativeMethods.CryptoEd25519Verify(pub32, msg, sig64, out bool valid) == MxStatus.Ok && valid;
+                }
+                catch (DllNotFoundException)
+                {
+                    return false;
+                }
+                catch (EntryPointNotFoundException)
+                {
+                    return false;
+                }
+            };
+        }
+    }
+
     /// <summary>Initializes host services bound to an active CUDA context, optionally extending the built-in model family registry.</summary>
     public MossImageHostServices(
         MxContextHandle ctx,
@@ -96,6 +119,7 @@ public sealed class MossImageHostServices
         }
         else if (_pluginHost is not null)
         {
+            _pluginHost.AttachHostGpu(_defaultScopedGpuCompute);
             _registry.RegisterRange(_pluginHost.ModelFamilyProviders);
         }
         else

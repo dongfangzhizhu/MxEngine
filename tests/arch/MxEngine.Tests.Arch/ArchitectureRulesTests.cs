@@ -341,6 +341,56 @@ public sealed class ArchitectureRulesTests
     }
 
     [Fact]
+    public void Rule_I01_To_I05_Audit936ff9fRedlines()
+    {
+        string repoRoot = FindRepoRoot();
+
+        // I01: fused_quant_gemm.cu MUST use real Tensor Core MMA (mma.sync) and ZERO scalar ldexpf()
+        string fusedCu = File.ReadAllText(Path.Combine(repoRoot, "native", "src", "kernels", "quant", "fused_quant_gemm.cu"));
+        Assert.Contains("mma.sync", fusedCu, StringComparison.Ordinal);
+        Assert.Contains("cp.async", fusedCu, StringComparison.Ordinal);
+        Assert.DoesNotContain("ldexpf(", fusedCu, StringComparison.Ordinal);
+
+        // I03: ZERO hand-rolled crypto (Ed25519Crypto.cs deleted, mx_secure_weights.cpp uses Windows CNG + OpenSSL 3, .mxenc wired in production)
+        Assert.False(File.Exists(Path.Combine(repoRoot, "src", "MxEngine.Plugins", "Ed25519Crypto.cs")),
+            "Audit I03 violation: hand-rolled Ed25519Crypto.cs must never exist.");
+        string secureCpp = File.ReadAllText(Path.Combine(repoRoot, "native", "src", "core", "mx_secure_weights.cpp"));
+        Assert.Contains("BCryptDecrypt", secureCpp, StringComparison.Ordinal);
+        Assert.Contains("EVP_DecryptInit_ex", secureCpp, StringComparison.Ordinal);
+        Assert.DoesNotContain("chacha20_block", secureCpp, StringComparison.Ordinal);
+        Assert.DoesNotContain("poly1305_mac", secureCpp, StringComparison.Ordinal);
+        string storesCs = File.ReadAllText(Path.Combine(repoRoot, "src", "MxEngine.Worker", "CudaGpuComputeService.Stores.cs"));
+        Assert.Contains("EncryptedWeightContainer", storesCs, StringComparison.Ordinal);
+        Assert.Contains("BufUploadEncryptedAead", storesCs, StringComparison.Ordinal);
+
+        // I04: RunPluginSandboxMode MUST NOT create a child CUDA context; MUST use RemoteHostGpuComputeService
+        string workerProg = File.ReadAllText(Path.Combine(repoRoot, "src", "MxEngine.Worker", "Program.cs"));
+        int sbxStart = workerProg.IndexOf("private static int RunPluginSandboxMode(", StringComparison.Ordinal);
+        Assert.True(sbxStart > 0);
+        string sbxBody = workerProg[sbxStart..];
+        Assert.DoesNotContain("ContextCreate", sbxBody, StringComparison.Ordinal);
+        Assert.Contains("RemoteHostGpuComputeService", sbxBody, StringComparison.Ordinal);
+        Assert.Contains("\"has_local_cuda_context\"] = false", sbxBody, StringComparison.Ordinal);
+
+        // I02: Declarative MxGraph IR + strict CLIP vocab + single-file SD 1.5 checkpoint mapper
+        Assert.True(File.Exists(Path.Combine(repoRoot, "src", "MxEngine.Nodes.Sdk", "MxGraphIr.cs")));
+        Assert.True(File.Exists(Path.Combine(repoRoot, "src", "MxEngine.Nodes.Sdk", "MxGraphPlanCompiler.cs")));
+        Assert.True(File.Exists(Path.Combine(repoRoot, "plugins", "sd15-vae", "graphs", "sd15_clip_vit_l14.mxgraph.json")));
+        Assert.True(File.Exists(Path.Combine(repoRoot, "plugins", "sd15-vae", "Sd15CheckpointKeyMapper.cs")));
+        string sd15Clip = File.ReadAllText(Path.Combine(repoRoot, "plugins", "sd15-vae", "Sd15ClipTextEncoderPlugin.cs"));
+        Assert.Contains("MxGraphPlanCompiler.Compile", sd15Clip, StringComparison.Ordinal);
+        Assert.Contains("throw new FileNotFoundException", sd15Clip, StringComparison.Ordinal);
+
+        // I05: Real production Multi-GPU CFG Parallel wired in official plugins (not test-only!)
+        string zImgDit = File.ReadAllText(Path.Combine(repoRoot, "plugins", "z-image", "ZImagePluginDit.cs"));
+        string sd15Unet = File.ReadAllText(Path.Combine(repoRoot, "plugins", "sd15-vae", "Sd15UNet2DPlugin.cs"));
+        Assert.Contains("CreateCommGroup", zImgDit, StringComparison.Ordinal);
+        Assert.Contains("CopyPeerAsync", zImgDit, StringComparison.Ordinal);
+        Assert.Contains("CreateCommGroup", sd15Unet, StringComparison.Ordinal);
+        Assert.Contains("CopyPeerAsync", sd15Unet, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void Rule_A02_NodesSdkContainsNoModelFamilySpecificContracts()
     {
         string repoRoot = FindRepoRoot();

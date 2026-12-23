@@ -70,6 +70,7 @@ target_compile_options(mxengine_native PRIVATE
 target_link_libraries(mxengine_native PRIVATE
   CUDA::cudart
   CUDA::cublasLt
+  $<$<BOOL:${WIN32}>:bcrypt>
 )
 
 if(TARGET CUDA::nvtx3)

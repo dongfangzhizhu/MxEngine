@@ -1287,7 +1287,17 @@ MX_API mx_status mx_comm_get_backend(mx_comm comm, char* out_name, uint32_t cap)
 MX_API mx_status mx_comm_copy_peer_async(mx_comm comm, int32_t dst_rank, mx_buf dst_buf, int32_t src_rank, mx_buf src_buf, uint64_t bytes);
 MX_API mx_status mx_comm_all_reduce_f32(mx_comm comm, int32_t num_ranks, mx_buf* rank_bufs, int64_t count);
 
-/* Native authenticated ChaCha20-Poly1305 chunked weight decrypt straight to VRAM with SecureZeroMemory wipe (Audit H08) */
+/* Native authenticated AEAD weight decrypt straight to VRAM using audited OS crypto (Windows CNG AES-256-GCM / OpenSSL 3; Audit H08, I03) */
+MX_API mx_status mx_buf_upload_encrypted_aead(
+    mx_ctx ctx,
+    mx_buf dst_device,
+    int32_t alg,                  /* 0 = AES-256-GCM (CNG/OpenSSL 3), 1 = ChaCha20-Poly1305 (OpenSSL 3) */
+    const uint8_t* ciphertext,
+    uint64_t bytes,
+    const uint8_t* key32,
+    const uint8_t* nonce12,
+    const uint8_t* tag16);
+
 MX_API mx_status mx_buf_upload_encrypted_chacha20(
     mx_ctx ctx,
     mx_buf dst_device,
@@ -1296,6 +1306,14 @@ MX_API mx_status mx_buf_upload_encrypted_chacha20(
     const uint8_t* key32,
     const uint8_t* nonce12,
     const uint8_t* tag16);
+
+/* Audited constant-time Ed25519 signature verification via OS OpenSSL 3 EVP_PKEY_ED25519 (Audit I03) */
+MX_API mx_status mx_crypto_ed25519_verify(
+    const uint8_t* pubkey32,
+    const uint8_t* msg,
+    uint64_t msg_len,
+    const uint8_t* sig64,
+    int32_t* out_valid);
 
 #ifdef __cplusplus
 }

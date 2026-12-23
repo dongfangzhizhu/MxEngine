@@ -51,6 +51,16 @@ public sealed class PluginHost : IDisposable
     /// <summary>Gets the loaded in-process plugins in load order.</summary>
     public IReadOnlyList<LoadedPlugin> Plugins => _plugins;
 
+    /// <summary>Binds all isolated out-of-process plugin sandboxes to the Host's SINGLE <see cref="IGpuComputeService"/> (Audit I04).</summary>
+    public void AttachHostGpu(IGpuComputeService hostGpu)
+    {
+        ArgumentNullException.ThrowIfNull(hostGpu);
+        foreach (IsolatedPluginProcess proc in _isolatedProcesses)
+        {
+            proc.AttachHostGpu(hostGpu);
+        }
+    }
+
     /// <summary>Gets the active out-of-process OS sandboxed plugin child processes (Audit G01, G08).</summary>
     public IReadOnlyList<IsolatedPluginProcess> IsolatedProcesses => _isolatedProcesses;
 
@@ -188,7 +198,8 @@ public sealed class PluginHost : IDisposable
                             workerExe,
                             options.SandboxWorkerAssembly ?? string.Empty,
                             pluginDir,
-                            options.SandboxForwardArgs);
+                            options.SandboxForwardArgs,
+                            hostGpuCompute: options.HostGpuCompute);
                         isolated.Add(proc);
                         SandboxedPluginCapabilities caps = proc.ListCapabilities();
                         foreach (SandboxedNodeDescriptor desc in caps.Nodes)

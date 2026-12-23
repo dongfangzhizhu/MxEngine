@@ -1,3 +1,5 @@
+using System.Globalization;
+using System.Reflection;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -6,9 +8,11 @@ using MxEngine.Nodes.Sdk;
 namespace MxEngine.Plugins.Sd15Vae;
 
 /// <summary>
-/// Standalone zero-core-code Stable Diffusion 1.5 CLIP ViT-L/14 Text Encoder (<c>text_encoder/model.fp16.safetensors</c>)
-/// implemented 100% through <see cref="IGpuComputeService"/> + <see cref="IGpuPlanBuilder"/> with ZERO references to
-/// <c>MxEngine.Interop</c>, <c>MxEngine.Runtime</c>, or <c>MxEngine.Models.*</c> (AGENTS.md A-03, Audit H01).
+/// Standalone zero-core-code Stable Diffusion 1.5 CLIP ViT-L/14 Text Encoder supporting both Diffusers
+/// (<c>text_encoder/model.fp16.safetensors</c>) and single-file Civitai/A1111 checkpoints
+/// (<c>cond_stage_model.transformer.text_model.*</c>), compiled declaratively from
+/// <c>graphs/sd15_clip_vit_l14.mxgraph.json</c> via <see cref="MxGraphPlanCompiler"/> with strict vocabulary
+/// validation, <c>(word:weight)</c> emphasis weighting, and <c>&gt;77</c>-token multi-chunk encoding (Audit H01, I02).
 /// </summary>
 public sealed class Sd15ClipTextEncoderProvider : ITextEncoderFamilyProvider
 {
@@ -22,7 +26,7 @@ public sealed class Sd15ClipTextEncoderProvider : ITextEncoderFamilyProvider
     public bool EndToEndExecutable => true;
 
     /// <inheritdoc />
-    public string StatusNote => "Standalone zero-core-code SD 1.5 CLIP ViT-L/14 12-layer causal text encoder running 100% via MxEngine.Nodes.Sdk.";
+    public string StatusNote => "Standalone zero-core-code SD 1.5 CLIP ViT-L/14 executed via Declarative MxGraph v1 with strict vocab, prompt weighting & multi-chunk support.";
 
     /// <inheritdoc />
     public int DetectionPriority => 25;
@@ -31,10 +35,13 @@ public sealed class Sd15ClipTextEncoderProvider : ITextEncoderFamilyProvider
     public bool TryDetect(CheckpointProbe probe)
     {
         ArgumentNullException.ThrowIfNull(probe);
-        return probe.HasTensor("text_model.embeddings.token_embedding.weight") &&
-               probe.HasTensor("text_model.embeddings.position_embedding.weight") &&
-               probe.HasTensor("text_model.encoder.layers.11.mlp.fc2.weight") &&
-               probe.HasTensor("text_model.final_layer_norm.weight");
+        bool diffusers = probe.HasTensor("text_model.embeddings.token_embedding.weight") &&
+                         probe.HasTensor("text_model.embeddings.position_embedding.weight") &&
+                         probe.HasTensor("text_model.encoder.layers.11.mlp.fc2.weight") &&
+                         probe.HasTensor("text_model.final_layer_norm.weight");
+        bool singleFile = probe.HasTensor("cond_stage_model.transformer.text_model.embeddings.token_embedding.weight") &&
+                          probe.HasTensor("cond_stage_model.transformer.text_model.encoder.layers.11.mlp.fc2.weight");
+        return diffusers || singleFile;
     }
 
     /// <inheritdoc />
@@ -60,6 +67,7 @@ public sealed class Sd15ClipLoaderNode : NodeBase
     public override IReadOnlyList<PortDescriptor> Inputs { get; } =
     [
         new("clip_path", PortTypes.Text, DefaultValue: "model.fp16.safetensors", AssetRoot: "text_encoders"),
+        new("tokenizer_dir", PortTypes.Text, Optional: true, DefaultValue: ""),
     ];
     /// <inheritdoc />
     public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("clip", PortTypes.TextEncoder)];
@@ -69,80 +77,128 @@ public sealed class Sd15ClipLoaderNode : NodeBase
     {
         IGpuComputeService gpu = context.GetRequiredService<IGpuComputeService>();
         string path = context.GetInput<string>("clip_path");
-        return new Dictionary<string, object?>(StringComparer.Ordinal) { ["clip"] = new Sd15ClipTextEncoderHandle(gpu, path) };
+        string? tokDir = context.TryGetInput<string>("tokenizer_dir", out string? td) && !string.IsNullOrWhiteSpace(td) ? td : null;
+        return new Dictionary<string, object?>(StringComparer.Ordinal) { ["clip"] = new Sd15ClipTextEncoderHandle(gpu, path, tokDir) };
     }
 }
 
 /// <summary>
 /// Full GPU CUDA Graph Stable Diffusion 1.5 CLIP ViT-L/14 Text Encoder (12 layers, hidden=768, 12 heads,
-/// headDim=64, MLP=3072, causal attention, seqLen=77) running 100% through <see cref="IGpuComputeService"/> (Audit H01).
+/// headDim=64, MLP=3072, causal attention) compiled declaratively from <c>sd15_clip_vit_l14.mxgraph.json</c>
+/// (Audit H01, I02). Supports strict vocabulary loading (throws <see cref="FileNotFoundException"/> if missing),
+/// <c>(word:1.2)</c> / <c>((word))</c> / <c>[word]</c> prompt weighting, and multi-chunk prompts (&gt;77 tokens).
 /// </summary>
 public sealed class Sd15ClipTextEncoderHandle : ITextEncoderHandle, IDisposable
 {
-    /// <summary>Fixed CLIP prompt sequence length (77 tokens).</summary>
+    /// <summary>Fixed per-chunk CLIP prompt sequence length (77 tokens).</summary>
     public const int SeqLen = 77;
     /// <summary>CLIP ViT-L/14 hidden size (768).</summary>
     public const int HiddenDim = 768;
-    /// <summary>CLIP ViT-L/14 attention heads (12).</summary>
-    public const int NumHeads = 12;
-    /// <summary>Per-head dimension (64).</summary>
-    public const int HeadDim = 64;
-    /// <summary>CLIP ViT-L/14 MLP intermediate size (3072).</summary>
-    public const int MlpDim = 3072;
-    /// <summary>Number of Transformer encoder layers (12).</summary>
-    public const int NumLayers = 12;
-    /// <summary>CLIP vocabulary size (49408).</summary>
-    public const int VocabSize = 49408;
+
+    private const string EmbeddedGraphResource = "MxEngine.Plugins.Sd15Vae.graphs.sd15_clip_vit_l14.mxgraph.json";
 
     private readonly IGpuComputeService _gpu;
     private readonly string _filePath;
     private readonly ClipBpeTokenizer _tokenizer;
     private IGpuWeightStore? _rawWeights;
     private readonly Dictionary<string, IGpuBuffer> _bf16Weights = new(StringComparer.Ordinal);
-    private CompiledClipPlan? _compiled;
+    private IGpuCompiledMxGraph? _compiledGraph;
     private bool _disposed;
 
     /// <summary>Creates a standalone SD 1.5 CLIP ViT-L/14 text encoder handle.</summary>
-    public Sd15ClipTextEncoderHandle(IGpuComputeService gpu, string filePath)
+    /// <exception cref="FileNotFoundException">Thrown if <c>vocab.json</c> / <c>merges.txt</c> cannot be located (Audit I02: zero silent fallback!).</exception>
+    public Sd15ClipTextEncoderHandle(IGpuComputeService gpu, string filePath, string? tokenizerDirectory = null)
     {
         _gpu = gpu ?? throw new ArgumentNullException(nameof(gpu));
         _filePath = filePath ?? throw new ArgumentNullException(nameof(filePath));
-        _tokenizer = ClipBpeTokenizer.TryLoadAdjacent(filePath);
+        _tokenizer = ClipBpeTokenizer.LoadStrict(filePath, tokenizerDirectory);
     }
 
     /// <inheritdoc />
     public string Fingerprint => _rawWeights?.Fingerprint ?? $"sd15_clip_plugin:{Path.GetFileName(_filePath)}";
 
+    /// <summary>Gets whether the active CLIP encoder graph was compiled declaratively via <see cref="MxGraphPlanCompiler"/>.</summary>
+    public bool CompiledFromDeclarativeMxGraph => _compiledGraph is not null;
+
     /// <inheritdoc />
     public ConditioningPayload Encode(string prompt)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        int[] tokenIds = _tokenizer.Encode(prompt ?? string.Empty, SeqLen);
-        CompiledClipPlan plan = EnsureCompiled();
-        _gpu.CopyH2D<int>(plan.DTokenIds, tokenIds);
-        plan.Plan.Run();
+        List<(int[] TokenIds, float[] TokenWeights)> chunks = _tokenizer.EncodeWeightedChunks(prompt ?? string.Empty, SeqLen);
+        IGpuCompiledMxGraph graph = EnsureCompiled();
+        IGpuBuffer dTokenIds = graph.GetBuffer("token_ids");
+        IGpuBuffer dOut = graph.GetBuffer("out");
 
-        ushort[] hidden = new ushort[SeqLen * HiddenDim];
-        _gpu.CopyD2H<ushort>(hidden, plan.DOut);
-        byte[] mask = new byte[SeqLen];
+        int totalSeq = chunks.Count * SeqLen;
+        ushort[] allHidden = new ushort[totalSeq * HiddenDim];
+        ushort[] chunkHidden = new ushort[SeqLen * HiddenDim];
+
+        for (int c = 0; c < chunks.Count; c++)
+        {
+            (int[] ids, float[] weights) = chunks[c];
+            _gpu.CopyH2D<int>(dTokenIds, ids);
+            graph.Run();
+            _gpu.CopyD2H<ushort>(chunkHidden, dOut);
+
+            // Apply A1111/ComfyUI per-token emphasis weights with mean-norm preservation when any weight != 1.0
+            bool hasEmphasis = false;
+            for (int t = 0; t < SeqLen; t++)
+            {
+                if (MathF.Abs(weights[t] - 1.0f) > 1e-4f) { hasEmphasis = true; break; }
+            }
+            if (hasEmphasis)
+            {
+                ApplyMeanPreservingWeights(chunkHidden, weights);
+            }
+
+            Array.Copy(chunkHidden, 0, allHidden, c * SeqLen * HiddenDim, SeqLen * HiddenDim);
+        }
+
+        byte[] mask = new byte[totalSeq];
         Array.Fill(mask, (byte)1);
-        return new ConditioningPayload(SeqLen, HiddenDim, hidden, mask);
+        return new ConditioningPayload(totalSeq, HiddenDim, allHidden, mask);
     }
 
-    private CompiledClipPlan EnsureCompiled()
+    private static void ApplyMeanPreservingWeights(ushort[] hiddenBf16, float[] weights)
     {
-        if (_compiled is not null) return _compiled;
+        double origSum = 0.0;
+        double newSum = 0.0;
+        float[] tmp = new float[hiddenBf16.Length];
+        for (int t = 0; t < SeqLen; t++)
+        {
+            float w = weights[t];
+            int row = t * HiddenDim;
+            for (int d = 0; d < HiddenDim; d++)
+            {
+                float v = DiffusionMath.Bf16ToFloat(hiddenBf16[row + d]);
+                origSum += Math.Abs(v);
+                float scaled = v * w;
+                tmp[row + d] = scaled;
+                newSum += Math.Abs(scaled);
+            }
+        }
+        float normFactor = newSum > 1e-6 ? (float)(origSum / newSum) : 1.0f;
+        for (int i = 0; i < tmp.Length; i++)
+        {
+            hiddenBf16[i] = DiffusionMath.FloatToBf16(tmp[i] * normFactor);
+        }
+    }
+
+    private IGpuCompiledMxGraph EnsureCompiled()
+    {
+        if (_compiledGraph is not null) return _compiledGraph;
 
         _gpu.RequestVramHeadroom(512UL * 1024UL * 1024UL);
-        _rawWeights = _gpu.LoadSafeTensors(_filePath);
-        foreach (string name in _rawWeights.TensorNames)
+        _rawWeights = _gpu.LoadSafeTensors(_filePath, static k => Sd15CheckpointKeyMapper.MapClipKey(k) is not null);
+        foreach (string rawName in _rawWeights.TensorNames)
         {
-            if (!name.StartsWith("text_model.", StringComparison.Ordinal)) continue;
-            GpuTensorInfo info = _rawWeights.GetTensorInfo(name);
-            IGpuBuffer raw = _rawWeights.GetWeight(name);
+            string? canonical = Sd15CheckpointKeyMapper.MapClipKey(rawName);
+            if (canonical is null) continue;
+            GpuTensorInfo info = _rawWeights.GetTensorInfo(rawName);
+            IGpuBuffer raw = _rawWeights.GetWeight(rawName);
             if (info.DType == GpuDType.Bf16)
             {
-                _bf16Weights[name] = raw;
+                _bf16Weights[canonical] = raw;
             }
             else if (info.DType == GpuDType.F16)
             {
@@ -153,7 +209,7 @@ public sealed class Sd15ClipTextEncoderHandle : ITextEncoderHandle, IDisposable
                 for (int i = 0; i < count; i++) bf[i] = DiffusionMath.FloatToBf16((float)h[i]);
                 IGpuBuffer dBf = _gpu.Alloc(GpuMemoryPool.Weight, (ulong)count * 2UL);
                 _gpu.CopyH2D<ushort>(dBf, bf);
-                _bf16Weights[name] = dBf;
+                _bf16Weights[canonical] = dBf;
             }
             else if (info.DType == GpuDType.F32)
             {
@@ -164,83 +220,35 @@ public sealed class Sd15ClipTextEncoderHandle : ITextEncoderHandle, IDisposable
                 for (int i = 0; i < count; i++) bf[i] = DiffusionMath.FloatToBf16(f[i]);
                 IGpuBuffer dBf = _gpu.Alloc(GpuMemoryPool.Weight, (ulong)count * 2UL);
                 _gpu.CopyH2D<ushort>(dBf, bf);
-                _bf16Weights[name] = dBf;
+                _bf16Weights[canonical] = dBf;
             }
         }
 
-        var owned = new List<IGpuBuffer>();
-        IGpuBuffer AllocAct(ulong bytes) { IGpuBuffer b = _gpu.Alloc(GpuMemoryPool.Activation, bytes); owned.Add(b); return b; }
+        // Audit I02: load declarative MxGraph v1 topology from embedded JSON and compile straight into a CUDA Graph!
+        MxGraphDocument doc = LoadEmbeddedClipGraph();
+        IGpuCompiledMxGraph compiled = MxGraphPlanCompiler.Compile(
+            _gpu,
+            doc,
+            weights: _rawWeights,
+            weightOverrides: _bf16Weights,
+            enableCudaGraph: true);
 
-        try
-        {
-            const ulong bf = 2UL;
-            IGpuBuffer dTokenIds = AllocAct((ulong)SeqLen * sizeof(int));
-            IGpuBuffer dPosIds = AllocAct((ulong)SeqLen * sizeof(int));
-            int[] posHost = new int[SeqLen];
-            for (int i = 0; i < SeqLen; i++) posHost[i] = i;
-            _gpu.CopyH2D<int>(dPosIds, posHost);
+        int[] posHost = new int[SeqLen];
+        for (int i = 0; i < SeqLen; i++) posHost[i] = i;
+        _gpu.CopyH2D<int>(compiled.GetBuffer("pos_ids"), posHost);
 
-            IGpuBuffer dX = AllocAct((ulong)SeqLen * HiddenDim * bf);
-            IGpuBuffer dPos = AllocAct((ulong)SeqLen * HiddenDim * bf);
-            IGpuBuffer dNorm = AllocAct((ulong)SeqLen * HiddenDim * bf);
-            IGpuBuffer dQ = AllocAct((ulong)SeqLen * HiddenDim * bf);
-            IGpuBuffer dK = AllocAct((ulong)SeqLen * HiddenDim * bf);
-            IGpuBuffer dV = AllocAct((ulong)SeqLen * HiddenDim * bf);
-            IGpuBuffer dAttn = AllocAct((ulong)SeqLen * HiddenDim * bf);
-            IGpuBuffer dProj = AllocAct((ulong)SeqLen * HiddenDim * bf);
-            IGpuBuffer dMlp = AllocAct((ulong)SeqLen * MlpDim * bf);
-            IGpuBuffer dOut = AllocAct((ulong)SeqLen * HiddenDim * bf);
+        _compiledGraph = compiled;
+        return _compiledGraph;
+    }
 
-            using IGpuPlanBuilder pb = _gpu.CreatePlanBuilder();
-            pb.AddEmbedBf16(dTokenIds, _bf16Weights["text_model.embeddings.token_embedding.weight"], dX, SeqLen, HiddenDim, VocabSize, segmentId: 0);
-            pb.AddEmbedBf16(dPosIds, _bf16Weights["text_model.embeddings.position_embedding.weight"], dPos, SeqLen, HiddenDim, SeqLen, segmentId: 0);
-            pb.AddResidual(dX, dPos, dX, (long)SeqLen * HiddenDim, segmentId: 0);
-
-            for (int l = 0; l < NumLayers; l++)
-            {
-                string lp = $"text_model.encoder.layers.{l}";
-                int seg = l + 1;
-                pb.AddLayerNorm(dX, dNorm, SeqLen, HiddenDim, eps: 1e-5f,
-                    weight: _bf16Weights[$"{lp}.layer_norm1.weight"],
-                    bias: _bf16Weights[$"{lp}.layer_norm1.bias"], segmentId: seg);
-
-                pb.AddGemm(dNorm, _bf16Weights[$"{lp}.self_attn.q_proj.weight"], dQ, SeqLen, HiddenDim, HiddenDim, segmentId: seg);
-                pb.AddAddBias(dQ, _bf16Weights[$"{lp}.self_attn.q_proj.bias"], dQ, SeqLen, HiddenDim, seg);
-                pb.AddGemm(dNorm, _bf16Weights[$"{lp}.self_attn.k_proj.weight"], dK, SeqLen, HiddenDim, HiddenDim, segmentId: seg);
-                pb.AddAddBias(dK, _bf16Weights[$"{lp}.self_attn.k_proj.bias"], dK, SeqLen, HiddenDim, seg);
-                pb.AddGemm(dNorm, _bf16Weights[$"{lp}.self_attn.v_proj.weight"], dV, SeqLen, HiddenDim, HiddenDim, segmentId: seg);
-                pb.AddAddBias(dV, _bf16Weights[$"{lp}.self_attn.v_proj.bias"], dV, SeqLen, HiddenDim, seg);
-
-                pb.AddGqaSdpa(dQ, dK, dV, dAttn, SeqLen, NumHeads, NumHeads, HeadDim, isCausal: true, segmentId: seg);
-
-                pb.AddGemm(dAttn, _bf16Weights[$"{lp}.self_attn.out_proj.weight"], dProj, SeqLen, HiddenDim, HiddenDim, segmentId: seg);
-                pb.AddAddBias(dProj, _bf16Weights[$"{lp}.self_attn.out_proj.bias"], dProj, SeqLen, HiddenDim, seg);
-                pb.AddResidual(dX, dProj, dX, (long)SeqLen * HiddenDim, seg);
-
-                pb.AddLayerNorm(dX, dNorm, SeqLen, HiddenDim, eps: 1e-5f,
-                    weight: _bf16Weights[$"{lp}.layer_norm2.weight"],
-                    bias: _bf16Weights[$"{lp}.layer_norm2.bias"], segmentId: seg);
-
-                pb.AddGemm(dNorm, _bf16Weights[$"{lp}.mlp.fc1.weight"], dMlp, SeqLen, MlpDim, HiddenDim, segmentId: seg);
-                pb.AddAddBias(dMlp, _bf16Weights[$"{lp}.mlp.fc1.bias"], dMlp, SeqLen, MlpDim, seg);
-                pb.AddGelu(dMlp, dMlp, (long)SeqLen * MlpDim, seg);
-                pb.AddGemm(dMlp, _bf16Weights[$"{lp}.mlp.fc2.weight"], dProj, SeqLen, HiddenDim, MlpDim, segmentId: seg);
-                pb.AddAddBias(dProj, _bf16Weights[$"{lp}.mlp.fc2.bias"], dProj, SeqLen, HiddenDim, seg);
-                pb.AddResidual(dX, dProj, dX, (long)SeqLen * HiddenDim, seg);
-            }
-
-            pb.AddLayerNorm(dX, dOut, SeqLen, HiddenDim, eps: 1e-5f,
-                weight: _bf16Weights["text_model.final_layer_norm.weight"],
-                bias: _bf16Weights["text_model.final_layer_norm.bias"], segmentId: NumLayers + 1);
-
-            _compiled = new CompiledClipPlan(pb.Compile(enableCudaGraph: true), owned, dTokenIds, dOut);
-            return _compiled;
-        }
-        catch
-        {
-            foreach (IGpuBuffer b in owned) b.Dispose();
-            throw;
-        }
+    /// <summary>Loads the declarative <c>sd15_clip_vit_l14.mxgraph.json</c> IR document embedded in this plugin.</summary>
+    public static MxGraphDocument LoadEmbeddedClipGraph()
+    {
+        Assembly asm = typeof(Sd15ClipTextEncoderHandle).Assembly;
+        using Stream stream = asm.GetManifestResourceStream(EmbeddedGraphResource)
+            ?? throw new FileNotFoundException($"Embedded MxGraph resource '{EmbeddedGraphResource}' not found.");
+        using var reader = new StreamReader(stream, Encoding.UTF8);
+        return MxGraphDocument.Parse(reader.ReadToEnd());
     }
 
     /// <inheritdoc />
@@ -248,8 +256,8 @@ public sealed class Sd15ClipTextEncoderHandle : ITextEncoderHandle, IDisposable
     {
         if (_disposed) return;
         _disposed = true;
-        _compiled?.Dispose();
-        _compiled = null;
+        _compiledGraph?.Dispose();
+        _compiledGraph = null;
         foreach (KeyValuePair<string, IGpuBuffer> kv in _bf16Weights)
         {
             if (_rawWeights is null || !_rawWeights.HasWeight(kv.Key) || !ReferenceEquals(kv.Value, _rawWeights.GetWeight(kv.Key)))
@@ -262,16 +270,11 @@ public sealed class Sd15ClipTextEncoderHandle : ITextEncoderHandle, IDisposable
         _rawWeights = null;
     }
 
-    private sealed class CompiledClipPlan(IGpuPlan plan, List<IGpuBuffer> owned, IGpuBuffer dTokenIds, IGpuBuffer dOut) : IDisposable
-    {
-        public IGpuPlan Plan => plan;
-        public IGpuBuffer DTokenIds => dTokenIds;
-        public IGpuBuffer DOut => dOut;
-        public void Dispose() { plan.Dispose(); foreach (IGpuBuffer b in owned) b.Dispose(); }
-    }
-
-    /// <summary>Pure-.NET OpenAI CLIP byte-level BPE tokenizer reading standard HuggingFace <c>vocab.json</c> + <c>merges.txt</c>.</summary>
-    private sealed class ClipBpeTokenizer
+    /// <summary>
+    /// Strict pure-.NET OpenAI CLIP byte-level BPE tokenizer reading HuggingFace <c>vocab.json</c> + <c>merges.txt</c>,
+    /// supporting A1111/ComfyUI <c>(word:1.2)</c> / <c>((word))</c> / <c>[word]</c> emphasis and multi-chunk prompts (Audit I02).
+    /// </summary>
+    internal sealed class ClipBpeTokenizer
     {
         private const int BosId = 49406;
         private const int EosId = 49407;
@@ -290,23 +293,33 @@ public sealed class Sd15ClipTextEncoderHandle : ITextEncoderHandle, IDisposable
             _byteEncoder = BuildBytesToUnicode();
         }
 
-        public static ClipBpeTokenizer TryLoadAdjacent(string modelPath)
+        public static ClipBpeTokenizer LoadStrict(string modelPath, string? explicitTokenizerDir = null)
         {
             string? dir = Path.GetDirectoryName(Path.GetFullPath(modelPath));
-            string[] candidates =
-            [
-                dir ?? string.Empty,
-                dir is not null ? Path.Combine(Directory.GetParent(dir)?.FullName ?? dir, "tokenizer") : string.Empty,
-            ];
+            string? envTokDir = Environment.GetEnvironmentVariable("MXENGINE_CLIP_TOKENIZER_DIR");
+            var candidates = new List<string>();
+            if (!string.IsNullOrWhiteSpace(explicitTokenizerDir)) candidates.Add(explicitTokenizerDir);
+            if (!string.IsNullOrWhiteSpace(dir))
+            {
+                candidates.Add(dir);
+                candidates.Add(Path.Combine(dir, "tokenizer"));
+                string? parent = Directory.GetParent(dir)?.FullName;
+                if (!string.IsNullOrWhiteSpace(parent)) candidates.Add(Path.Combine(parent, "tokenizer"));
+            }
+            if (!string.IsNullOrWhiteSpace(envTokDir)) candidates.Add(envTokDir);
+
             foreach (string cand in candidates)
             {
-                if (string.IsNullOrEmpty(cand)) continue;
                 string vocabPath = Path.Combine(cand, "vocab.json");
                 string mergesPath = Path.Combine(cand, "merges.txt");
                 if (File.Exists(vocabPath) && File.Exists(mergesPath))
                 {
                     Dictionary<string, int> vocab = JsonSerializer.Deserialize<Dictionary<string, int>>(File.ReadAllText(vocabPath, Encoding.UTF8))
-                        ?? new Dictionary<string, int>(StringComparer.Ordinal);
+                        ?? throw new InvalidDataException($"CLIP vocab.json at '{vocabPath}' is empty or invalid.");
+                    if (vocab.Count == 0)
+                    {
+                        throw new InvalidDataException($"CLIP vocab.json at '{vocabPath}' contains 0 tokens.");
+                    }
                     var ranks = new Dictionary<(string, string), int>();
                     int rank = 0;
                     foreach (string raw in File.ReadLines(mergesPath, Encoding.UTF8))
@@ -319,32 +332,144 @@ public sealed class Sd15ClipTextEncoderHandle : ITextEncoderHandle, IDisposable
                     return new ClipBpeTokenizer(vocab, ranks);
                 }
             }
-            return new ClipBpeTokenizer(new Dictionary<string, int>(StringComparer.Ordinal), new Dictionary<(string, string), int>());
+
+            // Audit I02: NEVER silently fall back to an empty vocabulary! Fail loudly with actionable diagnostics.
+            throw new FileNotFoundException(
+                $"CLIP tokenizer files (vocab.json + merges.txt) not found for '{modelPath}'. " +
+                $"Searched: [{string.Join(", ", candidates)}]. Pass tokenizer_dir or set MXENGINE_CLIP_TOKENIZER_DIR.",
+                Path.Combine(dir ?? string.Empty, "vocab.json"));
         }
 
-        public int[] Encode(string text, int maxLen)
+        /// <summary>Parses <c>(word:1.2)</c>, <c>((word))</c>, and <c>[word]</c> emphasis spans into weighted segments.</summary>
+        internal static List<(string Text, float Weight)> ParsePromptWeights(string prompt)
         {
-            int[] ids = new int[maxLen];
-            Array.Fill(ids, EosId);
-            ids[0] = BosId;
-            if (string.IsNullOrWhiteSpace(text) || _vocab.Count == 0) return ids;
+            var result = new List<(string Text, float Weight)>();
+            if (string.IsNullOrWhiteSpace(prompt)) return result;
 
-            string cleaned = Regex.Replace(text.Trim(), @"\s+", " ").ToLowerInvariant();
-            int pos = 1;
-            foreach (Match m in s_pat.Matches(cleaned))
+            var weightStack = new Stack<float>();
+            var startIndexStack = new Stack<int>();
+            var cur = new StringBuilder();
+
+            float CurrentWeight()
             {
-                if (pos >= maxLen - 1) break;
-                byte[] utf8 = Encoding.UTF8.GetBytes(m.Value);
-                var sb = new StringBuilder(utf8.Length);
-                foreach (byte b in utf8) sb.Append(_byteEncoder[b]);
-                foreach (string tok in Bpe(sb.ToString()))
+                float w = 1.0f;
+                foreach (float f in weightStack) w *= f;
+                return w;
+            }
+
+            void FlushCurrent()
+            {
+                if (cur.Length > 0)
                 {
-                    if (pos >= maxLen - 1) break;
-                    if (_vocab.TryGetValue(tok, out int id)) ids[pos++] = id;
+                    result.Add((cur.ToString(), CurrentWeight()));
+                    cur.Clear();
                 }
             }
-            if (pos < maxLen) ids[pos] = EosId;
-            return ids;
+
+            for (int i = 0; i < prompt.Length; i++)
+            {
+                char ch = prompt[i];
+                if (ch == '\\' && i + 1 < prompt.Length)
+                {
+                    cur.Append(prompt[++i]);
+                }
+                else if (ch == '(')
+                {
+                    FlushCurrent();
+                    startIndexStack.Push(result.Count);
+                    weightStack.Push(1.1f);
+                }
+                else if (ch == '[')
+                {
+                    FlushCurrent();
+                    startIndexStack.Push(result.Count);
+                    weightStack.Push(1.0f / 1.1f);
+                }
+                else if (ch == ')' && weightStack.Count > 0)
+                {
+                    string segText = cur.ToString();
+                    cur.Clear();
+                    float explicitWeight = 1.1f;
+                    int colonIdx = segText.LastIndexOf(':');
+                    if (colonIdx > 0 &&
+                        float.TryParse(segText[(colonIdx + 1)..].Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out float parsedW))
+                    {
+                        segText = segText[..colonIdx];
+                        explicitWeight = Math.Clamp(parsedW, 0.05f, 5.0f);
+                        float prevMul = weightStack.Pop();
+                        int groupStart = startIndexStack.Pop();
+                        float ratio = explicitWeight / prevMul;
+                        for (int k = groupStart; k < result.Count; k++)
+                        {
+                            result[k] = (result[k].Text, result[k].Weight * ratio);
+                        }
+                        if (segText.Length > 0) result.Add((segText, CurrentWeight() * explicitWeight));
+                        continue;
+                    }
+                    if (segText.Length > 0) result.Add((segText, CurrentWeight()));
+                    weightStack.Pop();
+                    startIndexStack.Pop();
+                }
+                else if (ch == ']' && weightStack.Count > 0)
+                {
+                    FlushCurrent();
+                    weightStack.Pop();
+                    startIndexStack.Pop();
+                }
+                else
+                {
+                    cur.Append(ch);
+                }
+            }
+            FlushCurrent();
+            return result;
+        }
+
+        public List<(int[] TokenIds, float[] TokenWeights)> EncodeWeightedChunks(string text, int chunkSize)
+        {
+            int contentLimit = chunkSize - 2; // 75 content tokens + BOS + EOS
+            var flatTokens = new List<(int Id, float Weight)>();
+
+            foreach ((string segText, float segWeight) in ParsePromptWeights(text))
+            {
+                string cleaned = Regex.Replace(segText.Trim(), @"\s+", " ").ToLowerInvariant();
+                if (cleaned.Length == 0) continue;
+                foreach (Match m in s_pat.Matches(cleaned))
+                {
+                    byte[] utf8 = Encoding.UTF8.GetBytes(m.Value);
+                    var sb = new StringBuilder(utf8.Length);
+                    foreach (byte b in utf8) sb.Append(_byteEncoder[b]);
+                    foreach (string tok in Bpe(sb.ToString()))
+                    {
+                        if (_vocab.TryGetValue(tok, out int id))
+                        {
+                            flatTokens.Add((id, segWeight));
+                        }
+                    }
+                }
+            }
+
+            int numChunks = Math.Max(1, (flatTokens.Count + contentLimit - 1) / contentLimit);
+            var chunks = new List<(int[] TokenIds, float[] TokenWeights)>(numChunks);
+            for (int c = 0; c < numChunks; c++)
+            {
+                int[] ids = new int[chunkSize];
+                float[] ws = new float[chunkSize];
+                Array.Fill(ids, EosId);
+                Array.Fill(ws, 1.0f);
+                ids[0] = BosId;
+
+                int start = c * contentLimit;
+                int take = Math.Min(contentLimit, Math.Max(0, flatTokens.Count - start));
+                for (int i = 0; i < take; i++)
+                {
+                    ids[1 + i] = flatTokens[start + i].Id;
+                    ws[1 + i] = flatTokens[start + i].Weight;
+                }
+                ids[1 + take] = EosId;
+                chunks.Add((ids, ws));
+            }
+            return chunks;
         }
 
         private List<string> Bpe(string token)
@@ -369,22 +494,22 @@ public sealed class Sd15ClipTextEncoderHandle : ITextEncoderHandle, IDisposable
                 }
                 if (bestRank == int.MaxValue) break;
 
-                var next = new List<string>(word.Count);
+                var merged = new List<string>(word.Count);
                 int idx = 0;
                 while (idx < word.Count)
                 {
                     if (idx < word.Count - 1 && word[idx] == bestPair.First && word[idx + 1] == bestPair.Second)
                     {
-                        next.Add(bestPair.First + bestPair.Second);
+                        merged.Add(bestPair.First + bestPair.Second);
                         idx += 2;
                     }
                     else
                     {
-                        next.Add(word[idx]);
+                        merged.Add(word[idx]);
                         idx++;
                     }
                 }
-                word = next;
+                word = merged;
             }
             return word;
         }
@@ -392,14 +517,18 @@ public sealed class Sd15ClipTextEncoderHandle : ITextEncoderHandle, IDisposable
         private static Dictionary<byte, char> BuildBytesToUnicode()
         {
             var bs = new List<int>();
-            for (int i = '!'; i <= '~'; i++) bs.Add(i);
-            for (int i = 0xA1; i <= 0xAC; i++) bs.Add(i);
-            for (int i = 0xAE; i <= 0xFF; i++) bs.Add(i);
+            for (int b = '!'; b <= '~'; b++) bs.Add(b);
+            for (int b = 0xA1; b <= 0xAC; b++) bs.Add(b);
+            for (int b = 0xAE; b <= 0xFF; b++) bs.Add(b);
             var cs = new List<int>(bs);
             int n = 0;
             for (int b = 0; b < 256; b++)
             {
-                if (!bs.Contains(b)) { bs.Add(b); cs.Add(256 + n++); }
+                if (!bs.Contains(b))
+                {
+                    bs.Add(b);
+                    cs.Add(256 + n++);
+                }
             }
             var map = new Dictionary<byte, char>(256);
             for (int i = 0; i < bs.Count; i++) map[(byte)bs[i]] = (char)cs[i];

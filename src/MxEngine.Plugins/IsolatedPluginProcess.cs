@@ -59,6 +59,7 @@ public sealed class IsolatedPluginProcess : IDisposable
     private readonly object _stderrLock = new();
     private readonly Queue<string> _stderrRing = new();
     private readonly Task _stderrDrainTask;
+    private HostGpuRpcDispatcher? _hostGpuDispatcher;
     private long _totalStderrBytes;
     private bool _disposed;
 
@@ -68,11 +69,31 @@ public sealed class IsolatedPluginProcess : IDisposable
     /// <summary>Gets the verified plugin identifier running inside this OS sandbox.</summary>
     public string PluginId { get; private set; }
 
-    /// <summary>Gets whether the child OS sandbox initialized a live GPU compute context.</summary>
+    /// <summary>Gets whether the child OS sandbox has access to GPU execution (via Host's SINGLE CUDA Context remote RPC; Audit I04).</summary>
     public bool HasGpuContext { get; private set; }
+
+    /// <summary>Gets whether the child OS sandbox initialized its own local CUDA Context (MUST be <c>false</c> under Audit I04).</summary>
+    public bool HasLocalCudaContext { get; private set; }
+
+    /// <summary>Gets the number of control-plane GPU RPCs executed on the Host's SINGLE CUDA Context by this sandbox (Audit I04).</summary>
+    public long HostGpuCallsExecuted => _hostGpuDispatcher?.CallsExecuted ?? 0L;
 
     /// <summary>Gets total bytes drained asynchronously from child <c>stderr</c>.</summary>
     public long DrainedStderrBytes => Volatile.Read(ref _totalStderrBytes);
+
+    /// <summary>
+    /// Binds this isolated plugin sandbox's control-plane GPU RPCs to the Host's SINGLE <see cref="IGpuComputeService"/>
+    /// (Audit I04: zero child CUDA Contexts, single global VRAM arbiter).
+    /// </summary>
+    public void AttachHostGpu(IGpuComputeService hostGpu)
+    {
+        ArgumentNullException.ThrowIfNull(hostGpu);
+        lock (_rpcLock)
+        {
+            if (_hostGpuDispatcher is not null) return;
+            _hostGpuDispatcher = new HostGpuRpcDispatcher(hostGpu);
+        }
+    }
 
     private IsolatedPluginProcess(Process process, StreamWriter stdin, StreamReader stdout, int childPid, string pluginId)
     {
@@ -122,7 +143,8 @@ public sealed class IsolatedPluginProcess : IDisposable
         string workerAssemblyOrArgs,
         string pluginDirectory,
         IEnumerable<string>? extraSecurityArgs = null,
-        int startupTimeoutMs = 20000)
+        int startupTimeoutMs = 20000,
+        IGpuComputeService? hostGpuCompute = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(workerExecutable);
         ArgumentException.ThrowIfNullOrWhiteSpace(pluginDirectory);
@@ -162,6 +184,10 @@ public sealed class IsolatedPluginProcess : IDisposable
             ?? throw new InvalidOperationException($"Failed to start isolated plugin sandbox process for '{fullPluginDir}'.");
 
         IsolatedPluginProcess client = new(proc, proc.StandardInput, proc.StandardOutput, proc.Id, string.Empty);
+        if (hostGpuCompute is not null)
+        {
+            client.AttachHostGpu(hostGpuCompute);
+        }
         try
         {
             JsonObject ping = client.SendCommand(new JsonObject { ["cmd"] = "ping" }, startupTimeoutMs);
@@ -173,6 +199,7 @@ public sealed class IsolatedPluginProcess : IDisposable
             client.ChildProcessId = ping["pid"]?.GetValue<int>() ?? proc.Id;
             client.PluginId = ping["plugin_id"]?.GetValue<string>() ?? Path.GetFileName(fullPluginDir);
             client.HasGpuContext = ping["has_gpu"]?.GetValue<bool>() == true;
+            client.HasLocalCudaContext = ping["has_local_cuda_context"]?.GetValue<bool>() == true;
             return client;
         }
         catch
@@ -496,21 +523,43 @@ public sealed class IsolatedPluginProcess : IDisposable
             _stdin.WriteLine(req.ToJsonString());
             _stdin.Flush();
 
-            Task<string?> readTask = _stdout.ReadLineAsync();
-            if (!readTask.Wait(timeoutMs))
+            Stopwatch sw = Stopwatch.StartNew();
+            while (true)
             {
-                throw new TimeoutException(
-                    $"Isolated plugin sandbox '{PluginId}' timed out after {timeoutMs} ms. Recent stderr: {GetRecentStderr()}");
+                int remaining = Math.Max(1000, timeoutMs - (int)sw.ElapsedMilliseconds);
+                Task<string?> readTask = _stdout.ReadLineAsync();
+                if (!readTask.Wait(remaining))
+                {
+                    throw new TimeoutException(
+                        $"Isolated plugin sandbox '{PluginId}' timed out after {timeoutMs} ms. Recent stderr: {GetRecentStderr()}");
+                }
+                string? line = readTask.Result;
+                if (string.IsNullOrWhiteSpace(line))
+                {
+                    _stderrDrainTask.Wait(1000);
+                    throw new IOException(
+                        $"Isolated plugin sandbox exited unexpectedly (exit={(_process.HasExited ? _process.ExitCode : -1)}): {GetRecentStderr()}");
+                }
+                JsonObject msg = JsonNode.Parse(line)?.AsObject()
+                    ?? throw new InvalidDataException("Invalid JSON response from isolated plugin sandbox.");
+
+                // Audit I04: handle synchronous control-plane -> host data-plane GPU RPCs on Host's SINGLE CUDA Context!
+                if (msg["host_gpu_call"] is JsonObject gpuCall)
+                {
+                    JsonObject reply = _hostGpuDispatcher is not null
+                        ? _hostGpuDispatcher.Dispatch(gpuCall)
+                        : new JsonObject
+                        {
+                            ["ok"] = false,
+                            ["error"] = "No host IGpuComputeService is attached to this isolated plugin sandbox.",
+                        };
+                    _stdin.WriteLine(new JsonObject { ["host_gpu_reply"] = reply }.ToJsonString());
+                    _stdin.Flush();
+                    continue;
+                }
+
+                return msg;
             }
-            string? line = readTask.Result;
-            if (string.IsNullOrWhiteSpace(line))
-            {
-                _stderrDrainTask.Wait(1000);
-                throw new IOException(
-                    $"Isolated plugin sandbox exited unexpectedly (exit={(_process.HasExited ? _process.ExitCode : -1)}): {GetRecentStderr()}");
-            }
-            return JsonNode.Parse(line)?.AsObject()
-                ?? throw new InvalidDataException("Invalid JSON response from isolated plugin sandbox.");
         }
     }
 
@@ -567,6 +616,8 @@ public sealed class IsolatedPluginProcess : IDisposable
         finally
         {
             try { _stderrDrainTask.Wait(1000); } catch { }
+            _hostGpuDispatcher?.Dispose();
+            _hostGpuDispatcher = null;
             _process.Dispose();
         }
     }
@@ -590,6 +641,10 @@ public sealed class IsolatedPluginProcess : IDisposable
 
         protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)
         {
+            if (context.TryGetService<IGpuComputeService>(out IGpuComputeService? hostGpu) && hostGpu is not null)
+            {
+                _sandbox.AttachHostGpu(hostGpu);
+            }
             var inputs = new Dictionary<string, object?>(StringComparer.Ordinal);
             foreach (PortDescriptor port in _desc.Inputs)
             {
@@ -610,8 +665,11 @@ public sealed class IsolatedPluginProcess : IDisposable
         public string StatusNote => desc.StatusNote;
         public int DetectionPriority => desc.DetectionPriority;
         public bool TryDetect(CheckpointProbe probe) => sandbox.TryDetectModelProvider("vae", desc.FamilyId, probe.FilePath);
-        public IVaeHandle CreateHandle(ModelFamilyLoadContext context) =>
-            new SandboxedVaeHandleProxy(sandbox, sandbox.CreateRemoteModelHandle("vae", desc.FamilyId, context.FilePath));
+        public IVaeHandle CreateHandle(ModelFamilyLoadContext context)
+        {
+            if (context.GpuCompute is not null) sandbox.AttachHostGpu(context.GpuCompute);
+            return new SandboxedVaeHandleProxy(sandbox, sandbox.CreateRemoteModelHandle("vae", desc.FamilyId, context.FilePath));
+        }
     }
 
     private sealed class SandboxedVaeHandleProxy(IsolatedPluginProcess sandbox, SandboxedRemoteHandle remote) : IVaeHandle, IDisposable
@@ -631,8 +689,11 @@ public sealed class IsolatedPluginProcess : IDisposable
         public string StatusNote => desc.StatusNote;
         public int DetectionPriority => desc.DetectionPriority;
         public bool TryDetect(CheckpointProbe probe) => sandbox.TryDetectModelProvider("text_encoder", desc.FamilyId, probe.FilePath);
-        public ITextEncoderHandle CreateHandle(ModelFamilyLoadContext context) =>
-            new SandboxedTextEncoderHandleProxy(sandbox, sandbox.CreateRemoteModelHandle("text_encoder", desc.FamilyId, context.FilePath));
+        public ITextEncoderHandle CreateHandle(ModelFamilyLoadContext context)
+        {
+            if (context.GpuCompute is not null) sandbox.AttachHostGpu(context.GpuCompute);
+            return new SandboxedTextEncoderHandleProxy(sandbox, sandbox.CreateRemoteModelHandle("text_encoder", desc.FamilyId, context.FilePath));
+        }
     }
 
     private sealed class SandboxedTextEncoderHandleProxy(IsolatedPluginProcess sandbox, SandboxedRemoteHandle remote) : ITextEncoderHandle, IDisposable
@@ -651,8 +712,11 @@ public sealed class IsolatedPluginProcess : IDisposable
         public string StatusNote => desc.StatusNote;
         public int DetectionPriority => desc.DetectionPriority;
         public bool TryDetect(CheckpointProbe probe) => sandbox.TryDetectModelProvider("diffusion", desc.FamilyId, probe.FilePath);
-        public IModelHandle CreateHandle(ModelFamilyLoadContext context) =>
-            new SandboxedDiffusionModelHandleProxy(sandbox, sandbox.CreateRemoteModelHandle("diffusion", desc.FamilyId, context.FilePath));
+        public IModelHandle CreateHandle(ModelFamilyLoadContext context)
+        {
+            if (context.GpuCompute is not null) sandbox.AttachHostGpu(context.GpuCompute);
+            return new SandboxedDiffusionModelHandleProxy(sandbox, sandbox.CreateRemoteModelHandle("diffusion", desc.FamilyId, context.FilePath));
+        }
     }
 
     private sealed class SandboxedDiffusionModelHandleProxy(IsolatedPluginProcess sandbox, SandboxedRemoteHandle remote) : ISampleableModelHandle, IDisposable

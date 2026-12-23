@@ -230,7 +230,7 @@ public static class SandboxPayloadCodec
         }
     }
 
-    private static JsonObject EncodeBytes(ReadOnlySpan<byte> bytes)
+    internal static JsonObject EncodeBytes(ReadOnlySpan<byte> bytes)
     {
         if (bytes.Length <= InlineBytesThreshold)
         {
@@ -288,7 +288,7 @@ public static class SandboxPayloadCodec
         };
     }
 
-    private static byte[] DecodeBytes(JsonObject? desc)
+    internal static byte[] DecodeBytes(JsonObject? desc)
     {
         if (desc is null) return [];
         string mode = desc["mode"]?.GetValue<string>() ?? "b64";

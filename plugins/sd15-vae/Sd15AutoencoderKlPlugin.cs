@@ -29,12 +29,16 @@ public sealed class Sd15AutoencoderKlProvider : IVaeFamilyProvider
     public bool TryDetect(CheckpointProbe probe)
     {
         ArgumentNullException.ThrowIfNull(probe);
-        return probe.HasTensor("quant_conv.weight") &&
-               probe.HasTensor("post_quant_conv.weight") &&
-               probe.HasTensor("decoder.conv_norm_out.weight") &&
-               !probe.HasTensor("decoder.norm_out.gamma") &&
-               probe.HasTensor("decoder.up_blocks.3.resnets.2.conv2.weight") &&
-               probe.HasTensor("encoder.down_blocks.3.resnets.1.conv2.weight");
+        bool diffusers = probe.HasTensor("quant_conv.weight") &&
+                         probe.HasTensor("post_quant_conv.weight") &&
+                         probe.HasTensor("decoder.conv_norm_out.weight") &&
+                         !probe.HasTensor("decoder.norm_out.gamma") &&
+                         probe.HasTensor("decoder.up_blocks.3.resnets.2.conv2.weight") &&
+                         probe.HasTensor("encoder.down_blocks.3.resnets.1.conv2.weight");
+        bool singleFile = probe.HasTensor("first_stage_model.quant_conv.weight") &&
+                          probe.HasTensor("first_stage_model.post_quant_conv.weight") &&
+                          probe.HasTensor("first_stage_model.decoder.conv_out.weight");
+        return diffusers || singleFile;
     }
 
     /// <inheritdoc />
@@ -86,6 +90,7 @@ public sealed class Sd15AutoencoderKlHandle : IVaeHandle, IDisposable
     private readonly IGpuComputeService _gpu;
     private readonly string _filePath;
     private IGpuWeightStore? _weights;
+    private readonly Dictionary<string, IGpuBuffer> _f32Weights = new(StringComparer.Ordinal);
     private readonly BoundedLruGpuCache<(int H, int W), CompiledPlan> _decodeCache = new(capacity: 2);
     private readonly BoundedLruGpuCache<(int H, int W), CompiledPlan> _encodeCache = new(capacity: 2);
     private bool _disposed;
@@ -100,13 +105,46 @@ public sealed class Sd15AutoencoderKlHandle : IVaeHandle, IDisposable
     /// <inheritdoc />
     public string Fingerprint => _weights?.Fingerprint ?? $"sd15_vae_plugin:{Path.GetFileName(_filePath)}";
 
-    private IGpuWeightStore EnsureWeights()
+    private Dictionary<string, IGpuBuffer> EnsureWeights()
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        if (_weights is not null) return _weights;
+        if (_weights is not null) return _f32Weights;
         _gpu.RequestVramHeadroom(512UL * 1024UL * 1024UL);
-        _weights = _gpu.LoadSafeTensors(_filePath);
-        return _weights;
+        _weights = _gpu.LoadSafeTensors(_filePath, static k => Sd15CheckpointKeyMapper.MapVaeKey(k) is not null);
+        foreach (string rawName in _weights.TensorNames)
+        {
+            string? canonical = Sd15CheckpointKeyMapper.MapVaeKey(rawName);
+            if (canonical is null) continue;
+            GpuTensorInfo info = _weights.GetTensorInfo(rawName);
+            IGpuBuffer raw = _weights.GetWeight(rawName);
+            if (info.DType == GpuDType.F32)
+            {
+                _f32Weights[canonical] = raw;
+            }
+            else if (info.DType == GpuDType.F16)
+            {
+                int count = checked((int)(info.ByteLength / 2));
+                Half[] h = new Half[count];
+                _gpu.CopyD2H<Half>(h, raw);
+                float[] f = new float[count];
+                for (int i = 0; i < count; i++) f[i] = (float)h[i];
+                IGpuBuffer dF = _gpu.Alloc(GpuMemoryPool.Weight, (ulong)count * sizeof(float));
+                _gpu.CopyH2D<float>(dF, f);
+                _f32Weights[canonical] = dF;
+            }
+            else if (info.DType == GpuDType.Bf16)
+            {
+                int count = checked((int)(info.ByteLength / 2));
+                ushort[] b = new ushort[count];
+                _gpu.CopyD2H<ushort>(b, raw);
+                float[] f = new float[count];
+                for (int i = 0; i < count; i++) f[i] = DiffusionMath.Bf16ToFloat(b[i]);
+                IGpuBuffer dF = _gpu.Alloc(GpuMemoryPool.Weight, (ulong)count * sizeof(float));
+                _gpu.CopyH2D<float>(dF, f);
+                _f32Weights[canonical] = dF;
+            }
+        }
+        return _f32Weights;
     }
 
     /// <inheritdoc />
@@ -119,7 +157,7 @@ public sealed class Sd15AutoencoderKlHandle : IVaeHandle, IDisposable
             throw new ArgumentException($"SD 1.5 AutoencoderKL expects 4-channel latents, got {latent.Format.Channels}.", nameof(latent));
         }
 
-        IGpuWeightStore w = EnsureWeights();
+        Dictionary<string, IGpuBuffer> w = EnsureWeights();
         CompiledPlan plan = _decodeCache.GetOrAdd((latent.Height, latent.Width), key => CompileDecoder(_gpu, w, key.H, key.W));
         int imgH = latent.Height * 8, imgW = latent.Width * 8;
         int hw = imgH * imgW;
@@ -156,7 +194,7 @@ public sealed class Sd15AutoencoderKlHandle : IVaeHandle, IDisposable
             throw new ArgumentOutOfRangeException(nameof(image), "SD 1.5 VAE encoder requires height/width multiples of 8.");
         }
 
-        IGpuWeightStore w = EnsureWeights();
+        Dictionary<string, IGpuBuffer> w = EnsureWeights();
         CompiledPlan plan = _encodeCache.GetOrAdd((image.Height, image.Width), key => CompileEncoder(_gpu, w, key.H, key.W));
         int latH = image.Height / 8, latW = image.Width / 8;
         int hw = image.Height * image.Width;
@@ -183,7 +221,7 @@ public sealed class Sd15AutoencoderKlHandle : IVaeHandle, IDisposable
         return new LatentPayload(s_format, image.BatchSize, latH, latW, allLatents);
     }
 
-    private static CompiledPlan CompileDecoder(IGpuComputeService gpu, IGpuWeightStore w, int h0, int w0)
+    private static CompiledPlan CompileDecoder(IGpuComputeService gpu, Dictionary<string, IGpuBuffer> w, int h0, int w0)
     {
         int h1 = h0 * 2, w1 = w0 * 2;
         int h2 = h1 * 2, w2 = w1 * 2;
@@ -202,35 +240,35 @@ public sealed class Sd15AutoencoderKlHandle : IVaeHandle, IDisposable
             using IGpuPlanBuilder pb = gpu.CreatePlanBuilder();
             void ResBlock(int seg, int ci, int co, int h, int ww, string p)
             {
-                pb.AddGroupNorm(dCur, w.GetWeight($"{p}.norm1.weight"), w.GetWeight($"{p}.norm1.bias"), dT1, ci, h, ww, 32, applySilu: true, eps: 1e-6f, segmentId: seg);
-                pb.AddConv2d(dT1, w.GetWeight($"{p}.conv1.weight"), w.GetWeight($"{p}.conv1.bias"), dT2, ci, co, h, ww, 3, 1, seg);
-                pb.AddGroupNorm(dT2, w.GetWeight($"{p}.norm2.weight"), w.GetWeight($"{p}.norm2.bias"), dT1, co, h, ww, 32, applySilu: true, eps: 1e-6f, segmentId: seg);
-                pb.AddConv2d(dT1, w.GetWeight($"{p}.conv2.weight"), w.GetWeight($"{p}.conv2.bias"), dT2, co, co, h, ww, 3, 1, seg);
+                pb.AddGroupNorm(dCur, w[$"{p}.norm1.weight"], w[$"{p}.norm1.bias"], dT1, ci, h, ww, 32, applySilu: true, eps: 1e-6f, segmentId: seg);
+                pb.AddConv2d(dT1, w[$"{p}.conv1.weight"], w[$"{p}.conv1.bias"], dT2, ci, co, h, ww, 3, 1, seg);
+                pb.AddGroupNorm(dT2, w[$"{p}.norm2.weight"], w[$"{p}.norm2.bias"], dT1, co, h, ww, 32, applySilu: true, eps: 1e-6f, segmentId: seg);
+                pb.AddConv2d(dT1, w[$"{p}.conv2.weight"], w[$"{p}.conv2.bias"], dT2, co, co, h, ww, 3, 1, seg);
                 if (ci != co)
                 {
-                    pb.AddConv2d(dCur, w.GetWeight($"{p}.conv_shortcut.weight"), w.GetWeight($"{p}.conv_shortcut.bias"), dShort, ci, co, h, ww, 1, 0, seg);
+                    pb.AddConv2d(dCur, w[$"{p}.conv_shortcut.weight"], w[$"{p}.conv_shortcut.bias"], dShort, ci, co, h, ww, 1, 0, seg);
                     pb.AddResidual(dShort, dT2, dCur, (long)co * h * ww, seg, GpuDType.F32);
                 }
                 else pb.AddResidual(dCur, dT2, dCur, (long)co * h * ww, seg, GpuDType.F32);
             }
             void MidAttn(int seg, string p)
             {
-                pb.AddGroupNorm(dCur, w.GetWeight($"{p}.group_norm.weight"), w.GetWeight($"{p}.group_norm.bias"), dT1, 512, h0, w0, 32, applySilu: false, eps: 1e-6f, segmentId: seg);
-                pb.AddConv2d(dT1, w.GetWeight($"{p}.query.weight"), w.GetWeight($"{p}.query.bias"), dQ, 512, 512, h0, w0, 1, 0, seg);
-                pb.AddConv2d(dT1, w.GetWeight($"{p}.key.weight"), w.GetWeight($"{p}.key.bias"), dK, 512, 512, h0, w0, 1, 0, seg);
-                pb.AddConv2d(dT1, w.GetWeight($"{p}.value.weight"), w.GetWeight($"{p}.value.bias"), dV, 512, 512, h0, w0, 1, 0, seg);
+                pb.AddGroupNorm(dCur, w[$"{p}.group_norm.weight"], w[$"{p}.group_norm.bias"], dT1, 512, h0, w0, 32, applySilu: false, eps: 1e-6f, segmentId: seg);
+                pb.AddConv2d(dT1, w[$"{p}.query.weight"], w[$"{p}.query.bias"], dQ, 512, 512, h0, w0, 1, 0, seg);
+                pb.AddConv2d(dT1, w[$"{p}.key.weight"], w[$"{p}.key.bias"], dK, 512, 512, h0, w0, 1, 0, seg);
+                pb.AddConv2d(dT1, w[$"{p}.value.weight"], w[$"{p}.value.bias"], dV, 512, 512, h0, w0, 1, 0, seg);
                 pb.AddVaeAttn(dQ, dK, dV, dAttn, 512, h0 * w0, seg);
-                pb.AddConv2d(dAttn, w.GetWeight($"{p}.proj_attn.weight"), w.GetWeight($"{p}.proj_attn.bias"), dT2, 512, 512, h0, w0, 1, 0, seg);
+                pb.AddConv2d(dAttn, w[$"{p}.proj_attn.weight"], w[$"{p}.proj_attn.bias"], dT2, 512, 512, h0, w0, 1, 0, seg);
                 pb.AddResidual(dCur, dT2, dCur, 512L * h0 * w0, seg, GpuDType.F32);
             }
             void Up(int seg, int c, int h, int ww, string p)
             {
                 pb.AddUpsample2x(dCur, dT1, c, h, ww, seg);
-                pb.AddConv2d(dT1, w.GetWeight($"{p}.weight"), w.GetWeight($"{p}.bias"), dCur, c, c, h * 2, ww * 2, 3, 1, seg);
+                pb.AddConv2d(dT1, w[$"{p}.weight"], w[$"{p}.bias"], dCur, c, c, h * 2, ww * 2, 3, 1, seg);
             }
 
-            pb.AddConv2d(dIn, w.GetWeight("post_quant_conv.weight"), w.GetWeight("post_quant_conv.bias"), dT1, 4, 4, h0, w0, 1, 0, 0);
-            pb.AddConv2d(dT1, w.GetWeight("decoder.conv_in.weight"), w.GetWeight("decoder.conv_in.bias"), dCur, 4, 512, h0, w0, 3, 1, 0);
+            pb.AddConv2d(dIn, w["post_quant_conv.weight"], w["post_quant_conv.bias"], dT1, 4, 4, h0, w0, 1, 0, 0);
+            pb.AddConv2d(dT1, w["decoder.conv_in.weight"], w["decoder.conv_in.bias"], dCur, 4, 512, h0, w0, 3, 1, 0);
             ResBlock(0, 512, 512, h0, w0, "decoder.mid_block.resnets.0");
             MidAttn(0, "decoder.mid_block.attentions.0");
             ResBlock(0, 512, 512, h0, w0, "decoder.mid_block.resnets.1");
@@ -257,15 +295,15 @@ public sealed class Sd15AutoencoderKlHandle : IVaeHandle, IDisposable
             ResBlock(4, 256, 128, h3, w3, "decoder.up_blocks.3.resnets.0");
             ResBlock(4, 128, 128, h3, w3, "decoder.up_blocks.3.resnets.1");
             ResBlock(4, 128, 128, h3, w3, "decoder.up_blocks.3.resnets.2");
-            pb.AddGroupNorm(dCur, w.GetWeight("decoder.conv_norm_out.weight"), w.GetWeight("decoder.conv_norm_out.bias"), dT1, 128, h3, w3, 32, applySilu: true, eps: 1e-6f, segmentId: 4);
-            pb.AddConv2d(dT1, w.GetWeight("decoder.conv_out.weight"), w.GetWeight("decoder.conv_out.bias"), dOut, 128, 3, h3, w3, 3, 1, 4);
+            pb.AddGroupNorm(dCur, w["decoder.conv_norm_out.weight"], w["decoder.conv_norm_out.bias"], dT1, 128, h3, w3, 32, applySilu: true, eps: 1e-6f, segmentId: 4);
+            pb.AddConv2d(dT1, w["decoder.conv_out.weight"], w["decoder.conv_out.bias"], dOut, 128, 3, h3, w3, 3, 1, 4);
 
             return new CompiledPlan(pb.Compile(enableCudaGraph: true), owned, dIn, dOut);
         }
         catch { foreach (IGpuBuffer b in owned) b.Dispose(); throw; }
     }
 
-    private static CompiledPlan CompileEncoder(IGpuComputeService gpu, IGpuWeightStore w, int h3, int w3)
+    private static CompiledPlan CompileEncoder(IGpuComputeService gpu, Dictionary<string, IGpuBuffer> w, int h3, int w3)
     {
         int h2 = h3 / 2, w2 = w3 / 2;
         int h1 = h2 / 2, w1 = w2 / 2;
@@ -284,34 +322,34 @@ public sealed class Sd15AutoencoderKlHandle : IVaeHandle, IDisposable
             using IGpuPlanBuilder pb = gpu.CreatePlanBuilder();
             void ResBlock(int seg, int ci, int co, int h, int ww, string p)
             {
-                pb.AddGroupNorm(dCur, w.GetWeight($"{p}.norm1.weight"), w.GetWeight($"{p}.norm1.bias"), dT1, ci, h, ww, 32, applySilu: true, eps: 1e-6f, segmentId: seg);
-                pb.AddConv2d(dT1, w.GetWeight($"{p}.conv1.weight"), w.GetWeight($"{p}.conv1.bias"), dT2, ci, co, h, ww, 3, 1, seg);
-                pb.AddGroupNorm(dT2, w.GetWeight($"{p}.norm2.weight"), w.GetWeight($"{p}.norm2.bias"), dT1, co, h, ww, 32, applySilu: true, eps: 1e-6f, segmentId: seg);
-                pb.AddConv2d(dT1, w.GetWeight($"{p}.conv2.weight"), w.GetWeight($"{p}.conv2.bias"), dT2, co, co, h, ww, 3, 1, seg);
+                pb.AddGroupNorm(dCur, w[$"{p}.norm1.weight"], w[$"{p}.norm1.bias"], dT1, ci, h, ww, 32, applySilu: true, eps: 1e-6f, segmentId: seg);
+                pb.AddConv2d(dT1, w[$"{p}.conv1.weight"], w[$"{p}.conv1.bias"], dT2, ci, co, h, ww, 3, 1, seg);
+                pb.AddGroupNorm(dT2, w[$"{p}.norm2.weight"], w[$"{p}.norm2.bias"], dT1, co, h, ww, 32, applySilu: true, eps: 1e-6f, segmentId: seg);
+                pb.AddConv2d(dT1, w[$"{p}.conv2.weight"], w[$"{p}.conv2.bias"], dT2, co, co, h, ww, 3, 1, seg);
                 if (ci != co)
                 {
-                    pb.AddConv2d(dCur, w.GetWeight($"{p}.conv_shortcut.weight"), w.GetWeight($"{p}.conv_shortcut.bias"), dShort, ci, co, h, ww, 1, 0, seg);
+                    pb.AddConv2d(dCur, w[$"{p}.conv_shortcut.weight"], w[$"{p}.conv_shortcut.bias"], dShort, ci, co, h, ww, 1, 0, seg);
                     pb.AddResidual(dShort, dT2, dCur, (long)co * h * ww, seg, GpuDType.F32);
                 }
                 else pb.AddResidual(dCur, dT2, dCur, (long)co * h * ww, seg, GpuDType.F32);
             }
             void Down(int seg, int c, int h, int ww, string p)
             {
-                pb.AddConv2dStride2(dCur, w.GetWeight($"{p}.weight"), w.GetWeight($"{p}.bias"), dT1, c, c, h, ww, seg);
+                pb.AddConv2dStride2(dCur, w[$"{p}.weight"], w[$"{p}.bias"], dT1, c, c, h, ww, seg);
                 (dCur, dT1) = (dT1, dCur);
             }
             void MidAttn(int seg, string p)
             {
-                pb.AddGroupNorm(dCur, w.GetWeight($"{p}.group_norm.weight"), w.GetWeight($"{p}.group_norm.bias"), dT1, 512, h0, w0, 32, applySilu: false, eps: 1e-6f, segmentId: seg);
-                pb.AddConv2d(dT1, w.GetWeight($"{p}.query.weight"), w.GetWeight($"{p}.query.bias"), dQ, 512, 512, h0, w0, 1, 0, seg);
-                pb.AddConv2d(dT1, w.GetWeight($"{p}.key.weight"), w.GetWeight($"{p}.key.bias"), dK, 512, 512, h0, w0, 1, 0, seg);
-                pb.AddConv2d(dT1, w.GetWeight($"{p}.value.weight"), w.GetWeight($"{p}.value.bias"), dV, 512, 512, h0, w0, 1, 0, seg);
+                pb.AddGroupNorm(dCur, w[$"{p}.group_norm.weight"], w[$"{p}.group_norm.bias"], dT1, 512, h0, w0, 32, applySilu: false, eps: 1e-6f, segmentId: seg);
+                pb.AddConv2d(dT1, w[$"{p}.query.weight"], w[$"{p}.query.bias"], dQ, 512, 512, h0, w0, 1, 0, seg);
+                pb.AddConv2d(dT1, w[$"{p}.key.weight"], w[$"{p}.key.bias"], dK, 512, 512, h0, w0, 1, 0, seg);
+                pb.AddConv2d(dT1, w[$"{p}.value.weight"], w[$"{p}.value.bias"], dV, 512, 512, h0, w0, 1, 0, seg);
                 pb.AddVaeAttn(dQ, dK, dV, dAttn, 512, h0 * w0, seg);
-                pb.AddConv2d(dAttn, w.GetWeight($"{p}.proj_attn.weight"), w.GetWeight($"{p}.proj_attn.bias"), dT2, 512, 512, h0, w0, 1, 0, seg);
+                pb.AddConv2d(dAttn, w[$"{p}.proj_attn.weight"], w[$"{p}.proj_attn.bias"], dT2, 512, 512, h0, w0, 1, 0, seg);
                 pb.AddResidual(dCur, dT2, dCur, 512L * h0 * w0, seg, GpuDType.F32);
             }
 
-            pb.AddConv2d(dIn, w.GetWeight("encoder.conv_in.weight"), w.GetWeight("encoder.conv_in.bias"), dCur, 3, 128, h3, w3, 3, 1, 0);
+            pb.AddConv2d(dIn, w["encoder.conv_in.weight"], w["encoder.conv_in.bias"], dCur, 3, 128, h3, w3, 3, 1, 0);
             ResBlock(1, 128, 128, h3, w3, "encoder.down_blocks.0.resnets.0");
             ResBlock(1, 128, 128, h3, w3, "encoder.down_blocks.0.resnets.1");
             Down(1, 128, h3, w3, "encoder.down_blocks.0.downsamplers.0.conv");
@@ -330,9 +368,9 @@ public sealed class Sd15AutoencoderKlHandle : IVaeHandle, IDisposable
             MidAttn(4, "encoder.mid_block.attentions.0");
             ResBlock(4, 512, 512, h0, w0, "encoder.mid_block.resnets.1");
 
-            pb.AddGroupNorm(dCur, w.GetWeight("encoder.conv_norm_out.weight"), w.GetWeight("encoder.conv_norm_out.bias"), dT1, 512, h0, w0, 32, applySilu: true, eps: 1e-6f, segmentId: 4);
-            pb.AddConv2d(dT1, w.GetWeight("encoder.conv_out.weight"), w.GetWeight("encoder.conv_out.bias"), dT2, 512, 8, h0, w0, 3, 1, 4);
-            pb.AddConv2d(dT2, w.GetWeight("quant_conv.weight"), w.GetWeight("quant_conv.bias"), dOut, 8, 8, h0, w0, 1, 0, 4);
+            pb.AddGroupNorm(dCur, w["encoder.conv_norm_out.weight"], w["encoder.conv_norm_out.bias"], dT1, 512, h0, w0, 32, applySilu: true, eps: 1e-6f, segmentId: 4);
+            pb.AddConv2d(dT1, w["encoder.conv_out.weight"], w["encoder.conv_out.bias"], dT2, 512, 8, h0, w0, 3, 1, 4);
+            pb.AddConv2d(dT2, w["quant_conv.weight"], w["quant_conv.bias"], dOut, 8, 8, h0, w0, 1, 0, 4);
 
             return new CompiledPlan(pb.Compile(enableCudaGraph: true), owned, dIn, dOut);
         }
@@ -346,6 +384,14 @@ public sealed class Sd15AutoencoderKlHandle : IVaeHandle, IDisposable
         _disposed = true;
         _decodeCache.Dispose();
         _encodeCache.Dispose();
+        foreach (KeyValuePair<string, IGpuBuffer> kv in _f32Weights)
+        {
+            if (_weights is null || !_weights.HasWeight(kv.Key) || !ReferenceEquals(kv.Value, _weights.GetWeight(kv.Key)))
+            {
+                kv.Value.Dispose();
+            }
+        }
+        _f32Weights.Clear();
         _weights?.Dispose();
     }
 

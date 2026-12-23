@@ -131,8 +131,14 @@ public sealed class PluginLoadOptions
     /// <summary>Optional assembly path passed as first argument when <see cref="SandboxWorkerExecutable"/> is <c>dotnet</c> (Audit G01).</summary>
     public string? SandboxWorkerAssembly { get; init; }
 
-    /// <summary>Extra CLI arguments forwarded to each isolated sandbox child (e.g. <c>--native-lib</c>, security flags; Audit G01).</summary>
+    /// <summary>Extra CLI arguments forwarded to each isolated sandbox child (e.g. security flags; Audit G01, I04).</summary>
     public IReadOnlyList<string>? SandboxForwardArgs { get; init; }
+
+    /// <summary>
+    /// Host's SINGLE <see cref="IGpuComputeService"/> shared across all out-of-process isolated plugin sandboxes
+    /// via control-plane / data-plane reverse-RPC (Audit I04: ZERO child CUDA Contexts!).
+    /// </summary>
+    public IGpuComputeService? HostGpuCompute { get; init; }
 
     /// <summary>Optional host machine fingerprint used to validate machine-bound offline licenses (Audit E09).</summary>
     public string? HostMachineFingerprint { get; init; }

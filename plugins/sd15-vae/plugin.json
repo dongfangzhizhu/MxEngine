@@ -12,7 +12,8 @@
     "sd15.vae_loader",
     "sd15.clip_loader",
     "sd15.unet_loader",
-    "sd15.empty_latent"
+    "sd15.empty_latent",
+    "sd15.checkpoint_loader"
   ],
   "requiredCapabilities": [
     "cuda.sm_89"

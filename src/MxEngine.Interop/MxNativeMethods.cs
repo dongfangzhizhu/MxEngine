@@ -695,10 +695,20 @@ public static partial class MxNativeMethods
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
     private static partial MxStatus NativeCommAllReduceF32(MxCommHandle comm, int numRanks, ref IntPtr rankBufs, long count);
 
+    [LibraryImport(LibraryName, EntryPoint = "mx_buf_upload_encrypted_aead")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static unsafe partial MxStatus NativeBufUploadEncryptedAead(
+        MxContextHandle ctx, IntPtr dstDevice, int alg, byte* ciphertext, ulong bytes, byte* key32, byte* nonce12, byte* tag16);
+
     [LibraryImport(LibraryName, EntryPoint = "mx_buf_upload_encrypted_chacha20")]
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
     private static unsafe partial MxStatus NativeBufUploadEncryptedChaCha20(
         MxContextHandle ctx, IntPtr dstDevice, byte* ciphertext, ulong bytes, byte* key32, byte* nonce12, byte* tag16);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_crypto_ed25519_verify")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static unsafe partial MxStatus NativeCryptoEd25519Verify(
+        byte* pubkey32, byte* msg, ulong msgLen, byte* sig64, out int outValid);
 
     [LibraryImport(LibraryName, EntryPoint = "mx_buf_memset_zero_async")]
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
@@ -1144,10 +1154,14 @@ public static partial class MxNativeMethods
         return NativeCommAllReduceF32(comm, arr.Length, ref arr[0], count);
     }
 
-    /// <summary>Decrypts an authenticated ChaCha20-Poly1305 weight payload in non-pageable native memory directly to VRAM and immediately wipes plaintext (Audit H08).</summary>
-    public static unsafe MxStatus BufUploadEncryptedChaCha20(
+    /// <summary>
+    /// Decrypts an authenticated AEAD weight payload (<paramref name="algorithm"/>: 0 = AES-256-GCM via Windows CNG / OpenSSL 3,
+    /// 1 = ChaCha20-Poly1305 via OpenSSL 3) in native non-pageable memory straight to VRAM and immediately wipes plaintext (Audit H08, I03).
+    /// </summary>
+    public static unsafe MxStatus BufUploadEncryptedAead(
         MxContextHandle context,
         IntPtr dstDevice,
+        int algorithm,
         ReadOnlySpan<byte> ciphertext,
         ReadOnlySpan<byte> key32,
         ReadOnlySpan<byte> nonce12,
@@ -1162,7 +1176,36 @@ public static partial class MxNativeMethods
         fixed (byte* pNonce = nonce12)
         fixed (byte* pTag = tag16)
         {
-            return NativeBufUploadEncryptedChaCha20(context, dstDevice, pCt, (ulong)ciphertext.Length, pKey, pNonce, pTag);
+            return NativeBufUploadEncryptedAead(context, dstDevice, algorithm, pCt, (ulong)ciphertext.Length, pKey, pNonce, pTag);
+        }
+    }
+
+    /// <summary>Decrypts an authenticated ChaCha20-Poly1305 weight payload via OS OpenSSL 3 directly to VRAM and wipes plaintext (Audit H08, I03).</summary>
+    public static unsafe MxStatus BufUploadEncryptedChaCha20(
+        MxContextHandle context,
+        IntPtr dstDevice,
+        ReadOnlySpan<byte> ciphertext,
+        ReadOnlySpan<byte> key32,
+        ReadOnlySpan<byte> nonce12,
+        ReadOnlySpan<byte> tag16) =>
+        BufUploadEncryptedAead(context, dstDevice, 1, ciphertext, key32, nonce12, tag16);
+
+    /// <summary>Verifies an Ed25519 signature via audited OS OpenSSL 3 <c>EVP_PKEY_ED25519</c> (Audit I03).</summary>
+    public static unsafe MxStatus CryptoEd25519Verify(
+        ReadOnlySpan<byte> pubkey32,
+        ReadOnlySpan<byte> message,
+        ReadOnlySpan<byte> sig64,
+        out bool valid)
+    {
+        valid = false;
+        if (pubkey32.Length != 32 || sig64.Length != 64) return MxStatus.InvalidArgument;
+        fixed (byte* pPub = pubkey32)
+        fixed (byte* pMsg = message)
+        fixed (byte* pSig = sig64)
+        {
+            MxStatus st = NativeCryptoEd25519Verify(pPub, pMsg, (ulong)message.Length, pSig, out int v);
+            valid = st == MxStatus.Ok && v != 0;
+            return st;
         }
     }
 

@@ -993,15 +993,14 @@ public static class Program
     }
 
     /// <summary>
-    /// Dedicated OS child process sandbox loop (<c>--plugin-sandbox &lt;pluginDir&gt;</c>, Audit F03, G01, G08).
-    /// Runs ONLY the single target plugin in its own address space with zero host secrets, optional dedicated
-    /// permission-scoped CUDA context (<c>--native-lib</c>), full binary payload IPC (<see cref="SandboxPayloadCodec"/>),
-    /// and a per-sandbox opaque GPU handle table.
+    /// Dedicated OS child process sandbox loop (<c>--plugin-sandbox &lt;pluginDir&gt;</c>, Audit F03, G01, G08, I04).
+    /// Runs ONLY the single target plugin in its own address space with zero host secrets and <b>ZERO local CUDA Context</b>
+    /// (Audit I04): all GPU allocations, weight loads, and batched CUDA Graph Plans execute remotely on the Host's
+    /// SINGLE CUDA Context and global VRAM arbiter via <see cref="RemoteHostGpuComputeService"/> over stdio + OS SHM.
     /// </summary>
     private static int RunPluginSandboxMode(string pluginDir, string[] args)
     {
         PluginHost? sandboxHost = null;
-        MxContextHandle? sandboxCtx = null;
         var handleTable = new Dictionary<string, object>(StringComparer.Ordinal);
         int nextHandleSeq = 0;
 
@@ -1013,40 +1012,27 @@ public static class Program
                 ? sandboxHost.Plugins[0].Manifest.PluginId
                 : Path.GetFileName(pluginDir);
 
-            // Audit G01: initialize a real per-plugin scoped GPU compute context inside the isolated OS child process!
-            IGpuComputeService? scopedGpu = null;
-            string? nativeLib = FindArgValue(args, "--native-lib");
-            if (!string.IsNullOrWhiteSpace(nativeLib) && !args.Contains("--no-gpu", StringComparer.OrdinalIgnoreCase))
+            // Audit I04: NEVER initialize a CUDA Context inside an isolated plugin child process!
+            // Control-plane / data-plane separation: forward all IGpuComputeService ops & batched Plans
+            // over bidirectional stdio reverse-RPC (+ OS shared memory) to the Host's SINGLE CUDA Context.
+            IGpuComputeService? remoteGpu = null;
+            if (!args.Contains("--no-gpu", StringComparer.OrdinalIgnoreCase))
             {
-                MxNativeMethods.SetNativeLibrarySearchPath(nativeLib);
-                SelfCheckReport check = StartupSelfCheck.Run(deviceIndex: 0);
-                if (!check.Passed)
+                remoteGpu = new RemoteHostGpuComputeService(static callObj =>
                 {
-                    Console.Error.WriteLine($"[PluginSandbox:{pluginId}] GPU self-check failed: {check.ToJson()}");
-                    return SelfCheckFailedExitCode;
-                }
-                ulong budget = ComputeVramBudgetBytes(args, deviceIndex: 0);
-                var ctxOpts = new MxCtxOptions
-                {
-                    StructSize = (uint)Marshal.SizeOf<MxCtxOptions>(),
-                    AbiVersion = MxNativeMethods.ExpectedAbiVersion,
-                    DeviceIndex = 0,
-                    VramBudgetBytes = budget,
-                };
-                MxStatus st = MxNativeMethods.ContextCreate(in ctxOpts, out sandboxCtx);
-                if (st != MxStatus.Ok || sandboxCtx is null)
-                {
-                    Console.Error.WriteLine($"[PluginSandbox:{pluginId}] CUDA context create failed: {st}");
-                    return SelfCheckFailedExitCode;
-                }
-                var rawGpu = new CudaGpuComputeService(sandboxCtx);
-                sandboxHost.LoadNativeExtensions(rawGpu);
-                PluginHost.PluginExecutionScope scope = sandboxHost.GetAggregateVerifiedScope();
-                scopedGpu = rawGpu.CreateScoped(pluginId, scope.GrantedPermissions, scope.AllowedPtxModules);
+                    Console.WriteLine(new JsonObject { ["host_gpu_call"] = callObj }.ToJsonString());
+                    Console.Out.Flush();
+                    string? replyLine = Console.ReadLine()
+                        ?? throw new IOException("Host closed stdin while waiting for host_gpu_reply.");
+                    JsonObject replyEnv = JsonNode.Parse(replyLine)?.AsObject()
+                        ?? throw new InvalidDataException("Invalid host_gpu_reply JSON from host.");
+                    return replyEnv["host_gpu_reply"]?.AsObject()
+                        ?? throw new InvalidDataException("Missing host_gpu_reply object from host.");
+                });
             }
 
             var baseServices = new Dictionary<Type, object>();
-            if (scopedGpu is not null) baseServices[typeof(IGpuComputeService)] = scopedGpu;
+            if (remoteGpu is not null) baseServices[typeof(IGpuComputeService)] = remoteGpu;
             IReadOnlyDictionary<Type, object> resolvedServices = sandboxHost.ResolveServices(baseServices);
 
             string RegisterHandle(object obj)
@@ -1072,7 +1058,9 @@ public static class Program
                             resp["ok"] = true;
                             resp["pid"] = Environment.ProcessId;
                             resp["plugin_id"] = pluginId;
-                            resp["has_gpu"] = scopedGpu is not null;
+                            resp["has_gpu"] = remoteGpu is not null;
+                            resp["has_local_cuda_context"] = false;
+                            resp["gpu_mode"] = remoteGpu is not null ? "remote_host_single_context" : "none";
                             break;
                         case "list_nodes":
                         {
@@ -1419,7 +1407,6 @@ public static class Program
                 if (obj is IDisposable d) d.Dispose();
             }
             handleTable.Clear();
-            sandboxCtx?.Dispose();
             sandboxHost?.Dispose();
         }
     }

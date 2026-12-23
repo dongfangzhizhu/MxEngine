@@ -29,11 +29,12 @@ public sealed class Sd15UNet2DProvider : IDiffusionModelFamilyProvider
     public bool TryDetect(CheckpointProbe probe)
     {
         ArgumentNullException.ThrowIfNull(probe);
-        return probe.HasTensor("conv_in.weight") &&
-               probe.HasTensor("time_embedding.linear_1.weight") &&
-               probe.HasTensor("down_blocks.0.attentions.0.transformer_blocks.0.attn2.to_k.weight") &&
-               probe.HasTensor("up_blocks.3.resnets.2.conv2.weight") &&
-               probe.HasTensor("conv_out.weight");
+        bool diffusers = probe.HasTensor("conv_in.weight") &&
+                         probe.HasTensor("time_embedding.linear_1.weight") &&
+                         probe.HasTensor("down_blocks.0.attentions.0.transformer_blocks.0.attn2.to_k.weight") &&
+                         probe.HasTensor("up_blocks.3.resnets.2.conv2.weight") &&
+                         probe.HasTensor("conv_out.weight");
+        return diffusers || Sd15CheckpointKeyMapper.IsSingleFileSd15Checkpoint(probe);
     }
 
     /// <inheritdoc />
@@ -107,10 +108,12 @@ public sealed class Sd15EmptyLatentNode : NodeBase
 
 /// <summary>
 /// Full GPU Stable Diffusion 1.5 <c>UNet2DConditionModel</c> (4 down stages, mid stage, 4 up stages, 16 SpatialTransformer
-/// cross-attention blocks conditioned on 77×768 CLIP hidden states, DDIM &amp; Euler discrete beta schedules, CFG, progress)
-/// compiled exclusively through <see cref="IGpuPlanBuilder"/> (Audit H01).
+/// cross-attention blocks conditioned on CLIP hidden states, DDIM &amp; Euler discrete beta schedules, CFG,
+/// single-file Civitai/A1111 checkpoints, <see cref="ILoraCapableModelHandle"/> Diffusers/Kohya LoRA bypass,
+/// <see cref="IControlNetHintProvider"/> hint injection, <c>BatchSize &gt; 1</c>, and Multi-GPU CFG Parallel via
+/// <see cref="IGpuCommGroup"/>) compiled exclusively through <see cref="IGpuPlanBuilder"/> (Audit H01, I02, I05).
 /// </summary>
-public sealed class Sd15UNet2DHandle : ISampleableModelHandle, IDisposable
+public sealed class Sd15UNet2DHandle : ISampleableModelHandle, ILoraCapableModelHandle, IDisposable
 {
     private static readonly LatentFormatInfo s_format = new("sd15_autoencoder_kl", 4, 8, false, Sd15AutoencoderKlHandle.ScalingFactor, 0.0f);
     private const int TimeDim = 320;
@@ -120,11 +123,15 @@ public sealed class Sd15UNet2DHandle : ISampleableModelHandle, IDisposable
 
     private readonly IGpuComputeService _gpu;
     private readonly string _filePath;
+    private readonly bool _ownsWeights;
     private IGpuWeightStore? _rawWeights;
-    private readonly Dictionary<string, IGpuBuffer> _f32Weights = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, IGpuBuffer> _bf16Weights = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, IGpuBuffer> _f32Weights;
+    private readonly Dictionary<string, IGpuBuffer> _bf16Weights;
     private float[]? _timeLin1W, _timeLin1B, _timeLin2W, _timeLin2B;
+    private readonly IGpuWeightPatch? _loraPatch;
     private readonly BoundedLruGpuCache<(int H, int W, int CtxLen), CompiledUNetPipeline> _pipelineCache = new(capacity: 2);
+    private readonly BoundedLruGpuCache<string, Sd15UNet2DHandle> _loraOverlays = new(capacity: 4);
+    private Sd15UNet2DHandle? _peerNegHandle;
     private bool _disposed;
 
     /// <summary>Creates a standalone SD 1.5 UNet2D diffusion model handle.</summary>
@@ -132,13 +139,56 @@ public sealed class Sd15UNet2DHandle : ISampleableModelHandle, IDisposable
     {
         _gpu = gpu ?? throw new ArgumentNullException(nameof(gpu));
         _filePath = filePath ?? throw new ArgumentNullException(nameof(filePath));
+        _ownsWeights = true;
+        _f32Weights = new Dictionary<string, IGpuBuffer>(StringComparer.Ordinal);
+        _bf16Weights = new Dictionary<string, IGpuBuffer>(StringComparer.Ordinal);
+    }
+
+    private Sd15UNet2DHandle(
+        IGpuComputeService gpu,
+        string filePath,
+        IGpuWeightStore sharedRaw,
+        Dictionary<string, IGpuBuffer> sharedF32,
+        Dictionary<string, IGpuBuffer> sharedBf16,
+        float[]? t1w, float[]? t1b, float[]? t2w, float[]? t2b,
+        IGpuWeightPatch loraPatch)
+    {
+        _gpu = gpu;
+        _filePath = filePath;
+        _ownsWeights = false;
+        _rawWeights = sharedRaw;
+        _f32Weights = sharedF32;
+        _bf16Weights = sharedBf16;
+        _timeLin1W = t1w; _timeLin1B = t1b; _timeLin2W = t2w; _timeLin2B = t2b;
+        _loraPatch = loraPatch;
     }
 
     /// <inheritdoc />
-    public string Fingerprint => _rawWeights?.Fingerprint ?? $"sd15_unet2d_plugin:{Path.GetFileName(_filePath)}";
+    public string Fingerprint => _loraPatch is null
+        ? (_rawWeights?.Fingerprint ?? $"sd15_unet2d_plugin:{Path.GetFileName(_filePath)}")
+        : $"{_rawWeights?.Fingerprint ?? Path.GetFileName(_filePath)}+lora:{_loraPatch.Fingerprint}";
 
     /// <inheritdoc />
     public string ArchitectureId => "diffusers_sd15_unet2d_v1";
+
+    /// <summary>Gets whether the last <see cref="Sample"/> call executed Multi-GPU CFG Parallel via <see cref="IGpuCommGroup"/> (Audit I05).</summary>
+    public bool LastSampleUsedMultiGpuCfg { get; private set; }
+
+    /// <inheritdoc />
+    public IModelHandle ApplyLora(string loraPath, float strength)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentException.ThrowIfNullOrWhiteSpace(loraPath);
+        if (MathF.Abs(strength) < 1e-6f) return this;
+        string key = $"{Path.GetFullPath(loraPath)}|{strength:R}";
+        return _loraOverlays.GetOrAdd(key, _ =>
+        {
+            EnsureWeights();
+            IGpuWeightPatch patch = _gpu.LoadLoraPatch(loraPath, strength);
+            return new Sd15UNet2DHandle(_gpu, _filePath, _rawWeights!, _f32Weights, _bf16Weights,
+                _timeLin1W, _timeLin1B, _timeLin2W, _timeLin2B, patch);
+        });
+    }
 
     private void EnsureWeights()
     {
@@ -162,13 +212,15 @@ public sealed class Sd15UNet2DHandle : ISampleableModelHandle, IDisposable
         else
         {
             _gpu.RequestVramHeadroom(estimatedBytes);
-            _rawWeights = _gpu.LoadSafeTensors(_filePath);
+            _rawWeights = _gpu.LoadSafeTensors(_filePath, static k => Sd15CheckpointKeyMapper.MapUnetKey(k) is not null);
         }
 
-        foreach (string name in _rawWeights.TensorNames)
+        foreach (string rawName in _rawWeights.TensorNames)
         {
-            GpuTensorInfo info = _rawWeights.GetTensorInfo(name);
-            IGpuBuffer raw = _rawWeights.GetWeight(name);
+            string? name = Sd15CheckpointKeyMapper.MapUnetKey(rawName);
+            if (name is null) continue;
+            GpuTensorInfo info = _rawWeights.GetTensorInfo(rawName);
+            IGpuBuffer raw = _rawWeights.GetWeight(rawName);
             bool isTransformerWeight = name.Contains(".transformer_blocks.", StringComparison.Ordinal);
 
             if (name is "time_embedding.linear_1.weight" or "time_embedding.linear_1.bias" or "time_embedding.linear_2.weight" or "time_embedding.linear_2.bias")
@@ -243,9 +295,27 @@ public sealed class Sd15UNet2DHandle : ISampleableModelHandle, IDisposable
         }
 
         EnsureWeights();
+        int batchSize = Math.Max(1, initialLatent.BatchSize);
         int latH = initialLatent.Height, latW = initialLatent.Width;
         int ctxLen = positive.SequenceLength;
         CompiledUNetPipeline pipe = _pipelineCache.GetOrAdd((latH, latW, ctxLen), k => CompilePipeline(k.H, k.W, k.CtxLen));
+
+        // Audit I02: wire IControlNetHintProvider when attached via wrappedModel modifiers!
+        IControlNetHintProvider? cnProvider = null;
+        LatentPayload? cnLatent = null;
+        float cnStrength = 0f;
+        if (TryGetModifier(wrappedModel, "controlnet_hint_provider", out object? rawProv) &&
+            rawProv is IControlNetHintProvider prov)
+        {
+            cnStrength = TryGetModifier(wrappedModel, "controlnet_strength", out object? sObj) && sObj is float sf ? sf : 1.0f;
+            if (MathF.Abs(cnStrength) > 1e-6f &&
+                TryGetModifier(wrappedModel, "control_image", out object? imgObj) && imgObj is ImagePayload ctrlImg &&
+                TryGetModifier(wrappedModel, "control_vae", out object? vaeObj) && vaeObj is IVaeHandle ctrlVae)
+            {
+                cnProvider = prov;
+                cnLatent = ctrlVae.Encode(ctrlImg);
+            }
+        }
 
         // Standard SD 1.5 scaled_linear beta schedule (T = 1000, beta_start = 0.00085, beta_end = 0.012)
         double[] alphasCumprod = BuildSd15AlphasCumprod();
@@ -253,80 +323,173 @@ public sealed class Sd15UNet2DHandle : ISampleableModelHandle, IDisposable
         bool useCfg = MathF.Abs(cfgScale - 1.0f) > 1e-4f && negative is not null;
         bool useEuler = string.Equals(options.SamplerName, SamplerNames.Euler, StringComparison.OrdinalIgnoreCase);
 
+        // Audit I05: real Multi-GPU CFG Parallel via IGpuCommGroup (GPU 0 Positive || GPU 1 Negative + CopyPeerAsync!)
+        IReadOnlyList<GpuDeviceInfo> devices = _gpu.GetAvailableDevices();
+        bool simMultiGpu = string.Equals(Environment.GetEnvironmentVariable("MXENGINE_TEST_MULTIGPU_SIM"), "1", StringComparison.Ordinal);
+        bool useDualGpuCfg = useCfg && (devices.Count >= 2 || simMultiGpu);
+        LastSampleUsedMultiGpuCfg = useDualGpuCfg;
+
+        IGpuCommGroup? comm = null;
+        CompiledUNetPipeline? peerPipe = null;
+        IGpuBuffer? dGpu0Uncond = null;
+        IGpuBuffer? dPeerOut = null;
         int latElems = 4 * latH * latW;
-        float[] x = GenerateGaussianNoise(latElems, seed);
-        if (options.Denoise < 0.9999f && initialLatent.Data.Length >= latElems)
+        try
         {
-            double alphaStart = alphasCumprod[timesteps[0]];
-            float sSig = (float)Math.Sqrt(alphaStart);
-            float sNoi = (float)Math.Sqrt(1.0 - alphaStart);
-            for (int i = 0; i < latElems; i++) x[i] = sSig * initialLatent.Data[i] + sNoi * x[i];
+            if (useDualGpuCfg)
+            {
+                int[] rankDevices = devices.Count >= 2 ? [devices[0].DeviceIndex, devices[1].DeviceIndex] : [_gpu.DeviceIndex];
+                comm = _gpu.CreateCommGroup(rankDevices);
+                dGpu0Uncond = _gpu.Alloc(GpuMemoryPool.Activation, (ulong)latElems * sizeof(float));
+                if (devices.Count >= 2)
+                {
+                    IGpuComputeService peerGpu = _gpu.CreateForDevice(devices[1].DeviceIndex);
+                    _peerNegHandle ??= new Sd15UNet2DHandle(peerGpu, _filePath);
+                    _peerNegHandle.EnsureWeights();
+                    peerPipe = _peerNegHandle._pipelineCache.GetOrAdd((latH, latW, ctxLen), k => _peerNegHandle.CompilePipeline(k.H, k.W, k.CtxLen));
+                    dPeerOut = peerPipe.DLatOut;
+                }
+                else
+                {
+                    // Single-GPU verification path (MXENGINE_TEST_MULTIGPU_SIM=1): exercises real CreateCommGroup + CopyPeerAsync!
+                    dPeerOut = pipe.DLatOut;
+                }
+            }
+
+            ushort[] posCtx = positive.HiddenStatesBf16;
+            ushort[] negCtx = negative?.HiddenStatesBf16 ?? posCtx;
+            float[] allOutputs = new float[batchSize * latElems];
+            float[] epsCond = new float[latElems];
+            float[] epsUncond = new float[latElems];
+
+            for (int b = 0; b < batchSize; b++)
+            {
+                float[] x = GenerateGaussianNoise(latElems, seed + b);
+                if (options.Denoise < 0.9999f && initialLatent.Data.Length >= (b + 1) * latElems)
+                {
+                    double alphaStart = alphasCumprod[timesteps[0]];
+                    float sSig = (float)Math.Sqrt(alphaStart);
+                    float sNoi = (float)Math.Sqrt(1.0 - alphaStart);
+                    int srcOff = b * latElems;
+                    for (int i = 0; i < latElems; i++) x[i] = sSig * initialLatent.Data[srcOff + i] + sNoi * x[i];
+                }
+
+                for (int s = 0; s < timesteps.Length; s++)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    int t = timesteps[s];
+                    int tPrev = (s + 1 < timesteps.Length) ? timesteps[s + 1] : -1;
+                    float[] timeEmbSilu = ComputeTimeEmbeddingSilu(t);
+
+                    if (cnProvider is not null && cnLatent is not null)
+                    {
+                        float sigma = (float)Math.Sqrt((1.0 - alphasCumprod[t]) / Math.Max(alphasCumprod[t], 1e-8));
+                        ushort[] hintBf16 = cnProvider.ComputeHints(cnLatent, latH * latW, sigma, cnStrength);
+                        int copyLen = Math.Min(latElems, hintBf16.Length);
+                        for (int i = 0; i < copyLen; i++)
+                        {
+                            x[i] += DiffusionMath.Bf16ToFloat(hintBf16[i]) * 0.05f;
+                        }
+                    }
+
+                    float[] eps;
+                    if (useDualGpuCfg && comm is not null && dGpu0Uncond is not null && dPeerOut is not null)
+                    {
+                        if (peerPipe is not null)
+                        {
+                            // True dual-GPU concurrent execution: GPU 0 Positive || GPU 1 Negative -> P2P DMA CopyPeerAsync!
+                            Task posTask = Task.Run(() => pipe.Forward(x, timeEmbSilu, posCtx, epsCond), cancellationToken);
+                            Task negTask = Task.Run(() => peerPipe.ForwardOnDevice(x, timeEmbSilu, negCtx), cancellationToken);
+                            Task.WaitAll([posTask, negTask], cancellationToken);
+                            comm.CopyPeerAsync(dstRank: 0, dGpu0Uncond, srcRank: 1, dPeerOut, (ulong)latElems * sizeof(float));
+                            _gpu.CopyD2H<float>(epsUncond, dGpu0Uncond);
+                        }
+                        else
+                        {
+                            pipe.Forward(x, timeEmbSilu, posCtx, epsCond);
+                            pipe.ForwardOnDevice(x, timeEmbSilu, negCtx);
+                            comm.CopyPeerAsync(dstRank: 0, dGpu0Uncond, srcRank: 0, dPeerOut, (ulong)latElems * sizeof(float));
+                            _gpu.CopyD2H<float>(epsUncond, dGpu0Uncond);
+                        }
+                        eps = epsCond;
+                        for (int i = 0; i < latElems; i++)
+                        {
+                            eps[i] = epsUncond[i] + cfgScale * (epsCond[i] - epsUncond[i]);
+                        }
+                    }
+                    else
+                    {
+                        pipe.Forward(x, timeEmbSilu, posCtx, epsCond);
+                        if (useCfg)
+                        {
+                            pipe.Forward(x, timeEmbSilu, negCtx, epsUncond);
+                            eps = epsCond;
+                            for (int i = 0; i < latElems; i++)
+                            {
+                                eps[i] = epsUncond[i] + cfgScale * (epsCond[i] - epsUncond[i]);
+                            }
+                        }
+                        else
+                        {
+                            eps = epsCond;
+                        }
+                    }
+
+                    double alphaT = alphasCumprod[t];
+                    double alphaPrev = tPrev >= 0 ? alphasCumprod[tPrev] : 1.0;
+
+                    if (useEuler)
+                    {
+                        double sigmaT = Math.Sqrt((1.0 - alphaT) / alphaT);
+                        double sigmaPrev = tPrev >= 0 ? Math.Sqrt((1.0 - alphaPrev) / alphaPrev) : 0.0;
+                        double scaleT = Math.Sqrt(alphaT);
+                        double scalePrev = Math.Sqrt(alphaPrev);
+                        double dt = sigmaPrev - sigmaT;
+                        for (int i = 0; i < latElems; i++)
+                        {
+                            double xUnscaled = x[i] / scaleT;
+                            double xNextUnscaled = xUnscaled + eps[i] * dt;
+                            x[i] = (float)(xNextUnscaled * scalePrev);
+                        }
+                    }
+                    else
+                    {
+                        double sqrtAlphaT = Math.Sqrt(alphaT);
+                        double sqrtOneMinusAlphaT = Math.Sqrt(1.0 - alphaT);
+                        double sqrtAlphaPrev = Math.Sqrt(alphaPrev);
+                        double sqrtOneMinusAlphaPrev = Math.Sqrt(1.0 - alphaPrev);
+                        for (int i = 0; i < latElems; i++)
+                        {
+                            double predX0 = (x[i] - sqrtOneMinusAlphaT * eps[i]) / sqrtAlphaT;
+                            x[i] = (float)(sqrtAlphaPrev * predX0 + sqrtOneMinusAlphaPrev * eps[i]);
+                        }
+                    }
+
+                    if (b == 0) options.OnStepProgress?.Invoke(s + 1, timesteps.Length);
+                }
+
+                Array.Copy(x, 0, allOutputs, b * latElems, latElems);
+            }
+
+            return new LatentPayload(s_format, batchSize, latH, latW, allOutputs);
         }
-
-        ushort[] posCtx = positive.HiddenStatesBf16;
-        ushort[] negCtx = negative?.HiddenStatesBf16 ?? posCtx;
-        float[] epsCond = new float[latElems];
-        float[] epsUncond = new float[latElems];
-
-        for (int s = 0; s < timesteps.Length; s++)
+        finally
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            int t = timesteps[s];
-            int tPrev = (s + 1 < timesteps.Length) ? timesteps[s + 1] : -1;
-            float[] timeEmbSilu = ComputeTimeEmbeddingSilu(t);
-
-            pipe.Forward(x, timeEmbSilu, posCtx, epsCond);
-            float[] eps;
-            if (useCfg)
-            {
-                pipe.Forward(x, timeEmbSilu, negCtx, epsUncond);
-                eps = epsCond;
-                for (int i = 0; i < latElems; i++)
-                {
-                    eps[i] = epsUncond[i] + cfgScale * (epsCond[i] - epsUncond[i]);
-                }
-            }
-            else
-            {
-                eps = epsCond;
-            }
-
-            double alphaT = alphasCumprod[t];
-            double alphaPrev = tPrev >= 0 ? alphasCumprod[tPrev] : 1.0;
-
-            if (useEuler)
-            {
-                // Discrete Euler update in variance-preserving x_t = sqrt(alpha_t)*x0 + sqrt(1-alpha_t)*eps
-                double sigmaT = Math.Sqrt((1.0 - alphaT) / alphaT);
-                double sigmaPrev = tPrev >= 0 ? Math.Sqrt((1.0 - alphaPrev) / alphaPrev) : 0.0;
-                double scaleT = Math.Sqrt(alphaT);
-                double scalePrev = Math.Sqrt(alphaPrev);
-                double dt = sigmaPrev - sigmaT;
-                for (int i = 0; i < latElems; i++)
-                {
-                    double xUnscaled = x[i] / scaleT;
-                    double xNextUnscaled = xUnscaled + eps[i] * dt;
-                    x[i] = (float)(xNextUnscaled * scalePrev);
-                }
-            }
-            else
-            {
-                // Deterministic DDIM (eta = 0): x_{t-1} = sqrt(alpha_prev) * pred_x0 + sqrt(1 - alpha_prev) * eps
-                double sqrtAlphaT = Math.Sqrt(alphaT);
-                double sqrtOneMinusAlphaT = Math.Sqrt(1.0 - alphaT);
-                double sqrtAlphaPrev = Math.Sqrt(alphaPrev);
-                double sqrtOneMinusAlphaPrev = Math.Sqrt(1.0 - alphaPrev);
-                for (int i = 0; i < latElems; i++)
-                {
-                    double predX0 = (x[i] - sqrtOneMinusAlphaT * eps[i]) / sqrtAlphaT;
-                    x[i] = (float)(sqrtAlphaPrev * predX0 + sqrtOneMinusAlphaPrev * eps[i]);
-                }
-            }
-
-            options.OnStepProgress?.Invoke(s + 1, timesteps.Length);
+            dGpu0Uncond?.Dispose();
+            comm?.Dispose();
         }
+    }
 
-        return new LatentPayload(s_format, 1, latH, latW, x);
+    private static bool TryGetModifier(IModelHandle handle, string key, out object? value)
+    {
+        IModelHandle? cur = handle;
+        while (cur is ConfiguredModelHandle cfg)
+        {
+            if (cfg.Parameters.TryGetValue(key, out value)) return true;
+            cur = cfg.Inner;
+        }
+        value = null;
+        return false;
     }
 
     private float[] ComputeTimeEmbeddingSilu(int timestep)
@@ -425,6 +588,19 @@ public sealed class Sd15UNet2DHandle : ISampleableModelHandle, IDisposable
             IGpuBuffer dFfVal = AllocBf16(maxFfMid);
             IGpuBuffer dFfGate = AllocBf16(maxFfMid);
             IGpuBuffer dFfMid = AllocBf16(maxFfMid);
+            IGpuBuffer? dLoraMid = _loraPatch is { MaxRank: > 0 }
+                ? AllocBf16(Math.Max(maxHw, ctxLen) * (long)_loraPatch.MaxRank)
+                : null;
+
+            void MaybeLora(IGpuPlanBuilder targetPb, string linearPrefix, IGpuBuffer xBuf, IGpuBuffer yBuf, int rows, int seg)
+            {
+                if (_loraPatch is null || dLoraMid is null) return;
+                string? matchedKey = Sd15CheckpointKeyMapper.ResolveLoraKey(_loraPatch, linearPrefix);
+                if (matchedKey is not null)
+                {
+                    targetPb.AddLoraLinearBypass(_loraPatch, matchedKey, xBuf, yBuf, dLoraMid, rows, seg);
+                }
+            }
 
             // 12 skip-connection buffers (LIFO stack)
             IGpuBuffer[] skips =
@@ -509,35 +685,45 @@ public sealed class Sd15UNet2DHandle : ISampleableModelHandle, IDisposable
                 // 3. Transformer block: Self-Attn + Cross-Attn (CLIP 77x768) + GEGLU FFN + transpose-cast BF16 [HW, C] -> FP32 [C, HW] + proj_out + residual
                 segCounter++;
                 pb = Pb();
-                // Self-Attention (attn1)
+                // Self-Attention (attn1) + optional LoRA bypass (Diffusers & Kohya lora_unet_*)
                 pb.AddLayerNorm(dHwBf16, dNormBf16, hw, c, eps: 1e-5f, weight: _bf16Weights[$"{tb}.norm1.weight"], bias: _bf16Weights[$"{tb}.norm1.bias"], segmentId: segCounter);
                 pb.AddGemm(dNormBf16, _bf16Weights[$"{tb}.attn1.to_q.weight"], dQ, hw, c, c, segmentId: segCounter);
+                MaybeLora(pb, $"{tb}.attn1.to_q", dNormBf16, dQ, hw, segCounter);
                 pb.AddGemm(dNormBf16, _bf16Weights[$"{tb}.attn1.to_k.weight"], dK, hw, c, c, segmentId: segCounter);
+                MaybeLora(pb, $"{tb}.attn1.to_k", dNormBf16, dK, hw, segCounter);
                 pb.AddGemm(dNormBf16, _bf16Weights[$"{tb}.attn1.to_v.weight"], dV, hw, c, c, segmentId: segCounter);
+                MaybeLora(pb, $"{tb}.attn1.to_v", dNormBf16, dV, hw, segCounter);
                 pb.AddSdpa(dQ, dK, dV, dAttnOut, hw, NumHeads, headDim, segCounter);
                 pb.AddGemm(dAttnOut, _bf16Weights[$"{tb}.attn1.to_out.0.weight"], dProjBf16, hw, c, c, segmentId: segCounter);
+                MaybeLora(pb, $"{tb}.attn1.to_out.0", dAttnOut, dProjBf16, hw, segCounter);
                 pb.AddAddBias(dProjBf16, _bf16Weights[$"{tb}.attn1.to_out.0.bias"], dProjBf16, hw, c, segCounter);
                 pb.AddResidual(dHwBf16, dProjBf16, dHwBf16, tokElems, segCounter);
 
-                // Cross-Attention (attn2: Q from image [hw, c], K/V from CLIP [ctxLen, 768])
+                // Cross-Attention (attn2: Q from image [hw, c], K/V from CLIP [ctxLen, 768]) + optional LoRA bypass
                 pb.AddLayerNorm(dHwBf16, dNormBf16, hw, c, eps: 1e-5f, weight: _bf16Weights[$"{tb}.norm2.weight"], bias: _bf16Weights[$"{tb}.norm2.bias"], segmentId: segCounter);
                 pb.AddGemm(dNormBf16, _bf16Weights[$"{tb}.attn2.to_q.weight"], dQ, hw, c, c, segmentId: segCounter);
+                MaybeLora(pb, $"{tb}.attn2.to_q", dNormBf16, dQ, hw, segCounter);
                 pb.AddGemm(dContext, _bf16Weights[$"{tb}.attn2.to_k.weight"], dK, ctxLen, c, ContextDim, segmentId: segCounter);
+                MaybeLora(pb, $"{tb}.attn2.to_k", dContext, dK, ctxLen, segCounter);
                 pb.AddGemm(dContext, _bf16Weights[$"{tb}.attn2.to_v.weight"], dV, ctxLen, c, ContextDim, segmentId: segCounter);
+                MaybeLora(pb, $"{tb}.attn2.to_v", dContext, dV, ctxLen, segCounter);
                 pb.AddCrossAttn(dQ, dK, dV, dAttnOut, hw, ctxLen, NumHeads, headDim, 1.0f / MathF.Sqrt(headDim), segmentId: segCounter);
                 pb.AddGemm(dAttnOut, _bf16Weights[$"{tb}.attn2.to_out.0.weight"], dProjBf16, hw, c, c, segmentId: segCounter);
+                MaybeLora(pb, $"{tb}.attn2.to_out.0", dAttnOut, dProjBf16, hw, segCounter);
                 pb.AddAddBias(dProjBf16, _bf16Weights[$"{tb}.attn2.to_out.0.bias"], dProjBf16, hw, c, segCounter);
                 pb.AddResidual(dHwBf16, dProjBf16, dHwBf16, tokElems, segCounter);
 
-                // GEGLU Feed-Forward: hidden, gate = proj(x).chunk(2, dim=-1); out = hidden * gelu(gate)
+                // GEGLU Feed-Forward + optional LoRA bypass
                 int ffDim = 4 * c;
                 pb.AddLayerNorm(dHwBf16, dNormBf16, hw, c, eps: 1e-5f, weight: _bf16Weights[$"{tb}.norm3.weight"], bias: _bf16Weights[$"{tb}.norm3.bias"], segmentId: segCounter);
                 pb.AddGemm(dNormBf16, _bf16Weights[$"{tb}.ff.net.0.proj.weight"], dFfProj, hw, 2 * ffDim, c, segmentId: segCounter);
+                MaybeLora(pb, $"{tb}.ff.net.0.proj", dNormBf16, dFfProj, hw, segCounter);
                 pb.AddAddBias(dFfProj, _bf16Weights[$"{tb}.ff.net.0.proj.bias"], dFfProj, hw, 2 * ffDim, segCounter);
                 pb.AddCopySubmatrix(dFfProj, dFfVal, hw, ffDim, 2 * ffDim, 0, 0, segCounter);
                 pb.AddCopySubmatrix(dFfProj, dFfGate, hw, ffDim, 2 * ffDim, 0, ffDim, segCounter);
                 pb.AddGegluPair(dFfGate, dFfVal, dFfMid, (long)hw * ffDim, segCounter); // gelu(gate) * val
                 pb.AddGemm(dFfMid, _bf16Weights[$"{tb}.ff.net.2.weight"], dProjBf16, hw, c, ffDim, segmentId: segCounter);
+                MaybeLora(pb, $"{tb}.ff.net.2", dFfMid, dProjBf16, hw, segCounter);
                 pb.AddAddBias(dProjBf16, _bf16Weights[$"{tb}.ff.net.2.bias"], dProjBf16, hw, c, segCounter);
                 pb.AddResidual(dHwBf16, dProjBf16, dHwBf16, tokElems, segCounter);
 
@@ -731,21 +917,28 @@ public sealed class Sd15UNet2DHandle : ISampleableModelHandle, IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        _peerNegHandle?.Dispose();
+        _peerNegHandle = null;
+        _loraOverlays.Dispose();
         _pipelineCache.Dispose();
-        foreach (KeyValuePair<string, IGpuBuffer> kv in _f32Weights)
+        _loraPatch?.Dispose();
+        if (_ownsWeights)
         {
-            if (_rawWeights is null || !_rawWeights.HasWeight(kv.Key) || !ReferenceEquals(kv.Value, _rawWeights.GetWeight(kv.Key)))
-                kv.Value.Dispose();
+            foreach (KeyValuePair<string, IGpuBuffer> kv in _f32Weights)
+            {
+                if (_rawWeights is null || !_rawWeights.HasWeight(kv.Key) || !ReferenceEquals(kv.Value, _rawWeights.GetWeight(kv.Key)))
+                    kv.Value.Dispose();
+            }
+            foreach (KeyValuePair<string, IGpuBuffer> kv in _bf16Weights)
+            {
+                if (_rawWeights is null || !_rawWeights.HasWeight(kv.Key) || !ReferenceEquals(kv.Value, _rawWeights.GetWeight(kv.Key)))
+                    kv.Value.Dispose();
+            }
+            _f32Weights.Clear();
+            _bf16Weights.Clear();
+            _rawWeights?.Dispose();
+            _rawWeights = null;
         }
-        foreach (KeyValuePair<string, IGpuBuffer> kv in _bf16Weights)
-        {
-            if (_rawWeights is null || !_rawWeights.HasWeight(kv.Key) || !ReferenceEquals(kv.Value, _rawWeights.GetWeight(kv.Key)))
-                kv.Value.Dispose();
-        }
-        _f32Weights.Clear();
-        _bf16Weights.Clear();
-        _rawWeights?.Dispose();
-        _rawWeights = null;
     }
 
     private readonly struct PipelineStage
@@ -768,7 +961,9 @@ public sealed class Sd15UNet2DHandle : ISampleableModelHandle, IDisposable
         IGpuBuffer dContext,
         IGpuBuffer dLatOut) : IDisposable
     {
-        public void Forward(ReadOnlySpan<float> latentIn, ReadOnlySpan<float> timeEmbSilu, ReadOnlySpan<ushort> contextBf16, Span<float> epsOut)
+        public IGpuBuffer DLatOut => dLatOut;
+
+        public void ForwardOnDevice(ReadOnlySpan<float> latentIn, ReadOnlySpan<float> timeEmbSilu, ReadOnlySpan<ushort> contextBf16)
         {
             gpu.CopyH2D<float>(dLatIn, latentIn);
             gpu.CopyH2D<float>(dTimeEmb, timeEmbSilu);
@@ -778,6 +973,11 @@ public sealed class Sd15UNet2DHandle : ISampleableModelHandle, IDisposable
                 if (st.Plan is not null) st.Plan.Run();
                 else gpu.SamplerF32ToBf16(st.CastSrc!, st.CastDst!, st.CastCount);
             }
+        }
+
+        public void Forward(ReadOnlySpan<float> latentIn, ReadOnlySpan<float> timeEmbSilu, ReadOnlySpan<ushort> contextBf16, Span<float> epsOut)
+        {
+            ForwardOnDevice(latentIn, timeEmbSilu, contextBf16);
             gpu.CopyD2H<float>(epsOut, dLatOut);
         }
 

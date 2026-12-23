@@ -669,12 +669,27 @@ public interface IGpuComputeService
         throw new NotSupportedException("CUDA IPC handle import is not supported by this compute host.");
 
     /// <summary>
-    /// Decrypts an authenticated ChaCha20-Poly1305 commercial weight payload directly inside non-pageable native memory,
-    /// streams it into GPU VRAM, and immediately wipes plaintext via <c>SecureZeroMemory</c> (Audit H08).
+    /// Loads a commercial encrypted <c>.mxenc</c> (<c>MXENC001</c>) weight container straight into GPU VRAM via audited
+    /// OS AEAD decryption (Windows CNG AES-256-GCM / OpenSSL 3) with instant plaintext wipe (Audit I03).
+    /// </summary>
+    IGpuWeightStore LoadEncryptedSafeTensors(string filePath, ReadOnlySpan<byte> key32, Func<string, bool>? tensorFilter = null) =>
+        throw new NotSupportedException("Encrypted commercial weight container loading is not supported by this compute host.");
+
+    /// <summary>
+    /// Decrypts an authenticated AEAD commercial weight payload (<paramref name="algorithm"/>: 0=AES-256-GCM via Windows CNG/OpenSSL 3,
+    /// 1=ChaCha20-Poly1305 via OpenSSL 3) inside native non-pageable memory straight to VRAM and immediately wipes plaintext (Audit H08, I03).
+    /// </summary>
+    void UploadEncryptedWeightAead(
+        IGpuBuffer dst, ReadOnlySpan<byte> ciphertext, ReadOnlySpan<byte> key32, ReadOnlySpan<byte> nonce12, ReadOnlySpan<byte> tag16, int algorithm = 0) =>
+        throw new NotSupportedException("Encrypted commercial weight streaming is not supported by this compute host.");
+
+    /// <summary>
+    /// Decrypts an authenticated ChaCha20-Poly1305 commercial weight payload via OS OpenSSL 3 directly into GPU VRAM
+    /// and immediately wipes plaintext (Audit H08, I03).
     /// </summary>
     void UploadEncryptedWeightChaCha20(
         IGpuBuffer dst, ReadOnlySpan<byte> ciphertext, ReadOnlySpan<byte> key32, ReadOnlySpan<byte> nonce12, ReadOnlySpan<byte> tag16) =>
-        throw new NotSupportedException("Encrypted commercial weight streaming is not supported by this compute host.");
+        UploadEncryptedWeightAead(dst, ciphertext, key32, nonce12, tag16, algorithm: 1);
 }
 
 /// <summary>
