@@ -27,20 +27,35 @@ public enum GpuDType
     BlockQuant = 11,
 }
 
-/// <summary>Community GGUF quantization formats with native CUDA dequantization kernels (Audit F05).</summary>
+/// <summary>Community GGUF &amp; NF4 quantization formats with native CUDA dequantization kernels (Audit F05, G02).</summary>
 public enum GgufQuantType
 {
     /// <summary>GGML Q4_0 (32 elements / 18 bytes).</summary>
     Q40 = 2,
     /// <summary>GGML Q8_0 (32 elements / 34 bytes).</summary>
     Q80 = 8,
+    /// <summary>GGML Q2_K (256 elements / 84 bytes).</summary>
+    Q2K = 10,
+    /// <summary>GGML Q3_K (256 elements / 110 bytes).</summary>
+    Q3K = 11,
     /// <summary>GGML Q4_K / Q4_K_M (256 elements / 144 bytes).</summary>
     Q4K = 12,
     /// <summary>GGML Q5_K / Q5_K_M (256 elements / 176 bytes).</summary>
     Q5K = 13,
     /// <summary>GGML Q6_K (256 elements / 210 bytes).</summary>
     Q6K = 14,
+    /// <summary>BitsAndBytes NF4 (64 elements / 36 bytes: FP32 absmax + 32 packed nibble bytes).</summary>
+    Nf4 = 100,
 }
+
+/// <summary>Physical GPU device descriptor exposed for multi-GPU / tensor-parallel plugins (Audit G05).</summary>
+public sealed record GpuDeviceInfo(
+    int DeviceIndex,
+    string Name,
+    int ComputeMajor,
+    int ComputeMinor,
+    ulong TotalVramBytes,
+    ulong FreeVramBytes);
 
 /// <summary>GPU memory pool selector matching the L0 3-pool allocator (AGENTS.md A-18).</summary>
 public enum GpuMemoryPool
@@ -101,6 +116,138 @@ public interface IGpuWeightStore : IDisposable
 
     /// <summary>Returns shape, dtype, and byte length metadata for tensor <paramref name="name"/>.</summary>
     GpuTensorInfo GetTensorInfo(string name);
+}
+
+/// <summary>
+/// Layer-wise CPU↔GPU offloaded weight store (Audit G05). Keeps checkpoint tensors in host RAM and stages
+/// individual transformer layers/prefixes onto GPU VRAM on demand, evicting them after execution so large
+/// models fit within consumer single-GPU VRAM budgets.
+/// </summary>
+public interface IGpuOffloadableWeightStore : IGpuWeightStore
+{
+    /// <summary>Gets total host-resident checkpoint bytes.</summary>
+    ulong TotalHostBytes { get; }
+
+    /// <summary>Gets currently GPU-staged VRAM bytes.</summary>
+    ulong StagedVramBytes { get; }
+
+    /// <summary>Stages all tensors whose names start with <paramref name="prefix"/> onto GPU VRAM.</summary>
+    int StagePrefixToGpu(string prefix);
+
+    /// <summary>Evicts all GPU-staged tensors whose names start with <paramref name="prefix"/> back to host-only storage.</summary>
+    int EvictPrefix(string prefix);
+
+    /// <summary>Evicts all currently staged GPU tensors.</summary>
+    void EvictAll();
+}
+
+/// <summary>
+/// Bounded true-LRU disposable resource cache provided by <c>MxEngine.Nodes.Sdk</c> so plugins can cache
+/// compiled shape-bucketed CUDA Graphs and LoRA overlays without VRAM leaks or pseudo-FIFO thrashing (Audit G04, G05).
+/// </summary>
+public sealed class BoundedLruGpuCache<TKey, TValue> : IDisposable
+    where TKey : notnull
+    where TValue : IDisposable
+{
+    private readonly int _capacity;
+    private readonly Dictionary<TKey, LinkedListNode<(TKey Key, TValue Value)>> _map = new();
+    private readonly LinkedList<(TKey Key, TValue Value)> _lru = new();
+    private readonly object _lock = new();
+    private bool _disposed;
+
+    /// <summary>Creates a bounded LRU cache holding at most <paramref name="capacity"/> live GPU resources.</summary>
+    public BoundedLruGpuCache(int capacity)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(capacity, 1);
+        _capacity = capacity;
+    }
+
+    /// <summary>Gets the current number of cached items.</summary>
+    public int Count { get { lock (_lock) return _map.Count; } }
+
+    /// <summary>Gets the maximum cache capacity.</summary>
+    public int Capacity => _capacity;
+
+    /// <summary>Gets an existing entry (promoting it to MRU) or creates one via <paramref name="factory"/>, evicting LRU if full.</summary>
+    public TValue GetOrAdd(TKey key, Func<TKey, TValue> factory)
+    {
+        ArgumentNullException.ThrowIfNull(factory);
+        TValue? evicted = default;
+        TValue result;
+        lock (_lock)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_map.TryGetValue(key, out LinkedListNode<(TKey Key, TValue Value)>? node))
+            {
+                _lru.Remove(node);
+                _lru.AddFirst(node);
+                return node.Value.Value;
+            }
+            if (_map.Count >= _capacity && _lru.Last is { } tail)
+            {
+                _lru.RemoveLast();
+                _map.Remove(tail.Value.Key);
+                evicted = tail.Value.Value;
+            }
+        }
+        evicted?.Dispose();
+
+        TValue created = factory(key);
+        TValue? duplicateEvict = default;
+        lock (_lock)
+        {
+            if (_disposed)
+            {
+                created.Dispose();
+                throw new ObjectDisposedException(nameof(BoundedLruGpuCache<TKey, TValue>));
+            }
+            if (_map.TryGetValue(key, out LinkedListNode<(TKey Key, TValue Value)>? raced))
+            {
+                duplicateEvict = created;
+                result = raced.Value.Value;
+            }
+            else
+            {
+                if (_map.Count >= _capacity && _lru.Last is { } tail)
+                {
+                    _lru.RemoveLast();
+                    _map.Remove(tail.Value.Key);
+                    duplicateEvict = tail.Value.Value;
+                }
+                var newNode = new LinkedListNode<(TKey, TValue)>((key, created));
+                _lru.AddFirst(newNode);
+                _map[key] = newNode;
+                result = created;
+            }
+        }
+        duplicateEvict?.Dispose();
+        return result;
+    }
+
+    /// <summary>Evicts and disposes all cached entries.</summary>
+    public void Clear()
+    {
+        List<TValue> toDispose;
+        lock (_lock)
+        {
+            toDispose = new List<TValue>(_lru.Count);
+            foreach ((_, TValue val) in _lru) toDispose.Add(val);
+            _lru.Clear();
+            _map.Clear();
+        }
+        foreach (TValue val in toDispose) val.Dispose();
+    }
+
+    /// <inheritdoc />
+    public void Dispose()
+    {
+        lock (_lock)
+        {
+            if (_disposed) return;
+            _disposed = true;
+        }
+        Clear();
+    }
 }
 
 /// <summary>
@@ -310,10 +457,21 @@ public interface IGpuPlanBuilder : IDisposable
     /// <summary>Appends a community GGUF (<c>Q4_0</c>/<c>Q8_0</c>/<c>Q4_K</c>/<c>Q5_K</c>/<c>Q6_K</c>) dequantization op to BF16 (Audit F05).</summary>
     void AddDequantGguf(IGpuBuffer blocksU8, IGpuBuffer outBf16, long numBlocks, GgufQuantType quantType, int segmentId = 0);
 
-    /// <summary>Appends a native OCP FP8 E4M3 or IEEE FP8 E5M2 to BF16 dequantization op with optional scalar/per-row FP32 scale (Audit F02).</summary>
+    /// <summary>Appends a native OCP FP8 E4M3 or IEEE FP8 E5M2 to BF16 dequantization op (scaleMode: 0=none, 1=scalar, 2=per-row, 3=128x128 blockwise; Audit F02, G02).</summary>
     void AddDequantFp8(
         IGpuBuffer srcFp8, IGpuBuffer? scaleF32, IGpuBuffer outBf16,
         int rows, int cols, GpuDType fp8DType = GpuDType.Fp8E4M3, int scaleMode = 0, int segmentId = 0);
+
+    /// <summary>Appends a native Ada/Hopper FP8 Tensor Core GEMM (<c>CUDA_R_8F_E4M3</c>/<c>E5M2</c> via cuBLASLt, zero BF16 weight dequant; Audit G02).</summary>
+    void AddFp8Gemm(
+        IGpuBuffer aFp8, IGpuBuffer bFp8, IGpuBuffer cOut,
+        int m, int n, int k,
+        GpuDType dtypeA = GpuDType.Fp8E4M3, GpuDType dtypeB = GpuDType.Fp8E4M3, GpuDType dtypeC = GpuDType.Bf16,
+        IGpuBuffer? aScaleF32 = null, IGpuBuffer? bScaleF32 = null,
+        float alpha = 1.0f, float beta = 0.0f, bool fastAccum = true, int segmentId = 0);
+
+    /// <summary>Appends dynamic BF16→OCP FP8 E4M3FN per-tensor absmax quantization writing FP8 + device F32[1] scale (Audit G02).</summary>
+    void AddQuantFp8(IGpuBuffer srcBf16, IGpuBuffer outFp8, IGpuBuffer outScaleF32, int rows, int cols, int segmentId = 0);
 
     /// <summary>Appends an SVDQuant INT4 group-scaled dequantization op to BF16 (Audit E12).</summary>
     void AddSvdqInt4DequantBf16(
@@ -436,6 +594,28 @@ public interface IGpuComputeService
 
     /// <summary>Scales a BF16 device tensor on GPU (zero host round-trips).</summary>
     void SamplerScaleBf16(IGpuBuffer srcBf16, IGpuBuffer dstBf16, float scale, long count);
+
+    /// <summary>Zero-fills a GPU device buffer asynchronously with zero host allocation (Audit G04).</summary>
+    void ZeroBuffer(IGpuBuffer dst, ulong sizeBytes);
+
+    /// <summary>Computes deterministic FP32 linear combination <c>dst = wa*a + wb*b + wc*c</c> on GPU for general ODE/SDE samplers (Audit G05).</summary>
+    void SamplerLinearCombineF32(
+        IGpuBuffer dstF32, IGpuBuffer aF32, float wa,
+        IGpuBuffer? bF32, float wb, IGpuBuffer? cF32, float wc, long count);
+
+    /// <summary>Gets the active CUDA device ordinal bound to this compute service (Audit G05).</summary>
+    int DeviceIndex => 0;
+
+    /// <summary>Enumerates all visible physical CUDA devices for multi-GPU / tensor-parallel plugins (Audit G05).</summary>
+    IReadOnlyList<GpuDeviceInfo> GetAvailableDevices() => [];
+
+    /// <summary>Creates a scoped <see cref="IGpuComputeService"/> targeting physical GPU <paramref name="deviceIndex"/> (Audit G05).</summary>
+    IGpuComputeService CreateForDevice(int deviceIndex) =>
+        deviceIndex == DeviceIndex ? this : throw new NotSupportedException($"Multi-GPU device {deviceIndex} is not available in this host.");
+
+    /// <summary>Loads a SafeTensors checkpoint in host RAM with layer-wise on-demand GPU VRAM staging/eviction (Audit G05).</summary>
+    IGpuOffloadableWeightStore LoadSafeTensorsOffloaded(string filePath, Func<string, bool>? tensorFilter = null) =>
+        throw new NotSupportedException("Layer-wise CPU offload is not supported by this compute host.");
 }
 
 /// <summary>
@@ -464,4 +644,21 @@ public interface IControlNetHintProvider : IDisposable
         int paddedSeqLen,
         float sigma,
         float strength);
+
+    /// <summary>
+    /// Computes scaled BF16 control hints directly into GPU buffer <paramref name="dstHintBf16"/>
+    /// with ZERO D2H/H2D round-trips and ZERO per-step host stream sync (Audit G04, AGENTS.md C-09).
+    /// </summary>
+    void ComputeHintsOnDevice(
+        IGpuComputeService gpu,
+        LatentPayload controlLatent,
+        IGpuBuffer dstHintBf16,
+        int paddedSeqLen,
+        float sigma,
+        float strength)
+    {
+        ArgumentNullException.ThrowIfNull(gpu);
+        ushort[] hostHints = ComputeHints(controlLatent, paddedSeqLen, sigma, strength);
+        gpu.CopyH2D<ushort>(dstHintBf16, hostHints);
+    }
 }

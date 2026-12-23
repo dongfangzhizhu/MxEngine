@@ -239,4 +239,149 @@ public sealed partial class CudaGpuComputeService
         }
     }
 
+    /// <summary>
+    /// Host-RAM backed SafeTensors store with layer-wise on-demand GPU VRAM staging &amp; eviction (Audit G05).
+    /// Keeps full weights in host memory and streams only requested layer prefixes onto GPU VRAM.
+    /// </summary>
+    private sealed class CudaOffloadedSafeTensorsStore : IGpuOffloadableWeightStore
+    {
+        private readonly MxContextHandle _ctx;
+        private readonly Dictionary<string, (byte[] HostBytes, GpuTensorInfo Info)> _hostTensors;
+        private readonly Dictionary<string, CudaGpuBuffer> _stagedGpu = new(StringComparer.Ordinal);
+        private ulong _stagedVramBytes;
+        private bool _disposed;
+
+        public string Fingerprint { get; }
+        public ulong TotalHostBytes { get; }
+        public ulong StagedVramBytes => _stagedVramBytes;
+        public IReadOnlyCollection<string> TensorNames => _hostTensors.Keys;
+
+        private CudaOffloadedSafeTensorsStore(
+            MxContextHandle ctx,
+            string fingerprint,
+            ulong totalHostBytes,
+            Dictionary<string, (byte[] HostBytes, GpuTensorInfo Info)> hostTensors)
+        {
+            _ctx = ctx;
+            Fingerprint = fingerprint;
+            TotalHostBytes = totalHostBytes;
+            _hostTensors = hostTensors;
+        }
+
+        public static CudaOffloadedSafeTensorsStore LoadFromSafeTensors(
+            MxContextHandle ctx, string filePath, Func<string, bool>? tensorFilter)
+        {
+            SafeTensorsHeader header = SafeTensorsReader.ReadHeader(filePath);
+            var map = new Dictionary<string, (byte[], GpuTensorInfo)>(StringComparer.Ordinal);
+            using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            sha.AppendData(Encoding.UTF8.GetBytes($"offload:{Path.GetFileName(filePath)};"));
+            ulong totalBytes = 0;
+
+            using FileStream fs = new(filePath, FileMode.Open, FileAccess.Read, FileShare.Read, 1024 * 1024, FileOptions.SequentialScan);
+            foreach (KeyValuePair<string, SafeTensorEntry> kv in header.Tensors.OrderBy(static p => p.Key, StringComparer.Ordinal))
+            {
+                if (tensorFilter is not null && !tensorFilter(kv.Key)) continue;
+                SafeTensorEntry entry = kv.Value;
+                byte[] bytes = new byte[checked((int)entry.ByteLength)];
+                fs.Seek(header.DataBaseOffset + entry.DataOffsetStart, SeekOrigin.Begin);
+                fs.ReadExactly(bytes);
+                var info = new GpuTensorInfo(kv.Key, MapDTypeBack(entry.DType), entry.Shape, (ulong)bytes.Length);
+                map[kv.Key] = (bytes, info);
+                totalBytes += (ulong)bytes.Length;
+                sha.AppendData(Encoding.UTF8.GetBytes($"{kv.Key}:{entry.DType}:{bytes.Length};"));
+            }
+            return new CudaOffloadedSafeTensorsStore(ctx, Convert.ToHexString(sha.GetHashAndReset()), totalBytes, map);
+        }
+
+        public bool HasWeight(string name) => _hostTensors.ContainsKey(name);
+
+        public GpuTensorInfo GetTensorInfo(string name)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            return _hostTensors.TryGetValue(name, out (byte[] HostBytes, GpuTensorInfo Info) entry)
+                ? entry.Info
+                : throw new KeyNotFoundException($"Offloaded tensor '{name}' not found.");
+        }
+
+        public IGpuBuffer GetWeight(string name)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_stagedGpu.TryGetValue(name, out CudaGpuBuffer? existing)) return existing;
+            if (!_hostTensors.TryGetValue(name, out (byte[] HostBytes, GpuTensorInfo Info) entry))
+            {
+                throw new KeyNotFoundException($"Offloaded tensor '{name}' not found.");
+            }
+            ulong len = (ulong)Math.Max(1, entry.HostBytes.Length);
+            Check(MxNativeMethods.BufAlloc(_ctx, MxMemPool.Weight, len, out IntPtr devBuf), $"OffloadStageAlloc({name})");
+            var gpuBuf = new CudaGpuBuffer(_ctx, devBuf, len, GpuMemoryPool.Weight, ownsHandle: true);
+            try
+            {
+                if (entry.HostBytes.Length > 0)
+                {
+                    Check(MxNativeMethods.CopySpanH2DAsync<byte>(_ctx, devBuf, entry.HostBytes), $"OffloadStageH2D({name})");
+                }
+            }
+            catch
+            {
+                gpuBuf.Dispose();
+                throw;
+            }
+            _stagedGpu[name] = gpuBuf;
+            _stagedVramBytes += len;
+            return gpuBuf;
+        }
+
+        public int StagePrefixToGpu(string prefix)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            int count = 0;
+            foreach (string name in _hostTensors.Keys)
+            {
+                if (name.StartsWith(prefix, StringComparison.Ordinal))
+                {
+                    _ = GetWeight(name);
+                    count++;
+                }
+            }
+            if (count > 0) Check(MxNativeMethods.ContextSync(_ctx), $"OffloadStageSync({prefix})");
+            return count;
+        }
+
+        public int EvictPrefix(string prefix)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            List<string> toEvict = [];
+            foreach (string name in _stagedGpu.Keys)
+            {
+                if (name.StartsWith(prefix, StringComparison.Ordinal)) toEvict.Add(name);
+            }
+            if (toEvict.Count > 0) Check(MxNativeMethods.ContextSync(_ctx), $"OffloadEvictSync({prefix})");
+            foreach (string name in toEvict)
+            {
+                CudaGpuBuffer buf = _stagedGpu[name];
+                _stagedVramBytes = _stagedVramBytes >= buf.SizeBytes ? _stagedVramBytes - buf.SizeBytes : 0UL;
+                buf.Dispose();
+                _stagedGpu.Remove(name);
+            }
+            return toEvict.Count;
+        }
+
+        public void EvictAll()
+        {
+            if (_stagedGpu.Count == 0) return;
+            Check(MxNativeMethods.ContextSync(_ctx), "OffloadEvictAllSync");
+            foreach (CudaGpuBuffer buf in _stagedGpu.Values) buf.Dispose();
+            _stagedGpu.Clear();
+            _stagedVramBytes = 0;
+        }
+
+        public void Dispose()
+        {
+            if (_disposed) return;
+            _disposed = true;
+            EvictAll();
+            _hostTensors.Clear();
+        }
+    }
+
 }

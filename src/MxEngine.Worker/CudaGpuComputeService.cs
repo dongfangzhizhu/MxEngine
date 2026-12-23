@@ -19,12 +19,66 @@ public sealed partial class CudaGpuComputeService : IGpuComputeService, IHostNat
 {
     private readonly MxContextHandle _ctx;
     private readonly Func<ulong, ulong>? _headroomEvictor;
+    private readonly int _deviceIndex;
+    private readonly Dictionary<int, (MxContextHandle Ctx, CudaGpuComputeService Service)> _peerDevices = new();
+    private readonly object _peerLock = new();
 
     /// <summary>Creates a GPU compute service bound to an active <see cref="MxContextHandle"/> and optional host LRU evictor.</summary>
-    public CudaGpuComputeService(MxContextHandle ctx, Func<ulong, ulong>? headroomEvictor = null)
+    public CudaGpuComputeService(MxContextHandle ctx, Func<ulong, ulong>? headroomEvictor = null, int deviceIndex = 0)
     {
         _ctx = ctx ?? throw new ArgumentNullException(nameof(ctx));
         _headroomEvictor = headroomEvictor;
+        _deviceIndex = deviceIndex;
+    }
+
+    /// <inheritdoc />
+    public int DeviceIndex => _deviceIndex;
+
+    /// <inheritdoc />
+    public IReadOnlyList<GpuDeviceInfo> GetAvailableDevices()
+    {
+        var list = new List<GpuDeviceInfo>();
+        for (int idx = 0; idx < 16; idx++)
+        {
+            var info = new MxDeviceInfo
+            {
+                StructSize = (uint)Marshal.SizeOf<MxDeviceInfo>(),
+                AbiVersion = MxNativeMethods.ExpectedAbiVersion,
+            };
+            if (MxNativeMethods.DeviceQuery(idx, ref info) != MxStatus.Ok) break;
+            list.Add(new GpuDeviceInfo(
+                info.DeviceIndex,
+                info.ReadDeviceName(),
+                info.ComputeMajor,
+                info.ComputeMinor,
+                info.TotalVramBytes,
+                info.FreeVramBytes));
+        }
+        return list;
+    }
+
+    /// <inheritdoc />
+    public IGpuComputeService CreateForDevice(int deviceIndex)
+    {
+        if (deviceIndex == _deviceIndex) return this;
+        lock (_peerLock)
+        {
+            if (_peerDevices.TryGetValue(deviceIndex, out (MxContextHandle Ctx, CudaGpuComputeService Service) existing))
+            {
+                return existing.Service;
+            }
+            var opts = new MxCtxOptions
+            {
+                StructSize = (uint)Marshal.SizeOf<MxCtxOptions>(),
+                AbiVersion = MxNativeMethods.ExpectedAbiVersion,
+                DeviceIndex = deviceIndex,
+                VramBudgetBytes = 0,
+            };
+            Check(MxNativeMethods.ContextCreate(in opts, out MxContextHandle peerCtx), $"CreateForDevice({deviceIndex})");
+            var svc = new CudaGpuComputeService(peerCtx, _headroomEvictor, deviceIndex);
+            _peerDevices[deviceIndex] = (peerCtx, svc);
+            return svc;
+        }
     }
 
     /// <summary>
@@ -189,6 +243,29 @@ public sealed partial class CudaGpuComputeService : IGpuComputeService, IHostNat
     /// <inheritdoc />
     public void SamplerScaleBf16(IGpuBuffer srcBf16, IGpuBuffer dstBf16, float scale, long count) =>
         Check(MxNativeMethods.SamplerScaleBf16(_ctx, Unwrap(srcBf16).NativeHandle, Unwrap(dstBf16).NativeHandle, scale, count), "SamplerScaleBf16");
+
+    /// <inheritdoc />
+    public void ZeroBuffer(IGpuBuffer dst, ulong sizeBytes) =>
+        Check(MxNativeMethods.BufMemsetZeroAsync(_ctx, Unwrap(dst).NativeHandle, sizeBytes), "ZeroBuffer");
+
+    /// <inheritdoc />
+    public void SamplerLinearCombineF32(
+        IGpuBuffer dstF32, IGpuBuffer aF32, float wa,
+        IGpuBuffer? bF32, float wb, IGpuBuffer? cF32, float wc, long count) =>
+        Check(MxNativeMethods.SamplerLinearCombineF32(
+            _ctx,
+            Unwrap(dstF32).NativeHandle,
+            Unwrap(aF32).NativeHandle, wa,
+            bF32 is not null ? Unwrap(bF32).NativeHandle : IntPtr.Zero, wb,
+            cF32 is not null ? Unwrap(cF32).NativeHandle : IntPtr.Zero, wc,
+            count), "SamplerLinearCombineF32");
+
+    /// <inheritdoc />
+    public IGpuOffloadableWeightStore LoadSafeTensorsOffloaded(string filePath, Func<string, bool>? tensorFilter = null)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(filePath);
+        return CudaOffloadedSafeTensorsStore.LoadFromSafeTensors(_ctx, filePath, tensorFilter);
+    }
 
     /// <inheritdoc />
     void IHostNativeExtensionLoader.LoadNativeOpLibrary(string nativeLibraryPath)

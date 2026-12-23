@@ -48,6 +48,52 @@ public sealed partial class CudaGpuComputeService
             Check(MxNativeMethods.PlanAddDequantFp8(Plan, in desc), $"PlanAddDequantFp8({fp8DType})");
         }
 
+        public void AddFp8Gemm(
+            IGpuBuffer aFp8, IGpuBuffer bFp8, IGpuBuffer cOut,
+            int m, int n, int k,
+            GpuDType dtypeA = GpuDType.Fp8E4M3, GpuDType dtypeB = GpuDType.Fp8E4M3, GpuDType dtypeC = GpuDType.Bf16,
+            IGpuBuffer? aScaleF32 = null, IGpuBuffer? bScaleF32 = null,
+            float alpha = 1.0f, float beta = 0.0f, bool fastAccum = true, int segmentId = 0)
+        {
+            var desc = new MxFp8GemmDesc
+            {
+                StructSize = (uint)Marshal.SizeOf<MxFp8GemmDesc>(),
+                AbiVersion = MxNativeMethods.ExpectedAbiVersion,
+                DTypeA = MapDType(dtypeA),
+                DTypeB = MapDType(dtypeB),
+                DTypeC = MapDType(dtypeC),
+                M = m,
+                N = n,
+                K = k,
+                Alpha = alpha,
+                Beta = beta,
+                FastAccum = fastAccum ? 1 : 0,
+                SegmentId = segmentId,
+                A = Unwrap(aFp8).NativeHandle,
+                B = Unwrap(bFp8).NativeHandle,
+                C = Unwrap(cOut).NativeHandle,
+                AScaleF32 = aScaleF32 is not null ? Unwrap(aScaleF32).NativeHandle : IntPtr.Zero,
+                BScaleF32 = bScaleF32 is not null ? Unwrap(bScaleF32).NativeHandle : IntPtr.Zero,
+            };
+            Check(MxNativeMethods.PlanAddFp8Gemm(Plan, in desc), $"PlanAddFp8Gemm({m}x{n}x{k})");
+        }
+
+        public void AddQuantFp8(IGpuBuffer srcBf16, IGpuBuffer outFp8, IGpuBuffer outScaleF32, int rows, int cols, int segmentId = 0)
+        {
+            var desc = new MxQuantFp8Desc
+            {
+                StructSize = (uint)Marshal.SizeOf<MxQuantFp8Desc>(),
+                AbiVersion = MxNativeMethods.ExpectedAbiVersion,
+                Rows = rows,
+                Cols = cols,
+                SegmentId = segmentId,
+                SrcBf16 = Unwrap(srcBf16).NativeHandle,
+                OutFp8 = Unwrap(outFp8).NativeHandle,
+                OutScaleF32 = Unwrap(outScaleF32).NativeHandle,
+            };
+            Check(MxNativeMethods.PlanAddQuantFp8(Plan, in desc), $"PlanAddQuantFp8({rows}x{cols})");
+        }
+
         public void AddCrossAttn(
             IGpuBuffer q, IGpuBuffer k, IGpuBuffer v, IGpuBuffer y,
             int seqQ, int seqKv, int numHeads, int headDim, float scale,

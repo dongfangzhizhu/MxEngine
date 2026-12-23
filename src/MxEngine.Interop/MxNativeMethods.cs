@@ -146,6 +146,15 @@ public unsafe struct MxDeviceInfo
     public ulong Reserved2;
     /// <summary>Reserved padding for ABI forward compatibility.</summary>
     public ulong Reserved3;
+
+    /// <summary>Decodes the fixed UTF-8 <see cref="DeviceName"/> buffer as a managed string (AGENTS.md C-10).</summary>
+    public string ReadDeviceName()
+    {
+        fixed (byte* ptr = DeviceName)
+        {
+            return Marshal.PtrToStringUTF8((IntPtr)ptr) ?? string.Empty;
+        }
+    }
 }
 
 /// <summary>

@@ -32,6 +32,12 @@ public sealed partial class CudaGpuComputeService
         private readonly Action<IGpuBuffer, IGpuBuffer, long> _f32ToBf16;
         private readonly Action<IGpuBuffer, IGpuBuffer, IGpuBuffer?, float, float, long> _euler;
         private readonly Action<IGpuBuffer, IGpuBuffer, float, long> _scaleBf16;
+        private readonly Action<IGpuBuffer, ulong> _zeroBuffer;
+        private readonly Action<IGpuBuffer, IGpuBuffer, float, IGpuBuffer?, float, IGpuBuffer?, float, long> _linearCombineF32;
+        private readonly Func<string, Func<string, bool>?, IGpuOffloadableWeightStore> _loadOffloaded;
+        private readonly Func<IReadOnlyList<GpuDeviceInfo>> _getDevices;
+        private readonly Func<int, IGpuComputeService> _createForDevice;
+        private readonly int _deviceIndex;
         private readonly MxContextHandle _ctx;
 
         public ScopedPluginGpuComputeService(
@@ -48,6 +54,7 @@ public sealed partial class CudaGpuComputeService
                 : new HashSet<string>(StringComparer.Ordinal);
 
             _ctx = host._ctx;
+            _deviceIndex = host.DeviceIndex;
             _getVram = host.GetVramStatus;
             _requestHeadroom = host.RequestVramHeadroom;
             _alloc = host.Alloc;
@@ -56,14 +63,26 @@ public sealed partial class CudaGpuComputeService
             _sync = host.Sync;
             _loadSafeTensors = host.LoadSafeTensors;
             _loadGguf = host.LoadGguf;
+            _loadOffloaded = host.LoadSafeTensorsOffloaded;
             _loadLora = host.LoadLoraPatch;
             _loadTok = host.LoadTokenizer;
             _createPlanBuilder = () => host.CreateScopedPlanBuilder(resolvedScope, allowOps, allowPtx, ptxSet);
             _f32ToBf16 = host.SamplerF32ToBf16;
             _euler = host.SamplerEulerStep;
             _scaleBf16 = host.SamplerScaleBf16;
+            _zeroBuffer = host.ZeroBuffer;
+            _linearCombineF32 = host.SamplerLinearCombineF32;
+            _getDevices = host.GetAvailableDevices;
+            _createForDevice = idx =>
+            {
+                IGpuComputeService peer = host.CreateForDevice(idx);
+                return peer is CudaGpuComputeService c ? c.CreateScoped(resolvedScope, grantedPermissions, ptxSet) : peer;
+            };
         }
 
+        public int DeviceIndex => _deviceIndex;
+        public IReadOnlyList<GpuDeviceInfo> GetAvailableDevices() => _getDevices();
+        public IGpuComputeService CreateForDevice(int deviceIndex) => _createForDevice(deviceIndex);
         public GpuVramStatus GetVramStatus() => _getVram();
         public ulong RequestVramHeadroom(ulong requiredBytes) => _requestHeadroom(requiredBytes);
         public IGpuBuffer Alloc(GpuMemoryPool pool, ulong sizeBytes) => _alloc(pool, sizeBytes);
@@ -73,7 +92,6 @@ public sealed partial class CudaGpuComputeService
         {
             CudaGpuBuffer b = Unwrap(dst);
             Check(MxNativeMethods.CopySpanH2DAsync(_ctx, b.NativeHandle, src, dstOffsetBytes), "CopyH2D");
-            Check(MxNativeMethods.ContextSync(_ctx), "CopyH2DSync");
         }
 
         public void CopyD2H<T>(Span<T> dst, IGpuBuffer src, ulong srcOffsetBytes = 0) where T : unmanaged
@@ -87,6 +105,7 @@ public sealed partial class CudaGpuComputeService
         public void Sync() => _sync();
         public IGpuWeightStore LoadSafeTensors(string filePath, Func<string, bool>? tensorFilter = null) => _loadSafeTensors(filePath, tensorFilter);
         public IGpuWeightStore LoadGguf(string filePath, Func<string, bool>? tensorFilter = null) => _loadGguf(filePath, tensorFilter);
+        public IGpuOffloadableWeightStore LoadSafeTensorsOffloaded(string filePath, Func<string, bool>? tensorFilter = null) => _loadOffloaded(filePath, tensorFilter);
         public IGpuWeightPatch LoadLoraPatch(string loraPath, float strength = 1.0f) => _loadLora(loraPath, strength);
         public ITokenizerService LoadTokenizer(string pathOrDir) => _loadTok(pathOrDir);
         public IGpuPlanBuilder CreatePlanBuilder() => _createPlanBuilder();
@@ -94,5 +113,10 @@ public sealed partial class CudaGpuComputeService
         public void SamplerEulerStep(IGpuBuffer xF32, IGpuBuffer vCondBf16, IGpuBuffer? vUncondBf16, float cfgScale, float dt, long count) =>
             _euler(xF32, vCondBf16, vUncondBf16, cfgScale, dt, count);
         public void SamplerScaleBf16(IGpuBuffer srcBf16, IGpuBuffer dstBf16, float scale, long count) => _scaleBf16(srcBf16, dstBf16, scale, count);
+        public void ZeroBuffer(IGpuBuffer dst, ulong sizeBytes) => _zeroBuffer(dst, sizeBytes);
+        public void SamplerLinearCombineF32(
+            IGpuBuffer dstF32, IGpuBuffer aF32, float wa,
+            IGpuBuffer? bF32, float wb, IGpuBuffer? cF32, float wc, long count) =>
+            _linearCombineF32(dstF32, aF32, wa, bF32, wb, cF32, wc, count);
     }
 }

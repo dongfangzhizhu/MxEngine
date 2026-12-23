@@ -336,7 +336,8 @@ public sealed record SamplerOptions(
     float Shift = 3.0f,
     float Denoise = 1.0f,
     string? UncondSkipLayers = null,
-    IReadOnlyDictionary<string, object?>? Extra = null)
+    IReadOnlyDictionary<string, object?>? Extra = null,
+    Action<int, int>? OnStepProgress = null)
 {
     /// <summary>Gets whether this request uses the built-in Euler sampler with the simple schedule.</summary>
     public bool IsDefaultEulerSimple =>
