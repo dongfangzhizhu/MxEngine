@@ -471,4 +471,60 @@ MX_API mx_status mx_plan_add_time_unshuffle_2x(mx_plan plan, const mx_time_unshu
     return MX_STATUS_OK;
 }
 
+MX_API mx_status mx_plan_add_fp8_gemm(mx_plan plan, const mx_fp8_gemm_desc* desc) {
+    mx_status st = validate_plan_add(plan, desc, "mx_fp8_gemm_desc abi mismatch");
+    if (st != MX_STATUS_OK) return st;
+    if (!desc->a || !desc->b || !desc->c || desc->m <= 0 || desc->n <= 0 || desc->k <= 0)
+        return MX_ERR_INVALID_ARGUMENT;
+    if ((desc->dtype_a != MX_DTYPE_FP8_E4M3 && desc->dtype_a != MX_DTYPE_FP8_E5M2) ||
+        (desc->dtype_b != MX_DTYPE_FP8_E4M3 && desc->dtype_b != MX_DTYPE_FP8_E5M2)) {
+        mx::detail::set_last_error("mx_plan_add_fp8_gemm requires FP8_E4M3 or FP8_E5M2 inputs");
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    CompiledPlanOp op{};
+    op.kind = PlanOpKind::Fp8Gemm;
+    op.segment_id = desc->segment_id;
+    op.fp8_gemm = *desc;
+    plan->ops.push_back(op);
+    return MX_STATUS_OK;
+}
+
+MX_API mx_status mx_plan_add_quant_fp8(mx_plan plan, const mx_quant_fp8_desc* desc) {
+    mx_status st = validate_plan_add(plan, desc, "mx_quant_fp8_desc abi mismatch");
+    if (st != MX_STATUS_OK) return st;
+    if (!desc->src_bf16 || !desc->out_fp8 || !desc->out_scale_f32 || desc->rows <= 0 || desc->cols <= 0)
+        return MX_ERR_INVALID_ARGUMENT;
+    CompiledPlanOp op{};
+    op.kind = PlanOpKind::QuantFp8;
+    op.segment_id = desc->segment_id;
+    op.quant_fp8 = *desc;
+    plan->ops.push_back(op);
+    return MX_STATUS_OK;
+}
+
+MX_API mx_status mx_sampler_linear_combine_f32(
+    mx_ctx ctx,
+    mx_buf dst_f32,
+    mx_buf a_f32,
+    float wa,
+    mx_buf b_f32,
+    float wb,
+    mx_buf c_f32,
+    float wc,
+    int64_t count)
+{
+    mx::detail::set_last_error("");
+    if (!ctx || !dst_f32 || !a_f32 || count <= 0) return MX_ERR_INVALID_ARGUMENT;
+    return mx::kernels::launch_sampler_linear_combine_f32(
+        ctx->compute_stream,
+        static_cast<float*>(dst_f32->ptr),
+        static_cast<const float*>(a_f32->ptr),
+        wa,
+        b_f32 ? static_cast<const float*>(b_f32->ptr) : nullptr,
+        wb,
+        c_f32 ? static_cast<const float*>(c_f32->ptr) : nullptr,
+        wc,
+        count);
+}
+
 } // extern "C"

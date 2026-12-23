@@ -1106,12 +1106,12 @@ MX_API mx_status mx_plan_add_sdpa_masked(mx_plan plan, const mx_sdpa_masked_desc
 MX_API mx_status mx_buf_copy_d2d_async(mx_ctx ctx, mx_buf dst_device, mx_buf src_device, uint64_t bytes);
 MX_API mx_status mx_sampler_scale_bf16(mx_ctx ctx, mx_buf src_bf16, mx_buf dst_bf16, float scale, int64_t count);
 
-/* Native FP8 E4M3 / E5M2 dequantization to BF16 (Audit F02, strictly additive A-08) */
+/* Native FP8 E4M3 / E5M2 dequantization to BF16 (Audit F02, G02, strictly additive A-08) */
 typedef struct mx_dequant_fp8_desc {
     uint32_t struct_size;
     uint32_t abi_version;
     int32_t  fp8_dtype;           /* MX_DTYPE_FP8_E4M3 or MX_DTYPE_FP8_E5M2 */
-    int32_t  scale_mode;          /* 0=none, 1=scalar F32[1], 2=per-row F32[rows] */
+    int32_t  scale_mode;          /* 0=none, 1=scalar F32[1], 2=per-row F32[rows], 3=128x128 blockwise F32[ceil(rows/128)*ceil(cols/128)] */
     int32_t  rows;
     int32_t  cols;
     int32_t  segment_id;
@@ -1122,7 +1122,7 @@ typedef struct mx_dequant_fp8_desc {
     uint64_t reserved[4];
 } mx_dequant_fp8_desc;
 
-/* Unified GGUF community dequantization (Q4_0=2, Q8_0=8, Q4_K=12, Q5_K=13, Q6_K=14, Audit F05) */
+/* Unified GGUF & NF4 community dequantization (Q4_0=2, Q8_0=8, Q2_K=10, Q3_K=11, Q4_K=12, Q5_K=13, Q6_K=14, NF4=100, Audit F05, G02) */
 typedef struct mx_dequant_gguf_desc {
     uint32_t struct_size;
     uint32_t abi_version;
@@ -1149,9 +1149,62 @@ typedef struct mx_time_unshuffle_2x_desc {
     uint64_t reserved[4];
 } mx_time_unshuffle_2x_desc;
 
+/* Native Ada/Hopper FP8 Tensor Core GEMM (CUDA_R_8F_E4M3 / CUDA_R_8F_E5M2 via cuBLASLt, Audit G02):
+ * Computes row-major C[m, n] = alpha * (A_fp8[m, k] * a_scale) @ (B_fp8[n, k] * b_scale)^T + beta * C[m, n]
+ * directly on hardware FP8 Tensor Cores with zero BF16 weight dequantization on sm_89+. */
+typedef struct mx_fp8_gemm_desc {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int32_t  dtype_a;             /* MX_DTYPE_FP8_E4M3 or MX_DTYPE_FP8_E5M2 */
+    int32_t  dtype_b;             /* MX_DTYPE_FP8_E4M3 or MX_DTYPE_FP8_E5M2 */
+    int32_t  dtype_c;             /* MX_DTYPE_BF16, MX_DTYPE_F16, or MX_DTYPE_F32 */
+    int32_t  m;
+    int32_t  n;
+    int32_t  k;
+    float    alpha;
+    float    beta;
+    int32_t  fast_accum;          /* 1 = enable Ada/Hopper CUBLASLT_MATMUL_DESC_FAST_ACCUM */
+    int32_t  segment_id;
+    mx_buf   a;                   /* FP8 [m, k] */
+    mx_buf   b;                   /* FP8 [n, k] (transposed in matmul) */
+    mx_buf   c;                   /* BF16/F16/F32 [m, n] */
+    mx_buf   a_scale_f32;         /* nullable device F32[1] dequant scale for A */
+    mx_buf   b_scale_f32;         /* nullable device F32[1] dequant scale for B */
+    uint64_t reserved[4];
+} mx_fp8_gemm_desc;
+
+/* Dynamic BF16 -> OCP FP8 E4M3FN per-tensor absmax quantization (outputs FP8 + device F32[1] dequant scale, Audit G02) */
+typedef struct mx_quant_fp8_desc {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int32_t  rows;
+    int32_t  cols;
+    int32_t  segment_id;
+    int32_t  reserved_i32;
+    mx_buf   src_bf16;            /* BF16 [rows, cols] */
+    mx_buf   out_fp8;             /* FP8_E4M3 [rows, cols] */
+    mx_buf   out_scale_f32;       /* F32[1] = absmax / 448.0f (for cuBLASLt A/B_SCALE_POINTER) */
+    uint64_t reserved[4];
+} mx_quant_fp8_desc;
+
 MX_API mx_status mx_plan_add_dequant_fp8(mx_plan plan, const mx_dequant_fp8_desc* desc);
 MX_API mx_status mx_plan_add_dequant_gguf(mx_plan plan, const mx_dequant_gguf_desc* desc);
 MX_API mx_status mx_plan_add_time_unshuffle_2x(mx_plan plan, const mx_time_unshuffle_2x_desc* desc);
+MX_API mx_status mx_plan_add_fp8_gemm(mx_plan plan, const mx_fp8_gemm_desc* desc);
+MX_API mx_status mx_plan_add_quant_fp8(mx_plan plan, const mx_quant_fp8_desc* desc);
+
+/* Async GPU zero-fill (zero host allocation) & general FP32 sampler linear combination (Audit G04, G05) */
+MX_API mx_status mx_buf_memset_zero_async(mx_ctx ctx, mx_buf dst_device, uint64_t bytes);
+MX_API mx_status mx_sampler_linear_combine_f32(
+    mx_ctx ctx,
+    mx_buf dst_f32,
+    mx_buf a_f32,
+    float wa,
+    mx_buf b_f32,
+    float wb,
+    mx_buf c_f32,
+    float wc,
+    int64_t count);
 
 #ifdef __cplusplus
 }

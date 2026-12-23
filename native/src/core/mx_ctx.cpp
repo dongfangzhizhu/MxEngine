@@ -177,6 +177,11 @@ MX_API mx_status mx_ctx_create(const mx_ctx_options* options, mx_ctx* out_ctx) {
         return MX_ERR_RESOURCE_EXHAUSTED;
     }
     ctx->device_index = options->device_index;
+    cudaDeviceProp prop{};
+    if (cudaGetDeviceProperties(&prop, options->device_index) == cudaSuccess) {
+        ctx->compute_major = prop.major;
+        ctx->compute_minor = prop.minor;
+    }
     // Default WDDM-safe budget: 90% of total VRAM if caller passes 0 (AGENTS.md A-23)
     ctx->vram_budget_bytes = options->vram_budget_bytes > 0
         ? options->vram_budget_bytes

@@ -19,12 +19,14 @@ namespace mx::plan {
 
 inline bool map_cuda_dtype(int32_t dt, cudaDataType_t* out_dt) noexcept {
     switch (dt) {
-        case MX_DTYPE_F32:  *out_dt = CUDA_R_32F;  return true;
-        case MX_DTYPE_F16:  *out_dt = CUDA_R_16F;  return true;
-        case MX_DTYPE_BF16: *out_dt = CUDA_R_16BF; return true;
-        case MX_DTYPE_I8:   *out_dt = CUDA_R_8I;   return true;
-        case MX_DTYPE_I32:  *out_dt = CUDA_R_32I;  return true;
-        default:            return false;
+        case MX_DTYPE_F32:      *out_dt = CUDA_R_32F;     return true;
+        case MX_DTYPE_F16:      *out_dt = CUDA_R_16F;     return true;
+        case MX_DTYPE_BF16:     *out_dt = CUDA_R_16BF;    return true;
+        case MX_DTYPE_I8:       *out_dt = CUDA_R_8I;      return true;
+        case MX_DTYPE_I32:      *out_dt = CUDA_R_32I;     return true;
+        case MX_DTYPE_FP8_E4M3: *out_dt = CUDA_R_8F_E4M3; return true;
+        case MX_DTYPE_FP8_E5M2: *out_dt = CUDA_R_8F_E5M2; return true;
+        default:                return false;
     }
 }
 
@@ -95,6 +97,8 @@ enum class PlanOpKind : int32_t {
     DequantFp8 = 63,
     DequantGguf = 64,
     TimeUnshuffle2x = 65,
+    Fp8Gemm = 66,
+    QuantFp8 = 67,
 };
 
 struct CompiledPlanOp {
@@ -173,11 +177,14 @@ struct CompiledPlanOp {
     // Audit D13: dynamic key-padding-masked SDPA
     mx_sdpa_masked_desc sdpa_masked{};
 
-    // Audit F02, F05, F06: native FP8, community GGUF (Q8_0/Q6_K/Q5_K/Q4_0/Q4_K), and Wan 2.1 temporal unshuffle
+    // Audit F02, F05, F06, G02: native Ada/Hopper FP8 Tensor Core GEMM, blockwise FP8, community GGUF/NF4, and Wan 2.1 temporal unshuffle
     mx_dequant_fp8_desc dequant_fp8{};
     mx_dequant_gguf_desc dequant_gguf{};
     mx_time_unshuffle_2x_desc time_unshuffle_2x{};
+    mx_fp8_gemm_desc fp8_gemm{};
+    mx_quant_fp8_desc quant_fp8{};
     bool gemm_b_fp8_dequant = false;
+    bool gemm_native_fp8_tc = false;
 
     cublasLtMatmulDesc_t op_desc = nullptr;
     cublasLtMatrixLayout_t layout_a = nullptr;

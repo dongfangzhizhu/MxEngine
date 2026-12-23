@@ -30,6 +30,8 @@ struct mx_buf_t {
 
 struct mx_ctx_t {
     int32_t device_index = 0;
+    int32_t compute_major = 0;
+    int32_t compute_minor = 0;
     uint64_t vram_budget_bytes = 0;
     cudaStream_t compute_stream = nullptr;
     cublasLtHandle_t cublas_lt = nullptr;

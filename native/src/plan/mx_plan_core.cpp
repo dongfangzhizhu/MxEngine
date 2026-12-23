@@ -41,10 +41,32 @@ MX_API mx_status mx_plan_compile(mx_plan plan, int32_t enable_cuda_graph) {
     bool has_gemm = false;
     uint64_t max_im2col_bytes = 0;
     constexpr uint64_t kMaxIm2ColBudget = 256ULL * 1024ULL * 1024ULL;
+    const bool supports_native_fp8_tc =
+        (plan->ctx->compute_major > 8) || (plan->ctx->compute_major == 8 && plan->ctx->compute_minor >= 9);
     for (auto& op : plan->ops) {
-        if (op.kind == PlanOpKind::Gemm) {
+        if (op.kind == PlanOpKind::Fp8Gemm) {
             has_gemm = true;
-            if (op.gemm.dtype_b == MX_DTYPE_FP8_E4M3 || op.gemm.dtype_b == MX_DTYPE_FP8_E5M2) {
+            op.gemm_native_fp8_tc = supports_native_fp8_tc &&
+                                    (op.fp8_gemm.m % 16 == 0) &&
+                                    (op.fp8_gemm.n % 16 == 0) &&
+                                    (op.fp8_gemm.k % 16 == 0);
+            if (!op.gemm_native_fp8_tc) {
+                mx::detail::set_last_error("mx_plan_add_fp8_gemm requires sm_89+ (Ada/Hopper) and M,N,K multiples of 16 for native FP8 Tensor Cores");
+                return MX_ERR_UNSUPPORTED;
+            }
+        } else if (op.kind == PlanOpKind::Gemm) {
+            has_gemm = true;
+            const bool a_is_fp8 = (op.gemm.dtype_a == MX_DTYPE_FP8_E4M3 || op.gemm.dtype_a == MX_DTYPE_FP8_E5M2);
+            const bool b_is_fp8 = (op.gemm.dtype_b == MX_DTYPE_FP8_E4M3 || op.gemm.dtype_b == MX_DTYPE_FP8_E5M2);
+            if (a_is_fp8 && b_is_fp8) {
+                if (!supports_native_fp8_tc || op.gemm.trans_a != 0 || op.gemm.trans_b == 0 ||
+                    (op.gemm.m % 16 != 0) || (op.gemm.n % 16 != 0) || (op.gemm.k % 16 != 0)) {
+                    mx::detail::set_last_error("FP8xFP8 GEMM requires sm_89+, trans_a=0, trans_b=1, and M,N,K multiples of 16");
+                    return MX_ERR_UNSUPPORTED;
+                }
+                op.gemm_native_fp8_tc = true;
+            } else if (b_is_fp8) {
+                // Mixed-precision W8A16 (BF16 activations x FP8 weights): dequant weight into reusable BF16 scratch
                 op.gemm_b_fp8_dequant = true;
                 const uint64_t needed = static_cast<uint64_t>(op.gemm.n) * static_cast<uint64_t>(op.gemm.k) * 2ULL;
                 if (needed > max_im2col_bytes) max_im2col_bytes = needed;
@@ -289,6 +311,65 @@ MX_API mx_status mx_plan_compile(mx_plan plan, int32_t enable_cuda_graph) {
                 op.algo2 = h2.algo;
                 op.has_algo = true;
             }
+            continue;
+        }
+        if (op.kind == PlanOpKind::Fp8Gemm) {
+            // Native Ada/Hopper FP8 Tensor Core GEMM (CUDA_R_8F_E4M3 / CUDA_R_8F_E5M2, zero BF16 dequant, Audit G02)
+            cudaDataType_t dt_a{}, dt_b{}, dt_c{};
+            if (!map_cuda_dtype(op.fp8_gemm.dtype_a, &dt_a) ||
+                !map_cuda_dtype(op.fp8_gemm.dtype_b, &dt_b) ||
+                !map_cuda_dtype(op.fp8_gemm.dtype_c, &dt_c)) {
+                mx::detail::set_last_error("unsupported Fp8Gemm dtype");
+                return MX_ERR_UNSUPPORTED;
+            }
+            cublasStatus_t cst = cublasLtMatmulDescCreate(&op.op_desc, CUBLAS_COMPUTE_32F, CUDA_R_32F);
+            if (cst != CUBLAS_STATUS_SUCCESS) return mx::detail::map_cublas_error(cst, "Fp8Gemm.DescCreate");
+            cublasOperation_t op_a_col = CUBLAS_OP_T; // weight B[N, K] transposed in col-major
+            cublasOperation_t op_b_col = CUBLAS_OP_N; // activation A[M, K] non-transposed in col-major
+            cst = cublasLtMatmulDescSetAttribute(op.op_desc, CUBLASLT_MATMUL_DESC_TRANSA, &op_a_col, sizeof(op_a_col));
+            if (cst != CUBLAS_STATUS_SUCCESS) return mx::detail::map_cublas_error(cst, "Fp8Gemm.TRANSA");
+            cst = cublasLtMatmulDescSetAttribute(op.op_desc, CUBLASLT_MATMUL_DESC_TRANSB, &op_b_col, sizeof(op_b_col));
+            if (cst != CUBLAS_STATUS_SUCCESS) return mx::detail::map_cublas_error(cst, "Fp8Gemm.TRANSB");
+            if (op.fp8_gemm.fast_accum != 0) {
+                int8_t fast_accum = 1;
+                cublasLtMatmulDescSetAttribute(op.op_desc, CUBLASLT_MATMUL_DESC_FAST_ACCUM, &fast_accum, sizeof(fast_accum));
+            }
+            if (op.fp8_gemm.b_scale_f32 != nullptr) {
+                const void* scale_a_col = op.fp8_gemm.b_scale_f32->ptr;
+                cst = cublasLtMatmulDescSetAttribute(op.op_desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &scale_a_col, sizeof(scale_a_col));
+                if (cst != CUBLAS_STATUS_SUCCESS) return mx::detail::map_cublas_error(cst, "Fp8Gemm.A_SCALE");
+            }
+            if (op.fp8_gemm.a_scale_f32 != nullptr) {
+                const void* scale_b_col = op.fp8_gemm.a_scale_f32->ptr;
+                cst = cublasLtMatmulDescSetAttribute(op.op_desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &scale_b_col, sizeof(scale_b_col));
+                if (cst != CUBLAS_STATUS_SUCCESS) return mx::detail::map_cublas_error(cst, "Fp8Gemm.B_SCALE");
+            }
+            const uint64_t m = static_cast<uint64_t>(op.fp8_gemm.m);
+            const uint64_t n = static_cast<uint64_t>(op.fp8_gemm.n);
+            const uint64_t k = static_cast<uint64_t>(op.fp8_gemm.k);
+            cst = cublasLtMatrixLayoutCreate(&op.layout_b, dt_b, k, n, static_cast<int64_t>(k));
+            if (cst != CUBLAS_STATUS_SUCCESS) return mx::detail::map_cublas_error(cst, "Fp8Gemm.layout_b");
+            cst = cublasLtMatrixLayoutCreate(&op.layout_a, dt_a, k, m, static_cast<int64_t>(k));
+            if (cst != CUBLAS_STATUS_SUCCESS) return mx::detail::map_cublas_error(cst, "Fp8Gemm.layout_a");
+            cst = cublasLtMatrixLayoutCreate(&op.layout_c, dt_c, n, m, static_cast<int64_t>(n));
+            if (cst != CUBLAS_STATUS_SUCCESS) return mx::detail::map_cublas_error(cst, "Fp8Gemm.layout_c");
+
+            cublasLtMatmulPreference_t pref = nullptr;
+            cst = cublasLtMatmulPreferenceCreate(&pref);
+            if (cst != CUBLAS_STATUS_SUCCESS) return mx::detail::map_cublas_error(cst, "Fp8Gemm.pref");
+            const size_t ws = static_cast<size_t>(plan->workspace_bytes);
+            cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws));
+            cublasLtMatmulHeuristicResult_t heur{};
+            int returned = 0;
+            cst = cublasLtMatmulAlgoGetHeuristic(
+                plan->ctx->cublas_lt, op.op_desc, op.layout_b, op.layout_a, op.layout_c, op.layout_c, pref, 1, &heur, &returned);
+            cublasLtMatmulPreferenceDestroy(pref);
+            if (cst != CUBLAS_STATUS_SUCCESS || returned == 0) {
+                mx::detail::set_last_error("cuBLASLt found no native FP8 Tensor Core algorithm for given shape/dtype");
+                return MX_ERR_UNSUPPORTED;
+            }
+            op.algo = heur.algo;
+            op.has_algo = true;
             continue;
         }
         if (op.kind != PlanOpKind::Gemm) continue;

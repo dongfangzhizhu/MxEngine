@@ -472,8 +472,9 @@ MX_API mx_status mx_plan_add_dequant_gguf(mx_plan plan, const mx_dequant_gguf_de
         mx::detail::set_last_error("invalid dequant_gguf args");
         return MX_ERR_INVALID_ARGUMENT;
     }
-    if (desc->ggml_type != 2 && desc->ggml_type != 8 && desc->ggml_type != 12 &&
-        desc->ggml_type != 13 && desc->ggml_type != 14) {
+    if (desc->ggml_type != 2 && desc->ggml_type != 8 && desc->ggml_type != 10 &&
+        desc->ggml_type != 11 && desc->ggml_type != 12 && desc->ggml_type != 13 &&
+        desc->ggml_type != 14 && desc->ggml_type != 100) {
         mx::detail::set_last_error("unsupported ggml_type for mx_plan_add_dequant_gguf");
         return MX_ERR_UNSUPPORTED;
     }

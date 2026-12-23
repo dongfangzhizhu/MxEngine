@@ -19,7 +19,7 @@ mx_status execute_ops_eager(mx_plan_t* plan) noexcept {
                     if (st != MX_STATUS_OK) break;
                     b_ptr = plan->conv_im2col_buf->ptr;
                 }
-                nvtxRangePushA(is_i8_gemm ? "blas.gemm.cublaslt_int8" : (op.gemm_b_fp8_dequant ? "blas.gemm.fp8_dequant_bf16" : "blas.gemm.cublaslt"));
+                nvtxRangePushA(is_i8_gemm ? "blas.gemm.cublaslt_int8" : (op.gemm_native_fp8_tc ? "blas.gemm.cublaslt_fp8_tc" : (op.gemm_b_fp8_dequant ? "blas.gemm.w8a16_fp8_bf16" : "blas.gemm.cublaslt")));
                 const float alpha_f = op.gemm.alpha;
                 const float beta_f = op.gemm.beta;
                 const int32_t alpha_i = static_cast<int32_t>(op.gemm.alpha);
@@ -828,6 +828,38 @@ mx_status execute_ops_eager(mx_plan_t* plan) noexcept {
                     op.time_unshuffle_2x.t_in,
                     op.time_unshuffle_2x.h,
                     op.time_unshuffle_2x.w);
+                break;
+            case PlanOpKind::Fp8Gemm: {
+                nvtxRangePushA("blas.gemm.cublaslt_fp8_tc");
+                const float alpha_f = op.fp8_gemm.alpha;
+                const float beta_f = op.fp8_gemm.beta;
+                cublasStatus_t cst = cublasLtMatmul(
+                    plan->ctx->cublas_lt,
+                    op.op_desc,
+                    &alpha_f,
+                    op.fp8_gemm.b->ptr, op.layout_b,
+                    op.fp8_gemm.a->ptr, op.layout_a,
+                    &beta_f,
+                    op.fp8_gemm.c->ptr, op.layout_c,
+                    op.fp8_gemm.c->ptr, op.layout_c,
+                    op.has_algo ? &op.algo : nullptr,
+                    plan->workspace_buf ? plan->workspace_buf->ptr : nullptr,
+                    static_cast<size_t>(plan->workspace_bytes),
+                    stream);
+                nvtxRangePop();
+                if (cst != CUBLAS_STATUS_SUCCESS) {
+                    st = mx::detail::map_cublas_error(cst, "cublasLtMatmul(Fp8TensorCore)");
+                }
+                break;
+            }
+            case PlanOpKind::QuantFp8:
+                st = mx::kernels::launch_quant_bf16_to_fp8_e4m3(
+                    stream,
+                    op.quant_fp8.src_bf16->ptr,
+                    op.quant_fp8.out_fp8->ptr,
+                    static_cast<float*>(op.quant_fp8.out_scale_f32->ptr),
+                    op.quant_fp8.rows,
+                    op.quant_fp8.cols);
                 break;
         }
         if (st != MX_STATUS_OK) {

@@ -69,9 +69,91 @@ __global__ __launch_bounds__(256) void dequant_fp8_to_bf16_kernel(
         } else if (scale_mode == 2) {
             const int32_t r = static_cast<int32_t>(idx / cols);
             v *= scale_f32[r];
+        } else if (scale_mode == 3) {
+            // 128x128 Blockwise FP8 (DeepSeek / Qwen / Flux community FP8 standard, Audit G02)
+            const int32_t r = static_cast<int32_t>(idx / cols);
+            const int32_t c = static_cast<int32_t>(idx - static_cast<int64_t>(r) * cols);
+            const int32_t col_blocks = (cols + 127) >> 7;
+            v *= scale_f32[(r >> 7) * col_blocks + (c >> 7)];
         }
     }
     out[idx] = __float2bfloat16(v);
+}
+
+// Exact portable float -> OCP FP8 E4M3FN (round-to-nearest-even, saturate to +/-448.0, no Inf)
+__device__ __forceinline__ uint8_t encode_fp8_e4m3fn(float x) {
+    if (isnan(x)) return 0x00u;
+    const uint32_t sign = (x < 0.0f) ? 1u : 0u;
+    float ax = fabsf(x);
+    if (ax >= 448.0f) {
+        return static_cast<uint8_t>((sign << 7) | 0x7Eu); // max finite = 448.0
+    }
+    if (ax == 0.0f) {
+        return static_cast<uint8_t>(sign << 7);
+    }
+    // Subnormal range: < 2^(-6) = 0.015625
+    if (ax < 0.015625f) {
+        const int32_t m = static_cast<int32_t>(rintf(ax * 512.0f)); // * 2^9
+        if (m <= 0) return static_cast<uint8_t>(sign << 7);
+        if (m >= 8) return static_cast<uint8_t>((sign << 7) | (1u << 3)); // rounds up to min normal
+        return static_cast<uint8_t>((sign << 7) | static_cast<uint32_t>(m));
+    }
+    int32_t e = 0;
+    float frac = frexpf(ax, &e); // ax = frac * 2^e, frac in [0.5, 1.0)
+    int32_t exp_unbiased = e - 1;
+    int32_t exp_biased = exp_unbiased + 7;
+    float mant_f = (frac * 2.0f - 1.0f) * 8.0f;
+    int32_t mant = static_cast<int32_t>(rintf(mant_f));
+    if (mant >= 8) {
+        mant = 0;
+        exp_biased += 1;
+    }
+    if (exp_biased >= 15) {
+        // E4M3FN max exponent=15 only allows mant=0..6 (mant=7 is NaN)
+        if (exp_biased > 15 || mant >= 7) {
+            return static_cast<uint8_t>((sign << 7) | 0x7Eu);
+        }
+    }
+    return static_cast<uint8_t>((sign << 7) | (static_cast<uint32_t>(exp_biased) << 3) | static_cast<uint32_t>(mant));
+}
+
+// Deterministic single-block absmax reduction for dynamic per-tensor FP8 scale (zero atomics, N-03)
+__global__ __launch_bounds__(256) void fp8_absmax_scale_bf16_kernel(
+    const __nv_bfloat16* __restrict__ src,
+    float* __restrict__ out_scale_f32,
+    int64_t total)
+{
+    __shared__ float smem[256];
+    float local_max = 0.0f;
+    for (int64_t idx = threadIdx.x; idx < total; idx += 256) {
+        const float v = fabsf(__bfloat162float(src[idx]));
+        if (v > local_max) local_max = v;
+    }
+    smem[threadIdx.x] = local_max;
+    __syncthreads();
+    for (int stride = 128; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride && smem[threadIdx.x + stride] > smem[threadIdx.x]) {
+            smem[threadIdx.x] = smem[threadIdx.x + stride];
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        const float s = smem[0] / 448.0f;
+        out_scale_f32[0] = (s > 1e-12f) ? s : 1.0f;
+    }
+}
+
+__global__ __launch_bounds__(256) void quant_bf16_to_fp8_e4m3_kernel(
+    const __nv_bfloat16* __restrict__ src,
+    const float* __restrict__ scale_f32,
+    uint8_t* __restrict__ out_fp8,
+    int64_t total)
+{
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const float inv_scale = 1.0f / scale_f32[0];
+    const float v = __bfloat162float(src[idx]) * inv_scale;
+    out_fp8[idx] = encode_fp8_e4m3fn(v);
 }
 
 // GGUF Q8_0 block (32 elements = 34 bytes: fp16 d + int8 qs[32])
@@ -215,6 +297,124 @@ __global__ __launch_bounds__(256) void dequant_q6_k_bf16_kernel(
     out[b * 256 + tid] = __float2bfloat16(d * static_cast<float>(scale) * static_cast<float>(q));
 }
 
+// GGUF Q3_K super-block (256 elements = 110 bytes: hmask[32], qs[64], scales[12], f16 d, Audit G02)
+__global__ __launch_bounds__(256) void dequant_q3_k_bf16_kernel(
+    const uint8_t* __restrict__ blocks,
+    __nv_bfloat16* __restrict__ out,
+    int64_t num_blocks)
+{
+    const int64_t b = blockIdx.x;
+    const int32_t tid = threadIdx.x; // 0..255
+    if (b >= num_blocks || tid >= 256) return;
+
+    const uint8_t* blk = blocks + b * 110;
+    const uint8_t* hm = blk;
+    const uint8_t* qs_all = blk + 32;
+    const uint8_t* sc_raw = blk + 96;
+    const uint16_t d_bits = static_cast<uint16_t>(blk[108]) | (static_cast<uint16_t>(blk[109]) << 8);
+    const float d = __half2float(*reinterpret_cast<const __half*>(&d_bits));
+
+    // Unpack 16 6-bit scales from 12 bytes (exact GGML block_q3_K layout)
+    const int32_t sub = tid >> 4; // 0..15 (16 sub-blocks of 16 elements)
+    int32_t scale_u6 = 0;
+    if (sub < 4) {
+        scale_u6 = (sc_raw[sub] & 0x0F) | (((sc_raw[8 + sub] >> 0) & 0x03) << 4);
+    } else if (sub < 8) {
+        scale_u6 = (sc_raw[sub] & 0x0F) | (((sc_raw[8 + (sub - 4)] >> 2) & 0x03) << 4);
+    } else if (sub < 12) {
+        scale_u6 = (sc_raw[sub - 8] >> 4) | (((sc_raw[8 + (sub - 8)] >> 4) & 0x03) << 4);
+    } else {
+        scale_u6 = (sc_raw[sub - 8] >> 4) | (((sc_raw[8 + (sub - 12)] >> 6) & 0x03) << 4);
+    }
+    const int32_t scale_s = scale_u6 - 32;
+
+    const int32_t half128 = tid >> 7;        // 0 or 1
+    const int32_t within128 = tid & 127;     // 0..127
+    const int32_t shift_group = within128 >> 5; // 0..3 -> shift 0, 2, 4, 6
+    const int32_t l = within128 & 31;        // 0..31
+    const int32_t h_bit_idx = half128 * 4 + shift_group; // 0..7
+
+    const uint8_t q_low2 = (qs_all[half128 * 32 + l] >> (shift_group * 2)) & 0x03;
+    const uint8_t h_bit = (hm[l] >> h_bit_idx) & 0x01;
+    const int32_t q = static_cast<int32_t>(q_low2) - (h_bit ? 0 : 4);
+    out[b * 256 + tid] = __float2bfloat16(d * static_cast<float>(scale_s) * static_cast<float>(q));
+}
+
+// GGUF Q2_K super-block (256 elements = 84 bytes: scales[16], qs[64], f16 d, f16 dmin, Audit G02)
+__global__ __launch_bounds__(256) void dequant_q2_k_bf16_kernel(
+    const uint8_t* __restrict__ blocks,
+    __nv_bfloat16* __restrict__ out,
+    int64_t num_blocks)
+{
+    const int64_t b = blockIdx.x;
+    const int32_t tid = threadIdx.x; // 0..255
+    if (b >= num_blocks || tid >= 256) return;
+
+    const uint8_t* blk = blocks + b * 84;
+    const uint8_t* scales = blk;
+    const uint8_t* qs_all = blk + 16;
+    const uint16_t d_bits = static_cast<uint16_t>(blk[80]) | (static_cast<uint16_t>(blk[81]) << 8);
+    const uint16_t dmin_bits = static_cast<uint16_t>(blk[82]) | (static_cast<uint16_t>(blk[83]) << 8);
+    const float d = __half2float(*reinterpret_cast<const __half*>(&d_bits));
+    const float dmin = __half2float(*reinterpret_cast<const __half*>(&dmin_bits));
+
+    const int32_t sub = tid >> 4; // 0..15
+    const uint8_t sc_byte = scales[sub];
+    const float dl = d * static_cast<float>(sc_byte & 0x0F);
+    const float ml = dmin * static_cast<float>(sc_byte >> 4);
+
+    const int32_t half128 = tid >> 7;
+    const int32_t within128 = tid & 127;
+    const int32_t shift_group = within128 >> 5; // 0..3
+    const int32_t l = within128 & 31;
+    const int32_t q2 = (qs_all[half128 * 32 + l] >> (shift_group * 2)) & 0x03;
+
+    out[b * 256 + tid] = __float2bfloat16(dl * static_cast<float>(q2) - ml);
+}
+
+// BitsAndBytes NF4 block (64 elements = 36 bytes: f32 absmax + uint8 packed[32], Dettmers et al. QLoRA codebook, Audit G02)
+__constant__ float kNf4Codebook[16] = {
+    -1.0f,
+    -0.6961928009986877f,
+    -0.5250730514526367f,
+    -0.39491748809814453f,
+    -0.28444138169288635f,
+    -0.18477343022823334f,
+    -0.09105003625154495f,
+     0.0f,
+     0.07958029955625534f,
+     0.16093020141124725f,
+     0.24611230194568634f,
+     0.33791524171829224f,
+     0.44070982933044434f,
+     0.5626170039176941f,
+     0.7229568362236023f,
+     1.0f
+};
+
+__global__ __launch_bounds__(256) void dequant_nf4_bf16_kernel(
+    const uint8_t* __restrict__ blocks,
+    __nv_bfloat16* __restrict__ out,
+    int64_t num_blocks)
+{
+    const int64_t elem_idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t b = elem_idx >> 6; // 64 elems/block
+    if (b >= num_blocks) return;
+    const int32_t j = static_cast<int32_t>(elem_idx & 63);
+
+    const uint8_t* blk = blocks + b * 36;
+    const uint32_t am_bits =
+        static_cast<uint32_t>(blk[0]) |
+        (static_cast<uint32_t>(blk[1]) << 8) |
+        (static_cast<uint32_t>(blk[2]) << 16) |
+        (static_cast<uint32_t>(blk[3]) << 24);
+    float absmax = 0.0f;
+    memcpy(&absmax, &am_bits, sizeof(float));
+    const uint8_t packed = blk[4 + (j >> 1)];
+    const int32_t nib = ((j & 1) == 0) ? (packed & 0x0F) : ((packed >> 4) & 0x0F);
+    out[elem_idx] = __float2bfloat16(absmax * kNf4Codebook[nib]);
+}
+
 // Wan 2.1 causal 2x temporal pixel-unshuffle:
 // Input:  [2*C, T_in, H, W] BF16 (channel layout [2, C, T_in, H, W] from time_conv)
 // Output: [C, T_out, H, W] BF16 where T_out = 2*T_in - 1:
@@ -324,9 +524,64 @@ mx_status launch_dequant_gguf_bf16(
             nvtxRangePop();
             return mx::detail::map_cuda_error(err, "dequant_q6_k_bf16_kernel");
         }
+        case 11: { // GGML_TYPE_Q3_K (256 elems/block)
+            nvtxRangePushA("quant.dequant_q3_k");
+            dequant_q3_k_bf16_kernel<<<static_cast<unsigned int>(num_blocks), 256, 0, stream>>>(
+                blocks, static_cast<__nv_bfloat16*>(out_bf16), num_blocks);
+            cudaError_t err = cudaGetLastError();
+            nvtxRangePop();
+            return mx::detail::map_cuda_error(err, "dequant_q3_k_bf16_kernel");
+        }
+        case 10: { // GGML_TYPE_Q2_K (256 elems/block)
+            nvtxRangePushA("quant.dequant_q2_k");
+            dequant_q2_k_bf16_kernel<<<static_cast<unsigned int>(num_blocks), 256, 0, stream>>>(
+                blocks, static_cast<__nv_bfloat16*>(out_bf16), num_blocks);
+            cudaError_t err = cudaGetLastError();
+            nvtxRangePop();
+            return mx::detail::map_cuda_error(err, "dequant_q2_k_bf16_kernel");
+        }
+        case 100: { // BitsAndBytes NF4 (64 elems/block)
+            nvtxRangePushA("quant.dequant_nf4");
+            const int64_t total = num_blocks * 64;
+            const dim3 grid(static_cast<unsigned int>((total + 255) / 256));
+            dequant_nf4_bf16_kernel<<<grid, 256, 0, stream>>>(
+                blocks, static_cast<__nv_bfloat16*>(out_bf16), num_blocks);
+            cudaError_t err = cudaGetLastError();
+            nvtxRangePop();
+            return mx::detail::map_cuda_error(err, "dequant_nf4_bf16_kernel");
+        }
         default:
             return MX_ERR_UNSUPPORTED;
     }
+}
+
+mx_status launch_quant_bf16_to_fp8_e4m3(
+    cudaStream_t stream,
+    const void* src_bf16,
+    void* out_fp8,
+    float* out_scale_f32,
+    int32_t rows,
+    int32_t cols) noexcept
+{
+    if (!src_bf16 || !out_fp8 || !out_scale_f32 || rows <= 0 || cols <= 0) return MX_ERR_INVALID_ARGUMENT;
+    nvtxRangePushA("quant.quant_bf16_to_fp8_e4m3");
+    const int64_t total = static_cast<int64_t>(rows) * cols;
+    fp8_absmax_scale_bf16_kernel<<<1, 256, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(src_bf16), out_scale_f32, total);
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) {
+        nvtxRangePop();
+        return mx::detail::map_cuda_error(err, "fp8_absmax_scale_bf16_kernel");
+    }
+    const dim3 grid(static_cast<unsigned int>((total + 255) / 256));
+    quant_bf16_to_fp8_e4m3_kernel<<<grid, 256, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(src_bf16),
+        out_scale_f32,
+        static_cast<uint8_t*>(out_fp8),
+        total);
+    err = cudaGetLastError();
+    nvtxRangePop();
+    return mx::detail::map_cuda_error(err, "quant_bf16_to_fp8_e4m3_kernel");
 }
 
 mx_status launch_wan_time_unshuffle_2x_bf16(

@@ -653,4 +653,23 @@ mx_status launch_scale_bf16(
     float scale,
     int64_t count) noexcept;
 
+mx_status launch_quant_bf16_to_fp8_e4m3(
+    cudaStream_t stream,
+    const void* src_bf16,
+    void* out_fp8,
+    float* out_scale_f32,
+    int32_t rows,
+    int32_t cols) noexcept;
+
+mx_status launch_sampler_linear_combine_f32(
+    cudaStream_t stream,
+    float* dst_f32,
+    const float* a_f32,
+    float wa,
+    const float* b_f32,
+    float wb,
+    const float* c_f32,
+    float wc,
+    int64_t count) noexcept;
+
 } // namespace mx::kernels

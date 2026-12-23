@@ -249,4 +249,24 @@ MX_API mx_status mx_buf_copy_d2d_async(
         "cudaMemcpyAsync(D2D)");
 }
 
+MX_API mx_status mx_buf_memset_zero_async(mx_ctx ctx, mx_buf dst_device, uint64_t bytes) {
+    mx::detail::set_last_error("");
+    if (ctx == nullptr || dst_device == nullptr) {
+        mx::detail::set_last_error("null argument to mx_buf_memset_zero_async");
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    if (dst_device->owner != ctx || dst_device->pool == MX_POOL_PINNED_STAGING) {
+        mx::detail::set_last_error("memset requires a device buffer belonging to ctx");
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    if (bytes > dst_device->size_bytes) {
+        mx::detail::set_last_error("memset exceeds buffer bounds");
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    if (bytes == 0) return MX_STATUS_OK;
+    return mx::detail::map_cuda_error(
+        cudaMemsetAsync(dst_device->ptr, 0, static_cast<size_t>(bytes), ctx->compute_stream),
+        "cudaMemsetAsync(zero)");
+}
+
 } // extern "C"

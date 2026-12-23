@@ -656,6 +656,125 @@ int main() {
         if (!ok) return fail("time_unshuffle_2x mismatch", MX_ERR_INTERNAL_BUG);
     }
 
+    // 11. Audit G02: Native Ada/Hopper FP8 Tensor Core GEMM (CUDA_R_8F_E4M3 x CUDA_R_8F_E4M3 -> BF16 via cuBLASLt)
+    //     + Dynamic BF16->FP8 E4M3 quantization + 128x128 Blockwise FP8 dequant + GGUF Q3_K/Q2_K + BitsAndBytes NF4
+    {
+        constexpr int M = 64, N = 64, K = 64;
+        std::vector<uint16_t> ha_bf16(M * K);
+        std::vector<uint8_t> hb_fp8(N * K, 0x38u); // FP8 E4M3 1.0 = 0x38
+        for (int i = 0; i < M * K; ++i) {
+            float v = (static_cast<float>((i % 7) - 3)) * 0.5f;
+            ha_bf16[i] = f32_to_bf16(v);
+        }
+        float b_scale_val = 2.0f;
+
+        mx_buf da_bf16 = nullptr, da_fp8 = nullptr, da_scale = nullptr;
+        mx_buf db_fp8 = nullptr, db_scale = nullptr, dc_bf16 = nullptr;
+        mx_buf_alloc(ctx, MX_POOL_ACTIVATION, M * K * 2, &da_bf16);
+        mx_buf_alloc(ctx, MX_POOL_ACTIVATION, M * K, &da_fp8);
+        mx_buf_alloc(ctx, MX_POOL_ACTIVATION, sizeof(float), &da_scale);
+        mx_buf_alloc(ctx, MX_POOL_WEIGHT, N * K, &db_fp8);
+        mx_buf_alloc(ctx, MX_POOL_WEIGHT, sizeof(float), &db_scale);
+        mx_buf_alloc(ctx, MX_POOL_ACTIVATION, M * N * 2, &dc_bf16);
+
+        mx_buf_copy_h2d_async(ctx, da_bf16, ha_bf16.data(), M * K * 2, 0);
+        mx_buf_copy_h2d_async(ctx, db_fp8, hb_fp8.data(), N * K, 0);
+        mx_buf_copy_h2d_async(ctx, db_scale, &b_scale_val, sizeof(float), 0);
+        mx_buf_memset_zero_async(ctx, dc_bf16, M * N * 2);
+
+        mx_plan fp8_tc_plan = nullptr;
+        mx_plan_create(ctx, &fp8_tc_plan);
+
+        mx_quant_fp8_desc qd{};
+        qd.struct_size = sizeof(qd); qd.abi_version = MX_ABI_VERSION;
+        qd.rows = M; qd.cols = K; qd.src_bf16 = da_bf16; qd.out_fp8 = da_fp8; qd.out_scale_f32 = da_scale;
+        if ((st = mx_plan_add_quant_fp8(fp8_tc_plan, &qd)) != MX_STATUS_OK) return fail("add quant_fp8", st);
+
+        mx_fp8_gemm_desc fd{};
+        fd.struct_size = sizeof(fd); fd.abi_version = MX_ABI_VERSION;
+        fd.dtype_a = MX_DTYPE_FP8_E4M3; fd.dtype_b = MX_DTYPE_FP8_E4M3; fd.dtype_c = MX_DTYPE_BF16;
+        fd.m = M; fd.n = N; fd.k = K; fd.alpha = 1.0f; fd.beta = 0.0f; fd.fast_accum = 1;
+        fd.a = da_fp8; fd.b = db_fp8; fd.c = dc_bf16; fd.a_scale_f32 = da_scale; fd.b_scale_f32 = db_scale;
+        if ((st = mx_plan_add_fp8_gemm(fp8_tc_plan, &fd)) != MX_STATUS_OK) return fail("add fp8_gemm", st);
+        if ((st = mx_plan_compile(fp8_tc_plan, 1)) != MX_STATUS_OK) return fail("compile fp8_tc_plan", st);
+        if ((st = mx_plan_run(fp8_tc_plan)) != MX_STATUS_OK) return fail("run fp8_tc_plan", st);
+
+        std::vector<uint16_t> hc(M * N);
+        mx_buf_copy_d2h_async(ctx, hc.data(), dc_bf16, M * N * 2, 0);
+        mx_ctx_sync(ctx);
+
+        float max_rel = 0.0f;
+        for (int r = 0; r < M; ++r) {
+            float row_sum = 0.0f;
+            for (int kk = 0; kk < K; ++kk) row_sum += bf16_to_f32(ha_bf16[r * K + kk]);
+            float ref = row_sum * b_scale_val;
+            float got = bf16_to_f32(hc[r * N]);
+            float err = std::fabs(got - ref) / std::fmax(std::fabs(ref), 1.0f);
+            if (err > max_rel) max_rel = err;
+        }
+        mx_plan_info fp8_info{};
+        fp8_info.struct_size = sizeof(fp8_info); fp8_info.abi_version = MX_ABI_VERSION;
+        mx_plan_get_info(fp8_tc_plan, &fp8_info);
+        mx_plan_destroy(fp8_tc_plan);
+        mx_buf_free(ctx, dc_bf16); mx_buf_free(ctx, db_scale); mx_buf_free(ctx, db_fp8);
+        mx_buf_free(ctx, da_scale); mx_buf_free(ctx, da_fp8); mx_buf_free(ctx, da_bf16);
+        std::printf("Native Ada/Hopper FP8 Tensor Core GEMM (G02, cuda_graph=%u): max_rel_err=%.3e\n",
+            fp8_info.using_cuda_graph, max_rel);
+        if (max_rel > 0.08f) return fail("native fp8 tc gemm accuracy", MX_ERR_INTERNAL_BUG);
+
+        // 128x128 Blockwise FP8 (scale_mode = 3) on 256x256 matrix (2x2 blocks of 128x128)
+        constexpr int BR = 256, BC = 256;
+        std::vector<uint8_t> bw_fp8(BR * BC, 0x38u); // 1.0 in E4M3
+        float bw_scales[4] = { 1.0f, 2.0f, 3.0f, 4.0f };
+        mx_buf dbw = nullptr, dbs = nullptr, dbo = nullptr;
+        mx_buf_alloc(ctx, MX_POOL_WEIGHT, bw_fp8.size(), &dbw);
+        mx_buf_alloc(ctx, MX_POOL_WEIGHT, sizeof(bw_scales), &dbs);
+        mx_buf_alloc(ctx, MX_POOL_ACTIVATION, BR * BC * 2, &dbo);
+        mx_buf_copy_h2d_async(ctx, dbw, bw_fp8.data(), bw_fp8.size(), 0);
+        mx_buf_copy_h2d_async(ctx, dbs, bw_scales, sizeof(bw_scales), 0);
+
+        // NF4 block (64 elems = 36 bytes: absmax=2.0f, all nibbles = 0xF0 -> even=0 (-1.0), odd=15 (+1.0))
+        uint8_t nf4_blk[36] = {};
+        float nf4_absmax = 2.0f;
+        std::memcpy(nf4_blk, &nf4_absmax, sizeof(float));
+        for (int j = 0; j < 32; ++j) nf4_blk[4 + j] = 0xF0u;
+        mx_buf dnf4 = nullptr, dnf4_out = nullptr;
+        mx_buf_alloc(ctx, MX_POOL_WEIGHT, sizeof(nf4_blk), &dnf4);
+        mx_buf_alloc(ctx, MX_POOL_ACTIVATION, 64 * 2, &dnf4_out);
+        mx_buf_copy_h2d_async(ctx, dnf4, nf4_blk, sizeof(nf4_blk), 0);
+
+        mx_plan bwp = nullptr;
+        mx_plan_create(ctx, &bwp);
+        mx_dequant_fp8_desc bwd{};
+        bwd.struct_size = sizeof(bwd); bwd.abi_version = MX_ABI_VERSION;
+        bwd.fp8_dtype = MX_DTYPE_FP8_E4M3; bwd.scale_mode = 3;
+        bwd.rows = BR; bwd.cols = BC; bwd.src_fp8 = dbw; bwd.scale_f32 = dbs; bwd.out_bf16 = dbo;
+        mx_dequant_gguf_desc nf4d{};
+        nf4d.struct_size = sizeof(nf4d); nf4d.abi_version = MX_ABI_VERSION;
+        nf4d.ggml_type = 100; nf4d.num_blocks = 1; nf4d.blocks = dnf4; nf4d.out_bf16 = dnf4_out;
+        if ((st = mx_plan_add_dequant_fp8(bwp, &bwd)) != MX_STATUS_OK) return fail("add blockwise fp8", st);
+        if ((st = mx_plan_add_dequant_gguf(bwp, &nf4d)) != MX_STATUS_OK) return fail("add nf4 dequant", st);
+        if ((st = mx_plan_compile(bwp, 1)) != MX_STATUS_OK) return fail("compile bw/nf4 plan", st);
+        if ((st = mx_plan_run(bwp)) != MX_STATUS_OK) return fail("run bw/nf4 plan", st);
+
+        std::vector<uint16_t> hbw(BR * BC), hnf4(64);
+        mx_buf_copy_d2h_async(ctx, hbw.data(), dbo, BR * BC * 2, 0);
+        mx_buf_copy_d2h_async(ctx, hnf4.data(), dnf4_out, 64 * 2, 0);
+        mx_ctx_sync(ctx);
+        bool bw_ok = (std::fabs(bf16_to_f32(hbw[0]) - 1.0f) < 1e-3f) &&
+                     (std::fabs(bf16_to_f32(hbw[128]) - 2.0f) < 1e-3f) &&
+                     (std::fabs(bf16_to_f32(hbw[128 * BC]) - 3.0f) < 1e-3f) &&
+                     (std::fabs(bf16_to_f32(hbw[128 * BC + 128]) - 4.0f) < 1e-3f);
+        bool nf4_ok = (std::fabs(bf16_to_f32(hnf4[0]) - (-2.0f)) < 1e-3f) &&
+                      (std::fabs(bf16_to_f32(hnf4[1]) - 2.0f) < 1e-3f);
+        mx_plan_destroy(bwp);
+        mx_buf_free(ctx, dnf4_out); mx_buf_free(ctx, dnf4);
+        mx_buf_free(ctx, dbo); mx_buf_free(ctx, dbs); mx_buf_free(ctx, dbw);
+        std::printf("128x128 Blockwise FP8 + BitsAndBytes NF4 (G02): bw=%s nf4=%s\n",
+            bw_ok ? "PASSED" : "FAILED", nf4_ok ? "PASSED" : "FAILED");
+        if (!bw_ok || !nf4_ok) return fail("blockwise fp8 / nf4 accuracy", MX_ERR_INTERNAL_BUG);
+    }
+
     mx_ctx_destroy(ctx);
     return 0;
 }

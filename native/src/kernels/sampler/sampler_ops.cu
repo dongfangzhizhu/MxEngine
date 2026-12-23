@@ -83,4 +83,45 @@ mx_status launch_euler_step_bf16(
     return mx::detail::map_cuda_error(err, "euler_step_bf16_kernel");
 }
 
+namespace {
+
+__global__ __launch_bounds__(256) void linear_combine_f32_kernel(
+    float* __restrict__ dst,
+    const float* __restrict__ a,
+    float wa,
+    const float* __restrict__ b,
+    float wb,
+    const float* __restrict__ c,
+    float wc,
+    size_t count) {
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= count) return;
+    float acc = wa * a[idx];
+    if (b != nullptr) acc += wb * b[idx];
+    if (c != nullptr) acc += wc * c[idx];
+    dst[idx] = acc;
+}
+
+} // namespace
+
+mx_status launch_sampler_linear_combine_f32(
+    cudaStream_t stream,
+    float* dst_f32,
+    const float* a_f32,
+    float wa,
+    const float* b_f32,
+    float wb,
+    const float* c_f32,
+    float wc,
+    int64_t count) noexcept {
+    if (count <= 0 || !dst_f32 || !a_f32) return MX_ERR_INVALID_ARGUMENT;
+    nvtxRangePushA("sampler.linear_combine_f32");
+    const size_t n = static_cast<size_t>(count);
+    const dim3 grid(static_cast<unsigned int>((n + 255) / 256));
+    linear_combine_f32_kernel<<<grid, 256, 0, stream>>>(dst_f32, a_f32, wa, b_f32, wb, c_f32, wc, n);
+    cudaError_t err = cudaGetLastError();
+    nvtxRangePop();
+    return mx::detail::map_cuda_error(err, "linear_combine_f32_kernel");
+}
+
 } // namespace mx::kernels

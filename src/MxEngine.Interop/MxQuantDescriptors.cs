@@ -135,3 +135,83 @@ public struct MxDequantI32Desc
     /// <summary>Reserved padding.</summary>
     public ulong Reserved3;
 }
+
+/// <summary>Native Ada/Hopper FP8 Tensor Core GEMM descriptor matching <c>mx_fp8_gemm_desc</c> (Audit G02).</summary>
+[StructLayout(LayoutKind.Sequential)]
+public struct MxFp8GemmDesc
+{
+    /// <summary>Size of this struct in bytes.</summary>
+    public uint StructSize;
+    /// <summary>Expected ABI version.</summary>
+    public uint AbiVersion;
+    /// <summary>Input A dtype (FP8_E4M3 or FP8_E5M2).</summary>
+    public MxDType DTypeA;
+    /// <summary>Input B dtype (FP8_E4M3 or FP8_E5M2).</summary>
+    public MxDType DTypeB;
+    /// <summary>Output C dtype (BF16, F16, or F32).</summary>
+    public MxDType DTypeC;
+    /// <summary>Rows of A and C (multiple of 16).</summary>
+    public int M;
+    /// <summary>Columns of C / rows of B (multiple of 16).</summary>
+    public int N;
+    /// <summary>Inner dimension (multiple of 16).</summary>
+    public int K;
+    /// <summary>Scalar alpha.</summary>
+    public float Alpha;
+    /// <summary>Scalar beta.</summary>
+    public float Beta;
+    /// <summary>1 to enable Ada/Hopper fast accumulation.</summary>
+    public int FastAccum;
+    /// <summary>Plan segment index.</summary>
+    public int SegmentId;
+    /// <summary>Input FP8 activation matrix [M, K].</summary>
+    public IntPtr A;
+    /// <summary>Input FP8 weight matrix [N, K].</summary>
+    public IntPtr B;
+    /// <summary>Output matrix [M, N].</summary>
+    public IntPtr C;
+    /// <summary>Optional device F32[1] dequantization scale for A.</summary>
+    public IntPtr AScaleF32;
+    /// <summary>Optional device F32[1] dequantization scale for B.</summary>
+    public IntPtr BScaleF32;
+    /// <summary>Reserved padding.</summary>
+    public ulong Reserved0;
+    /// <summary>Reserved padding.</summary>
+    public ulong Reserved1;
+    /// <summary>Reserved padding.</summary>
+    public ulong Reserved2;
+    /// <summary>Reserved padding.</summary>
+    public ulong Reserved3;
+}
+
+/// <summary>Dynamic BF16 -> OCP FP8 E4M3FN quantization descriptor matching <c>mx_quant_fp8_desc</c> (Audit G02).</summary>
+[StructLayout(LayoutKind.Sequential)]
+public struct MxQuantFp8Desc
+{
+    /// <summary>Size of this struct in bytes.</summary>
+    public uint StructSize;
+    /// <summary>Expected ABI version.</summary>
+    public uint AbiVersion;
+    /// <summary>Matrix rows.</summary>
+    public int Rows;
+    /// <summary>Matrix cols.</summary>
+    public int Cols;
+    /// <summary>Plan segment index.</summary>
+    public int SegmentId;
+    /// <summary>Reserved alignment field.</summary>
+    public int ReservedI32;
+    /// <summary>Input BF16 buffer [rows, cols].</summary>
+    public IntPtr SrcBf16;
+    /// <summary>Output FP8_E4M3 buffer [rows, cols].</summary>
+    public IntPtr OutFp8;
+    /// <summary>Output device F32[1] dequant scale (absmax / 448.0f).</summary>
+    public IntPtr OutScaleF32;
+    /// <summary>Reserved padding.</summary>
+    public ulong Reserved0;
+    /// <summary>Reserved padding.</summary>
+    public ulong Reserved1;
+    /// <summary>Reserved padding.</summary>
+    public ulong Reserved2;
+    /// <summary>Reserved padding.</summary>
+    public ulong Reserved3;
+}

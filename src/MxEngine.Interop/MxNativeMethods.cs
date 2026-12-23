@@ -626,6 +626,23 @@ public static partial class MxNativeMethods
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
     private static partial MxStatus NativePlanAddTimeUnshuffle2x(MxPlanHandle plan, in MxTimeUnshuffle2xDesc desc);
 
+    [LibraryImport(LibraryName, EntryPoint = "mx_plan_add_fp8_gemm")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativePlanAddFp8Gemm(MxPlanHandle plan, in MxFp8GemmDesc desc);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_plan_add_quant_fp8")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativePlanAddQuantFp8(MxPlanHandle plan, in MxQuantFp8Desc desc);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_buf_memset_zero_async")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativeBufMemsetZeroAsync(MxContextHandle context, IntPtr dstDevice, ulong bytes);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_sampler_linear_combine_f32")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativeSamplerLinearCombineF32(
+        MxContextHandle context, IntPtr dstF32, IntPtr aF32, float wa, IntPtr bF32, float wb, IntPtr cF32, float wc, long count);
+
     [LibraryImport(LibraryName, EntryPoint = "mx_sampler_f32_to_bf16")]
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
     private static partial MxStatus NativeSamplerF32ToBf16(MxContextHandle context, IntPtr srcF32, IntPtr dstBf16, long count);
@@ -959,6 +976,23 @@ public static partial class MxNativeMethods
     /// <summary>Appends a Wan 2.1 causal 2× temporal pixel-unshuffle op (Audit F06).</summary>
     public static MxStatus PlanAddTimeUnshuffle2x(MxPlanHandle plan, in MxTimeUnshuffle2xDesc desc) =>
         NativePlanAddTimeUnshuffle2x(plan, in desc);
+
+    /// <summary>Appends a native Ada/Hopper FP8 Tensor Core GEMM op via cuBLASLt (Audit G02).</summary>
+    public static MxStatus PlanAddFp8Gemm(MxPlanHandle plan, in MxFp8GemmDesc desc) =>
+        NativePlanAddFp8Gemm(plan, in desc);
+
+    /// <summary>Appends a dynamic BF16→FP8 E4M3FN absmax quantization op (Audit G02).</summary>
+    public static MxStatus PlanAddQuantFp8(MxPlanHandle plan, in MxQuantFp8Desc desc) =>
+        NativePlanAddQuantFp8(plan, in desc);
+
+    /// <summary>Zero-fills a GPU device buffer asynchronously on the compute stream with zero host allocation (Audit G04).</summary>
+    public static MxStatus BufMemsetZeroAsync(MxContextHandle context, IntPtr dstDevice, ulong bytes) =>
+        NativeBufMemsetZeroAsync(context, dstDevice, bytes);
+
+    /// <summary>Computes deterministic FP32 linear combination <c>dst = wa*a + wb*b + wc*c</c> on GPU (Audit G05).</summary>
+    public static MxStatus SamplerLinearCombineF32(
+        MxContextHandle context, IntPtr dstF32, IntPtr aF32, float wa, IntPtr bF32, float wb, IntPtr cF32, float wc, long count) =>
+        NativeSamplerLinearCombineF32(context, dstF32, aF32, wa, bF32, wb, cF32, wc, count);
 
     /// <summary>Dynamically loads a plugin native C++/CUDA op library and invokes <c>mx_plugin_register_ops</c> (Audit D03).</summary>
     public static MxStatus LoadNativeOpLibrary(string libraryPath)
