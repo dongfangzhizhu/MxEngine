@@ -775,6 +775,138 @@ int main() {
         if (!bw_ok || !nf4_ok) return fail("blockwise fp8 / nf4 accuracy", MX_ERR_INTERNAL_BUG);
     }
 
+    // 13) Audit H04: Fused register-level W8A16 128x128 Blockwise FP8 GEMM + Non-16-aligned FP8 auto-dispatch + W4A16 AWQ/GPTQ GEMM
+    {
+        auto f32_to_bf16 = [](float x) -> uint16_t {
+            uint32_t u = 0; std::memcpy(&u, &x, sizeof(u)); return static_cast<uint16_t>(u >> 16);
+        };
+        auto bf16_to_f32 = [](uint16_t b) -> float {
+            uint32_t u = static_cast<uint32_t>(b) << 16; float f = 0; std::memcpy(&f, &u, sizeof(f)); return f;
+        };
+
+        // 13a) Fused W8A16 128x128 Blockwise FP8 GEMM (zero temp BF16 weight VRAM!) with unaligned M=5, N=130, K=136
+        constexpr int M = 5, N = 130, K = 136;
+        std::vector<uint16_t> ha(M * K, f32_to_bf16(1.0f));
+        std::vector<uint8_t> hb_fp8(N * K, 0x38u); // 1.0 in E4M3
+        // 2x2 blocks of 128x128: row_blk0=[1.0, 2.0], row_blk1=[3.0, 4.0]
+        float bw_scales[4] = { 1.0f, 2.0f, 3.0f, 4.0f };
+        mx_buf da = nullptr, db = nullptr, ds = nullptr, dc = nullptr;
+        mx_buf_alloc(ctx, MX_POOL_ACTIVATION, ha.size() * 2, &da);
+        mx_buf_alloc(ctx, MX_POOL_WEIGHT, hb_fp8.size(), &db);
+        mx_buf_alloc(ctx, MX_POOL_WEIGHT, sizeof(bw_scales), &ds);
+        mx_buf_alloc(ctx, MX_POOL_ACTIVATION, M * N * 2, &dc);
+        mx_buf_copy_h2d_async(ctx, da, ha.data(), ha.size() * 2, 0);
+        mx_buf_copy_h2d_async(ctx, db, hb_fp8.data(), hb_fp8.size(), 0);
+        mx_buf_copy_h2d_async(ctx, ds, bw_scales, sizeof(bw_scales), 0);
+
+        // 13b) Non-16-aligned Fp8Gemm auto-dispatch fallback (M=5, N=7, K=9 -> must NOT return MX_ERR_UNSUPPORTED!)
+        std::vector<uint8_t> ha_u(5 * 9, 0x38u), hb_u(7 * 9, 0x40u); // 1.0 and 2.0 in E4M3
+        mx_buf dau = nullptr, dbu = nullptr, dcu = nullptr;
+        mx_buf_alloc(ctx, MX_POOL_ACTIVATION, ha_u.size(), &dau);
+        mx_buf_alloc(ctx, MX_POOL_WEIGHT, hb_u.size(), &dbu);
+        mx_buf_alloc(ctx, MX_POOL_ACTIVATION, 5 * 7 * 2, &dcu);
+        mx_buf_copy_h2d_async(ctx, dau, ha_u.data(), ha_u.size(), 0);
+        mx_buf_copy_h2d_async(ctx, dbu, hb_u.data(), hb_u.size(), 0);
+
+        // 13c) Fused W4A16 AWQ & GPTQ INT4 GEMM (M=4, N=8, K=128, group_size=128)
+        // All nibbles = 10, default zero=8 -> (10 - 8) * 0.5 = 1.0 per element -> dot(ones[128], ones[128]) = 128.0
+        std::vector<uint16_t> ha4(4 * 128, f32_to_bf16(1.0f));
+        std::vector<uint32_t> hqw(8 * 16, 0xAAAAAAAAu);
+        std::vector<uint16_t> hsc(8 * 1, f32_to_bf16(0.5f));
+        mx_buf da4 = nullptr, dqw = nullptr, dsc = nullptr, dc_awq = nullptr, dc_gptq = nullptr;
+        mx_buf_alloc(ctx, MX_POOL_ACTIVATION, ha4.size() * 2, &da4);
+        mx_buf_alloc(ctx, MX_POOL_WEIGHT, hqw.size() * 4, &dqw);
+        mx_buf_alloc(ctx, MX_POOL_WEIGHT, hsc.size() * 2, &dsc);
+        mx_buf_alloc(ctx, MX_POOL_ACTIVATION, 4 * 8 * 2, &dc_awq);
+        mx_buf_alloc(ctx, MX_POOL_ACTIVATION, 4 * 8 * 2, &dc_gptq);
+        mx_buf_copy_h2d_async(ctx, da4, ha4.data(), ha4.size() * 2, 0);
+        mx_buf_copy_h2d_async(ctx, dqw, hqw.data(), hqw.size() * 4, 0);
+        mx_buf_copy_h2d_async(ctx, dsc, hsc.data(), hsc.size() * 2, 0);
+
+        mx_plan p = nullptr;
+        mx_plan_create(ctx, &p);
+        mx_fused_w8a16_fp8_gemm_desc d_w8{};
+        d_w8.struct_size = sizeof(d_w8); d_w8.abi_version = MX_ABI_VERSION;
+        d_w8.fp8_dtype = MX_DTYPE_FP8_E4M3; d_w8.scale_mode = 3;
+        d_w8.m = M; d_w8.n = N; d_w8.k = K; d_w8.alpha = 1.0f; d_w8.beta = 0.0f;
+        d_w8.a_bf16 = da; d_w8.b_fp8 = db; d_w8.b_scale_f32 = ds; d_w8.c_bf16 = dc;
+
+        mx_fp8_gemm_desc d_unaligned{};
+        d_unaligned.struct_size = sizeof(d_unaligned); d_unaligned.abi_version = MX_ABI_VERSION;
+        d_unaligned.dtype_a = MX_DTYPE_FP8_E4M3; d_unaligned.dtype_b = MX_DTYPE_FP8_E4M3; d_unaligned.dtype_c = MX_DTYPE_BF16;
+        d_unaligned.m = 5; d_unaligned.n = 7; d_unaligned.k = 9; d_unaligned.alpha = 1.0f; d_unaligned.beta = 0.0f;
+        d_unaligned.a = dau; d_unaligned.b = dbu; d_unaligned.c = dcu;
+
+        mx_w4a16_gemm_desc d_awq{};
+        d_awq.struct_size = sizeof(d_awq); d_awq.abi_version = MX_ABI_VERSION;
+        d_awq.format = 0; d_awq.group_size = 128; d_awq.m = 4; d_awq.n = 8; d_awq.k = 128;
+        d_awq.a_bf16 = da4; d_awq.qweight_u32 = dqw; d_awq.scales_bf16 = dsc; d_awq.c_bf16 = dc_awq;
+
+        mx_w4a16_gemm_desc d_gptq = d_awq;
+        d_gptq.format = 1; d_gptq.c_bf16 = dc_gptq;
+
+        if ((st = mx_plan_add_fused_w8a16_fp8_gemm(p, &d_w8)) != MX_STATUS_OK) return fail("add fused w8a16", st);
+        if ((st = mx_plan_add_fp8_gemm(p, &d_unaligned)) != MX_STATUS_OK) return fail("add unaligned fp8 fallback", st);
+        if ((st = mx_plan_add_w4a16_gemm(p, &d_awq)) != MX_STATUS_OK) return fail("add w4a16 awq", st);
+        if ((st = mx_plan_add_w4a16_gemm(p, &d_gptq)) != MX_STATUS_OK) return fail("add w4a16 gptq", st);
+        if ((st = mx_plan_compile(p, 1)) != MX_STATUS_OK) return fail("compile H04 fused quant plan", st);
+        if ((st = mx_plan_run(p)) != MX_STATUS_OK) return fail("run H04 fused quant plan", st);
+
+        std::vector<uint16_t> hc(M * N), hcu(5 * 7), hawq(4 * 8), hgptq(4 * 8);
+        mx_buf_copy_d2h_async(ctx, hc.data(), dc, hc.size() * 2, 0);
+        mx_buf_copy_d2h_async(ctx, hcu.data(), dcu, hcu.size() * 2, 0);
+        mx_buf_copy_d2h_async(ctx, hawq.data(), dc_awq, hawq.size() * 2, 0);
+        mx_buf_copy_d2h_async(ctx, hgptq.data(), dc_gptq, hgptq.size() * 2, 0);
+        mx_ctx_sync(ctx);
+
+        // Expected: col0 (n<128) = 128*1.0 + 8*2.0 = 144.0; col128 (n>=128) = 128*3.0 + 8*4.0 = 416.0
+        bool w8_ok = (std::fabs(bf16_to_f32(hc[0]) - 144.0f) <= 2.0f) &&
+                     (std::fabs(bf16_to_f32(hc[128]) - 416.0f) <= 4.0f);
+        bool unaligned_ok = (std::fabs(bf16_to_f32(hcu[0]) - 18.0f) <= 0.25f);
+        bool w4_ok = (std::fabs(bf16_to_f32(hawq[0]) - 128.0f) <= 1.0f) &&
+                     (std::fabs(bf16_to_f32(hgptq[0]) - 128.0f) <= 1.0f);
+
+        mx_plan_destroy(p);
+        mx_buf_free(ctx, dc_gptq); mx_buf_free(ctx, dc_awq); mx_buf_free(ctx, dsc); mx_buf_free(ctx, dqw); mx_buf_free(ctx, da4);
+        mx_buf_free(ctx, dcu); mx_buf_free(ctx, dbu); mx_buf_free(ctx, dau);
+        mx_buf_free(ctx, dc); mx_buf_free(ctx, ds); mx_buf_free(ctx, db); mx_buf_free(ctx, da);
+
+        std::printf("Fused W8A16 Blockwise FP8 + Unaligned Fallback + W4A16 AWQ/GPTQ (H04): w8=%s unaligned=%s w4=%s\n",
+            w8_ok ? "PASSED" : "FAILED", unaligned_ok ? "PASSED" : "FAILED", w4_ok ? "PASSED" : "FAILED");
+        if (!w8_ok || !unaligned_ok || !w4_ok) return fail("H04 fused quant GEMM", MX_ERR_INTERNAL_BUG);
+    }
+
+    // 14) Audit H03 + H02: Dual-stream zero-host-block offload prefetch + Multi-GPU P2P/NCCL AllReduce
+    {
+        std::vector<float> h_src(1024);
+        for (int i = 0; i < 1024; ++i) h_src[i] = static_cast<float>(i + 1);
+        mx_buf d_a = nullptr, d_b = nullptr;
+        mx_buf_alloc(ctx, MX_POOL_WEIGHT, 1024 * sizeof(float), &d_a);
+        mx_buf_alloc(ctx, MX_POOL_WEIGHT, 1024 * sizeof(float), &d_b);
+
+        if ((st = mx_ctx_prefetch_h2d_async(ctx, d_a, h_src.data(), 1024 * sizeof(float))) != MX_STATUS_OK) return fail("prefetch a", st);
+        if ((st = mx_ctx_prefetch_h2d_async(ctx, d_b, h_src.data(), 1024 * sizeof(float))) != MX_STATUS_OK) return fail("prefetch b", st);
+        if ((st = mx_ctx_compute_wait_h2d(ctx)) != MX_STATUS_OK) return fail("compute_wait_h2d", st);
+        if ((st = mx_ctx_h2d_wait_compute(ctx)) != MX_STATUS_OK) return fail("h2d_wait_compute", st);
+
+        int32_t devs[2] = { 0, 0 };
+        mx_comm comm = nullptr;
+        if ((st = mx_comm_create(2, devs, &comm)) != MX_STATUS_OK) return fail("mx_comm_create", st);
+        char backend[32] = {};
+        mx_comm_get_backend(comm, backend, sizeof(backend));
+        mx_buf bufs[2] = { d_a, d_b };
+        if ((st = mx_comm_all_reduce_f32(comm, 2, bufs, 1024)) != MX_STATUS_OK) return fail("mx_comm_all_reduce_f32", st);
+        std::vector<float> h_out(1024);
+        mx_buf_copy_d2h_async(ctx, h_out.data(), d_b, 1024 * sizeof(float), 0);
+        mx_ctx_sync(ctx);
+        bool comm_ok = (std::fabs(h_out[0] - 2.0f) < 1e-4f && std::fabs(h_out[1023] - 2048.0f) < 1e-3f);
+        mx_comm_destroy(comm);
+        mx_buf_free(ctx, d_b); mx_buf_free(ctx, d_a);
+        std::printf("Dual-Stream Offload Prefetch + Multi-GPU Comm AllReduce (H03, backend=%s): %s\n",
+            backend, comm_ok ? "PASSED" : "FAILED");
+        if (!comm_ok) return fail("H03 dual-stream / comm allreduce", MX_ERR_INTERNAL_BUG);
+    }
+
     mx_ctx_destroy(ctx);
     return 0;
 }

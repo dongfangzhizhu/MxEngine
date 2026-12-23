@@ -24,6 +24,12 @@ public static class Program
         string workflowsDir = FindArg(args, "--workflows-dir") ?? Path.Combine(Directory.GetCurrentDirectory(), "workflows");
         string outputsDir = FindArg(args, "--outputs-dir") ?? Path.Combine(Directory.GetCurrentDirectory(), "outputs");
 
+        string? trustedProxiesRaw = FindArg(args, "--trusted-proxies") ?? Environment.GetEnvironmentVariable("MXENGINE_TRUSTED_PROXIES");
+        HashSet<string>? trustedProxies = string.IsNullOrWhiteSpace(trustedProxiesRaw)
+            ? null
+            : trustedProxiesRaw.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
         var security = new ServerSecurityOptions
         {
             ApiKey = FindArg(args, "--api-key") ?? Environment.GetEnvironmentVariable("MXENGINE_API_KEY"),
@@ -34,7 +40,13 @@ public static class Program
             MaxRequestsPerMinute = int.TryParse(FindArg(args, "--rate-limit-rpm"), out int rpm) && rpm >= 0
                 ? rpm
                 : 240,
-            TrustProxyHeaders = args.Contains("--trust-proxy-headers", StringComparer.OrdinalIgnoreCase),
+            TrustProxyHeaders = args.Contains("--trust-proxy-headers", StringComparer.OrdinalIgnoreCase) || trustedProxies is { Count: > 0 },
+            TrustedProxies = trustedProxies,
+            CookieSecureMode = FindArg(args, "--cookie-secure") ?? Environment.GetEnvironmentVariable("MXENGINE_COOKIE_SECURE") ?? "auto",
+            SessionSigningSecret = FindArg(args, "--session-secret") ?? Environment.GetEnvironmentVariable("MXENGINE_SESSION_SECRET"),
+            MaxAuthAttemptsPerMinute = int.TryParse(FindArg(args, "--auth-rate-limit-rpm"), out int authRpm) && authRpm >= 0
+                ? authRpm
+                : 10,
         };
 
         using var cts = new CancellationTokenSource();
@@ -116,8 +128,9 @@ public sealed class MxHttpServer : IDisposable
     private readonly string _outputsDir;
     private readonly ServerSecurityOptions _security;
     private readonly ServerRateLimiter _rateLimiter;
+    private readonly ServerRateLimiter.AuthBruteForceLimiter _authLimiter;
     private readonly ServerRateLimiter.StreamTicketStore _streamTickets = new();
-    private readonly AuthSessionStore _sessions = new();
+    private readonly AuthSessionStore _sessions;
     private readonly HttpListener _listener = new();
     private readonly CancellationTokenSource _cts = new();
     private readonly SemaphoreSlim _catalogCacheLock = new(1, 1);
@@ -151,8 +164,10 @@ public sealed class MxHttpServer : IDisposable
         _outputsDir = outputsDir;
         _security = security ?? new ServerSecurityOptions();
         _rateLimiter = new ServerRateLimiter(_security.MaxRequestsPerMinute, _security.MaxTrackedRateLimitClients);
+        _authLimiter = new ServerRateLimiter.AuthBruteForceLimiter(_security.MaxAuthAttemptsPerMinute);
         Directory.CreateDirectory(_workflowsDir);
         Directory.CreateDirectory(_outputsDir);
+        _sessions = new AuthSessionStore(_security.SessionSigningSecret, Path.Combine(_workflowsDir, ".mx_session_secret"));
         _queue = new JobQueueManager(supervisor, Path.Combine(_workflowsDir, "history.json"));
         _listener.Prefixes.Add(_listenPrefix);
     }
@@ -235,11 +250,13 @@ public sealed class MxHttpServer : IDisposable
                 }
             }
 
-            // Audit P1-05, D14: bounded per-IP sliding window rate limiter honoring X-Forwarded-For when configured
+            // Audit P1-05, D14, H07: bounded per-IP sliding window rate limiter honoring trusted reverse proxies
+            string? remoteIp = ctx.Request.RemoteEndPoint?.Address.ToString();
             string clientIp = ServerRateLimiter.ResolveClientIp(
-                ctx.Request.RemoteEndPoint?.Address.ToString(),
+                remoteIp,
                 ctx.Request.Headers["X-Forwarded-For"],
-                _security.TrustProxyHeaders);
+                _security.TrustProxyHeaders,
+                _security.TrustedProxies);
             if (!_rateLimiter.TryAcquire(clientIp))
             {
                 ctx.Response.Headers["Retry-After"] = "60";
@@ -258,20 +275,81 @@ public sealed class MxHttpServer : IDisposable
                 return;
             }
 
-            // Audit G06: logout revokes the HttpOnly session cookie even if already expired
+            // Audit G06, H07: logout revokes the HttpOnly session cookie even if already expired
             if (method == "POST" && path == "/api/v1/auth/logout")
             {
                 string? sid = ExtractSessionCookie(ctx.Request);
                 if (!string.IsNullOrEmpty(sid)) _sessions.Revoke(sid);
-                string secureAttr = ctx.Request.IsSecureConnection ? "; Secure" : string.Empty;
+                bool secureCookie = ServerRateLimiter.ShouldSetSecureCookie(
+                    ctx.Request.IsSecureConnection, remoteIp, ctx.Request.Headers["X-Forwarded-Proto"], _security);
+                string secureAttr = secureCookie ? "; Secure" : string.Empty;
                 ctx.Response.Headers.Add("Set-Cookie", $"mx_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0{secureAttr}");
                 await WriteJsonAsync(ctx.Response, 200, new { logged_out = true }, ct).ConfigureAwait(false);
                 return;
             }
 
-            // Audit P1-05, D14, E02, G06:
-            // - Standard API routes accept Header-Only API key (Authorization: Bearer or X-API-Key) OR a server-issued
-            //   HttpOnly; SameSite=Strict session cookie (mx_session) created via POST /api/v1/auth/session.
+            // Audit G06, H07: dedicated brute-force rate-limited login endpoint issuing stateless HMAC-SHA256 HttpOnly cookie
+            if (method == "POST" && path == "/api/v1/auth/session")
+            {
+                if (!_authLimiter.TryAllowAttempt(clientIp, out int retryAfterSec))
+                {
+                    ctx.Response.Headers["Retry-After"] = retryAfterSec.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                    await WriteJsonAsync(ctx.Response, 429, new { error = "Too many authentication attempts. Please retry later.", retry_after_seconds = retryAfterSec }, ct).ConfigureAwait(false);
+                    return;
+                }
+
+                bool headerAuthed = ServerRateLimiter.IsAuthorized(
+                    _security.ApiKey,
+                    ctx.Request.Headers["Authorization"],
+                    ctx.Request.Headers["X-API-Key"]);
+                if (!headerAuthed)
+                {
+                    int backoff = _authLimiter.RecordFailure(clientIp);
+                    if (backoff > 0)
+                    {
+                        ctx.Response.Headers["Retry-After"] = backoff.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                        await WriteJsonAsync(ctx.Response, 429, new { error = "Too many failed authentication attempts.", retry_after_seconds = backoff }, ct).ConfigureAwait(false);
+                        return;
+                    }
+                    await WriteJsonAsync(ctx.Response, 401, new { error = "Unauthorized: valid API key header required to start session." }, ct).ConfigureAwait(false);
+                    return;
+                }
+
+                _authLimiter.RecordSuccess(clientIp);
+                bool remember = false;
+                if (ctx.Request.HasEntityBody)
+                {
+                    using var sr = new StreamReader(ctx.Request.InputStream, Encoding.UTF8, leaveOpen: true);
+                    char[] buf = new char[4096];
+                    int nRead = await sr.ReadAsync(buf.AsMemory(0, buf.Length), ct).ConfigureAwait(false);
+                    string rawBody = new(buf, 0, nRead);
+                    if (!string.IsNullOrWhiteSpace(rawBody))
+                    {
+                        try
+                        {
+                            using JsonDocument doc = JsonDocument.Parse(rawBody);
+                            if (doc.RootElement.TryGetProperty("remember", out JsonElement remEl) && remEl.ValueKind == JsonValueKind.True)
+                            {
+                                remember = true;
+                            }
+                        }
+                        catch (JsonException) { }
+                    }
+                }
+                int ttlSeconds = remember ? 86400 : 1800;
+                string token = _sessions.CreateSession(TimeSpan.FromSeconds(ttlSeconds));
+                bool secureCookie = ServerRateLimiter.ShouldSetSecureCookie(
+                    ctx.Request.IsSecureConnection, remoteIp, ctx.Request.Headers["X-Forwarded-Proto"], _security);
+                string secureAttr = secureCookie ? "; Secure" : string.Empty;
+                string maxAgeAttr = remember ? $"; Max-Age={ttlSeconds}" : string.Empty;
+                ctx.Response.Headers.Add("Set-Cookie", $"mx_session={token}; HttpOnly; SameSite=Strict; Path=/{maxAgeAttr}{secureAttr}");
+                await WriteJsonAsync(ctx.Response, 200, new { authenticated = true, expires_in_seconds = ttlSeconds, secure_cookie = secureCookie }, ct).ConfigureAwait(false);
+                return;
+            }
+
+            // Audit P1-05, D14, E02, G06, H07:
+            // - Standard API routes accept Header-Only API key (Authorization: Bearer or X-API-Key) OR a stateless
+            //   HMAC-SHA256 HttpOnly; SameSite=Strict session cookie (mx_session) created via POST /api/v1/auth/session.
             //   Query-string ?api_key= is ALWAYS rejected!
             // - Browser streaming endpoints (/ws, /api/v1/events) ALSO accept a short-lived single-use ?ticket=
             //   issued by POST /api/v1/auth/stream-ticket.
@@ -305,38 +383,6 @@ public sealed class MxHttpServer : IDisposable
                         ct).ConfigureAwait(false);
                     return;
                 }
-            }
-
-            // Audit G06: exchange a one-time X-API-Key header for an XSS-safe HttpOnly; SameSite=Strict session cookie!
-            if (method == "POST" && path == "/api/v1/auth/session")
-            {
-                bool remember = false;
-                if (ctx.Request.HasEntityBody)
-                {
-                    using var sr = new StreamReader(ctx.Request.InputStream, Encoding.UTF8, leaveOpen: true);
-                    char[] buf = new char[4096];
-                    int nRead = await sr.ReadAsync(buf.AsMemory(0, buf.Length), ct).ConfigureAwait(false);
-                    string rawBody = new(buf, 0, nRead);
-                    if (!string.IsNullOrWhiteSpace(rawBody))
-                    {
-                        try
-                        {
-                            using JsonDocument doc = JsonDocument.Parse(rawBody);
-                            if (doc.RootElement.TryGetProperty("remember", out JsonElement remEl) && remEl.ValueKind == JsonValueKind.True)
-                            {
-                                remember = true;
-                            }
-                        }
-                        catch (JsonException) { }
-                    }
-                }
-                int ttlSeconds = remember ? 86400 : 1800;
-                string token = _sessions.CreateSession(TimeSpan.FromSeconds(ttlSeconds));
-                string secureAttr = ctx.Request.IsSecureConnection ? "; Secure" : string.Empty;
-                string maxAgeAttr = remember ? $"; Max-Age={ttlSeconds}" : string.Empty;
-                ctx.Response.Headers.Add("Set-Cookie", $"mx_session={token}; HttpOnly; SameSite=Strict; Path=/{maxAgeAttr}{secureAttr}");
-                await WriteJsonAsync(ctx.Response, 200, new { authenticated = true, expires_in_seconds = ttlSeconds }, ct).ConfigureAwait(false);
-                return;
             }
 
             // Audit E02: short-lived single-use stream ticket exchange for browser WebSocket (/ws) & SSE (/api/v1/events)
@@ -991,61 +1037,107 @@ public sealed class MxHttpServer : IDisposable
         return null;
     }
 
+    /// <summary>
+    /// Stateless HMAC-SHA256 signed session token store that survives server restarts via persistent signing key
+    /// while supporting immediate logout revocation (Audit H07).
+    /// </summary>
     private sealed class AuthSessionStore
     {
-        private const int MaxSessions = 1024;
+        private const int MaxRevoked = 4096;
+        private readonly byte[] _signingKey;
         private readonly object _lock = new();
-        private readonly Dictionary<string, DateTimeOffset> _sessions = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, long> _revokedNonces = new(StringComparer.Ordinal);
+
+        public AuthSessionStore(string? configuredSecret, string persistentSecretFilePath)
+        {
+            if (!string.IsNullOrWhiteSpace(configuredSecret))
+            {
+                _signingKey = System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(configuredSecret));
+                return;
+            }
+
+            try
+            {
+                if (File.Exists(persistentSecretFilePath))
+                {
+                    string existing = File.ReadAllText(persistentSecretFilePath, Encoding.UTF8).Trim();
+                    byte[] decoded = Convert.FromHexString(existing);
+                    if (decoded.Length == 32)
+                    {
+                        _signingKey = decoded;
+                        return;
+                    }
+                }
+                byte[] fresh = System.Security.Cryptography.RandomNumberGenerator.GetBytes(32);
+                File.WriteAllText(persistentSecretFilePath, Convert.ToHexString(fresh).ToLowerInvariant(), Encoding.UTF8);
+                _signingKey = fresh;
+                return;
+            }
+            catch
+            {
+                _signingKey = System.Security.Cryptography.RandomNumberGenerator.GetBytes(32);
+            }
+        }
 
         public string CreateSession(TimeSpan ttl)
         {
-            byte[] buf = System.Security.Cryptography.RandomNumberGenerator.GetBytes(32);
-            string token = Convert.ToHexString(buf).ToLowerInvariant();
-            DateTimeOffset now = DateTimeOffset.UtcNow;
-            lock (_lock)
-            {
-                PruneExpiredLocked(now);
-                if (_sessions.Count >= MaxSessions)
-                {
-                    string oldest = _sessions.OrderBy(static kv => kv.Value).First().Key;
-                    _sessions.Remove(oldest);
-                }
-                _sessions[token] = now.Add(ttl);
-            }
-            return token;
+            long expUnix = DateTimeOffset.UtcNow.Add(ttl).ToUnixTimeSeconds();
+            string nonce = Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
+            string payload = $"v1.{expUnix}.{nonce}";
+            byte[] mac = System.Security.Cryptography.HMACSHA256.HashData(_signingKey, Encoding.ASCII.GetBytes(payload));
+            string sig = Convert.ToBase64String(mac).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+            return $"{payload}.{sig}";
         }
 
         public bool IsValid(string? token)
         {
             if (string.IsNullOrWhiteSpace(token)) return false;
-            DateTimeOffset now = DateTimeOffset.UtcNow;
+            string[] parts = token.Split('.');
+            if (parts.Length != 4 || !string.Equals(parts[0], "v1", StringComparison.Ordinal)) return false;
+            if (!long.TryParse(parts[1], System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out long expUnix))
+            {
+                return false;
+            }
+            long nowUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            if (expUnix <= nowUnix) return false;
+
+            string nonce = parts[2];
             lock (_lock)
             {
-                if (!_sessions.TryGetValue(token, out DateTimeOffset exp)) return false;
-                if (exp <= now)
-                {
-                    _sessions.Remove(token);
-                    return false;
-                }
-                return true;
+                if (_revokedNonces.ContainsKey(nonce)) return false;
             }
+
+            string payload = $"{parts[0]}.{parts[1]}.{parts[2]}";
+            byte[] expectedMac = System.Security.Cryptography.HMACSHA256.HashData(_signingKey, Encoding.ASCII.GetBytes(payload));
+            string padded = parts[3].Replace('-', '+').Replace('_', '/');
+            int padMod = padded.Length % 4;
+            if (padMod == 2) padded += "==";
+            else if (padMod == 3) padded += "=";
+            else if (padMod != 0) return false;
+            byte[] actualMac;
+            try { actualMac = Convert.FromBase64String(padded); }
+            catch (FormatException) { return false; }
+
+            return actualMac.Length == expectedMac.Length &&
+                System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(expectedMac, actualMac);
         }
 
         public void Revoke(string token)
         {
-            lock (_lock) _sessions.Remove(token);
-        }
-
-        private void PruneExpiredLocked(DateTimeOffset now)
-        {
-            List<string>? expired = null;
-            foreach (KeyValuePair<string, DateTimeOffset> kv in _sessions)
+            string[] parts = token.Split('.');
+            if (parts.Length != 4) return;
+            long expUnix = long.TryParse(parts[1], out long exp) ? exp : DateTimeOffset.UtcNow.AddHours(24).ToUnixTimeSeconds();
+            long nowUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            lock (_lock)
             {
-                if (kv.Value <= now) (expired ??= []).Add(kv.Key);
-            }
-            if (expired is not null)
-            {
-                foreach (string k in expired) _sessions.Remove(k);
+                if (_revokedNonces.Count >= MaxRevoked)
+                {
+                    foreach (string k in _revokedNonces.Where(kv => kv.Value <= nowUnix).Select(static kv => kv.Key).ToArray())
+                    {
+                        _revokedNonces.Remove(k);
+                    }
+                }
+                _revokedNonces[parts[2]] = expUnix;
             }
         }
     }

@@ -75,7 +75,7 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "MxEngine.Plugins.QwenImage"
 EndProject
 Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "yue2", "yue2", "{CA9699E9-60E0-82DE-55D4-703C605E08CA}"
 EndProject
-Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "MxEngine.Plugins.YuE2", "plugins\yue2\MxEngine.Plugins.YuE2.csproj", "{2C0B156C-5742-487A-8231-81D7208F1149}"
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "MxEngine.Plugins.YuE2", "plugins-experimental\yue2\MxEngine.Plugins.YuE2.csproj", "{2C0B156C-5742-487A-8231-81D7208F1149}"
 EndProject
 Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "z-image-controlnet", "z-image-controlnet", "{04B93C37-9B52-EB32-FFF8-35A59FD0BC8B}"
 EndProject

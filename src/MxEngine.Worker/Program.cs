@@ -1194,6 +1194,198 @@ public static class Program
                             resp["outputs"] = outObj;
                             break;
                         }
+                        case "list_capabilities":
+                        {
+                            var descArr = new JsonArray();
+                            foreach (KeyValuePair<string, Func<NodeBase>> kv in sandboxHost.NodeFactories)
+                            {
+                                NodeBase sample = kv.Value();
+                                var inArr = new JsonArray();
+                                foreach (PortDescriptor p in sample.Inputs)
+                                {
+                                    inArr.Add(new JsonObject
+                                    {
+                                        ["name"] = p.Name,
+                                        ["port_type"] = p.PortType,
+                                        ["optional"] = p.Optional,
+                                        ["default_value"] = SandboxPayloadCodec.SerializeValue(p.DefaultValue, pluginId),
+                                        ["asset_root"] = p.AssetRoot,
+                                    });
+                                }
+                                var outArr = new JsonArray();
+                                foreach (PortDescriptor p in sample.Outputs)
+                                {
+                                    outArr.Add(new JsonObject
+                                    {
+                                        ["name"] = p.Name,
+                                        ["port_type"] = p.PortType,
+                                        ["optional"] = p.Optional,
+                                    });
+                                }
+                                descArr.Add(new JsonObject
+                                {
+                                    ["type_id"] = sample.TypeId,
+                                    ["display_name"] = sample.DisplayName,
+                                    ["category"] = sample.Category,
+                                    ["inputs"] = inArr,
+                                    ["outputs"] = outArr,
+                                });
+                            }
+                            var ptArr = new JsonArray();
+                            foreach (string pt in sandboxHost.PortTypes) ptArr.Add(pt);
+                            var cmObj = new JsonObject();
+                            foreach ((string k, ComfyNodeMapping m) in sandboxHost.ComfyMappings)
+                            {
+                                cmObj[k] = new JsonObject { ["type_id"] = m.TypeId, ["class_type"] = m.ClassType };
+                            }
+                            var mpArr = new JsonArray();
+                            foreach (IModelFamilyProvider mp in sandboxHost.ModelFamilyProviders)
+                            {
+                                string kind = mp switch
+                                {
+                                    IVaeFamilyProvider => "vae",
+                                    ITextEncoderFamilyProvider => "text_encoder",
+                                    IDiffusionModelFamilyProvider => "diffusion",
+                                    _ => string.Empty,
+                                };
+                                if (kind.Length == 0) continue;
+                                mpArr.Add(new JsonObject
+                                {
+                                    ["kind"] = kind,
+                                    ["family_id"] = mp.FamilyId,
+                                    ["architecture_id"] = mp.ArchitectureId,
+                                    ["end_to_end"] = mp.EndToEndExecutable,
+                                    ["status_note"] = mp.StatusNote,
+                                    ["priority"] = mp.DetectionPriority,
+                                });
+                            }
+                            resp["ok"] = true;
+                            resp["descriptors"] = descArr;
+                            resp["port_types"] = ptArr;
+                            resp["comfy_mappings"] = cmObj;
+                            resp["model_providers"] = mpArr;
+                            break;
+                        }
+                        case "detect_model_provider":
+                        {
+                            string kind = req["kind"]?.GetValue<string>() ?? string.Empty;
+                            string famId = req["family_id"]?.GetValue<string>() ?? string.Empty;
+                            string filePath = req["file_path"]?.GetValue<string>() ?? string.Empty;
+                            IModelFamilyProvider? mp = sandboxHost.ModelFamilyProviders.FirstOrDefault(p =>
+                                string.Equals(p.FamilyId, famId, StringComparison.Ordinal) &&
+                                ((kind == "vae" && p is IVaeFamilyProvider) ||
+                                 (kind == "text_encoder" && p is ITextEncoderFamilyProvider) ||
+                                 (kind == "diffusion" && p is IDiffusionModelFamilyProvider)));
+                            bool matched = mp is not null && !string.IsNullOrWhiteSpace(filePath) && File.Exists(filePath) &&
+                                mp.TryDetect(CheckpointProbeFactory.Create(filePath));
+                            resp["ok"] = true;
+                            resp["matched"] = matched;
+                            break;
+                        }
+                        case "create_model_handle":
+                        {
+                            string kind = req["kind"]?.GetValue<string>() ?? string.Empty;
+                            string famId = req["family_id"]?.GetValue<string>() ?? string.Empty;
+                            string filePath = req["file_path"]?.GetValue<string>() ?? string.Empty;
+                            CheckpointProbe probe = CheckpointProbeFactory.Create(filePath);
+                            IGpuComputeService? gpuSvc = resolvedServices.TryGetValue(typeof(IGpuComputeService), out object? gs) ? gs as IGpuComputeService : null;
+                            var loadCtx = new ModelFamilyLoadContext(filePath, probe, gpuSvc);
+                            object handle;
+                            string fp;
+                            string arch = famId;
+                            if (kind == "vae")
+                            {
+                                IVaeFamilyProvider prov = sandboxHost.ModelFamilyProviders.OfType<IVaeFamilyProvider>()
+                                    .First(p => string.Equals(p.FamilyId, famId, StringComparison.Ordinal));
+                                IVaeHandle vh = prov.CreateHandle(loadCtx);
+                                handle = vh; fp = vh.Fingerprint; arch = prov.ArchitectureId;
+                            }
+                            else if (kind == "text_encoder")
+                            {
+                                ITextEncoderFamilyProvider prov = sandboxHost.ModelFamilyProviders.OfType<ITextEncoderFamilyProvider>()
+                                    .First(p => string.Equals(p.FamilyId, famId, StringComparison.Ordinal));
+                                ITextEncoderHandle th = prov.CreateHandle(loadCtx);
+                                handle = th; fp = th.Fingerprint; arch = prov.ArchitectureId;
+                            }
+                            else
+                            {
+                                IDiffusionModelFamilyProvider prov = sandboxHost.ModelFamilyProviders.OfType<IDiffusionModelFamilyProvider>()
+                                    .First(p => string.Equals(p.FamilyId, famId, StringComparison.Ordinal));
+                                IModelHandle mh = prov.CreateHandle(loadCtx);
+                                handle = mh; fp = mh.Fingerprint; arch = mh.ArchitectureId;
+                            }
+                            string hid = RegisterHandle(handle);
+                            resp["ok"] = true;
+                            resp["handle_id"] = hid;
+                            resp["fingerprint"] = fp;
+                            resp["architecture_id"] = arch;
+                            break;
+                        }
+                        case "invoke_vae_encode":
+                        {
+                            string hid = req["handle_id"]?.GetValue<string>() ?? string.Empty;
+                            if (!handleTable.TryGetValue(hid, out object? obj) || obj is not IVaeHandle vae)
+                                throw new KeyNotFoundException($"Sandboxed VAE handle '{hid}' not found.");
+                            var img = SandboxPayloadCodec.DeserializeValue(req["image"]) as ImagePayload
+                                ?? throw new InvalidDataException("Missing image payload.");
+                            LatentPayload lat = vae.Encode(img);
+                            resp["ok"] = true;
+                            resp["latent"] = SandboxPayloadCodec.SerializeValue(lat, pluginId);
+                            break;
+                        }
+                        case "invoke_vae_decode":
+                        {
+                            string hid = req["handle_id"]?.GetValue<string>() ?? string.Empty;
+                            if (!handleTable.TryGetValue(hid, out object? obj) || obj is not IVaeHandle vae)
+                                throw new KeyNotFoundException($"Sandboxed VAE handle '{hid}' not found.");
+                            var lat = SandboxPayloadCodec.DeserializeValue(req["latent"]) as LatentPayload
+                                ?? throw new InvalidDataException("Missing latent payload.");
+                            ImagePayload img = vae.Decode(lat);
+                            resp["ok"] = true;
+                            resp["image"] = SandboxPayloadCodec.SerializeValue(img, pluginId);
+                            break;
+                        }
+                        case "invoke_text_encode":
+                        {
+                            string hid = req["handle_id"]?.GetValue<string>() ?? string.Empty;
+                            if (!handleTable.TryGetValue(hid, out object? obj) || obj is not ITextEncoderHandle te)
+                                throw new KeyNotFoundException($"Sandboxed TextEncoder handle '{hid}' not found.");
+                            string prompt = req["prompt"]?.GetValue<string>() ?? string.Empty;
+                            ConditioningPayload cond = te.Encode(prompt);
+                            resp["ok"] = true;
+                            resp["conditioning"] = SandboxPayloadCodec.SerializeValue(cond, pluginId);
+                            break;
+                        }
+                        case "invoke_diffusion_sample":
+                        {
+                            string hid = req["handle_id"]?.GetValue<string>() ?? string.Empty;
+                            if (!handleTable.TryGetValue(hid, out object? obj) || obj is not ISampleableModelHandle model)
+                                throw new KeyNotFoundException($"Sandboxed diffusion handle '{hid}' not found.");
+                            var pos = SandboxPayloadCodec.DeserializeValue(req["positive"]) as ConditioningPayload
+                                ?? throw new InvalidDataException("Missing positive conditioning.");
+                            var neg = SandboxPayloadCodec.DeserializeValue(req["negative"]) as ConditioningPayload;
+                            var lat = SandboxPayloadCodec.DeserializeValue(req["latent"]) as LatentPayload
+                                ?? throw new InvalidDataException("Missing latent payload.");
+                            long seed = req["seed"]?.GetValue<long>() ?? 0L;
+                            int steps = req["steps"]?.GetValue<int>() ?? 4;
+                            float cfg = req["cfg"]?.GetValue<float>() ?? 1.0f;
+                            var sampleOpts = new SamplerOptions(
+                                SamplerName: req["sampler_name"]?.GetValue<string>() ?? SamplerNames.Euler,
+                                Scheduler: req["scheduler"]?.GetValue<string>() ?? SchedulerNames.Simple,
+                                Shift: req["shift"]?.GetValue<float>() ?? 3.0f,
+                                Denoise: req["denoise"]?.GetValue<float>() ?? 1.0f);
+                            LatentPayload outLat = model.Sample(model, pos, neg, lat, seed, steps, cfg, sampleOpts, CancellationToken.None);
+                            resp["ok"] = true;
+                            resp["latent"] = SandboxPayloadCodec.SerializeValue(outLat, pluginId);
+                            break;
+                        }
+                        case "dispose_handle":
+                        {
+                            string hid = req["handle_id"]?.GetValue<string>() ?? string.Empty;
+                            if (handleTable.Remove(hid, out object? obj) && obj is IDisposable disp) disp.Dispose();
+                            resp["ok"] = true;
+                            break;
+                        }
                         case "shutdown":
                             resp["ok"] = true;
                             Console.WriteLine(resp.ToJsonString());

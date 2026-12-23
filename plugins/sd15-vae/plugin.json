@@ -1,15 +1,18 @@
 {
   "manifestVersion": 1,
   "pluginId": "com.mxengine.sd15-vae",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "entryAssembly": "bin/Release/net8.0/MxEngine.Plugins.Sd15Vae.dll",
-  "description": "Standalone Stable Diffusion 1.5 AutoencoderKL (Encoder + Decoder) model family implemented 100% as a pure MxEngine.Nodes.Sdk GPU plugin with zero core model code.",
+  "description": "Complete zero-core-code Stable Diffusion 1.5 end-to-end Text-to-Image plugin (CLIP ViT-L/14 + UNet2DConditionModel + DDIM/Euler + AutoencoderKL) implemented 100% via MxEngine.Nodes.Sdk IGpuComputeService.",
   "format_version": 1,
   "id": "com.mxengine.sd15-vae",
   "sdkVersionRange": ">=0.1.0 <1.0.0",
   "hostVersionRange": ">=0.1.0 <1.0.0",
   "nodes": [
-    "sd15.vae_loader"
+    "sd15.vae_loader",
+    "sd15.clip_loader",
+    "sd15.unet_loader",
+    "sd15.empty_latent"
   ],
   "requiredCapabilities": [
     "cuda.sm_89"

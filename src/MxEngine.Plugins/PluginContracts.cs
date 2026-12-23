@@ -139,6 +139,31 @@ public sealed class PluginLoadOptions
 
     /// <summary>Optional deterministic UTC timestamp for license validity checks (defaults to <see cref="DateTimeOffset.UtcNow"/>).</summary>
     public DateTimeOffset? EvaluationTimeUtc { get; init; }
+
+    /// <summary>
+    /// Creates a hardened commercial production preset enforcing out-of-process plugin sandboxing, mandatory
+    /// whole-directory SHA-256 verification, and mandatory Ed25519/ECDSA/RSA-PSS cryptographic signatures (Audit H02, H08).
+    /// </summary>
+    public static PluginLoadOptions DefaultProduction(
+        IReadOnlyDictionary<string, string> trustedPublicKeysPem,
+        string? sandboxWorkerExecutable = null,
+        string? sandboxWorkerAssembly = null,
+        bool requireValidLicense = false,
+        IReadOnlySet<string>? allowedPermissions = null)
+    {
+        ArgumentNullException.ThrowIfNull(trustedPublicKeysPem);
+        return new PluginLoadOptions
+        {
+            IsolatePluginsOutOfProcess = true,
+            RequireIntegrityHash = true,
+            RequireSignedPlugins = true,
+            RequireValidLicense = requireValidLicense,
+            TrustedPublicKeysPem = trustedPublicKeysPem,
+            AllowedPermissions = allowedPermissions,
+            SandboxWorkerExecutable = sandboxWorkerExecutable,
+            SandboxWorkerAssembly = sandboxWorkerAssembly,
+        };
+    }
 }
 
 /// <summary>Service lookup exposed to plugin service factories so plugins can compose over host services.</summary>

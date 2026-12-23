@@ -37,6 +37,8 @@ public sealed partial class CudaGpuComputeService
         private readonly Func<string, Func<string, bool>?, IGpuOffloadableWeightStore> _loadOffloaded;
         private readonly Func<IReadOnlyList<GpuDeviceInfo>> _getDevices;
         private readonly Func<int, IGpuComputeService> _createForDevice;
+        private readonly Func<IReadOnlyList<int>, IGpuCommGroup> _createCommGroup;
+        private readonly Func<IGpuBuffer, byte[]> _exportIpc;
         private readonly int _deviceIndex;
         private readonly MxContextHandle _ctx;
 
@@ -73,6 +75,8 @@ public sealed partial class CudaGpuComputeService
             _zeroBuffer = host.ZeroBuffer;
             _linearCombineF32 = host.SamplerLinearCombineF32;
             _getDevices = host.GetAvailableDevices;
+            _createCommGroup = host.CreateCommGroup;
+            _exportIpc = host.ExportIpcHandle;
             _createForDevice = idx =>
             {
                 IGpuComputeService peer = host.CreateForDevice(idx);
@@ -83,6 +87,16 @@ public sealed partial class CudaGpuComputeService
         public int DeviceIndex => _deviceIndex;
         public IReadOnlyList<GpuDeviceInfo> GetAvailableDevices() => _getDevices();
         public IGpuComputeService CreateForDevice(int deviceIndex) => _createForDevice(deviceIndex);
+        public IGpuCommGroup CreateCommGroup(IReadOnlyList<int> deviceIndices) => _createCommGroup(deviceIndices);
+        public byte[] ExportIpcHandle(IGpuBuffer buffer) => _exportIpc(buffer);
+        public IGpuBuffer ImportIpcHandle(ReadOnlySpan<byte> handle64, ulong sizeBytes)
+        {
+            Check(MxNativeMethods.BufImportIpcHandle(_ctx, handle64, sizeBytes, out IntPtr view), "BufImportIpcHandle");
+            return new CudaGpuBuffer(_ctx, view, sizeBytes, GpuMemoryPool.Activation, ownsHandle: true);
+        }
+        public void UploadEncryptedWeightChaCha20(
+            IGpuBuffer dst, ReadOnlySpan<byte> ciphertext, ReadOnlySpan<byte> key32, ReadOnlySpan<byte> nonce12, ReadOnlySpan<byte> tag16) =>
+            Check(MxNativeMethods.BufUploadEncryptedChaCha20(_ctx, Unwrap(dst).NativeHandle, ciphertext, key32, nonce12, tag16), "BufUploadEncryptedChaCha20");
         public GpuVramStatus GetVramStatus() => _getVram();
         public ulong RequestVramHeadroom(ulong requiredBytes) => _requestHeadroom(requiredBytes);
         public IGpuBuffer Alloc(GpuMemoryPool pool, ulong sizeBytes) => _alloc(pool, sizeBytes);

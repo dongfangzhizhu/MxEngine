@@ -647,6 +647,59 @@ public static partial class MxNativeMethods
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
     private static partial MxStatus NativePlanAddVaeResShortcut(MxPlanHandle plan, in MxVaeResShortcutDesc desc);
 
+    [LibraryImport(LibraryName, EntryPoint = "mx_plan_add_fused_w8a16_fp8_gemm")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativePlanAddFusedW8A16Fp8Gemm(MxPlanHandle plan, in MxFusedW8A16Fp8GemmDesc desc);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_plan_add_w4a16_gemm")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativePlanAddW4A16Gemm(MxPlanHandle plan, in MxW4A16GemmDesc desc);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_ctx_prefetch_h2d_async")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativeCtxPrefetchH2DAsync(MxContextHandle ctx, IntPtr dstDevice, IntPtr srcHost, ulong bytes);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_ctx_compute_wait_h2d")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativeCtxComputeWaitH2D(MxContextHandle ctx);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_ctx_h2d_wait_compute")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativeCtxH2DWaitCompute(MxContextHandle ctx);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_buf_export_ipc_handle")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativeBufExportIpcHandle(MxContextHandle ctx, IntPtr buf, out MxIpcMemHandle outHandle);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_buf_import_ipc_handle")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativeBufImportIpcHandle(MxContextHandle ctx, in MxIpcMemHandle handle, ulong sizeBytes, out IntPtr outView);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_comm_create")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativeCommCreate(int numDevices, ref int deviceIndices, out MxCommHandle outComm);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_comm_destroy")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial void NativeCommDestroy(IntPtr comm);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_comm_get_backend")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static unsafe partial MxStatus NativeCommGetBackend(MxCommHandle comm, byte* outName, uint cap);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_comm_copy_peer_async")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativeCommCopyPeerAsync(MxCommHandle comm, int dstRank, IntPtr dstBuf, int srcRank, IntPtr srcBuf, ulong bytes);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_comm_all_reduce_f32")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativeCommAllReduceF32(MxCommHandle comm, int numRanks, ref IntPtr rankBufs, long count);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_buf_upload_encrypted_chacha20")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static unsafe partial MxStatus NativeBufUploadEncryptedChaCha20(
+        MxContextHandle ctx, IntPtr dstDevice, byte* ciphertext, ulong bytes, byte* key32, byte* nonce12, byte* tag16);
+
     [LibraryImport(LibraryName, EntryPoint = "mx_buf_memset_zero_async")]
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
     private static partial MxStatus NativeBufMemsetZeroAsync(MxContextHandle context, IntPtr dstDevice, ulong bytes);
@@ -1001,6 +1054,117 @@ public static partial class MxNativeMethods
     /// <summary>Appends a Wan 2.2 / Qwen-Image 2.1 residual VAE stage shortcut op (AvgDown2D or DupUp2D).</summary>
     public static MxStatus PlanAddVaeResShortcut(MxPlanHandle plan, in MxVaeResShortcutDesc desc) =>
         NativePlanAddVaeResShortcut(plan, in desc);
+
+    /// <summary>Appends a fused register-level W8A16 FP8 GEMM (zero BF16 weight scratch, supports 128x128 blockwise; Audit H04).</summary>
+    public static MxStatus PlanAddFusedW8A16Fp8Gemm(MxPlanHandle plan, in MxFusedW8A16Fp8GemmDesc desc) =>
+        NativePlanAddFusedW8A16Fp8Gemm(plan, in desc);
+
+    /// <summary>Appends a fused register-level W4A16 AWQ/GPTQ INT4 GEMM (zero BF16 weight scratch; Audit H04).</summary>
+    public static MxStatus PlanAddW4A16Gemm(MxPlanHandle plan, in MxW4A16GemmDesc desc) =>
+        NativePlanAddW4A16Gemm(plan, in desc);
+
+    /// <summary>Asynchronously prefetches bytes from a memory-mapped file view directly to GPU via dual-stream pinned ring buffer (zero managed heap copy, zero ContextSync; Audit H03).</summary>
+    public static unsafe MxStatus CtxPrefetchFromMappedViewAsync(
+        MxContextHandle context,
+        IntPtr dstDevice,
+        Microsoft.Win32.SafeHandles.SafeMemoryMappedViewHandle viewHandle,
+        long fileOffset,
+        ulong bytes)
+    {
+        ArgumentNullException.ThrowIfNull(viewHandle);
+        byte* basePtr = null;
+        viewHandle.AcquirePointer(ref basePtr);
+        try
+        {
+            return NativeCtxPrefetchH2DAsync(context, dstDevice, (IntPtr)(basePtr + fileOffset), bytes);
+        }
+        finally
+        {
+            viewHandle.ReleasePointer();
+        }
+    }
+
+    /// <summary>Inserts a GPU-side stream wait on <c>compute_stream</c> for the latest async H2D prefetch event (zero host blocking; Audit H03).</summary>
+    public static MxStatus CtxComputeWaitH2D(MxContextHandle context) => NativeCtxComputeWaitH2D(context);
+
+    /// <summary>Inserts a GPU-side stream wait on <c>h2d_copy_stream</c> for the latest compute event (zero host blocking; Audit H03).</summary>
+    public static MxStatus CtxH2DWaitCompute(MxContextHandle context) => NativeCtxH2DWaitCompute(context);
+
+    /// <summary>Exports a 64-byte CUDA IPC handle for zero-copy cross-process GPU sharing (Audit H02).</summary>
+    public static MxStatus BufExportIpcHandle(MxContextHandle context, IntPtr buf, out byte[] handle64)
+    {
+        MxStatus st = NativeBufExportIpcHandle(context, buf, out MxIpcMemHandle raw);
+        handle64 = st == MxStatus.Ok ? raw.ToByteArray() : Array.Empty<byte>();
+        return st;
+    }
+
+    /// <summary>Imports a 64-byte CUDA IPC handle as a GPU buffer view in <paramref name="context"/> (Audit H02).</summary>
+    public static MxStatus BufImportIpcHandle(MxContextHandle context, ReadOnlySpan<byte> handle64, ulong sizeBytes, out IntPtr outView)
+    {
+        MxIpcMemHandle raw = MxIpcMemHandle.FromByteArray(handle64);
+        return NativeBufImportIpcHandle(context, in raw, sizeBytes, out outView);
+    }
+
+    /// <summary>Creates a multi-GPU collective communication group (NCCL on Linux, CUDA P2P fallback; Audit H03).</summary>
+    public static MxStatus CommCreate(ReadOnlySpan<int> deviceIndices, out MxCommHandle outComm)
+    {
+        if (deviceIndices.IsEmpty)
+        {
+            outComm = new MxCommHandle();
+            return MxStatus.InvalidArgument;
+        }
+        int[] arr = deviceIndices.ToArray();
+        return NativeCommCreate(arr.Length, ref arr[0], out outComm);
+    }
+
+    internal static void CommDestroy(IntPtr comm) => NativeCommDestroy(comm);
+
+    /// <summary>Queries the active communication backend name (<c>nccl</c>, <c>cuda_p2p</c>, or <c>cuda_peer_staged</c>).</summary>
+    public static unsafe string CommGetBackend(MxCommHandle comm)
+    {
+        Span<byte> buf = stackalloc byte[64];
+        fixed (byte* p = buf)
+        {
+            if (NativeCommGetBackend(comm, p, (uint)buf.Length) != MxStatus.Ok) return "unknown";
+            int len = buf.IndexOf((byte)0);
+            if (len < 0) len = buf.Length;
+            return System.Text.Encoding.UTF8.GetString(buf[..len]);
+        }
+    }
+
+    /// <summary>Asynchronously copies bytes between two GPU ranks via <c>cudaMemcpyPeerAsync</c> (Audit H03).</summary>
+    public static MxStatus CommCopyPeerAsync(MxCommHandle comm, int dstRank, IntPtr dstBuf, int srcRank, IntPtr srcBuf, ulong bytes) =>
+        NativeCommCopyPeerAsync(comm, dstRank, dstBuf, srcRank, srcBuf, bytes);
+
+    /// <summary>Performs multi-GPU in-place FP32 sum AllReduce across rank buffers (Audit H03).</summary>
+    public static MxStatus CommAllReduceF32(MxCommHandle comm, ReadOnlySpan<IntPtr> rankBufs, long count)
+    {
+        if (rankBufs.IsEmpty) return MxStatus.InvalidArgument;
+        IntPtr[] arr = rankBufs.ToArray();
+        return NativeCommAllReduceF32(comm, arr.Length, ref arr[0], count);
+    }
+
+    /// <summary>Decrypts an authenticated ChaCha20-Poly1305 weight payload in non-pageable native memory directly to VRAM and immediately wipes plaintext (Audit H08).</summary>
+    public static unsafe MxStatus BufUploadEncryptedChaCha20(
+        MxContextHandle context,
+        IntPtr dstDevice,
+        ReadOnlySpan<byte> ciphertext,
+        ReadOnlySpan<byte> key32,
+        ReadOnlySpan<byte> nonce12,
+        ReadOnlySpan<byte> tag16)
+    {
+        if (ciphertext.IsEmpty || key32.Length != 32 || nonce12.Length != 12 || tag16.Length != 16)
+        {
+            return MxStatus.InvalidArgument;
+        }
+        fixed (byte* pCt = ciphertext)
+        fixed (byte* pKey = key32)
+        fixed (byte* pNonce = nonce12)
+        fixed (byte* pTag = tag16)
+        {
+            return NativeBufUploadEncryptedChaCha20(context, dstDevice, pCt, (ulong)ciphertext.Length, pKey, pNonce, pTag);
+        }
+    }
 
     /// <summary>Zero-fills a GPU device buffer asynchronously on the compute stream with zero host allocation (Audit G04).</summary>
     public static MxStatus BufMemsetZeroAsync(MxContextHandle context, IntPtr dstDevice, ulong bytes) =>

@@ -268,6 +268,74 @@ public sealed partial class CudaGpuComputeService : IGpuComputeService, IHostNat
     }
 
     /// <inheritdoc />
+    public IGpuCommGroup CreateCommGroup(IReadOnlyList<int> deviceIndices)
+    {
+        ArgumentNullException.ThrowIfNull(deviceIndices);
+        int[] devs = [.. deviceIndices];
+        Check(MxNativeMethods.CommCreate(devs, out MxCommHandle comm), "CommCreate");
+        return new CudaGpuCommGroup(comm, devs);
+    }
+
+    /// <inheritdoc />
+    public byte[] ExportIpcHandle(IGpuBuffer buffer)
+    {
+        Check(MxNativeMethods.BufExportIpcHandle(_ctx, Unwrap(buffer).NativeHandle, out byte[] handle64), "BufExportIpcHandle");
+        return handle64;
+    }
+
+    /// <inheritdoc />
+    public IGpuBuffer ImportIpcHandle(ReadOnlySpan<byte> handle64, ulong sizeBytes)
+    {
+        Check(MxNativeMethods.BufImportIpcHandle(_ctx, handle64, sizeBytes, out IntPtr view), "BufImportIpcHandle");
+        return new CudaGpuBuffer(_ctx, view, sizeBytes, GpuMemoryPool.Activation, ownsHandle: true);
+    }
+
+    /// <inheritdoc />
+    public void UploadEncryptedWeightChaCha20(
+        IGpuBuffer dst, ReadOnlySpan<byte> ciphertext, ReadOnlySpan<byte> key32, ReadOnlySpan<byte> nonce12, ReadOnlySpan<byte> tag16) =>
+        Check(MxNativeMethods.BufUploadEncryptedChaCha20(_ctx, Unwrap(dst).NativeHandle, ciphertext, key32, nonce12, tag16), "BufUploadEncryptedChaCha20");
+
+    private sealed class CudaGpuCommGroup : IGpuCommGroup
+    {
+        private readonly MxCommHandle _comm;
+        private readonly int[] _devices;
+        private bool _disposed;
+
+        public CudaGpuCommGroup(MxCommHandle comm, int[] devices)
+        {
+            _comm = comm;
+            _devices = devices;
+            BackendName = MxNativeMethods.CommGetBackend(comm);
+        }
+
+        public string BackendName { get; }
+        public IReadOnlyList<int> DeviceIndices => _devices;
+
+        public void CopyPeerAsync(int dstRank, IGpuBuffer dstBuf, int srcRank, IGpuBuffer srcBuf, ulong sizeBytes)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            Check(MxNativeMethods.CommCopyPeerAsync(
+                _comm, dstRank, Unwrap(dstBuf).NativeHandle, srcRank, Unwrap(srcBuf).NativeHandle, sizeBytes), "CommCopyPeerAsync");
+        }
+
+        public void AllReduceF32(IReadOnlyList<IGpuBuffer> rankBuffers, long count)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            ArgumentNullException.ThrowIfNull(rankBuffers);
+            IntPtr[] handles = new IntPtr[rankBuffers.Count];
+            for (int i = 0; i < rankBuffers.Count; i++) handles[i] = Unwrap(rankBuffers[i]).NativeHandle;
+            Check(MxNativeMethods.CommAllReduceF32(_comm, handles, count), "CommAllReduceF32");
+        }
+
+        public void Dispose()
+        {
+            if (_disposed) return;
+            _disposed = true;
+            _comm.Dispose();
+        }
+    }
+
+    /// <inheritdoc />
     void IHostNativeExtensionLoader.LoadNativeOpLibrary(string nativeLibraryPath)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(nativeLibraryPath);

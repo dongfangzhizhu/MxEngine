@@ -472,7 +472,13 @@ public sealed class ThirdPartyGpuPluginTests
         try
         {
             string zCkpt = WriteFloatSafetensors(Path.Combine(tmp, "nitrofusion2_int8_convrot.safetensors"),
-                new() { ["x_embedder.weight"] = ([4, 4], new float[16]) });
+                new()
+                {
+                    ["x_embedder.weight"] = ([4, 4], new float[16]),
+                    ["cap_embedder.1.weight"] = ([4, 4], new float[16]),
+                    ["noise_refiner.0.attention.qkv.weight"] = ([4, 4], new float[16]),
+                    ["layers.0.attention.qkv.weight"] = ([4, 4], new float[16]),
+                });
             string qCkpt = WriteFloatSafetensors(Path.Combine(tmp, "qwen_image_2.1_int8_convrot.safetensors"),
                 new() { ["transformer_blocks.0.attn.qkv.weight"] = ([4, 4], new float[16]) });
             string lcCkpt = WriteFloatSafetensors(Path.Combine(tmp, "longcat-avatar-1.6_int8_convrot.safetensors"),
@@ -623,7 +629,13 @@ public sealed class ThirdPartyGpuPluginTests
         try
         {
             string fakeCkpt = WriteFloatSafetensors(Path.Combine(tmp, "nitrofusion2_int8_convrot.safetensors"),
-                new() { ["x_embedder.weight"] = ([4, 4], new float[16]) });
+                new()
+                {
+                    ["x_embedder.weight"] = ([4, 4], new float[16]),
+                    ["cap_embedder.1.weight"] = ([4, 4], new float[16]),
+                    ["noise_refiner.0.attention.qkv.weight"] = ([4, 4], new float[16]),
+                    ["layers.0.attention.qkv.weight"] = ([4, 4], new float[16]),
+                });
 
             MxNativeMethods.SetNativeLibrarySearchPath(GpuTestSupport.ResolveNativeLib());
             const ulong budget = 512UL * 1024UL * 1024UL;

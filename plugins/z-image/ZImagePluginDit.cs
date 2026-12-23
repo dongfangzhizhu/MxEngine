@@ -81,6 +81,7 @@ public sealed class ZImagePluginDitHandle : ISampleableModelHandle, ILoraCapable
     private readonly IGpuComputeService _gpu;
     private readonly string _filePath;
     private IGpuWeightStore? _weights;
+    private IGpuOffloadableWeightStore? _offloadedWeights;
     private readonly bool _ownsWeights;
     private readonly IGpuWeightPatch? _loraPatch;
     private readonly BoundedLruGpuCache<(int LH, int LW, int CapLen), CompiledGraph> _graphCache = new(capacity: 2);
@@ -116,7 +117,26 @@ public sealed class ZImagePluginDitHandle : ISampleableModelHandle, ILoraCapable
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (_weights is not null) return _weights;
-        _gpu.RequestVramHeadroom(7000UL * 1024UL * 1024UL);
+        const ulong estimatedWeightBytes = 7000UL * 1024UL * 1024UL;
+        bool forceOffload = string.Equals(Environment.GetEnvironmentVariable("MXENGINE_FORCE_CPU_OFFLOAD"), "1", StringComparison.Ordinal);
+        GpuVramStatus vram = _gpu.GetVramStatus();
+        if (forceOffload || (vram.AvailableBytes > 0 && vram.AvailableBytes < estimatedWeightBytes))
+        {
+            // Audit H03: real production mmap + dual-stream async-prefetch layer-wise offload when VRAM is constrained!
+            IGpuOffloadableWeightStore offloaded = _gpu.LoadSafeTensorsOffloaded(_filePath);
+            offloaded.PrefetchPrefixAsync("t_embedder.");
+            offloaded.PrefetchPrefixAsync("x_embedder.");
+            offloaded.PrefetchPrefixAsync("cap_embedder.");
+            offloaded.PrefetchPrefixAsync("noise_refiner.");
+            offloaded.PrefetchPrefixAsync("context_refiner.");
+            offloaded.PrefetchPrefixAsync("layers.");
+            offloaded.PrefetchPrefixAsync("final_layer.");
+            offloaded.WaitPrefetchOnComputeStream();
+            _offloadedWeights = offloaded;
+            _weights = offloaded;
+            return _weights;
+        }
+        _gpu.RequestVramHeadroom(estimatedWeightBytes);
         _weights = _gpu.LoadSafeTensors(_filePath);
         return _weights;
     }
@@ -603,7 +623,7 @@ public sealed class ZImagePluginDitHandle : ISampleableModelHandle, ILoraCapable
         return false;
     }
 
-    private static int PadToMultiple(int value, int multiple) => ((value + multiple - 1) / multiple) * multiple;
+    private static int PadToMultiple(int value, int multiple) => DiffusionMath.PadToMultiple(value, multiple);
 
     private static ushort[] PadCapFeats(ReadOnlySpan<ushort> cap, int oriLen, int paddedLen)
     {
@@ -617,52 +637,14 @@ public sealed class ZImagePluginDitHandle : ISampleableModelHandle, ILoraCapable
         return dst;
     }
 
-    private static float[] PatchifyToF32(ReadOnlySpan<float> nchw, int latH, int latW)
-    {
-        int hTok = latH / 2, wTok = latW / 2;
-        int xLen = PadToMultiple(hTok * wTok, SeqMultiOf);
-        float[] patches = new float[xLen * PatchDim];
-        for (int ht = 0; ht < hTok; ht++)
-            for (int wt = 0; wt < wTok; wt++)
-            {
-                int dstBase = (ht * wTok + wt) * PatchDim;
-                int idx = 0;
-                for (int c = 0; c < 16; c++)
-                    for (int dy = 0; dy < 2; dy++)
-                        for (int dx = 0; dx < 2; dx++)
-                            patches[dstBase + idx++] = nchw[(c * latH + ht * 2 + dy) * latW + wt * 2 + dx];
-            }
-        return patches;
-    }
+    private static float[] PatchifyToF32(ReadOnlySpan<float> nchw, int latH, int latW) =>
+        DiffusionMath.PatchifyToF32(nchw, channels: 16, latH, latW, patchSize: 2, paddedTokens: DiffusionMath.PadToMultiple((latH / 2) * (latW / 2), SeqMultiOf));
 
-    private static float[] UnpatchifyFromF32(ReadOnlySpan<float> patches, int latH, int latW)
-    {
-        int hTok = latH / 2, wTok = latW / 2;
-        float[] output = new float[16 * latH * latW];
-        for (int ht = 0; ht < hTok; ht++)
-            for (int wt = 0; wt < wTok; wt++)
-            {
-                int srcBase = (ht * wTok + wt) * PatchDim;
-                int idx = 0;
-                for (int c = 0; c < 16; c++)
-                    for (int dy = 0; dy < 2; dy++)
-                        for (int dx = 0; dx < 2; dx++)
-                            output[(c * latH + ht * 2 + dy) * latW + wt * 2 + dx] = patches[srcBase + idx++];
-            }
-        return output;
-    }
+    private static float[] UnpatchifyFromF32(ReadOnlySpan<float> patches, int latH, int latW) =>
+        DiffusionMath.UnpatchifyFromF32(patches, channels: 16, latH, latW, patchSize: 2);
 
-    private static float[] BuildAuraFlowSigmas(int steps, float shift)
-    {
-        float[] sigmas = new float[steps + 1];
-        for (int i = 0; i < steps; i++)
-        {
-            float t = 1.0f - (float)i / steps;
-            sigmas[i] = (shift * t) / (1.0f + (shift - 1.0f) * t);
-        }
-        sigmas[steps] = 0.0f;
-        return sigmas;
-    }
+    private static float[] BuildAuraFlowSigmas(int steps, float shift) =>
+        DiffusionMath.ComputeFlowMatchSigmas(steps, shift);
 
     private static float[] GenerateGaussianNoise(int count, long seed)
     {
@@ -680,51 +662,11 @@ public sealed class ZImagePluginDitHandle : ISampleableModelHandle, ILoraCapable
         return noise;
     }
 
-    private static ushort[] BuildSinusoidalTimestepBf16(float t)
-    {
-        const int dim = 256;
-        const int half = dim / 2;
-        ushort[] dst = new ushort[dim];
-        double logMax = Math.Log(10000.0);
-        for (int i = 0; i < half; i++)
-        {
-            double freq = Math.Exp(-logMax * i / half);
-            double arg = t * freq;
-            dst[i] = (ushort)(BitConverter.SingleToUInt32Bits((float)Math.Cos(arg)) >> 16);
-            dst[half + i] = (ushort)(BitConverter.SingleToUInt32Bits((float)Math.Sin(arg)) >> 16);
-        }
-        return dst;
-    }
+    private static ushort[] BuildSinusoidalTimestepBf16(float t) =>
+        DiffusionMath.BuildSinusoidalTimestepBf16(t, dim: 256);
 
-    private static float[] Build3DRopeCosSin(int[] posT, int[] posH, int[] posW)
-    {
-        int seq = posT.Length;
-        int[] axes = [32, 48, 48];
-        double[][] invFreqs = new double[3][];
-        for (int a = 0; a < 3; a++)
-        {
-            int half = axes[a] / 2;
-            invFreqs[a] = new double[half];
-            for (int i = 0; i < half; i++) invFreqs[a][i] = 1.0 / Math.Pow(256.0, (2.0 * i) / axes[a]);
-        }
-        float[] table = new float[seq * HeadDim];
-        for (int s = 0; s < seq; s++)
-        {
-            int dst = s * HeadDim;
-            int[] coords = [posT[s], posH[s], posW[s]];
-            for (int a = 0; a < 3; a++)
-            {
-                int half = axes[a] / 2;
-                for (int i = 0; i < half; i++)
-                {
-                    double ang = coords[a] * invFreqs[a][i];
-                    table[dst++] = (float)Math.Cos(ang);
-                    table[dst++] = (float)Math.Sin(ang);
-                }
-            }
-        }
-        return table;
-    }
+    private static float[] Build3DRopeCosSin(int[] posT, int[] posH, int[] posW) =>
+        DiffusionMath.Build3DRopeInterleavedCosSin(posT, posH, posW, [32, 48, 48], theta: 256.0);
 
     /// <inheritdoc />
     public void Dispose()
@@ -733,7 +675,11 @@ public sealed class ZImagePluginDitHandle : ISampleableModelHandle, ILoraCapable
         _disposed = true;
         _loraOverlays.Dispose();
         _graphCache.Dispose();
-        if (_ownsWeights) _weights?.Dispose();
+        if (_ownsWeights)
+        {
+            _weights?.Dispose();
+            _offloadedWeights = null;
+        }
         _loraPatch?.Dispose();
     }
 

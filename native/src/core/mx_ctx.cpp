@@ -189,10 +189,32 @@ MX_API mx_status mx_ctx_create(const mx_ctx_options* options, mx_ctx* out_ctx) {
 
     st = mx::detail::map_cuda_error(
         cudaStreamCreateWithFlags(&ctx->compute_stream, cudaStreamNonBlocking),
-        "cudaStreamCreateWithFlags");
+        "cudaStreamCreateWithFlags(compute)");
     if (st != MX_STATUS_OK) {
         delete ctx;
         return st;
+    }
+
+    st = mx::detail::map_cuda_error(
+        cudaStreamCreateWithFlags(&ctx->h2d_copy_stream, cudaStreamNonBlocking),
+        "cudaStreamCreateWithFlags(h2d_copy)");
+    if (st != MX_STATUS_OK) {
+        delete ctx;
+        return st;
+    }
+
+    st = mx::detail::map_cuda_error(
+        cudaEventCreateWithFlags(&ctx->h2d_done_event, cudaEventDisableTiming), "cudaEventCreate(h2d_done)");
+    if (st != MX_STATUS_OK) { delete ctx; return st; }
+
+    st = mx::detail::map_cuda_error(
+        cudaEventCreateWithFlags(&ctx->compute_done_event, cudaEventDisableTiming), "cudaEventCreate(compute_done)");
+    if (st != MX_STATUS_OK) { delete ctx; return st; }
+
+    for (int i = 0; i < 2; ++i) {
+        st = mx::detail::map_cuda_error(
+            cudaEventCreateWithFlags(&ctx->h2d_slot_events[i], cudaEventDisableTiming), "cudaEventCreate(h2d_slot)");
+        if (st != MX_STATUS_OK) { delete ctx; return st; }
     }
 
     cublasStatus_t cst = cublasLtCreate(&ctx->cublas_lt);
@@ -245,6 +267,79 @@ MX_API mx_status mx_ctx_mem_stats(mx_ctx ctx, mx_mem_stats* out_stats) {
     out_stats->total_alloc_calls = ctx->total_alloc_calls;
     out_stats->total_free_calls = ctx->total_free_calls;
     return MX_STATUS_OK;
+}
+
+// Audit H03: Dual-stream zero-host-block async H2D prefetch using double-buffered pinned ring slots.
+// Copies directly from mmap / host pointer into non-pageable pinned ring buffer -> cudaMemcpyAsync on h2d_copy_stream
+// -> records GPU event h2d_done_event. NEVER calls cudaDeviceSynchronize or stalls compute_stream!
+MX_API mx_status mx_ctx_prefetch_h2d_async(mx_ctx ctx, mx_buf dst_device, const void* src_host, uint64_t bytes) {
+    mx::detail::set_last_error("");
+    if (!ctx || !dst_device || !src_host || bytes == 0) return MX_ERR_INVALID_ARGUMENT;
+    if (dst_device->owner != ctx || dst_device->pool == MX_POOL_PINNED_STAGING || bytes > dst_device->size_bytes) {
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+
+    std::lock_guard<std::mutex> lock(ctx->h2d_mutex);
+    mx_status st = mx::detail::map_cuda_error(cudaSetDevice(ctx->device_index), "cudaSetDevice(prefetch)");
+    if (st != MX_STATUS_OK) return st;
+
+    // Lazily allocate 2 x 8 MiB double-buffered pinned ring slots (zero cost if offload unused)
+    constexpr uint64_t kSlotBytes = 8ULL * 1024ULL * 1024ULL;
+    if (ctx->h2d_pinned_ring[0] == nullptr) {
+        for (int i = 0; i < 2; ++i) {
+            st = mx::detail::map_cuda_error(
+                cudaHostAlloc(&ctx->h2d_pinned_ring[i], static_cast<size_t>(kSlotBytes), cudaHostAllocDefault),
+                "cudaHostAlloc(h2d_ring)");
+            if (st != MX_STATUS_OK) return st;
+        }
+        ctx->h2d_ring_slot_bytes = kSlotBytes;
+    }
+
+    const uint8_t* src_bytes = static_cast<const uint8_t*>(src_host);
+    uint8_t* dst_bytes = static_cast<uint8_t*>(dst_device->ptr);
+    uint64_t off = 0;
+    while (off < bytes) {
+        const uint64_t chunk = (bytes - off < ctx->h2d_ring_slot_bytes) ? (bytes - off) : ctx->h2d_ring_slot_bytes;
+        const uint32_t slot = ctx->h2d_ring_cursor & 1u;
+        ctx->h2d_ring_cursor++;
+
+        // Only synchronize the specific recycled ring slot (not compute_stream!)
+        st = mx::detail::map_cuda_error(cudaEventSynchronize(ctx->h2d_slot_events[slot]), "cudaEventSynchronize(h2d_slot)");
+        if (st != MX_STATUS_OK) return st;
+
+        std::memcpy(ctx->h2d_pinned_ring[slot], src_bytes + off, static_cast<size_t>(chunk));
+        st = mx::detail::map_cuda_error(
+            cudaMemcpyAsync(dst_bytes + off, ctx->h2d_pinned_ring[slot], static_cast<size_t>(chunk),
+                            cudaMemcpyHostToDevice, ctx->h2d_copy_stream),
+            "cudaMemcpyAsync(h2d_ring)");
+        if (st != MX_STATUS_OK) return st;
+
+        st = mx::detail::map_cuda_error(cudaEventRecord(ctx->h2d_slot_events[slot], ctx->h2d_copy_stream), "cudaEventRecord(h2d_slot)");
+        if (st != MX_STATUS_OK) return st;
+
+        off += chunk;
+    }
+    return mx::detail::map_cuda_error(cudaEventRecord(ctx->h2d_done_event, ctx->h2d_copy_stream), "cudaEventRecord(h2d_done)");
+}
+
+MX_API mx_status mx_ctx_compute_wait_h2d(mx_ctx ctx) {
+    mx::detail::set_last_error("");
+    if (!ctx) return MX_ERR_INVALID_ARGUMENT;
+    return mx::detail::map_cuda_error(
+        cudaStreamWaitEvent(ctx->compute_stream, ctx->h2d_done_event, 0),
+        "cudaStreamWaitEvent(compute_wait_h2d)");
+}
+
+MX_API mx_status mx_ctx_h2d_wait_compute(mx_ctx ctx) {
+    mx::detail::set_last_error("");
+    if (!ctx) return MX_ERR_INVALID_ARGUMENT;
+    mx_status st = mx::detail::map_cuda_error(
+        cudaEventRecord(ctx->compute_done_event, ctx->compute_stream),
+        "cudaEventRecord(compute_done)");
+    if (st != MX_STATUS_OK) return st;
+    return mx::detail::map_cuda_error(
+        cudaStreamWaitEvent(ctx->h2d_copy_stream, ctx->compute_done_event, 0),
+        "cudaStreamWaitEvent(h2d_wait_compute)");
 }
 
 } // extern "C"

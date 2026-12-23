@@ -3,7 +3,11 @@ using System.Runtime.InteropServices;
 using MxEngine.Interop;
 using MxEngine.Models.ZImage;
 using MxEngine.Plugins;
+using MxEngine.Nodes.Sdk;
+using MxEngine.Plugins.ZImage;
+using MxEngine.Plugins.ZImageNunchaku;
 using MxEngine.Runtime;
+using MxEngine.Worker;
 using Xunit;
 using Xunit.Abstractions;
 
@@ -80,23 +84,26 @@ public sealed class ZImageNunchakuEndToEndTests
         }
 
         using MxContextHandle ctx = CreateContext();
+        var gpu = new CudaGpuComputeService(ctx);
         Stopwatch swLoad = Stopwatch.StartNew();
-        using var dit = ZImageNunchakuSvdqPlan.LoadFromSafeTensors(ctx, svdqPath);
+        using var dit = new ZImageNunchakuPluginDitHandle(gpu, svdqPath);
         swLoad.Stop();
 
         const int latentH = 64, latentW = 64; // 512x512 image
         const int capLen = 32;
         float[] latent = new float[16 * latentH * latentW];
         for (int i = 0; i < latent.Length; i++) latent[i] = MathF.Sin(i * 0.03f) * 0.5f;
-        ushort[] capFeats = new ushort[capLen * ZImageFullDitPlan.CapFeatDim];
+        ushort[] capFeats = new ushort[capLen * ZImagePluginDitHandle.CapFeatDim];
         for (int i = 0; i < capFeats.Length; i++) capFeats[i] = ConvRotPlanOps.FloatToBf16(MathF.Cos(i * 0.01f) * 0.25f);
+        var cond = new ConditioningPayload(capLen, ZImagePluginDitHandle.CapFeatDim, capFeats, new byte[capLen]);
+        var initLat = new LatentPayload(new LatentFormatInfo("z_image_flux1_ae", 16, 8, false), 1, latentH, latentW, latent);
 
         Stopwatch swRun1 = Stopwatch.StartNew();
-        float[] out1 = dit.Forward(latent, latentH, latentW, sigma: 0.9f, capFeats, capLen, enableCudaGraph: true);
+        float[] out1 = dit.Sample(dit, cond, null, initLat, seed: 42L, steps: 1, cfgScale: 1.0f, new SamplerOptions(SamplerNames.Euler, SchedulerNames.Simple, Shift: 3.0f, Denoise: 1.0f), CancellationToken.None).Data;
         swRun1.Stop();
 
         Stopwatch swRun2 = Stopwatch.StartNew();
-        float[] out2 = dit.Forward(latent, latentH, latentW, sigma: 0.5f, capFeats, capLen, enableCudaGraph: true);
+        float[] out2 = dit.Sample(dit, cond, null, initLat, seed: 99L, steps: 1, cfgScale: 1.0f, new SamplerOptions(SamplerNames.Euler, SchedulerNames.Simple, Shift: 3.0f, Denoise: 1.0f), CancellationToken.None).Data;
         swRun2.Stop();
 
         Assert.Equal(latent.Length, out1.Length);

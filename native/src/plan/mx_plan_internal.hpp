@@ -100,6 +100,8 @@ enum class PlanOpKind : int32_t {
     Fp8Gemm = 66,
     QuantFp8 = 67,
     VaeResShortcut = 68,
+    FusedW8A16Fp8Gemm = 69,
+    W4A16Gemm = 70,
 };
 
 struct CompiledPlanOp {
@@ -185,6 +187,9 @@ struct CompiledPlanOp {
     mx_time_unshuffle_2x_desc time_unshuffle_2x{};
     mx_fp8_gemm_desc fp8_gemm{};
     mx_quant_fp8_desc quant_fp8{};
+    mx_fused_w8a16_fp8_gemm_desc fused_w8a16_fp8{};
+    mx_w4a16_gemm_desc w4a16_gemm{};
+    bool gemm_fused_fp8_fallback = false;
     bool gemm_b_fp8_dequant = false;
     bool gemm_native_fp8_tc = false;
 

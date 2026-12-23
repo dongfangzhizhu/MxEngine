@@ -1225,6 +1225,78 @@ MX_API mx_status mx_sampler_linear_combine_f32(
     float wc,
     int64_t count);
 
+/* Fused register-level W8A16 FP8 GEMM (zero temp BF16 weight VRAM, supports 128x128 blockwise FP8, all SM arches; Audit H04) */
+typedef struct mx_fused_w8a16_fp8_gemm_desc {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int32_t  fp8_dtype;           /* MX_DTYPE_FP8_E4M3 or MX_DTYPE_FP8_E5M2 */
+    int32_t  scale_mode;          /* 0=none, 1=scalar, 2=per-row, 3=128x128 blockwise */
+    int32_t  m;
+    int32_t  n;
+    int32_t  k;
+    int32_t  segment_id;
+    float    alpha;
+    float    beta;
+    mx_buf   a_bf16;              /* BF16 [m, k] */
+    mx_buf   b_fp8;               /* FP8  [n, k] */
+    mx_buf   b_scale_f32;         /* nullable F32 scales */
+    mx_buf   c_bf16;              /* BF16 [m, n] */
+    uint64_t reserved[4];
+} mx_fused_w8a16_fp8_gemm_desc;
+
+/* Fused register-level W4A16 AWQ & GPTQ INT4 GEMM (zero temp BF16 weight VRAM; Audit H04) */
+typedef struct mx_w4a16_gemm_desc {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int32_t  format;              /* 0 = AWQ, 1 = GPTQ */
+    int32_t  group_size;          /* e.g. 32, 64, 128 */
+    int32_t  m;
+    int32_t  n;
+    int32_t  k;                   /* multiple of 8 */
+    int32_t  segment_id;
+    mx_buf   a_bf16;              /* BF16 [m, k] */
+    mx_buf   qweight_u32;         /* U32  [n, k / 8] */
+    mx_buf   scales_bf16;         /* BF16 [n, ceil(k / group_size)] */
+    mx_buf   qzeros_u32;          /* nullable U32 [n, ceil(num_groups / 8)] */
+    mx_buf   c_bf16;              /* BF16 [m, n] */
+    uint64_t reserved[4];
+} mx_w4a16_gemm_desc;
+
+MX_API mx_status mx_plan_add_fused_w8a16_fp8_gemm(mx_plan plan, const mx_fused_w8a16_fp8_gemm_desc* desc);
+MX_API mx_status mx_plan_add_w4a16_gemm(mx_plan plan, const mx_w4a16_gemm_desc* desc);
+
+/* Dual-stream zero-host-block offload prefetch & GPU-side stream event sync (Audit H03) */
+MX_API mx_status mx_ctx_prefetch_h2d_async(mx_ctx ctx, mx_buf dst_device, const void* src_host, uint64_t bytes);
+MX_API mx_status mx_ctx_compute_wait_h2d(mx_ctx ctx);
+MX_API mx_status mx_ctx_h2d_wait_compute(mx_ctx ctx);
+
+/* CUDA IPC zero-copy cross-process GPU memory sharing (Audit H02) */
+typedef struct mx_ipc_mem_handle {
+    uint8_t bytes[64];            /* matches CUDA_IPC_HANDLE_SIZE (64 bytes) */
+} mx_ipc_mem_handle;
+
+MX_API mx_status mx_buf_export_ipc_handle(mx_ctx ctx, mx_buf buf, mx_ipc_mem_handle* out_handle);
+MX_API mx_status mx_buf_import_ipc_handle(mx_ctx ctx, const mx_ipc_mem_handle* handle, uint64_t size_bytes, mx_buf* out_view);
+
+/* Multi-GPU Collective Communication Group (NCCL on Linux + CUDA P2P fallback; Audit H03) */
+typedef struct mx_comm_t* mx_comm;
+
+MX_API mx_status mx_comm_create(int32_t num_devices, const int32_t* device_indices, mx_comm* out_comm);
+MX_API void      mx_comm_destroy(mx_comm comm);
+MX_API mx_status mx_comm_get_backend(mx_comm comm, char* out_name, uint32_t cap);
+MX_API mx_status mx_comm_copy_peer_async(mx_comm comm, int32_t dst_rank, mx_buf dst_buf, int32_t src_rank, mx_buf src_buf, uint64_t bytes);
+MX_API mx_status mx_comm_all_reduce_f32(mx_comm comm, int32_t num_ranks, mx_buf* rank_bufs, int64_t count);
+
+/* Native authenticated ChaCha20-Poly1305 chunked weight decrypt straight to VRAM with SecureZeroMemory wipe (Audit H08) */
+MX_API mx_status mx_buf_upload_encrypted_chacha20(
+    mx_ctx ctx,
+    mx_buf dst_device,
+    const uint8_t* ciphertext,
+    uint64_t bytes,
+    const uint8_t* key32,
+    const uint8_t* nonce12,
+    const uint8_t* tag16);
+
 #ifdef __cplusplus
 }
 #endif

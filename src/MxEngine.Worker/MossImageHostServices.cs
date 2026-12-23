@@ -41,6 +41,7 @@ public sealed class MossImageHostServices
     private readonly AceMusicHostService _aceMusic;
     private readonly CudaGpuComputeService _gpuCompute;
     private readonly PluginHost? _pluginHost;
+    private readonly PluginHost? _ownedAutoPluginHost;
     private readonly IGpuComputeService _defaultScopedGpuCompute;
     // Audit P0-05: bounded fingerprint-keyed LRU caches replace the unbounded _ownedResources list
     // so switching checkpoints deterministically evicts & disposes prior VRAM handles before loading new ones.
@@ -97,6 +98,40 @@ public sealed class MossImageHostServices
         {
             _registry.RegisterRange(_pluginHost.ModelFamilyProviders);
         }
+        else
+        {
+            // Audit H05 (Single Source of Truth): auto-discover official plugins/ so SSOT plugin families
+            // (Z-Image, Z-Image-Nunchaku, Qwen-Image 2.1 VAE, SD 1.5) work seamlessly without core duplicates!
+            string? officialPluginsDir = TryFindOfficialPluginsDir();
+            if (officialPluginsDir is not null)
+            {
+                try
+                {
+                    _ownedAutoPluginHost = PluginHost.LoadFromDirectories([officialPluginsDir]);
+                    _pluginHost = _ownedAutoPluginHost;
+                    _registry.RegisterRange(_ownedAutoPluginHost.ModelFamilyProviders);
+                }
+                catch
+                {
+                    // Optional auto-discovery must never fail host startup when plugins are not built yet.
+                }
+            }
+        }
+    }
+
+    private static string? TryFindOfficialPluginsDir()
+    {
+        string? cur = AppContext.BaseDirectory;
+        for (int i = 0; i < 8 && !string.IsNullOrEmpty(cur); i++)
+        {
+            string candidate = Path.Combine(cur, "plugins");
+            if (Directory.Exists(candidate) && File.Exists(Path.Combine(cur, "MxEngine.sln")))
+            {
+                return candidate;
+            }
+            cur = Directory.GetParent(cur)?.FullName;
+        }
+        return null;
     }
 
     /// <summary>Gets the model family registry (built-in providers plus any registered plugin providers, E-06).</summary>
@@ -215,12 +250,10 @@ public sealed class MossImageHostServices
     {
         if (family == ModelFamilyKind.ZImage && context.FilePath.EndsWith(".safetensors", StringComparison.OrdinalIgnoreCase))
         {
-            if (context.Probe.HasTensor("layers.0.attention.to_qkv.qweight") ||
-                context.Probe.HasTensor("all_x_embedder.2-1.weight"))
-            {
-                return new ZImageNunchakuDitModelHandle(_ctx, context.FilePath);
-            }
-            return new ZImageDitModelHandle(_ctx, context.FilePath);
+            // Audit H05 (Single Source of Truth): Z-Image & Nunchaku SVDQ DiT are owned exclusively by official plugins.
+            throw new InvalidOperationException(
+                "Z-Image / Z-Image-Nunchaku DiT is provided exclusively by the official plugins (plugins/z-image, plugins/z-image-nunchaku). " +
+                "Load plugins via --plugins-dir / PluginHost (Audit H05 Single Source of Truth).");
         }
         if (family == ModelFamilyKind.QwenImage21 && context.FilePath.EndsWith(".safetensors", StringComparison.OrdinalIgnoreCase))
         {
@@ -279,7 +312,9 @@ public sealed class MossImageHostServices
             case VaeKind.FluxStyleImageVae when context.Probe.HasTensor("decoder.mid.block_1.conv1.weight"):
                 return new Flux1AeVaeHandle(_ctx, context.FilePath);
             case VaeKind.FluxStyleImageVae when context.Probe.HasTensor("decoder.conv1.weight") && context.Probe.HasTensor("decoder.head.2.weight"):
-                return new QwenImage21VaeHandle(_ctx, context.FilePath);
+                throw new InvalidOperationException(
+                    "Qwen-Image 2.1 VAE is provided exclusively by the official plugin (plugins/qwen-image). " +
+                    "Load plugins via --plugins-dir / PluginHost (Audit H05 Single Source of Truth).");
             case VaeKind.Unknown:
                 throw new InvalidDataException(
                     $"Unrecognized VAE checkpoint '{Path.GetFileName(context.FilePath)}' (expected FLUX.2, Wan 2.1, MiniMax Sol/Audio VAE, or Flux-style image VAE).");
@@ -879,6 +914,7 @@ public sealed class MossImageHostServices
         _vaeCache.Dispose();
         _textEncoderCache.Dispose();
         _audioEncoderCache.Dispose();
+        _ownedAutoPluginHost?.Dispose();
     }
 
     private sealed class MossImageDitModelHandle : IModelHandle, IDisposable

@@ -164,26 +164,25 @@ public sealed class ZImageGoldenTests
             capFeats = te.Encode(tokenIds, enableCudaGraph: true);
         }
 
-        // 2. Full Z-Image DiT 1-step Euler (512x512 -> latent 64x64)
+        // 2. Full Z-Image DiT 1-step Euler (512x512 -> latent 64x64) via official SSOT plugin (Audit H05)
         const int latH = 64, latW = 64;
         float[] sampledLatent;
         Stopwatch ditSw = Stopwatch.StartNew();
-        using (var dit = ZImageFullDitPlan.LoadFromSafeTensors(ctx, ditPath))
+        var gpu = new CudaGpuComputeService(ctx);
+        using (var dit = new ZImagePluginDitHandle(gpu, ditPath))
         {
-            sampledLatent = ZImageSampling.SampleEuler(
+            var cond = new ConditioningPayload(tokenIds.Length, 2560, capFeats, new byte[tokenIds.Length]);
+            var initLat = new LatentPayload(new LatentFormatInfo("z_image_flux1_ae", 16, 8, false), 1, latH, latW, new float[16 * latH * latW]);
+            sampledLatent = dit.Sample(
                 dit,
-                new float[16 * latH * latW],
-                latH,
-                latW,
-                capFeats,
-                tokenIds.Length,
-                ReadOnlySpan<ushort>.Empty,
-                0,
+                cond,
+                null,
+                initLat,
+                seed: 42L,
                 steps: 1,
                 cfgScale: 1.0f,
-                shift: 3.0f,
-                seed: 42L,
-                enableCudaGraph: true);
+                new SamplerOptions(SamplerNames.Euler, SchedulerNames.Simple, Shift: 3.0f, Denoise: 1.0f),
+                CancellationToken.None).Data;
         }
         ditSw.Stop();
 

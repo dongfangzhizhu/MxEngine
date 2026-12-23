@@ -300,7 +300,44 @@ public sealed class ArchitectureRulesTests
             }
         }
 
-        Assert.True(checkedPlugins >= 6, $"Expected at least 6 plugin projects, found {checkedPlugins}.");
+                Assert.True(checkedPlugins >= 5, $"Expected at least 5 production plugin projects, found {checkedPlugins}.");
+    }
+
+    [Fact]
+    public void Rule_H01_H05_NoZeroCallBaitClassesOrDuplicateCorePlans()
+    {
+        string repoRoot = FindRepoRoot();
+
+        // Audit H01: forbid 0-call bait GPU runner files under plugins/
+        string pluginsDir = Path.Combine(repoRoot, "plugins");
+        foreach (string csFile in Directory.EnumerateFiles(pluginsDir, "*.cs", SearchOption.AllDirectories))
+        {
+            if (csFile.Contains($"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}", StringComparison.Ordinal) ||
+                csFile.Contains($"{Path.DirectorySeparatorChar}bin{Path.DirectorySeparatorChar}", StringComparison.Ordinal))
+            {
+                continue;
+            }
+            string content = File.ReadAllText(csFile);
+            Assert.DoesNotContain("AceMusicPluginAudioVaeGpuRunner", content, StringComparison.Ordinal);
+            Assert.DoesNotContain("YuE2PluginAudioVaeGpuRunner", content, StringComparison.Ordinal);
+        }
+
+        // Audit H05 (Single Source of Truth): forbid re-introducing duplicate core Plans owned by official plugins
+        string[] forbiddenCoreDuplicates =
+        [
+            Path.Combine(repoRoot, "src", "MxEngine.Models.ZImage", "ZImageFullDitPlan.cs"),
+            Path.Combine(repoRoot, "src", "MxEngine.Models.ZImage", "ZImageNunchakuSvdqPlan.cs"),
+            Path.Combine(repoRoot, "src", "MxEngine.Models.ZImage", "ZImageControlNetPlan.cs"),
+            Path.Combine(repoRoot, "src", "MxEngine.Models.QwenImage", "QwenImage21VaeDecoderPlan.cs"),
+            Path.Combine(repoRoot, "src", "MxEngine.Models.QwenImage", "QwenImage21VaeEncoderPlan.cs"),
+        ];
+        foreach (string forbidden in forbiddenCoreDuplicates)
+        {
+            Assert.False(File.Exists(forbidden), $"Audit H05 violation: duplicate core plan '{Path.GetFileName(forbidden)}' must live only in its official plugin.");
+        }
+
+        // Audit H06: experimental YuE2 plugin must be quarantined outside production plugins/
+        Assert.False(Directory.Exists(Path.Combine(pluginsDir, "yue2")), "Audit H06 violation: experimental yue2 plugin must live in plugins-experimental/.");
     }
 
     [Fact]

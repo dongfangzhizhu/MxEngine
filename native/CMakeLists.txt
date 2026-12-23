@@ -22,6 +22,8 @@ find_package(CUDAToolkit REQUIRED)
 
 add_library(mxengine_native SHARED
   src/core/mx_ctx.cpp
+  src/core/mx_comm.cpp
+  src/core/mx_secure_weights.cpp
   src/alloc/mx_alloc.cpp
   src/plan/mx_plan_core.cpp
   src/plan/mx_plan_execute.cpp
@@ -36,6 +38,7 @@ add_library(mxengine_native SHARED
   src/kernels/attn/sdpa.cu
   src/kernels/quant/convrot_int8.cu
   src/kernels/quant/fp8_gguf_ops.cu
+  src/kernels/quant/fused_quant_gemm.cu
   src/kernels/vae/vae_ops.cu
   src/kernels/llm/qwen35_ops.cu
   src/kernels/llm/ace_ops.cu

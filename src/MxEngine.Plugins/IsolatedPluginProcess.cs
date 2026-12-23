@@ -14,6 +14,22 @@ public sealed record SandboxedNodeDescriptor(
     IReadOnlyList<PortDescriptor> Inputs,
     IReadOnlyList<PortDescriptor> Outputs);
 
+/// <summary>Metadata describing an <see cref="IModelFamilyProvider"/> hosted inside an <see cref="IsolatedPluginProcess"/> (Audit H02).</summary>
+public sealed record SandboxedModelProviderDescriptor(
+    string Kind,
+    string FamilyId,
+    string ArchitectureId,
+    bool EndToEndExecutable,
+    string StatusNote,
+    int DetectionPriority);
+
+/// <summary>Full capability catalog queried from an isolated plugin sandbox process (Audit H02).</summary>
+public sealed record SandboxedPluginCapabilities(
+    IReadOnlyList<SandboxedNodeDescriptor> Nodes,
+    IReadOnlyList<string> PortTypes,
+    IReadOnlyDictionary<string, ComfyNodeMapping> ComfyMappings,
+    IReadOnlyList<SandboxedModelProviderDescriptor> ModelProviders);
+
 /// <summary>
 /// Out-of-process OS sandbox runner for untrusted or commercial third-party plugins (Audit F03, G01, G08, AGENTS.md C-17).
 /// <para>
@@ -279,6 +295,199 @@ public sealed class IsolatedPluginProcess : IDisposable
         return new SandboxedProxyNode(this, descriptor);
     }
 
+    /// <summary>
+    /// Queries the complete capability surface of the sandboxed plugin: nodes, custom port types, ComfyUI mappings,
+    /// and all registered <see cref="IModelFamilyProvider"/>s (Audit H02).
+    /// </summary>
+    public SandboxedPluginCapabilities ListCapabilities(int timeoutMs = 15000)
+    {
+        JsonObject resp = SendCommand(new JsonObject { ["cmd"] = "list_capabilities" }, timeoutMs);
+        EnsureOk(resp, "list_capabilities");
+
+        var nodes = new List<SandboxedNodeDescriptor>();
+        if (resp["descriptors"] is JsonArray dArr)
+        {
+            foreach (JsonNode? item in dArr)
+            {
+                if (item is not JsonObject obj) continue;
+                string typeId = obj["type_id"]?.GetValue<string>() ?? string.Empty;
+                if (string.IsNullOrWhiteSpace(typeId)) continue;
+                nodes.Add(new SandboxedNodeDescriptor(
+                    typeId,
+                    obj["display_name"]?.GetValue<string>() ?? typeId,
+                    obj["category"]?.GetValue<string>() ?? "Sandboxed Plugins",
+                    ParsePorts(obj["inputs"] as JsonArray),
+                    ParsePorts(obj["outputs"] as JsonArray)));
+            }
+        }
+
+        var portTypes = new List<string>();
+        if (resp["port_types"] is JsonArray pArr)
+        {
+            foreach (JsonNode? n in pArr)
+            {
+                if (n?.GetValue<string>() is { Length: > 0 } pt) portTypes.Add(pt);
+            }
+        }
+
+        var comfy = new Dictionary<string, ComfyNodeMapping>(StringComparer.Ordinal);
+        if (resp["comfy_mappings"] is JsonObject cObj)
+        {
+            foreach (KeyValuePair<string, JsonNode?> kv in cObj)
+            {
+                if (kv.Value is not JsonObject mo) continue;
+                string tid = mo["type_id"]?.GetValue<string>() ?? string.Empty;
+                if (string.IsNullOrWhiteSpace(tid)) continue;
+                string? classType = mo["class_type"]?.GetValue<string>();
+                comfy[kv.Key] = new ComfyNodeMapping(tid, ClassType: classType);
+            }
+        }
+
+        var providers = new List<SandboxedModelProviderDescriptor>();
+        if (resp["model_providers"] is JsonArray mpArr)
+        {
+            foreach (JsonNode? item in mpArr)
+            {
+                if (item is not JsonObject mo) continue;
+                string kind = mo["kind"]?.GetValue<string>() ?? string.Empty;
+                string fam = mo["family_id"]?.GetValue<string>() ?? string.Empty;
+                if (string.IsNullOrWhiteSpace(kind) || string.IsNullOrWhiteSpace(fam)) continue;
+                providers.Add(new SandboxedModelProviderDescriptor(
+                    kind,
+                    fam,
+                    mo["architecture_id"]?.GetValue<string>() ?? fam,
+                    mo["end_to_end"]?.GetValue<bool>() == true,
+                    mo["status_note"]?.GetValue<string>() ?? string.Empty,
+                    mo["priority"]?.GetValue<int>() ?? 0));
+            }
+        }
+
+        return new SandboxedPluginCapabilities(nodes, portTypes, comfy, providers);
+    }
+
+    /// <summary>Creates a host-side <see cref="IModelFamilyProvider"/> proxy forwarding calls into this child OS sandbox (Audit H02).</summary>
+    public IModelFamilyProvider CreateModelFamilyProxy(SandboxedModelProviderDescriptor desc) => desc.Kind switch
+    {
+        "vae" => new SandboxedVaeFamilyProviderProxy(this, desc),
+        "text_encoder" => new SandboxedTextEncoderFamilyProviderProxy(this, desc),
+        "diffusion" => new SandboxedDiffusionModelFamilyProviderProxy(this, desc),
+        _ => throw new NotSupportedException($"Unsupported sandboxed model provider kind '{desc.Kind}'."),
+    };
+
+    internal bool TryDetectModelProvider(string kind, string familyId, string filePath)
+    {
+        if (string.IsNullOrWhiteSpace(filePath)) return false;
+        JsonObject resp = SendCommand(new JsonObject
+        {
+            ["cmd"] = "detect_model_provider",
+            ["kind"] = kind,
+            ["family_id"] = familyId,
+            ["file_path"] = filePath,
+        }, 15000);
+        EnsureOk(resp, $"detect_model_provider({familyId})");
+        return resp["matched"]?.GetValue<bool>() == true;
+    }
+
+    internal SandboxedRemoteHandle CreateRemoteModelHandle(string kind, string familyId, string filePath)
+    {
+        JsonObject resp = SendCommand(new JsonObject
+        {
+            ["cmd"] = "create_model_handle",
+            ["kind"] = kind,
+            ["family_id"] = familyId,
+            ["file_path"] = filePath,
+        }, 120000);
+        EnsureOk(resp, $"create_model_handle({familyId})");
+        return new SandboxedRemoteHandle(
+            PluginId,
+            resp["handle_id"]?.GetValue<string>() ?? string.Empty,
+            kind,
+            resp["fingerprint"]?.GetValue<string>() ?? familyId,
+            resp["architecture_id"]?.GetValue<string>() ?? familyId);
+    }
+
+    internal LatentPayload InvokeRemoteVaeEncode(string handleId, ImagePayload image)
+    {
+        JsonObject resp = SendCommand(new JsonObject
+        {
+            ["cmd"] = "invoke_vae_encode",
+            ["handle_id"] = handleId,
+            ["image"] = SandboxPayloadCodec.SerializeValue(image, PluginId),
+        }, 120000);
+        EnsureOk(resp, "invoke_vae_encode");
+        return SandboxPayloadCodec.DeserializeValue(resp["latent"]) as LatentPayload
+            ?? throw new InvalidDataException("Sandbox invoke_vae_encode returned invalid latent payload.");
+    }
+
+    internal ImagePayload InvokeRemoteVaeDecode(string handleId, LatentPayload latent)
+    {
+        JsonObject resp = SendCommand(new JsonObject
+        {
+            ["cmd"] = "invoke_vae_decode",
+            ["handle_id"] = handleId,
+            ["latent"] = SandboxPayloadCodec.SerializeValue(latent, PluginId),
+        }, 120000);
+        EnsureOk(resp, "invoke_vae_decode");
+        return SandboxPayloadCodec.DeserializeValue(resp["image"]) as ImagePayload
+            ?? throw new InvalidDataException("Sandbox invoke_vae_decode returned invalid image payload.");
+    }
+
+    internal ConditioningPayload InvokeRemoteTextEncode(string handleId, string prompt)
+    {
+        JsonObject resp = SendCommand(new JsonObject
+        {
+            ["cmd"] = "invoke_text_encode",
+            ["handle_id"] = handleId,
+            ["prompt"] = prompt,
+        }, 120000);
+        EnsureOk(resp, "invoke_text_encode");
+        return SandboxPayloadCodec.DeserializeValue(resp["conditioning"]) as ConditioningPayload
+            ?? throw new InvalidDataException("Sandbox invoke_text_encode returned invalid conditioning payload.");
+    }
+
+    internal LatentPayload InvokeRemoteDiffusionSample(
+        string handleId,
+        ConditioningPayload positive,
+        ConditioningPayload? negative,
+        LatentPayload initialLatent,
+        long seed,
+        int steps,
+        float cfgScale,
+        SamplerOptions options)
+    {
+        JsonObject resp = SendCommand(new JsonObject
+        {
+            ["cmd"] = "invoke_diffusion_sample",
+            ["handle_id"] = handleId,
+            ["positive"] = SandboxPayloadCodec.SerializeValue(positive, PluginId),
+            ["negative"] = negative is not null ? SandboxPayloadCodec.SerializeValue(negative, PluginId) : null,
+            ["latent"] = SandboxPayloadCodec.SerializeValue(initialLatent, PluginId),
+            ["seed"] = seed,
+            ["steps"] = steps,
+            ["cfg"] = cfgScale,
+            ["sampler_name"] = options.SamplerName,
+            ["scheduler"] = options.Scheduler,
+            ["shift"] = options.Shift,
+            ["denoise"] = options.Denoise,
+        }, 300000);
+        EnsureOk(resp, "invoke_diffusion_sample");
+        return SandboxPayloadCodec.DeserializeValue(resp["latent"]) as LatentPayload
+            ?? throw new InvalidDataException("Sandbox invoke_diffusion_sample returned invalid latent payload.");
+    }
+
+    internal void DisposeRemoteHandle(string handleId)
+    {
+        if (_disposed || string.IsNullOrWhiteSpace(handleId)) return;
+        try
+        {
+            _ = SendCommand(new JsonObject { ["cmd"] = "dispose_handle", ["handle_id"] = handleId }, 5000);
+        }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException or InvalidOperationException or TimeoutException)
+        {
+            // Sandbox already exiting
+        }
+    }
+
     private JsonObject SendCommand(JsonObject req, int timeoutMs)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
@@ -391,5 +600,73 @@ public sealed class IsolatedPluginProcess : IDisposable
             }
             return _sandbox.ExecuteNodeTyped(_desc.TypeId, inputs);
         }
+    }
+
+    private sealed class SandboxedVaeFamilyProviderProxy(IsolatedPluginProcess sandbox, SandboxedModelProviderDescriptor desc) : IVaeFamilyProvider
+    {
+        public string FamilyId => desc.FamilyId;
+        public string ArchitectureId => desc.ArchitectureId;
+        public bool EndToEndExecutable => desc.EndToEndExecutable;
+        public string StatusNote => desc.StatusNote;
+        public int DetectionPriority => desc.DetectionPriority;
+        public bool TryDetect(CheckpointProbe probe) => sandbox.TryDetectModelProvider("vae", desc.FamilyId, probe.FilePath);
+        public IVaeHandle CreateHandle(ModelFamilyLoadContext context) =>
+            new SandboxedVaeHandleProxy(sandbox, sandbox.CreateRemoteModelHandle("vae", desc.FamilyId, context.FilePath));
+    }
+
+    private sealed class SandboxedVaeHandleProxy(IsolatedPluginProcess sandbox, SandboxedRemoteHandle remote) : IVaeHandle, IDisposable
+    {
+        private bool _disposed;
+        public string Fingerprint => remote.Fingerprint;
+        public ImagePayload Decode(LatentPayload latent) => sandbox.InvokeRemoteVaeDecode(remote.HandleId, latent);
+        public LatentPayload Encode(ImagePayload image) => sandbox.InvokeRemoteVaeEncode(remote.HandleId, image);
+        public void Dispose() { if (_disposed) return; _disposed = true; sandbox.DisposeRemoteHandle(remote.HandleId); }
+    }
+
+    private sealed class SandboxedTextEncoderFamilyProviderProxy(IsolatedPluginProcess sandbox, SandboxedModelProviderDescriptor desc) : ITextEncoderFamilyProvider
+    {
+        public string FamilyId => desc.FamilyId;
+        public string ArchitectureId => desc.ArchitectureId;
+        public bool EndToEndExecutable => desc.EndToEndExecutable;
+        public string StatusNote => desc.StatusNote;
+        public int DetectionPriority => desc.DetectionPriority;
+        public bool TryDetect(CheckpointProbe probe) => sandbox.TryDetectModelProvider("text_encoder", desc.FamilyId, probe.FilePath);
+        public ITextEncoderHandle CreateHandle(ModelFamilyLoadContext context) =>
+            new SandboxedTextEncoderHandleProxy(sandbox, sandbox.CreateRemoteModelHandle("text_encoder", desc.FamilyId, context.FilePath));
+    }
+
+    private sealed class SandboxedTextEncoderHandleProxy(IsolatedPluginProcess sandbox, SandboxedRemoteHandle remote) : ITextEncoderHandle, IDisposable
+    {
+        private bool _disposed;
+        public string Fingerprint => remote.Fingerprint;
+        public ConditioningPayload Encode(string prompt) => sandbox.InvokeRemoteTextEncode(remote.HandleId, prompt);
+        public void Dispose() { if (_disposed) return; _disposed = true; sandbox.DisposeRemoteHandle(remote.HandleId); }
+    }
+
+    private sealed class SandboxedDiffusionModelFamilyProviderProxy(IsolatedPluginProcess sandbox, SandboxedModelProviderDescriptor desc) : IDiffusionModelFamilyProvider
+    {
+        public string FamilyId => desc.FamilyId;
+        public string ArchitectureId => desc.ArchitectureId;
+        public bool EndToEndExecutable => desc.EndToEndExecutable;
+        public string StatusNote => desc.StatusNote;
+        public int DetectionPriority => desc.DetectionPriority;
+        public bool TryDetect(CheckpointProbe probe) => sandbox.TryDetectModelProvider("diffusion", desc.FamilyId, probe.FilePath);
+        public IModelHandle CreateHandle(ModelFamilyLoadContext context) =>
+            new SandboxedDiffusionModelHandleProxy(sandbox, sandbox.CreateRemoteModelHandle("diffusion", desc.FamilyId, context.FilePath));
+    }
+
+    private sealed class SandboxedDiffusionModelHandleProxy(IsolatedPluginProcess sandbox, SandboxedRemoteHandle remote) : ISampleableModelHandle, IDisposable
+    {
+        private bool _disposed;
+        public string ArchitectureId => remote.ArchitectureId;
+        public string Fingerprint => remote.Fingerprint;
+        public LatentPayload Sample(
+            IModelHandle wrappedModel, ConditioningPayload positive, ConditioningPayload? negative,
+            LatentPayload initialLatent, long seed, int steps, float cfgScale, SamplerOptions options, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return sandbox.InvokeRemoteDiffusionSample(remote.HandleId, positive, negative, initialLatent, seed, steps, cfgScale, options);
+        }
+        public void Dispose() { if (_disposed) return; _disposed = true; sandbox.DisposeRemoteHandle(remote.HandleId); }
     }
 }

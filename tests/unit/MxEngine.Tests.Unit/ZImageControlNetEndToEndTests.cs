@@ -6,7 +6,10 @@ using MxEngine.Models.ZImage;
 using MxEngine.Nodes.Sdk;
 using MxEngine.Plugins;
 using MxEngine.Plugins.ZImageControlNet;
+using MxEngine.Plugins.ZImage;
+using MxEngine.Plugins.ZImageNunchaku;
 using MxEngine.Runtime;
+using MxEngine.Worker;
 using Xunit;
 using Xunit.Abstractions;
 
@@ -104,17 +107,18 @@ public sealed class ZImageControlNetEndToEndTests
         }
 
         using MxContextHandle ctx = CreateContext();
-        const int seqLen = 64;
+        var gpu = new CudaGpuComputeService(ctx);
+        const int hTok = 8, wTok = 8, seqLen = 64;
         Stopwatch sw = Stopwatch.StartNew();
-        using var cn = ZImageControlNetPlan.LoadAndCompile(ctx, cnPath, seqLen: seqLen, enableCudaGraph: true);
-        ushort[] patches = new ushort[seqLen * ZImageFullDitPlan.PatchDim];
-        for (int i = 0; i < patches.Length; i++) patches[i] = ConvRotPlanOps.FloatToBf16(MathF.Sin(i * 0.05f) * 0.5f);
-        ushort[] adaln = ConvRotPlanOps.BuildSinusoidalTimestepBf16(500.0f, dim: 256);
+        using var cn = ZImageControlNetPluginModel.LoadAndCompile(gpu, cnPath, hTok, wTok, paddedSeqLen: seqLen, enableCudaGraph: true);
+        ushort[] patches = new ushort[seqLen * ZImagePluginDitHandle.PatchDim];
+        for (int i = 0; i < patches.Length; i++) patches[i] = DiffusionMath.FloatToBf16(MathF.Sin(i * 0.05f) * 0.5f);
+        ushort[] adaln = DiffusionMath.BuildSinusoidalTimestepBf16(500.0f, dim: 256);
 
-        ushort[] hints = cn.ForwardHints(patches, adaln);
+        ushort[] hints = cn.ForwardHintsScaled(patches, adaln, strength: 1.0f);
         sw.Stop();
 
-        Assert.Equal(seqLen * ZImageFullDitPlan.HiddenDim, hints.Length);
+        Assert.Equal(seqLen * ZImagePluginDitHandle.HiddenDim, hints.Length);
         double absMax = 0;
         foreach (ushort u in hints)
         {
@@ -201,14 +205,15 @@ public sealed class ZImageControlNetEndToEndTests
         }
 
         using MxContextHandle ctx = CreateContext();
+        var gpu = new CudaGpuComputeService(ctx);
         const int latH = 16, latW = 16; // 128x128 image -> 8x8 patch tokens = 64
         const int imgH = 128, imgW = 128;
-        int hTok = latH / 2, wTok = latW / 2;
-        int paddedTok = ZImageFullDitPlan.PadToMultiple(hTok * wTok, ZImageFullDitPlan.SeqMultiOf);
 
         float[] emptyLat = new float[16 * latH * latW];
         ushort[] cap = new ushort[16 * 2560];
-        for (int i = 0; i < cap.Length; i++) cap[i] = ConvRotPlanOps.FloatToBf16(MathF.Cos(i * 0.013f) * 0.1f);
+        for (int i = 0; i < cap.Length; i++) cap[i] = DiffusionMath.FloatToBf16(MathF.Cos(i * 0.013f) * 0.1f);
+        var cond = new ConditioningPayload(16, 2560, cap, new byte[16]);
+        var initLat = new LatentPayload(new LatentFormatInfo("z_image_flux1_ae", 16, 8, false), 1, latH, latW, emptyLat);
 
         // Two contrasting structural control images encoded by the REAL FLUX.1 AE VAE Encoder!
         float[] imgA = new float[imgH * imgW * 3];
@@ -225,35 +230,30 @@ public sealed class ZImageControlNetEndToEndTests
             }
         }
 
-        ushort[] patchesA;
-        ushort[] patchesB;
-        using (ResidentWeightStore aeWeights = ResidentWeightStore.LoadFromSafeTensors(ctx, aePath, tensorFilter: k => k.StartsWith("encoder.", StringComparison.Ordinal)))
-        using (Flux1AeEncoderPlan aeEnc = Flux1AeEncoderPlan.Compile(ctx, aeWeights, imgH, imgW, enableCudaGraph: true))
+        using var vae = new Flux1AePluginVaeHandle(gpu, aePath);
+        using var dit = new ZImageNunchakuPluginDitHandle(gpu, ditPath);
+        using var cnProvider = new ZImageControlNetPluginHintProvider(gpu, cnPath);
+        var opts = new SamplerOptions(SamplerNames.Euler, SchedulerNames.Simple, Shift: 3.0f, Denoise: 1.0f);
+
+        float[] unguided = dit.Sample(dit, cond, cond, initLat, seed: 42, steps: 2, cfgScale: 1.0f, opts, CancellationToken.None).Data;
+
+        IModelHandle wrappedA = new ConfiguredModelHandle(dit, "controlnet", new Dictionary<string, object?>
         {
-            patchesA = ZImageControlNetPlan.PatchifyControlLatentToBf16(aeEnc.Encode(imgA), latH, latW);
-            patchesB = ZImageControlNetPlan.PatchifyControlLatentToBf16(aeEnc.Encode(imgB), latH, latW);
-        }
+            ["controlnet_hint_provider"] = cnProvider,
+            ["controlnet_strength"] = 0.8f,
+            ["control_image"] = new ImagePayload(1, imgH, imgW, imgA),
+            ["control_vae"] = vae,
+        });
+        float[] guidedA = dit.Sample(wrappedA, cond, cond, initLat, seed: 42, steps: 2, cfgScale: 1.0f, opts, CancellationToken.None).Data;
 
-        using var dit = ZImageNunchakuSvdqPlan.LoadFromSafeTensors(ctx, ditPath);
-        using var cn = ZImageControlNetPlan.LoadAndCompileForGrid(ctx, cnPath, hTok, wTok, paddedTok, enableCudaGraph: true);
-
-        float[] unguided = ZImageSampling.SampleEuler(
-            dit, emptyLat, latH, latW, cap, 16, cap, 16, steps: 2, cfgScale: 1.0f, shift: 3.0f, seed: 42,
-            addNoise: true, enableCudaGraph: true);
-
-        cn.SetControlPatches(patchesA);
-        float[] guidedA = ZImageSampling.SampleEuler(
-            dit, emptyLat, latH, latW, cap, 16, cap, 16, steps: 2, cfgScale: 1.0f, shift: 3.0f, seed: 42,
-            addNoise: true, enableCudaGraph: true,
-            controlHintDeviceWriter: (sigma, dHint, elems) =>
-                cn.ForwardHintsToDevice(ConvRotPlanOps.BuildSinusoidalTimestepBf16((1.0f - sigma) * 1000f, 256), 0.8f, dHint, elems));
-
-        cn.SetControlPatches(patchesB);
-        float[] guidedB = ZImageSampling.SampleEuler(
-            dit, emptyLat, latH, latW, cap, 16, cap, 16, steps: 2, cfgScale: 1.0f, shift: 3.0f, seed: 42,
-            addNoise: true, enableCudaGraph: true,
-            controlHintDeviceWriter: (sigma, dHint, elems) =>
-                cn.ForwardHintsToDevice(ConvRotPlanOps.BuildSinusoidalTimestepBf16((1.0f - sigma) * 1000f, 256), 0.8f, dHint, elems));
+        IModelHandle wrappedB = new ConfiguredModelHandle(dit, "controlnet", new Dictionary<string, object?>
+        {
+            ["controlnet_hint_provider"] = cnProvider,
+            ["controlnet_strength"] = 0.8f,
+            ["control_image"] = new ImagePayload(1, imgH, imgW, imgB),
+            ["control_vae"] = vae,
+        });
+        float[] guidedB = dit.Sample(wrappedB, cond, cond, initLat, seed: 42, steps: 2, cfgScale: 1.0f, opts, CancellationToken.None).Data;
 
         double diffA = 0, diffAB = 0;
         for (int i = 0; i < unguided.Length; i++)

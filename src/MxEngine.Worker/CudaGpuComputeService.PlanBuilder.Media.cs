@@ -114,6 +114,54 @@ public sealed partial class CudaGpuComputeService
             Check(MxNativeMethods.PlanAddQuantFp8(Plan, in desc), $"PlanAddQuantFp8({rows}x{cols})");
         }
 
+        public void AddFusedW8A16Fp8Gemm(
+            IGpuBuffer aBf16, IGpuBuffer bFp8, IGpuBuffer? bScaleF32, IGpuBuffer cBf16,
+            int m, int n, int k,
+            GpuDType fp8DType = GpuDType.Fp8E4M3, int scaleMode = 0, float alpha = 1.0f, float beta = 0.0f, int segmentId = 0)
+        {
+            var desc = new MxFusedW8A16Fp8GemmDesc
+            {
+                StructSize = (uint)Marshal.SizeOf<MxFusedW8A16Fp8GemmDesc>(),
+                AbiVersion = MxNativeMethods.ExpectedAbiVersion,
+                Fp8DType = MapDType(fp8DType),
+                ScaleMode = scaleMode,
+                M = m,
+                N = n,
+                K = k,
+                SegmentId = segmentId,
+                Alpha = alpha,
+                Beta = beta,
+                ABf16 = Unwrap(aBf16).NativeHandle,
+                BFp8 = Unwrap(bFp8).NativeHandle,
+                BScaleF32 = bScaleF32 is not null ? Unwrap(bScaleF32).NativeHandle : IntPtr.Zero,
+                CBf16 = Unwrap(cBf16).NativeHandle,
+            };
+            Check(MxNativeMethods.PlanAddFusedW8A16Fp8Gemm(Plan, in desc), $"PlanAddFusedW8A16Fp8Gemm({m}x{n}x{k})");
+        }
+
+        public void AddW4A16Gemm(
+            IGpuBuffer aBf16, IGpuBuffer qweightU32, IGpuBuffer scalesBf16, IGpuBuffer? qzerosU32, IGpuBuffer cBf16,
+            int m, int n, int k, int groupSize = 128, int format = 0, int segmentId = 0)
+        {
+            var desc = new MxW4A16GemmDesc
+            {
+                StructSize = (uint)Marshal.SizeOf<MxW4A16GemmDesc>(),
+                AbiVersion = MxNativeMethods.ExpectedAbiVersion,
+                Format = format,
+                GroupSize = groupSize,
+                M = m,
+                N = n,
+                K = k,
+                SegmentId = segmentId,
+                ABf16 = Unwrap(aBf16).NativeHandle,
+                QWeightU32 = Unwrap(qweightU32).NativeHandle,
+                ScalesBf16 = Unwrap(scalesBf16).NativeHandle,
+                QZerosU32 = qzerosU32 is not null ? Unwrap(qzerosU32).NativeHandle : IntPtr.Zero,
+                CBf16 = Unwrap(cBf16).NativeHandle,
+            };
+            Check(MxNativeMethods.PlanAddW4A16Gemm(Plan, in desc), $"PlanAddW4A16Gemm(fmt={format},{m}x{n}x{k})");
+        }
+
         public void AddCrossAttn(
             IGpuBuffer q, IGpuBuffer k, IGpuBuffer v, IGpuBuffer y,
             int seqQ, int seqKv, int numHeads, int headDim, float scale,

@@ -119,19 +119,44 @@ public interface IGpuWeightStore : IDisposable
 }
 
 /// <summary>
-/// Layer-wise CPU↔GPU offloaded weight store (Audit G05). Keeps checkpoint tensors in host RAM and stages
-/// individual transformer layers/prefixes onto GPU VRAM on demand, evicting them after execution so large
-/// models fit within consumer single-GPU VRAM budgets.
+/// Multi-GPU collective communication group (NCCL on Linux, CUDA Peer-to-Peer <c>cudaMemcpyPeerAsync</c> fallback; Audit H03).
+/// Enables real Pipeline Parallel, Tensor Parallel, and multi-GPU CFG parallel execution from SDK-only plugins.
+/// </summary>
+public interface IGpuCommGroup : IDisposable
+{
+    /// <summary>Gets the active collective backend (<c>nccl</c>, <c>cuda_p2p</c>, or <c>cuda_peer_staged</c>).</summary>
+    string BackendName { get; }
+
+    /// <summary>Gets the ordered CUDA device indices participating in this group.</summary>
+    IReadOnlyList<int> DeviceIndices { get; }
+
+    /// <summary>Asynchronously copies <paramref name="sizeBytes"/> from <paramref name="srcRank"/> to <paramref name="dstRank"/> via P2P DMA.</summary>
+    void CopyPeerAsync(int dstRank, IGpuBuffer dstBuf, int srcRank, IGpuBuffer srcBuf, ulong sizeBytes);
+
+    /// <summary>Performs in-place FP32 sum AllReduce across all participating rank buffers.</summary>
+    void AllReduceF32(IReadOnlyList<IGpuBuffer> rankBuffers, long count);
+}
+
+/// <summary>
+/// Layer-wise CPU↔GPU offloaded weight store (Audit G05, H03). Backed by zero-copy <c>mmap</c>
+/// (zero .NET managed <c>byte[]</c> tensor copies, supports &gt;2 GB tensors) and dual-stream pinned
+/// ring-buffer async prefetching with GPU-side stream events (zero host <c>ContextSync</c> stalls).
 /// </summary>
 public interface IGpuOffloadableWeightStore : IGpuWeightStore
 {
-    /// <summary>Gets total host-resident checkpoint bytes.</summary>
+    /// <summary>Gets total memory-mapped checkpoint bytes.</summary>
     ulong TotalHostBytes { get; }
 
     /// <summary>Gets currently GPU-staged VRAM bytes.</summary>
     ulong StagedVramBytes { get; }
 
-    /// <summary>Stages all tensors whose names start with <paramref name="prefix"/> onto GPU VRAM.</summary>
+    /// <summary>Asynchronously prefetches all tensors matching <paramref name="prefix"/> on <c>h2d_copy_stream</c> without blocking the host or compute stream (Audit H03).</summary>
+    int PrefetchPrefixAsync(string prefix);
+
+    /// <summary>Inserts a GPU-side event barrier so <c>compute_stream</c> waits for prefetched weights without host sync (Audit H03).</summary>
+    void WaitPrefetchOnComputeStream();
+
+    /// <summary>Stages all tensors whose names start with <paramref name="prefix"/> onto GPU VRAM (dual-stream prefetch + GPU wait, zero host sync).</summary>
     int StagePrefixToGpu(string prefix);
 
     /// <summary>Evicts all GPU-staged tensors whose names start with <paramref name="prefix"/> back to host-only storage.</summary>
@@ -476,6 +501,17 @@ public interface IGpuPlanBuilder : IDisposable
     /// <summary>Appends dynamic BF16→OCP FP8 E4M3FN per-tensor absmax quantization writing FP8 + device F32[1] scale (Audit G02).</summary>
     void AddQuantFp8(IGpuBuffer srcBf16, IGpuBuffer outFp8, IGpuBuffer outScaleF32, int rows, int cols, int segmentId = 0);
 
+    /// <summary>Appends a fused register-level W8A16 FP8 GEMM (zero BF16 weight scratch, supports 128x128 blockwise FP8, all SM arches; Audit H04).</summary>
+    void AddFusedW8A16Fp8Gemm(
+        IGpuBuffer aBf16, IGpuBuffer bFp8, IGpuBuffer? bScaleF32, IGpuBuffer cBf16,
+        int m, int n, int k,
+        GpuDType fp8DType = GpuDType.Fp8E4M3, int scaleMode = 0, float alpha = 1.0f, float beta = 0.0f, int segmentId = 0);
+
+    /// <summary>Appends a fused register-level W4A16 AWQ (<paramref name="format"/>=0) or GPTQ (<paramref name="format"/>=1) INT4 GEMM (zero BF16 scratch; Audit H04).</summary>
+    void AddW4A16Gemm(
+        IGpuBuffer aBf16, IGpuBuffer qweightU32, IGpuBuffer scalesBf16, IGpuBuffer? qzerosU32, IGpuBuffer cBf16,
+        int m, int n, int k, int groupSize = 128, int format = 0, int segmentId = 0);
+
     /// <summary>Appends an SVDQuant INT4 group-scaled dequantization op to BF16 (Audit E12).</summary>
     void AddSvdqInt4DequantBf16(
         IGpuBuffer qweightI8, IGpuBuffer wscalesBf16, IGpuBuffer? smoothFactorBf16, IGpuBuffer outBf16,
@@ -616,9 +652,29 @@ public interface IGpuComputeService
     IGpuComputeService CreateForDevice(int deviceIndex) =>
         deviceIndex == DeviceIndex ? this : throw new NotSupportedException($"Multi-GPU device {deviceIndex} is not available in this host.");
 
-    /// <summary>Loads a SafeTensors checkpoint in host RAM with layer-wise on-demand GPU VRAM staging/eviction (Audit G05).</summary>
+    /// <summary>Loads a SafeTensors checkpoint via zero-copy <c>mmap</c> with dual-stream async layer-wise GPU VRAM staging/eviction (Audit G05, H03).</summary>
     IGpuOffloadableWeightStore LoadSafeTensorsOffloaded(string filePath, Func<string, bool>? tensorFilter = null) =>
         throw new NotSupportedException("Layer-wise CPU offload is not supported by this compute host.");
+
+    /// <summary>Creates a Multi-GPU collective communication group (NCCL / CUDA P2P) across <paramref name="deviceIndices"/> (Audit H03).</summary>
+    IGpuCommGroup CreateCommGroup(IReadOnlyList<int> deviceIndices) =>
+        throw new NotSupportedException("Multi-GPU collective communication is not supported by this compute host.");
+
+    /// <summary>Exports a 64-byte CUDA IPC handle for zero-copy cross-process GPU sharing (Audit H02).</summary>
+    byte[] ExportIpcHandle(IGpuBuffer buffer) =>
+        throw new NotSupportedException("CUDA IPC handle export is not supported by this compute host.");
+
+    /// <summary>Imports a 64-byte CUDA IPC handle as a GPU buffer view in this context (Audit H02).</summary>
+    IGpuBuffer ImportIpcHandle(ReadOnlySpan<byte> handle64, ulong sizeBytes) =>
+        throw new NotSupportedException("CUDA IPC handle import is not supported by this compute host.");
+
+    /// <summary>
+    /// Decrypts an authenticated ChaCha20-Poly1305 commercial weight payload directly inside non-pageable native memory,
+    /// streams it into GPU VRAM, and immediately wipes plaintext via <c>SecureZeroMemory</c> (Audit H08).
+    /// </summary>
+    void UploadEncryptedWeightChaCha20(
+        IGpuBuffer dst, ReadOnlySpan<byte> ciphertext, ReadOnlySpan<byte> key32, ReadOnlySpan<byte> nonce12, ReadOnlySpan<byte> tag16) =>
+        throw new NotSupportedException("Encrypted commercial weight streaming is not supported by this compute host.");
 }
 
 /// <summary>

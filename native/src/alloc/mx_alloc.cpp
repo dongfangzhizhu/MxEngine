@@ -97,6 +97,15 @@ MX_API mx_status mx_buf_free(mx_ctx ctx, mx_buf buf) {
         return MX_ERR_INVALID_ARGUMENT;
     }
 
+    if (buf->is_ipc_import) {
+        mx_status st = mx::detail::map_cuda_error(cudaSetDevice(ctx->device_index), "cudaSetDevice(ipc_close)");
+        if (st == MX_STATUS_OK && buf->ptr != nullptr) {
+            st = mx::detail::map_cuda_error(cudaIpcCloseMemHandle(buf->ptr), "cudaIpcCloseMemHandle");
+        }
+        delete buf;
+        return st;
+    }
+
     if (buf->is_view) {
         delete buf;
         return MX_STATUS_OK;
@@ -171,6 +180,52 @@ MX_API mx_status mx_buf_slice(mx_ctx ctx, mx_buf parent, uint64_t offset_bytes, 
     view->size_bytes = size_bytes;
     view->ptr = static_cast<uint8_t*>(parent->ptr) + offset_bytes;
     view->is_view = true;
+    *out_view = view;
+    return MX_STATUS_OK;
+}
+
+// Audit H02: CUDA IPC zero-copy cross-process GPU memory handle export/import
+MX_API mx_status mx_buf_export_ipc_handle(mx_ctx ctx, mx_buf buf, mx_ipc_mem_handle* out_handle) {
+    mx::detail::set_last_error("");
+    if (!ctx || !buf || !out_handle) return MX_ERR_INVALID_ARGUMENT;
+    if (buf->owner != ctx || buf->pool == MX_POOL_PINNED_STAGING || buf->is_view || !buf->ptr) {
+        mx::detail::set_last_error("mx_buf_export_ipc_handle requires a base device buffer belonging to ctx");
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    mx_status st = mx::detail::map_cuda_error(cudaSetDevice(ctx->device_index), "cudaSetDevice(ipc_export)");
+    if (st != MX_STATUS_OK) return st;
+    static_assert(sizeof(cudaIpcMemHandle_t) == sizeof(out_handle->bytes), "CUDA IPC handle size mismatch");
+    cudaIpcMemHandle_t raw{};
+    st = mx::detail::map_cuda_error(cudaIpcGetMemHandle(&raw, buf->ptr), "cudaIpcGetMemHandle");
+    if (st != MX_STATUS_OK) return st;
+    std::memcpy(out_handle->bytes, &raw, sizeof(raw));
+    return MX_STATUS_OK;
+}
+
+MX_API mx_status mx_buf_import_ipc_handle(mx_ctx ctx, const mx_ipc_mem_handle* handle, uint64_t size_bytes, mx_buf* out_view) {
+    mx::detail::set_last_error("");
+    if (!ctx || !handle || !out_view || size_bytes == 0) return MX_ERR_INVALID_ARGUMENT;
+    *out_view = nullptr;
+    mx_status st = mx::detail::map_cuda_error(cudaSetDevice(ctx->device_index), "cudaSetDevice(ipc_import)");
+    if (st != MX_STATUS_OK) return st;
+    cudaIpcMemHandle_t raw{};
+    std::memcpy(&raw, handle->bytes, sizeof(raw));
+    void* dev_ptr = nullptr;
+    st = mx::detail::map_cuda_error(
+        cudaIpcOpenMemHandle(&dev_ptr, raw, cudaIpcMemLazyEnablePeerAccess),
+        "cudaIpcOpenMemHandle");
+    if (st != MX_STATUS_OK) return st;
+    mx_buf_t* view = new (std::nothrow) mx_buf_t();
+    if (!view) {
+        cudaIpcCloseMemHandle(dev_ptr);
+        return MX_ERR_RESOURCE_EXHAUSTED;
+    }
+    view->owner = ctx;
+    view->pool = MX_POOL_ACTIVATION;
+    view->size_bytes = size_bytes;
+    view->ptr = dev_ptr;
+    view->is_view = true;
+    view->is_ipc_import = true;
     *out_view = view;
     return MX_STATUS_OK;
 }

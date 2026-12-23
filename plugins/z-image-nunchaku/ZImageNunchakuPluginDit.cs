@@ -127,11 +127,30 @@ public sealed class ZImageNunchakuPluginDitHandle : ISampleableModelHandle, IDis
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(steps);
         if (options.Denoise is <= 0f or > 1.0001f) throw new ArgumentOutOfRangeException(nameof(options));
 
-        LatentPayload lat = initialLatent.Format.Channels == 16
-            ? initialLatent
-            : initialLatent.Format.Channels == 4
-                ? new LatentPayload(new LatentFormatInfo("z_image_flux1_ae", 16, 8, false, 0.3611f, 0.1159f), initialLatent.BatchSize, initialLatent.Height, initialLatent.Width, new float[initialLatent.BatchSize * 16 * initialLatent.Height * initialLatent.Width])
-                : throw new InvalidOperationException($"Nunchaku Z-Image expects 16ch latent, got {initialLatent.Format.Channels}.");
+        // Auto-adapt generic empty latents (4ch or 128ch) to 16-channel Z-Image FLUX.1 AE format
+        LatentPayload lat = AdaptEmptyLatentIfNeeded(initialLatent);
+
+        // Wire pure-GPU ControlNet Union hint provider when attached via ConfiguredModelHandle
+        IControlNetHintProvider? cnProvider = null;
+        LatentPayload? cnLatent = null;
+        float cnStrength = 0f;
+        if (TryGetModifier(wrappedModel, "controlnet_hint_provider", out object? rawProv) && rawProv is IControlNetHintProvider prov)
+        {
+            cnStrength = TryGetModifier(wrappedModel, "controlnet_strength", out object? sObj) && sObj is float sf ? sf : 1.0f;
+            if (MathF.Abs(cnStrength) > 1e-6f)
+            {
+                if (!TryGetModifier(wrappedModel, "control_image", out object? rawImg) || rawImg is not ImagePayload ctrlImg)
+                    throw new InvalidOperationException("ControlNet requires 'control_image' (ImagePayload).");
+                if (!TryGetModifier(wrappedModel, "control_vae", out object? rawVae) || rawVae is not IVaeHandle ctrlVae)
+                    throw new InvalidOperationException("ControlNet requires 'control_vae' (IVaeHandle).");
+                int targetH = lat.Height * 8, targetW = lat.Width * 8;
+                ImagePayload aligned = (ctrlImg.Height == targetH && ctrlImg.Width == targetW)
+                    ? ctrlImg
+                    : DiffusionMath.ResizeImageBilinear(ctrlImg, targetH, targetW);
+                cnLatent = ctrlVae.Encode(aligned);
+                cnProvider = prov;
+            }
+        }
 
         float shift = options.Shift > 0f ? options.Shift : 3.0f;
         IGpuWeightStore weights = EnsureWeights();
@@ -170,6 +189,22 @@ public sealed class ZImageNunchakuPluginDitHandle : ISampleableModelHandle, IDis
             float sigma = sigmas[step];
             float dtNeg = -(sigmas[step + 1] - sigma);
             ushort[] tSin = BuildSinusoidalTimestepBf16((1.0f - sigma) * 1000.0f);
+
+            if (cnProvider is not null && cnLatent is not null)
+            {
+                cnProvider.ComputeHintsOnDevice(_gpu, cnLatent, posG.DControlHint, posG.XLen, sigma, cnStrength);
+                posG.MarkControlHintDirty();
+                if (negG is not null && !sameGraph)
+                {
+                    _gpu.CopyD2D(negG.DControlHint, posG.DControlHint, (ulong)posG.XLen * HiddenDim * 2UL);
+                    negG.MarkControlHintDirty();
+                }
+            }
+            else
+            {
+                posG.ClearControlHint(_gpu);
+                negG?.ClearControlHint(_gpu);
+            }
 
             if (sameGraph) posG.SetCaption(_gpu, posCap);
             _gpu.SamplerF32ToBf16(dLatF32, posG.DXPatches, elems);
@@ -222,6 +257,8 @@ public sealed class ZImageNunchakuPluginDitHandle : ISampleableModelHandle, IDis
             IGpuBuffer dFinalScale = Alloc((ulong)HiddenDim * bf16);
             IGpuBuffer dZeroShift = Alloc((ulong)HiddenDim * bf16);
             IGpuBuffer dXEmb = Alloc((ulong)xLen * HiddenDim * bf16);
+            IGpuBuffer dControlHint = Alloc((ulong)xLen * HiddenDim * bf16);
+            gpu.ZeroBuffer(dControlHint, (ulong)xLen * HiddenDim * bf16);
             IGpuBuffer dCapNorm = Alloc((ulong)capLen * CapFeatDim * bf16);
             IGpuBuffer dCapEmb = Alloc((ulong)capLen * HiddenDim * bf16);
             IGpuBuffer dUnified = Alloc((ulong)totalLen * HiddenDim * bf16);
@@ -307,9 +344,12 @@ public sealed class ZImageNunchakuPluginDitHandle : ISampleableModelHandle, IDis
                 if (hasMod) pb.AddRmsNorm(dHid, w.GetWeight($"{bp}.ffn_norm1.weight"), dNorm, seq, HiddenDim, NormEps, dZeroShift, dScaleMlp, seg);
                 else pb.AddRmsNorm(dHid, w.GetWeight($"{bp}.ffn_norm1.weight"), dNorm, seq, HiddenDim, NormEps, segmentId: seg);
 
-                if (w.HasWeight($"{bp}.feed_forward.w13.qweight"))
+                if (w.HasWeight($"{bp}.feed_forward.net.0.proj.qweight") || w.HasWeight($"{bp}.feed_forward.w13.qweight"))
                 {
-                    AddSvdqLinear(dNorm, dFfnUpGate, $"{bp}.feed_forward.w13", seq, FfnGateUpDim, HiddenDim, seg);
+                    string ffnUpPfx = w.HasWeight($"{bp}.feed_forward.net.0.proj.qweight")
+                        ? $"{bp}.feed_forward.net.0.proj"
+                        : $"{bp}.feed_forward.w13";
+                    AddSvdqLinear(dNorm, dFfnUpGate, ffnUpPfx, seq, FfnGateUpDim, HiddenDim, seg);
                     IGpuBuffer dW1 = Alloc((ulong)seq * FfnDim * bf16);
                     IGpuBuffer dW3 = Alloc((ulong)seq * FfnDim * bf16);
                     pb.AddCopySubmatrix(dFfnUpGate, dW1, seq, FfnDim, FfnGateUpDim, 0, 0, seg);
@@ -325,7 +365,10 @@ public sealed class ZImageNunchakuPluginDitHandle : ISampleableModelHandle, IDis
                     AddSvdqLinear(dNorm, dW3, $"{bp}.feed_forward.w3", seq, FfnDim, HiddenDim, seg);
                     pb.AddSwigluPair(dW1, dW3, dSwiglu, (long)seq * FfnDim, seg);
                 }
-                AddSvdqLinear(dSwiglu, dProj, $"{bp}.feed_forward.w2", seq, HiddenDim, FfnDim, seg);
+                string ffnDownPfx = w.HasWeight($"{bp}.feed_forward.net.2.qweight")
+                    ? $"{bp}.feed_forward.net.2"
+                    : $"{bp}.feed_forward.w2";
+                AddSvdqLinear(dSwiglu, dProj, ffnDownPfx, seq, HiddenDim, FfnDim, seg);
                 pb.AddRmsNorm(dProj, w.GetWeight($"{bp}.ffn_norm2.weight"), dPostNorm, seq, HiddenDim, NormEps, segmentId: seg);
                 if (hasMod) pb.AddResidualGate(dHid, dPostNorm, dGateMlp, dHid, seq, HiddenDim, seg);
                 else pb.AddResidual(dHid, dPostNorm, dHid, (long)seq * HiddenDim, seg);
@@ -346,6 +389,7 @@ public sealed class ZImageNunchakuPluginDitHandle : ISampleableModelHandle, IDis
 
             for (int r = 0; r < 2; r++) AddBlock($"noise_refiner.{r}", dXEmb, dXRope, xLen, hasMod: true, 1 + r);
             for (int r = 0; r < 2; r++) AddBlock($"context_refiner.{r}", dCapEmb, dCRope, capLen, hasMod: false, 3 + r);
+            pb.AddResidual(dXEmb, dControlHint, dXEmb, (long)xLen * HiddenDim, 5);
             pb.AddConcatSeq(dXEmb, dCapEmb, dUnified, (long)xLen * HiddenDim, (long)capLen * HiddenDim, 5);
             for (int l = 0; l < 30; l++) AddBlock($"layers.{l}", dUnified, dURope, totalLen, hasMod: true, 6 + l);
 
@@ -357,19 +401,57 @@ public sealed class ZImageNunchakuPluginDitHandle : ISampleableModelHandle, IDis
             pb.AddGemm(dNorm, w.GetWeight($"{finPfx}.linear.weight"), dOutPatches, xLen, PatchDim, HiddenDim, segmentId: 36);
             AddBiasIf(dOutPatches, $"{finPfx}.linear.bias", xLen, PatchDim, 36);
 
-            return new CompiledGraph(pb.Compile(enableCudaGraph: true), owned, dXPatches, dCapIn, dTSin, dOutPatches);
+            return new CompiledGraph(pb.Compile(enableCudaGraph: true), owned, dXPatches, dCapIn, dTSin, dControlHint, dOutPatches, xLen);
         }
         catch { foreach (IGpuBuffer b in owned) b.Dispose(); throw; }
     }
 
-    private static int PadToMultiple(int n, int m) => ((n + m - 1) / m) * m;
+    private static bool TryGetModifier(IModelHandle handle, string key, out object? value)
+    {
+        IModelHandle? cur = handle;
+        while (cur is ConfiguredModelHandle cfg)
+        {
+            if (cfg.Parameters.TryGetValue(key, out value)) return true;
+            cur = cfg.Inner;
+        }
+        value = null;
+        return false;
+    }
+
+    private static LatentPayload AdaptEmptyLatentIfNeeded(LatentPayload initialLatent)
+    {
+        if (initialLatent.Format.Channels == 16) return initialLatent;
+        bool isEmpty = true;
+        foreach (float v in initialLatent.Data) { if (v != 0f) { isEmpty = false; break; } }
+        if (!isEmpty)
+        {
+            throw new InvalidOperationException($"Nunchaku Z-Image expects 16ch latent, got {initialLatent.Format.Channels}.");
+        }
+        int imgH = initialLatent.Height * Math.Max(1, initialLatent.Format.SpatialDownsampleFactor);
+        int imgW = initialLatent.Width * Math.Max(1, initialLatent.Format.SpatialDownsampleFactor);
+        int latH = Math.Max(2, imgH / 8);
+        int latW = Math.Max(2, imgW / 8);
+        var fmt = new LatentFormatInfo("z_image_flux1_ae", 16, 8, false, 0.3611f, 0.1159f);
+        return new LatentPayload(fmt, initialLatent.BatchSize, latH, latW, new float[initialLatent.BatchSize * 16 * latH * latW]);
+    }
+
+    private static int PadToMultiple(int n, int m) => DiffusionMath.PadToMultiple(n, m);
     private static ushort[] PadCap(ReadOnlySpan<ushort> src, int ori, int pad) { ushort[] d = new ushort[pad * CapFeatDim]; src[..(ori * CapFeatDim)].CopyTo(d); return d; }
-    private static float[] BuildAuraFlowSigmas(int steps, float shift) { float[] s = new float[steps + 1]; for (int i = 0; i < steps; i++) { float t = 1.0f - (float)i / steps; s[i] = (shift * t) / (1.0f + (shift - 1.0f) * t); } return s; }
+    private static float[] BuildAuraFlowSigmas(int steps, float shift) => DiffusionMath.ComputeFlowMatchSigmas(steps, shift);
     private static float[] GenerateGaussianNoise(int count, long seed) { var r = new Random(unchecked((int)(seed ^ (seed >> 32)))); float[] o = new float[count]; for (int i = 0; i < count; i += 2) { double u1 = Math.Max(1e-12, r.NextDouble()), u2 = r.NextDouble(); double mag = Math.Sqrt(-2.0 * Math.Log(u1)); o[i] = (float)(mag * Math.Cos(2.0 * Math.PI * u2)); if (i + 1 < count) o[i + 1] = (float)(mag * Math.Sin(2.0 * Math.PI * u2)); } return o; }
-    private static float[] PatchifyToF32(ReadOnlySpan<float> nchw, int latH, int latW) { int hT = latH / 2, wT = latW / 2, xLen = PadToMultiple(hT * wT, SeqMultiOf); float[] p = new float[xLen * PatchDim]; for (int ht = 0; ht < hT; ht++) for (int wt = 0; wt < wT; wt++) { int b = (ht * wT + wt) * PatchDim, k = 0; for (int c = 0; c < 16; c++) for (int dy = 0; dy < 2; dy++) for (int dx = 0; dx < 2; dx++) p[b + k++] = nchw[(c * latH + ht * 2 + dy) * latW + wt * 2 + dx]; } return p; }
-    private static float[] UnpatchifyFromF32(ReadOnlySpan<float> p, int latH, int latW) { int hT = latH / 2, wT = latW / 2; float[] n = new float[16 * latH * latW]; for (int ht = 0; ht < hT; ht++) for (int wt = 0; wt < wT; wt++) { int b = (ht * wT + wt) * PatchDim, k = 0; for (int c = 0; c < 16; c++) for (int dy = 0; dy < 2; dy++) for (int dx = 0; dx < 2; dx++) n[(c * latH + ht * 2 + dy) * latW + wt * 2 + dx] = p[b + k++]; } return n; }
-    private static ushort[] BuildSinusoidalTimestepBf16(float t) { ushort[] d = new ushort[256]; double l = Math.Log(10000.0); for (int i = 0; i < 128; i++) { double a = t * Math.Exp(-l * i / 128.0); d[i] = (ushort)(BitConverter.SingleToUInt32Bits((float)Math.Cos(a)) >> 16); d[128 + i] = (ushort)(BitConverter.SingleToUInt32Bits((float)Math.Sin(a)) >> 16); } return d; }
-    private static float[] Build3DRope(int seq, int hTok, int wTok, int capLen, bool isImg) { int[] axes = [32, 48, 48]; double[][] inv = new double[3][]; for (int a = 0; a < 3; a++) { int half = axes[a] / 2; inv[a] = new double[half]; for (int i = 0; i < half; i++) inv[a][i] = 1.0 / Math.Pow(256.0, (2.0 * i) / axes[a]); } float[] t = new float[seq * HeadDim]; for (int s = 0; s < seq; s++) { int[] c = isImg ? [capLen + 1, Math.Min(s, hTok * wTok - 1) / wTok, Math.Min(s, hTok * wTok - 1) % wTok] : [s + 1, 0, 0]; int dst = s * HeadDim; for (int a = 0; a < 3; a++) for (int i = 0; i < axes[a] / 2; i++) { double ang = c[a] * inv[a][i]; t[dst++] = (float)Math.Cos(ang); t[dst++] = (float)Math.Sin(ang); } } return t; }
+    private static float[] PatchifyToF32(ReadOnlySpan<float> nchw, int latH, int latW) => DiffusionMath.PatchifyToF32(nchw, 16, latH, latW, 2, DiffusionMath.PadToMultiple((latH / 2) * (latW / 2), SeqMultiOf));
+    private static float[] UnpatchifyFromF32(ReadOnlySpan<float> p, int latH, int latW) => DiffusionMath.UnpatchifyFromF32(p, 16, latH, latW, 2);
+    private static ushort[] BuildSinusoidalTimestepBf16(float t) => DiffusionMath.BuildSinusoidalTimestepBf16(t, 256);
+    private static float[] Build3DRope(int seq, int hTok, int wTok, int capLen, bool isImg)
+    {
+        int[] pt = new int[seq], ph = new int[seq], pw = new int[seq];
+        for (int s = 0; s < seq; s++)
+        {
+            if (isImg) { int idx = Math.Min(s, hTok * wTok - 1); pt[s] = capLen + 1; ph[s] = idx / wTok; pw[s] = idx % wTok; }
+            else { pt[s] = s + 1; }
+        }
+        return DiffusionMath.Build3DRopeInterleavedCosSin(pt, ph, pw, [32, 48, 48], theta: 256.0);
+    }
 
     /// <inheritdoc />
     public void Dispose()
@@ -382,11 +464,21 @@ public sealed class ZImageNunchakuPluginDitHandle : ISampleableModelHandle, IDis
         _weights?.Dispose();
     }
 
-    private sealed class CompiledGraph(IGpuPlan plan, List<IGpuBuffer> owned, IGpuBuffer dX, IGpuBuffer dCap, IGpuBuffer dTSin, IGpuBuffer dOut) : IDisposable
+    private sealed class CompiledGraph(
+        IGpuPlan plan, List<IGpuBuffer> owned, IGpuBuffer dX, IGpuBuffer dCap, IGpuBuffer dTSin,
+        IGpuBuffer dControlHint, IGpuBuffer dOut, int xLen) : IDisposable
     {
+        private bool _hintZeroed = true;
         public IGpuBuffer DXPatches => dX;
+        public IGpuBuffer DControlHint => dControlHint;
         public IGpuBuffer DOutPatches => dOut;
+        public int XLen => xLen;
         public void SetCaption(IGpuComputeService gpu, ReadOnlySpan<ushort> cap) => gpu.CopyH2D(dCap, cap);
+        public void MarkControlHintDirty() => _hintZeroed = false;
+        public void ClearControlHint(IGpuComputeService gpu)
+        {
+            if (!_hintZeroed) { gpu.ZeroBuffer(dControlHint, (ulong)xLen * HiddenDim * 2UL); _hintZeroed = true; }
+        }
         public void RunOnDevice(IGpuComputeService gpu, ReadOnlySpan<ushort> tSin) { gpu.CopyH2D(dTSin, tSin); plan.Run(); }
         public void Dispose() { plan.Dispose(); foreach (IGpuBuffer b in owned) b.Dispose(); }
     }

@@ -51,10 +51,11 @@ public sealed class AllWorkflowsIntegrationTests
     {
         string repoRoot = GpuTestSupport.FindRepoRoot()!;
         string pluginsRoot = Path.Combine(repoRoot, "plugins");
+        string expPluginsRoot = Path.Combine(repoRoot, "plugins-experimental");
         Assert.True(Directory.Exists(pluginsRoot), $"Expected plugins dir at {pluginsRoot}");
 
-        // 1. Direct PluginHost load of all 7 plugins together (incl. standalone non-built-in sd15-vae, Audit G03)
-        using (PluginHost host = PluginHost.LoadFromDirectories([pluginsRoot]))
+        // 1. Direct PluginHost load of all 6 production plugins (experimental yue2 quarantined in plugins-experimental/, Audit H06)
+        using (PluginHost host = PluginHost.LoadFromDirectories([pluginsRoot, expPluginsRoot]))
         {
             Assert.Equal(7, host.Plugins.Count);
             Assert.True(host.NodeFactories.Count >= 30, $"Expected >=30 plugin nodes, got {host.NodeFactories.Count}");
@@ -88,8 +89,6 @@ public sealed class AllWorkflowsIntegrationTests
         Assert.Contains(resp.Nodes!, n => n.TypeId == "z_image_controlnet.patch_loader");
         Assert.Contains(resp.Nodes!, n => n.TypeId == "z_image_nunchaku.dit_loader");
         Assert.Contains(resp.Nodes!, n => n.TypeId == "qwen_image.unet_loader");
-        Assert.Contains(resp.Nodes!, n => n.TypeId == "yue2.audio_latent");
-        Assert.Contains(resp.ComfyMappings!.Values, m => m.ClassType == "CheckpointLoaderSimple" && m.TypeId == "yue2.checkpoint_loader");
         Assert.Contains(resp.ComfyMappings!.Values, m => m.ClassType == "UNETLoader" && m.TypeId == "z_image.unet_loader");
 
         _output.WriteLine($"[AllSixPlugins Worker IPC] Loaded {resp.Nodes!.Count} total nodes and {resp.ComfyMappings!.Count} ComfyUI mappings with 0 collisions.");

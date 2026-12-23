@@ -188,7 +188,7 @@ public sealed class StrictPerformanceFunctionalityPluginTests
 
         using MxContextHandle ctx = CreateGpuContext();
         using var host = new MossImageHostServices(ctx, pluginHost: pluginHost);
-        IDiffusionSamplerService sampler = host;
+        MossImageHostServices sampler = host;
 
         ITextEncoderHandle te = host.LoadTextEncoder(tePath);
         IModelHandle dit = host.LoadDiffusionModel(ditPath);
@@ -399,33 +399,25 @@ public sealed class StrictPerformanceFunctionalityPluginTests
 
         using MxContextHandle ctx = CreateGpuContext();
 
-        // 1. Core QwenImage21VaeEncoderPlan + QwenImage21VaeDecoderPlan
-        using var enc = QwenImage21VaeEncoderPlan.LoadAndCompile(ctx, comfyVae, h, w);
-        using var dec = QwenImage21VaeDecoderPlan.LoadAndCompile(ctx, comfyVae, h / 16, w / 16);
-        _ = enc.EncodeRgb(srcRgb); // warmup
-        var swEnc = Stopwatch.StartNew();
-        float[] lat = enc.EncodeRgb(srcRgb);
-        swEnc.Stop();
-        _ = dec.DecodeRgb(lat); // warmup
-        var swDec = Stopwatch.StartNew();
-        float[] recCore = dec.DecodeRgb(lat);
-        swDec.Stop();
-        (double psnrCore, double cosCore) = ComputePsnrAndCos(srcRgb, recCore);
-
-        // 2. Official Plugin QwenImage21PluginVaeHandle via IGpuComputeService
+        // Official SSOT Plugin QwenImage21PluginVaeHandle via IGpuComputeService (Audit G07, H05)
         var gpu = new CudaGpuComputeService(ctx);
         using var pluginVae = new QwenImage21PluginVaeHandle(gpu, comfyVae);
-        LatentPayload pLat = pluginVae.Encode(new ImagePayload(1, h, w, srcRgb));
+        var srcImg = new ImagePayload(1, h, w, srcRgb);
+        _ = pluginVae.Encode(srcImg); // warmup
+        var swEnc = Stopwatch.StartNew();
+        LatentPayload pLat = pluginVae.Encode(srcImg);
+        swEnc.Stop();
+        _ = pluginVae.Decode(pLat); // warmup
+        var swDec = Stopwatch.StartNew();
         ImagePayload pRec = pluginVae.Decode(pLat);
+        swDec.Stop();
         (double psnrPlugin, double cosPlugin) = ComputePsnrAndCos(srcRgb, pRec.DataNhwc);
-        (_, double coreVsPluginCos) = ComputePsnrAndCos(recCore, pRec.DataNhwc);
 
         _output.WriteLine(
-            $"[G07 Qwen-Image 2.1 VAE 128x128 RoundTrip] Core: enc={swEnc.ElapsedMilliseconds}ms dec={swDec.ElapsedMilliseconds}ms " +
-            $"PSNR={psnrCore:F2}dB cos={cosCore:F6} | Plugin: PSNR={psnrPlugin:F2}dB cos={cosPlugin:F6} | Core-vs-Plugin cos={coreVsPluginCos:F6}");
+            $"[G07/H05 Qwen-Image 2.1 SSOT Plugin VAE 128x128 RoundTrip] enc={swEnc.ElapsedMilliseconds}ms dec={swDec.ElapsedMilliseconds}ms " +
+            $"PSNR={psnrPlugin:F2}dB cos={cosPlugin:F6}");
 
-        Assert.True(coreVsPluginCos > 0.9999, $"Core and Plugin Qwen2.1 VAE diverged: cos={coreVsPluginCos:F6}");
-        Assert.True(psnrCore >= 40.0 && cosCore >= 0.999, $"Expected studio-grade Qwen2.1 VAE round-trip reconstruction (>=40 dB), got PSNR={psnrCore:F2} dB, cos={cosCore:F6}");
+        Assert.True(psnrPlugin >= 40.0 && cosPlugin >= 0.999, $"Expected studio-grade Qwen2.1 VAE round-trip reconstruction (>=40 dB), got PSNR={psnrPlugin:F2} dB, cos={cosPlugin:F6}");
 
         static (double Psnr, double Cos) ComputePsnrAndCos(float[] a, float[] b)
         {
@@ -509,7 +501,7 @@ public sealed class StrictPerformanceFunctionalityPluginTests
                 Assert.Contains("SameSite=Strict", setCookie, StringComparison.OrdinalIgnoreCase);
             }
 
-            // 4. Cookie-only (ZERO X-API-Key header!) GET /object_info lists ALL 7 isolated official plugins!
+            // 4. Cookie-only (ZERO X-API-Key header!) GET /object_info lists ALL 6 production isolated official plugins!
             string objInfoRaw = await http.GetStringAsync("/object_info");
             JsonObject objInfo = JsonNode.Parse(objInfoRaw)!.AsObject();
             string[] expectedPluginNodes =
@@ -519,14 +511,13 @@ public sealed class StrictPerformanceFunctionalityPluginTests
                 "z_image_nunchaku.dit_loader",
                 "qwen_image.unet_loader",
                 "ace_music.empty_latent_audio",
-                "yue2.checkpoint_loader",
                 "sd15.vae_loader",
             ];
             foreach (string nodeType in expectedPluginNodes)
             {
                 Assert.True(objInfo.ContainsKey(nodeType), $"Missing isolated plugin node '{nodeType}' in /object_info (total={objInfo.Count})");
             }
-            _output.WriteLine($"[Live Server+Worker --isolated-plugins] /object_info returned {objInfo.Count} nodes across all 7 isolated plugins via HttpOnly cookie!");
+            _output.WriteLine($"[Live Server+Worker --isolated-plugins] /object_info returned {objInfo.Count} nodes across all 6 production isolated plugins via HttpOnly cookie!");
 
             // 5. Execute a real isolated plugin node (ace_music.empty_latent_audio) end-to-end over HTTP -> Server -> Worker -> IsolatedPluginProcess -> HTTP!
             string wfJson = """

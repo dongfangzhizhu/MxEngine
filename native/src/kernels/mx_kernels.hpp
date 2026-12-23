@@ -673,6 +673,54 @@ mx_status launch_quant_bf16_to_fp8_e4m3(
     int32_t rows,
     int32_t cols) noexcept;
 
+mx_status launch_fused_w8a16_fp8_gemm(
+    cudaStream_t stream,
+    const void* a_bf16,
+    const void* b_fp8,
+    const float* b_scale_f32,
+    void* c_bf16,
+    int32_t m,
+    int32_t n,
+    int32_t k,
+    int32_t fp8_dtype,
+    int32_t scale_mode,
+    float alpha,
+    float beta) noexcept;
+
+mx_status launch_fused_fp8_fp8_fallback_gemm(
+    cudaStream_t stream,
+    const void* a_fp8,
+    const float* a_scale_f32,
+    const void* b_fp8,
+    const float* b_scale_f32,
+    void* c_bf16,
+    int32_t m,
+    int32_t n,
+    int32_t k,
+    int32_t dtype_a,
+    int32_t dtype_b,
+    float alpha,
+    float beta) noexcept;
+
+mx_status launch_fused_w4a16_awq_gptq_gemm(
+    cudaStream_t stream,
+    const void* a_bf16,
+    const void* qweight_u32,
+    const void* scales_bf16,
+    const void* qzeros_u32,
+    void* c_bf16,
+    int32_t m,
+    int32_t n,
+    int32_t k,
+    int32_t group_size,
+    int32_t format) noexcept;
+
+mx_status launch_add_inplace_f32(
+    cudaStream_t stream,
+    float* dst,
+    const float* src,
+    int64_t count) noexcept;
+
 mx_status launch_sampler_linear_combine_f32(
     cudaStream_t stream,
     float* dst_f32,

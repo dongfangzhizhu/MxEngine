@@ -242,12 +242,15 @@ public sealed partial class CudaGpuComputeService
 
     /// <summary>
     /// Host-RAM backed SafeTensors store with layer-wise on-demand GPU VRAM staging &amp; eviction (Audit G05).
-    /// Keeps full weights in host memory and streams only requested layer prefixes onto GPU VRAM.
+    /// Keeps full weights memory-mapped via <c>mmap</c> (zero managed <c>byte[]</c> copies, supports &gt;2 GB tensors)
+    /// and asynchronously prefetches layer prefixes via dual-stream pinned ring buffer + GPU events (Audit H03).
     /// </summary>
     private sealed class CudaOffloadedSafeTensorsStore : IGpuOffloadableWeightStore
     {
         private readonly MxContextHandle _ctx;
-        private readonly Dictionary<string, (byte[] HostBytes, GpuTensorInfo Info)> _hostTensors;
+        private readonly System.IO.MemoryMappedFiles.MemoryMappedFile _mmf;
+        private readonly System.IO.MemoryMappedFiles.MemoryMappedViewAccessor _view;
+        private readonly Dictionary<string, (long FileOffset, ulong ByteLength, GpuTensorInfo Info)> _mappedTensors;
         private readonly Dictionary<string, CudaGpuBuffer> _stagedGpu = new(StringComparer.Ordinal);
         private ulong _stagedVramBytes;
         private bool _disposed;
@@ -255,71 +258,86 @@ public sealed partial class CudaGpuComputeService
         public string Fingerprint { get; }
         public ulong TotalHostBytes { get; }
         public ulong StagedVramBytes => _stagedVramBytes;
-        public IReadOnlyCollection<string> TensorNames => _hostTensors.Keys;
+        public IReadOnlyCollection<string> TensorNames => _mappedTensors.Keys;
 
         private CudaOffloadedSafeTensorsStore(
             MxContextHandle ctx,
+            System.IO.MemoryMappedFiles.MemoryMappedFile mmf,
+            System.IO.MemoryMappedFiles.MemoryMappedViewAccessor view,
             string fingerprint,
             ulong totalHostBytes,
-            Dictionary<string, (byte[] HostBytes, GpuTensorInfo Info)> hostTensors)
+            Dictionary<string, (long FileOffset, ulong ByteLength, GpuTensorInfo Info)> mappedTensors)
         {
             _ctx = ctx;
+            _mmf = mmf;
+            _view = view;
             Fingerprint = fingerprint;
             TotalHostBytes = totalHostBytes;
-            _hostTensors = hostTensors;
+            _mappedTensors = mappedTensors;
         }
 
         public static CudaOffloadedSafeTensorsStore LoadFromSafeTensors(
             MxContextHandle ctx, string filePath, Func<string, bool>? tensorFilter)
         {
             SafeTensorsHeader header = SafeTensorsReader.ReadHeader(filePath);
-            var map = new Dictionary<string, (byte[], GpuTensorInfo)>(StringComparer.Ordinal);
+            var map = new Dictionary<string, (long, ulong, GpuTensorInfo)>(StringComparer.Ordinal);
             using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-            sha.AppendData(Encoding.UTF8.GetBytes($"offload:{Path.GetFileName(filePath)};"));
+            sha.AppendData(Encoding.UTF8.GetBytes($"mmap_offload:{Path.GetFileName(filePath)};"));
             ulong totalBytes = 0;
 
-            using FileStream fs = new(filePath, FileMode.Open, FileAccess.Read, FileShare.Read, 1024 * 1024, FileOptions.SequentialScan);
             foreach (KeyValuePair<string, SafeTensorEntry> kv in header.Tensors.OrderBy(static p => p.Key, StringComparer.Ordinal))
             {
                 if (tensorFilter is not null && !tensorFilter(kv.Key)) continue;
                 SafeTensorEntry entry = kv.Value;
-                byte[] bytes = new byte[checked((int)entry.ByteLength)];
-                fs.Seek(header.DataBaseOffset + entry.DataOffsetStart, SeekOrigin.Begin);
-                fs.ReadExactly(bytes);
-                var info = new GpuTensorInfo(kv.Key, MapDTypeBack(entry.DType), entry.Shape, (ulong)bytes.Length);
-                map[kv.Key] = (bytes, info);
-                totalBytes += (ulong)bytes.Length;
-                sha.AppendData(Encoding.UTF8.GetBytes($"{kv.Key}:{entry.DType}:{bytes.Length};"));
+                long absOffset = checked(header.DataBaseOffset + entry.DataOffsetStart);
+                ulong len = checked((ulong)entry.ByteLength);
+                var info = new GpuTensorInfo(kv.Key, MapDTypeBack(entry.DType), entry.Shape, len);
+                map[kv.Key] = (absOffset, len, info);
+                totalBytes += len;
+                sha.AppendData(Encoding.UTF8.GetBytes($"{kv.Key}:{entry.DType}:{len};"));
             }
-            return new CudaOffloadedSafeTensorsStore(ctx, Convert.ToHexString(sha.GetHashAndReset()), totalBytes, map);
+
+            long fileLength = new FileInfo(filePath).Length;
+            var mmf = System.IO.MemoryMappedFiles.MemoryMappedFile.CreateFromFile(
+                filePath, FileMode.Open, mapName: null, capacity: fileLength, System.IO.MemoryMappedFiles.MemoryMappedFileAccess.Read);
+            try
+            {
+                var view = mmf.CreateViewAccessor(0, fileLength, System.IO.MemoryMappedFiles.MemoryMappedFileAccess.Read);
+                return new CudaOffloadedSafeTensorsStore(ctx, mmf, view, Convert.ToHexString(sha.GetHashAndReset()), totalBytes, map);
+            }
+            catch
+            {
+                mmf.Dispose();
+                throw;
+            }
         }
 
-        public bool HasWeight(string name) => _hostTensors.ContainsKey(name);
+        public bool HasWeight(string name) => _mappedTensors.ContainsKey(name);
 
         public GpuTensorInfo GetTensorInfo(string name)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            return _hostTensors.TryGetValue(name, out (byte[] HostBytes, GpuTensorInfo Info) entry)
+            return _mappedTensors.TryGetValue(name, out (long FileOffset, ulong ByteLength, GpuTensorInfo Info) entry)
                 ? entry.Info
                 : throw new KeyNotFoundException($"Offloaded tensor '{name}' not found.");
         }
 
-        public IGpuBuffer GetWeight(string name)
+        private CudaGpuBuffer PrefetchTensorAsyncInternal(string name)
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
             if (_stagedGpu.TryGetValue(name, out CudaGpuBuffer? existing)) return existing;
-            if (!_hostTensors.TryGetValue(name, out (byte[] HostBytes, GpuTensorInfo Info) entry))
+            if (!_mappedTensors.TryGetValue(name, out (long FileOffset, ulong ByteLength, GpuTensorInfo Info) entry))
             {
                 throw new KeyNotFoundException($"Offloaded tensor '{name}' not found.");
             }
-            ulong len = (ulong)Math.Max(1, entry.HostBytes.Length);
+            ulong len = Math.Max(1UL, entry.ByteLength);
             Check(MxNativeMethods.BufAlloc(_ctx, MxMemPool.Weight, len, out IntPtr devBuf), $"OffloadStageAlloc({name})");
             var gpuBuf = new CudaGpuBuffer(_ctx, devBuf, len, GpuMemoryPool.Weight, ownsHandle: true);
             try
             {
-                if (entry.HostBytes.Length > 0)
+                if (entry.ByteLength > 0)
                 {
-                    Check(MxNativeMethods.CopySpanH2DAsync<byte>(_ctx, devBuf, entry.HostBytes), $"OffloadStageH2D({name})");
+                    Check(MxNativeMethods.CtxPrefetchFromMappedViewAsync(
+                        _ctx, devBuf, _view.SafeMemoryMappedViewHandle, entry.FileOffset, entry.ByteLength), $"OffloadPrefetchH2D({name})");
                 }
             }
             catch
@@ -332,19 +350,43 @@ public sealed partial class CudaGpuComputeService
             return gpuBuf;
         }
 
-        public int StagePrefixToGpu(string prefix)
+        public IGpuBuffer GetWeight(string name)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            bool alreadyStaged = _stagedGpu.ContainsKey(name);
+            CudaGpuBuffer buf = PrefetchTensorAsyncInternal(name);
+            if (!alreadyStaged)
+            {
+                Check(MxNativeMethods.CtxComputeWaitH2D(_ctx), $"OffloadComputeWait({name})");
+            }
+            return buf;
+        }
+
+        public int PrefetchPrefixAsync(string prefix)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             int count = 0;
-            foreach (string name in _hostTensors.Keys)
+            foreach (string name in _mappedTensors.Keys)
             {
                 if (name.StartsWith(prefix, StringComparison.Ordinal))
                 {
-                    _ = GetWeight(name);
+                    _ = PrefetchTensorAsyncInternal(name);
                     count++;
                 }
             }
-            if (count > 0) Check(MxNativeMethods.ContextSync(_ctx), $"OffloadStageSync({prefix})");
+            return count;
+        }
+
+        public void WaitPrefetchOnComputeStream()
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            Check(MxNativeMethods.CtxComputeWaitH2D(_ctx), "OffloadComputeWaitH2D");
+        }
+
+        public int StagePrefixToGpu(string prefix)
+        {
+            int count = PrefetchPrefixAsync(prefix);
+            if (count > 0) WaitPrefetchOnComputeStream();
             return count;
         }
 
@@ -356,7 +398,11 @@ public sealed partial class CudaGpuComputeService
             {
                 if (name.StartsWith(prefix, StringComparison.Ordinal)) toEvict.Add(name);
             }
-            if (toEvict.Count > 0) Check(MxNativeMethods.ContextSync(_ctx), $"OffloadEvictSync({prefix})");
+            if (toEvict.Count > 0)
+            {
+                Check(MxNativeMethods.CtxH2DWaitCompute(_ctx), $"OffloadEvictWait({prefix})");
+                Check(MxNativeMethods.ContextSync(_ctx), $"OffloadEvictDrain({prefix})");
+            }
             foreach (string name in toEvict)
             {
                 CudaGpuBuffer buf = _stagedGpu[name];
@@ -381,7 +427,8 @@ public sealed partial class CudaGpuComputeService
             if (_disposed) return;
             _disposed = true;
             EvictAll();
-            _hostTensors.Clear();
+            _view.Dispose();
+            _mmf.Dispose();
         }
     }
 

@@ -10,16 +10,33 @@ mx_status execute_ops_eager(mx_plan_t* plan) noexcept {
         mx_status st = MX_STATUS_OK;
         switch (op.kind) {
             case PlanOpKind::Gemm: {
+                if (op.gemm_fused_fp8_fallback) {
+                    st = mx::kernels::launch_fused_fp8_fp8_fallback_gemm(
+                        stream,
+                        op.gemm.a->ptr, nullptr,
+                        op.gemm.b->ptr, nullptr,
+                        op.gemm.c->ptr,
+                        op.gemm.m, op.gemm.n, op.gemm.k,
+                        op.gemm.dtype_a, op.gemm.dtype_b,
+                        op.gemm.alpha, op.gemm.beta);
+                    break;
+                }
+                if (op.gemm_b_fp8_dequant) {
+                    // Audit H04: true register-fused W8A16 FP8 GEMM (ZERO temp BF16 weight VRAM!)
+                    st = mx::kernels::launch_fused_w8a16_fp8_gemm(
+                        stream,
+                        op.gemm.a->ptr,
+                        op.gemm.b->ptr,
+                        nullptr,
+                        op.gemm.c->ptr,
+                        op.gemm.m, op.gemm.n, op.gemm.k,
+                        op.gemm.dtype_b, 0,
+                        op.gemm.alpha, op.gemm.beta);
+                    break;
+                }
                 const bool is_i8_gemm = (op.gemm.dtype_a == MX_DTYPE_I8 && op.gemm.dtype_b == MX_DTYPE_I8 && op.gemm.dtype_c == MX_DTYPE_I32);
                 const void* b_ptr = op.gemm.b->ptr;
-                if (op.gemm_b_fp8_dequant) {
-                    st = mx::kernels::launch_dequant_fp8_to_bf16(
-                        stream, op.gemm.dtype_b, op.gemm.b->ptr, nullptr, plan->conv_im2col_buf->ptr,
-                        op.gemm.n, op.gemm.k, 0);
-                    if (st != MX_STATUS_OK) break;
-                    b_ptr = plan->conv_im2col_buf->ptr;
-                }
-                nvtxRangePushA(is_i8_gemm ? "blas.gemm.cublaslt_int8" : (op.gemm_native_fp8_tc ? "blas.gemm.cublaslt_fp8_tc" : (op.gemm_b_fp8_dequant ? "blas.gemm.w8a16_fp8_bf16" : "blas.gemm.cublaslt")));
+                nvtxRangePushA(is_i8_gemm ? "blas.gemm.cublaslt_int8" : (op.gemm_native_fp8_tc ? "blas.gemm.cublaslt_fp8_tc" : "blas.gemm.cublaslt"));
                 const float alpha_f = op.gemm.alpha;
                 const float beta_f = op.gemm.beta;
                 const int32_t alpha_i = static_cast<int32_t>(op.gemm.alpha);
@@ -843,6 +860,19 @@ mx_status execute_ops_eager(mx_plan_t* plan) noexcept {
                     op.time_unshuffle_2x.w);
                 break;
             case PlanOpKind::Fp8Gemm: {
+                if (op.gemm_fused_fp8_fallback) {
+                    st = mx::kernels::launch_fused_fp8_fp8_fallback_gemm(
+                        stream,
+                        op.fp8_gemm.a->ptr,
+                        op.fp8_gemm.a_scale_f32 ? static_cast<const float*>(op.fp8_gemm.a_scale_f32->ptr) : nullptr,
+                        op.fp8_gemm.b->ptr,
+                        op.fp8_gemm.b_scale_f32 ? static_cast<const float*>(op.fp8_gemm.b_scale_f32->ptr) : nullptr,
+                        op.fp8_gemm.c->ptr,
+                        op.fp8_gemm.m, op.fp8_gemm.n, op.fp8_gemm.k,
+                        op.fp8_gemm.dtype_a, op.fp8_gemm.dtype_b,
+                        op.fp8_gemm.alpha, op.fp8_gemm.beta);
+                    break;
+                }
                 nvtxRangePushA("blas.gemm.cublaslt_fp8_tc");
                 const float alpha_f = op.fp8_gemm.alpha;
                 const float beta_f = op.fp8_gemm.beta;
@@ -865,6 +895,35 @@ mx_status execute_ops_eager(mx_plan_t* plan) noexcept {
                 }
                 break;
             }
+            case PlanOpKind::FusedW8A16Fp8Gemm:
+                st = mx::kernels::launch_fused_w8a16_fp8_gemm(
+                    stream,
+                    op.fused_w8a16_fp8.a_bf16->ptr,
+                    op.fused_w8a16_fp8.b_fp8->ptr,
+                    op.fused_w8a16_fp8.b_scale_f32 ? static_cast<const float*>(op.fused_w8a16_fp8.b_scale_f32->ptr) : nullptr,
+                    op.fused_w8a16_fp8.c_bf16->ptr,
+                    op.fused_w8a16_fp8.m,
+                    op.fused_w8a16_fp8.n,
+                    op.fused_w8a16_fp8.k,
+                    op.fused_w8a16_fp8.fp8_dtype,
+                    op.fused_w8a16_fp8.scale_mode,
+                    op.fused_w8a16_fp8.alpha,
+                    op.fused_w8a16_fp8.beta);
+                break;
+            case PlanOpKind::W4A16Gemm:
+                st = mx::kernels::launch_fused_w4a16_awq_gptq_gemm(
+                    stream,
+                    op.w4a16_gemm.a_bf16->ptr,
+                    op.w4a16_gemm.qweight_u32->ptr,
+                    op.w4a16_gemm.scales_bf16->ptr,
+                    op.w4a16_gemm.qzeros_u32 ? op.w4a16_gemm.qzeros_u32->ptr : nullptr,
+                    op.w4a16_gemm.c_bf16->ptr,
+                    op.w4a16_gemm.m,
+                    op.w4a16_gemm.n,
+                    op.w4a16_gemm.k,
+                    op.w4a16_gemm.group_size,
+                    op.w4a16_gemm.format);
+                break;
             case PlanOpKind::QuantFp8:
                 st = mx::kernels::launch_quant_bf16_to_fp8_e4m3(
                     stream,

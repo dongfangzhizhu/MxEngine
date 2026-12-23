@@ -7,6 +7,7 @@ using MxEngine.Nodes.Sdk;
 using MxEngine.Plugins;
 using MxEngine.Plugins.QwenImage;
 using MxEngine.Runtime;
+using MxEngine.Worker;
 using Xunit;
 using Xunit.Abstractions;
 
@@ -135,12 +136,14 @@ public sealed class QwenImage21EndToEndTests
         }
         ditSw.Stop();
 
-        // 3. Qwen-Image 2.1 64ch 16x VAE Decode -> 256x256 RGB
+        // 3. Qwen-Image 2.1 64ch 16x VAE Decode -> 256x256 RGB (via official SSOT plugin, Audit H05)
         float[] rgb;
         Stopwatch vaeSw = Stopwatch.StartNew();
-        using (var vae = QwenImage21VaeDecoderPlan.LoadAndCompile(ctx, vaePath, latH, latW, enableCudaGraph: true))
+        var gpu = new CudaGpuComputeService(ctx);
+        using (var vae = new QwenImage21PluginVaeHandle(gpu, vaePath))
         {
-            rgb = vae.DecodeRgb(sampledLatent);
+            var latPayload = new LatentPayload(new LatentFormatInfo("qwen_image_2.1", 64, 16, false), 1, latH, latW, sampledLatent);
+            rgb = vae.Decode(latPayload).DataNhwc;
         }
         vaeSw.Stop();
         totalSw.Stop();

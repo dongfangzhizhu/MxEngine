@@ -26,6 +26,7 @@ struct mx_buf_t {
     uint64_t size_bytes = 0;
     void* ptr = nullptr; // device ptr for WEIGHT/ACTIVATION, pinned host ptr for PINNED_STAGING
     bool is_view = false; // true for zero-copy slices created by mx_buf_slice (A-19)
+    bool is_ipc_import = false; // true for CUDA IPC imported device views (H02)
 };
 
 struct mx_ctx_t {
@@ -34,6 +35,14 @@ struct mx_ctx_t {
     int32_t compute_minor = 0;
     uint64_t vram_budget_bytes = 0;
     cudaStream_t compute_stream = nullptr;
+    cudaStream_t h2d_copy_stream = nullptr; // Dedicated async offload H2D stream (Audit H03)
+    cudaEvent_t h2d_done_event = nullptr;
+    cudaEvent_t compute_done_event = nullptr;
+    void* h2d_pinned_ring[2] = { nullptr, nullptr }; // Double-buffered non-pageable pinned ring slots (H03)
+    cudaEvent_t h2d_slot_events[2] = { nullptr, nullptr };
+    uint64_t h2d_ring_slot_bytes = 0;
+    uint32_t h2d_ring_cursor = 0;
+    std::mutex h2d_mutex;
     cublasLtHandle_t cublas_lt = nullptr;
 
     std::mutex alloc_mutex;
@@ -65,8 +74,30 @@ struct mx_ctx_t {
             cublasLtDestroy(cublas_lt);
             cublas_lt = nullptr;
         }
+        cudaSetDevice(device_index);
+        for (int i = 0; i < 2; ++i) {
+            if (h2d_slot_events[i] != nullptr) {
+                cudaEventDestroy(h2d_slot_events[i]);
+                h2d_slot_events[i] = nullptr;
+            }
+            if (h2d_pinned_ring[i] != nullptr) {
+                cudaFreeHost(h2d_pinned_ring[i]);
+                h2d_pinned_ring[i] = nullptr;
+            }
+        }
+        if (h2d_done_event != nullptr) {
+            cudaEventDestroy(h2d_done_event);
+            h2d_done_event = nullptr;
+        }
+        if (compute_done_event != nullptr) {
+            cudaEventDestroy(compute_done_event);
+            compute_done_event = nullptr;
+        }
+        if (h2d_copy_stream != nullptr) {
+            cudaStreamDestroy(h2d_copy_stream);
+            h2d_copy_stream = nullptr;
+        }
         if (compute_stream != nullptr) {
-            cudaSetDevice(device_index);
             cudaStreamDestroy(compute_stream);
             compute_stream = nullptr;
         }

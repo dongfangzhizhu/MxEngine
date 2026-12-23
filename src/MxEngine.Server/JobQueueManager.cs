@@ -9,7 +9,7 @@ using MxEngine.Platform;
 
 namespace MxEngine.Server;
 
-/// <summary>Security and resource-limit options for <c>MxEngine.Server</c> (Audit P1-05).</summary>
+/// <summary>Security and resource-limit options for <c>MxEngine.Server</c> (Audit P1-05, H07).</summary>
 public sealed class ServerSecurityOptions
 {
     /// <summary>Optional API key enforced via <c>Authorization: Bearer</c> or <c>X-API-Key</c> headers.</summary>
@@ -27,8 +27,26 @@ public sealed class ServerSecurityOptions
     /// <summary>Maximum number of tracked client IP buckets kept in memory (Audit D14).</summary>
     public int MaxTrackedRateLimitClients { get; init; } = 4096;
 
-    /// <summary>When true, uses the leftmost <c>X-Forwarded-For</c> client IP behind a trusted reverse proxy (Audit D14).</summary>
+    /// <summary>When true, honors <c>X-Forwarded-For</c> and <c>X-Forwarded-Proto</c> behind trusted reverse proxies (Audit D14, H07).</summary>
     public bool TrustProxyHeaders { get; init; }
+
+    /// <summary>Optional explicit allow-list of trusted reverse-proxy peer IPs (e.g. <c>127.0.0.1</c>, <c>::1</c>; Audit H07).</summary>
+    public IReadOnlySet<string>? TrustedProxies { get; init; }
+
+    /// <summary>
+    /// Controls the <c>; Secure</c> attribute on <c>mx_session</c> cookies:
+    /// <c>auto</c> (default: TLS or trusted proxy <c>X-Forwarded-Proto: https</c>), <c>always</c>, or <c>never</c> (Audit H07).
+    /// </summary>
+    public string CookieSecureMode { get; init; } = "auto";
+
+    /// <summary>
+    /// Optional HMAC-SHA256 signing secret for stateless <c>mx_session</c> cookies surviving server restarts (Audit H07).
+    /// When omitted, a persistent 32-byte key is automatically stored in <c>&lt;workflowsDir&gt;/.mx_session_secret</c>.
+    /// </summary>
+    public string? SessionSigningSecret { get; init; }
+
+    /// <summary>Per-IP maximum failed login attempts per minute on <c>POST /api/v1/auth/session</c> before HTTP 429 exponential backoff (Audit H07).</summary>
+    public int MaxAuthAttemptsPerMinute { get; init; } = 10;
 }
 
 /// <summary>
@@ -58,10 +76,24 @@ public sealed class ServerRateLimiter
     /// <summary>Gets the current number of tracked client IP buckets.</summary>
     public int TrackedClientCount => _buckets.Count;
 
-    /// <summary>Resolves the client IP address, optionally honoring <c>X-Forwarded-For</c> behind a trusted proxy (Audit D14).</summary>
-    public static string ResolveClientIp(string? remoteIp, string? xForwardedFor, bool trustProxyHeaders)
+    /// <summary>Returns whether <paramref name="remoteIp"/> is trusted to forward reverse-proxy headers (Audit H07).</summary>
+    public static bool IsTrustedProxy(string? remoteIp, ServerSecurityOptions security)
     {
-        if (trustProxyHeaders && !string.IsNullOrWhiteSpace(xForwardedFor))
+        ArgumentNullException.ThrowIfNull(security);
+        if (security.TrustedProxies is { Count: > 0 })
+        {
+            return !string.IsNullOrWhiteSpace(remoteIp) && security.TrustedProxies.Contains(remoteIp.Trim());
+        }
+        return security.TrustProxyHeaders;
+    }
+
+    /// <summary>Resolves the client IP address, honoring <c>X-Forwarded-For</c> only from trusted proxies (Audit D14, H07).</summary>
+    public static string ResolveClientIp(string? remoteIp, string? xForwardedFor, bool trustProxyHeaders, IReadOnlySet<string>? trustedProxies = null)
+    {
+        bool allowed = trustedProxies is { Count: > 0 }
+            ? (!string.IsNullOrWhiteSpace(remoteIp) && trustedProxies.Contains(remoteIp.Trim()))
+            : trustProxyHeaders;
+        if (allowed && !string.IsNullOrWhiteSpace(xForwardedFor))
         {
             int comma = xForwardedFor.IndexOf(',');
             string first = (comma >= 0 ? xForwardedFor[..comma] : xForwardedFor).Trim();
@@ -71,6 +103,99 @@ public sealed class ServerRateLimiter
             }
         }
         return string.IsNullOrWhiteSpace(remoteIp) ? "unknown" : remoteIp.Trim();
+    }
+
+    /// <summary>
+    /// Determines whether the <c>; Secure</c> cookie attribute must be attached, honoring <c>CookieSecureMode</c>,
+    /// native TLS (<c>IsSecureConnection</c>), and trusted reverse-proxy <c>X-Forwarded-Proto: https</c> (Audit H07).
+    /// </summary>
+    public static bool ShouldSetSecureCookie(bool isSecureConnection, string? remoteIp, string? xForwardedProto, ServerSecurityOptions security)
+    {
+        ArgumentNullException.ThrowIfNull(security);
+        if (string.Equals(security.CookieSecureMode, "always", StringComparison.OrdinalIgnoreCase)) return true;
+        if (string.Equals(security.CookieSecureMode, "never", StringComparison.OrdinalIgnoreCase)) return false;
+        if (isSecureConnection) return true;
+        if (IsTrustedProxy(remoteIp, security) && !string.IsNullOrWhiteSpace(xForwardedProto))
+        {
+            int comma = xForwardedProto.IndexOf(',');
+            string proto = (comma >= 0 ? xForwardedProto[..comma] : xForwardedProto).Trim();
+            if (string.Equals(proto, "https", StringComparison.OrdinalIgnoreCase)) return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Dedicated per-IP sliding-window brute-force limiter with exponential backoff for <c>POST /api/v1/auth/session</c> (Audit H07).
+    /// </summary>
+    public sealed class AuthBruteForceLimiter
+    {
+        private sealed class FailureState
+        {
+            public readonly Queue<long> WindowMs = new();
+            public int ConsecutiveFailures;
+            public long LockedUntilMs;
+        }
+
+        private readonly int _maxPerMinute;
+        private readonly ConcurrentDictionary<string, FailureState> _states = new(StringComparer.Ordinal);
+
+        /// <summary>Initializes an auth brute-force limiter.</summary>
+        public AuthBruteForceLimiter(int maxAttemptsPerMinute = 10)
+        {
+            _maxPerMinute = maxAttemptsPerMinute;
+        }
+
+        /// <summary>Checks whether <paramref name="clientIp"/> is currently allowed to attempt authentication.</summary>
+        public bool TryAllowAttempt(string clientIp, out int retryAfterSeconds)
+        {
+            retryAfterSeconds = 0;
+            if (_maxPerMinute <= 0) return true;
+            long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            if (!_states.TryGetValue(clientIp, out FailureState? state)) return true;
+            lock (state)
+            {
+                if (state.LockedUntilMs > nowMs)
+                {
+                    retryAfterSeconds = Math.Max(1, (int)Math.Ceiling((state.LockedUntilMs - nowMs) / 1000.0));
+                    return false;
+                }
+                long cutoff = nowMs - 60_000L;
+                while (state.WindowMs.Count > 0 && state.WindowMs.Peek() < cutoff) state.WindowMs.Dequeue();
+                if (state.WindowMs.Count >= _maxPerMinute)
+                {
+                    long oldest = state.WindowMs.Peek();
+                    retryAfterSeconds = Math.Max(1, (int)Math.Ceiling((oldest + 60_000L - nowMs) / 1000.0));
+                    return false;
+                }
+                return true;
+            }
+        }
+
+        /// <summary>Records a failed login attempt and computes exponential backoff lockout if thresholds are exceeded.</summary>
+        public int RecordFailure(string clientIp)
+        {
+            if (_maxPerMinute <= 0) return 0;
+            long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            FailureState state = _states.GetOrAdd(clientIp, static _ => new FailureState());
+            lock (state)
+            {
+                long cutoff = nowMs - 60_000L;
+                while (state.WindowMs.Count > 0 && state.WindowMs.Peek() < cutoff) state.WindowMs.Dequeue();
+                state.WindowMs.Enqueue(nowMs);
+                state.ConsecutiveFailures++;
+                if (state.WindowMs.Count >= _maxPerMinute)
+                {
+                    int shift = Math.Min(8, Math.Max(0, state.ConsecutiveFailures - _maxPerMinute));
+                    int backoffSec = Math.Min(300, 2 << shift);
+                    state.LockedUntilMs = Math.Max(state.LockedUntilMs, nowMs + backoffSec * 1000L);
+                    return backoffSec;
+                }
+                return 0;
+            }
+        }
+
+        /// <summary>Resets failure tracking after a valid authentication.</summary>
+        public void RecordSuccess(string clientIp) => _states.TryRemove(clientIp, out _);
     }
 
     /// <summary>Returns <c>true</c> if the request from <paramref name="clientKey"/> is allowed.</summary>

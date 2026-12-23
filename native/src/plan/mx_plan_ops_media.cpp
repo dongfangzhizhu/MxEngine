@@ -518,6 +518,36 @@ MX_API mx_status mx_plan_add_vae_res_shortcut(mx_plan plan, const mx_vae_res_sho
     return MX_STATUS_OK;
 }
 
+MX_API mx_status mx_plan_add_fused_w8a16_fp8_gemm(mx_plan plan, const mx_fused_w8a16_fp8_gemm_desc* desc) {
+    mx_status st = validate_plan_add(plan, desc, "mx_fused_w8a16_fp8_gemm_desc abi mismatch");
+    if (st != MX_STATUS_OK) return st;
+    if (!desc->a_bf16 || !desc->b_fp8 || !desc->c_bf16 || desc->m <= 0 || desc->n <= 0 || desc->k <= 0 ||
+        (desc->fp8_dtype != MX_DTYPE_FP8_E4M3 && desc->fp8_dtype != MX_DTYPE_FP8_E5M2) ||
+        desc->scale_mode < 0 || desc->scale_mode > 3 || (desc->scale_mode > 0 && !desc->b_scale_f32))
+        return MX_ERR_INVALID_ARGUMENT;
+    CompiledPlanOp op{};
+    op.kind = PlanOpKind::FusedW8A16Fp8Gemm;
+    op.segment_id = desc->segment_id;
+    op.fused_w8a16_fp8 = *desc;
+    plan->ops.push_back(op);
+    return MX_STATUS_OK;
+}
+
+MX_API mx_status mx_plan_add_w4a16_gemm(mx_plan plan, const mx_w4a16_gemm_desc* desc) {
+    mx_status st = validate_plan_add(plan, desc, "mx_w4a16_gemm_desc abi mismatch");
+    if (st != MX_STATUS_OK) return st;
+    if (!desc->a_bf16 || !desc->qweight_u32 || !desc->scales_bf16 || !desc->c_bf16 ||
+        desc->m <= 0 || desc->n <= 0 || desc->k <= 0 || (desc->k % 8) != 0 ||
+        desc->group_size <= 0 || (desc->format != 0 && desc->format != 1))
+        return MX_ERR_INVALID_ARGUMENT;
+    CompiledPlanOp op{};
+    op.kind = PlanOpKind::W4A16Gemm;
+    op.segment_id = desc->segment_id;
+    op.w4a16_gemm = *desc;
+    plan->ops.push_back(op);
+    return MX_STATUS_OK;
+}
+
 MX_API mx_status mx_sampler_linear_combine_f32(
     mx_ctx ctx,
     mx_buf dst_f32,

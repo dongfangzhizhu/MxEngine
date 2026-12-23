@@ -65,7 +65,8 @@ public static partial class PluginLoader
     }
 
     /// <summary>
-    /// Verifies a Base64 plugin signature against an ECDSA (P-256/P-384) or RSA-PSS (SHA-256) SubjectPublicKeyInfo PEM.
+    /// Verifies a Base64 plugin or license signature against an Ed25519 (RFC-8032 SPKI PEM or <c>ed25519:&lt;b64&gt;</c>),
+    /// ECDSA (P-256/P-384), or RSA-PSS (SHA-256) SubjectPublicKeyInfo PEM (Audit H08).
     /// </summary>
     public static bool VerifyPluginSignature(string payload, string base64Signature, string publicKeyPem)
     {
@@ -87,6 +88,11 @@ public static partial class PluginLoader
         }
 
         byte[] data = Encoding.UTF8.GetBytes(payload);
+        if (Ed25519Crypto.TryParsePublicKey(publicKeyPem, out byte[] ed25519Pub))
+        {
+            return Ed25519Crypto.Verify(ed25519Pub, data, sigBytes);
+        }
+
         try
         {
             using var ecdsa = ECDsa.Create();

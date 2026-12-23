@@ -45,31 +45,33 @@ MX_API mx_status mx_plan_compile(mx_plan plan, int32_t enable_cuda_graph) {
         (plan->ctx->compute_major > 8) || (plan->ctx->compute_major == 8 && plan->ctx->compute_minor >= 9);
     for (auto& op : plan->ops) {
         if (op.kind == PlanOpKind::Fp8Gemm) {
-            has_gemm = true;
             op.gemm_native_fp8_tc = supports_native_fp8_tc &&
                                     (op.fp8_gemm.m % 16 == 0) &&
                                     (op.fp8_gemm.n % 16 == 0) &&
                                     (op.fp8_gemm.k % 16 == 0);
-            if (!op.gemm_native_fp8_tc) {
-                mx::detail::set_last_error("mx_plan_add_fp8_gemm requires sm_89+ (Ada/Hopper) and M,N,K multiples of 16 for native FP8 Tensor Cores");
-                return MX_ERR_UNSUPPORTED;
+            if (op.gemm_native_fp8_tc) {
+                has_gemm = true;
+            } else {
+                // Audit H04: seamless multi-tier auto-dispatch to fused register-level FP8 kernel on <sm_89 or unaligned shapes (zero crash!)
+                op.gemm_fused_fp8_fallback = true;
             }
         } else if (op.kind == PlanOpKind::Gemm) {
-            has_gemm = true;
             const bool a_is_fp8 = (op.gemm.dtype_a == MX_DTYPE_FP8_E4M3 || op.gemm.dtype_a == MX_DTYPE_FP8_E5M2);
             const bool b_is_fp8 = (op.gemm.dtype_b == MX_DTYPE_FP8_E4M3 || op.gemm.dtype_b == MX_DTYPE_FP8_E5M2);
             if (a_is_fp8 && b_is_fp8) {
-                if (!supports_native_fp8_tc || op.gemm.trans_a != 0 || op.gemm.trans_b == 0 ||
-                    (op.gemm.m % 16 != 0) || (op.gemm.n % 16 != 0) || (op.gemm.k % 16 != 0)) {
-                    mx::detail::set_last_error("FP8xFP8 GEMM requires sm_89+, trans_a=0, trans_b=1, and M,N,K multiples of 16");
-                    return MX_ERR_UNSUPPORTED;
+                if (supports_native_fp8_tc && op.gemm.trans_a == 0 && op.gemm.trans_b != 0 &&
+                    (op.gemm.m % 16 == 0) && (op.gemm.n % 16 == 0) && (op.gemm.k % 16 == 0)) {
+                    op.gemm_native_fp8_tc = true;
+                    has_gemm = true;
+                } else {
+                    op.gemm_fused_fp8_fallback = true;
                 }
-                op.gemm_native_fp8_tc = true;
-            } else if (b_is_fp8) {
-                // Mixed-precision W8A16 (BF16 activations x FP8 weights): dequant weight into reusable BF16 scratch
+            } else if (b_is_fp8 && op.gemm.dtype_a == MX_DTYPE_BF16 && op.gemm.dtype_c == MX_DTYPE_BF16 &&
+                       op.gemm.trans_a == 0 && op.gemm.trans_b != 0) {
+                // Audit H04: Mixed-precision W8A16 (BF16 x FP8) routes directly to register-fused W8A16 kernel — ZERO temporary BF16 weight VRAM!
                 op.gemm_b_fp8_dequant = true;
-                const uint64_t needed = static_cast<uint64_t>(op.gemm.n) * static_cast<uint64_t>(op.gemm.k) * 2ULL;
-                if (needed > max_im2col_bytes) max_im2col_bytes = needed;
+            } else {
+                has_gemm = true;
             }
         } else if (op.kind == PlanOpKind::Conv2d && op.conv2d.ksize > 0 && op.conv2d.pad >= 0) {
             has_gemm = true;
@@ -314,6 +316,9 @@ MX_API mx_status mx_plan_compile(mx_plan plan, int32_t enable_cuda_graph) {
             continue;
         }
         if (op.kind == PlanOpKind::Fp8Gemm) {
+            if (op.gemm_fused_fp8_fallback) {
+                continue; // Routed cleanly to fused register-level FP8 kernel (zero cuBLASLt descriptor needed)
+            }
             // Native Ada/Hopper FP8 Tensor Core GEMM (CUDA_R_8F_E4M3 / CUDA_R_8F_E5M2, zero BF16 dequant, Audit G02)
             cudaDataType_t dt_a{}, dt_b{}, dt_c{};
             if (!map_cuda_dtype(op.fp8_gemm.dtype_a, &dt_a) ||
@@ -365,14 +370,18 @@ MX_API mx_status mx_plan_compile(mx_plan plan, int32_t enable_cuda_graph) {
                 plan->ctx->cublas_lt, op.op_desc, op.layout_b, op.layout_a, op.layout_c, op.layout_c, pref, 1, &heur, &returned);
             cublasLtMatmulPreferenceDestroy(pref);
             if (cst != CUBLAS_STATUS_SUCCESS || returned == 0) {
-                mx::detail::set_last_error("cuBLASLt found no native FP8 Tensor Core algorithm for given shape/dtype");
-                return MX_ERR_UNSUPPORTED;
+                // Audit H04: cuBLASLt heuristic unavailable for this shape -> fall back cleanly to fused FP8 kernel
+                op.destroy();
+                op.gemm_native_fp8_tc = false;
+                op.gemm_fused_fp8_fallback = true;
+                continue;
             }
             op.algo = heur.algo;
             op.has_algo = true;
             continue;
         }
         if (op.kind != PlanOpKind::Gemm) continue;
+        if (op.gemm_b_fp8_dequant || op.gemm_fused_fp8_fallback) continue; // Routed directly to fused register-level FP8 kernel (H04)
 
         cudaDataType_t dt_a{}, dt_b{}, dt_c{};
         const int32_t eff_dt_b = op.gemm_b_fp8_dequant ? MX_DTYPE_BF16 : op.gemm.dtype_b;

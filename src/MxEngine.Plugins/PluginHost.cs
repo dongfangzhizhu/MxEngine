@@ -180,7 +180,8 @@ public sealed class PluginHost : IDisposable
                 {
                     if (isolateOutOfProcess)
                     {
-                        // Audit G01, G08: Production out-of-process OS sandbox! Never loads untrusted DLLs into host PID.
+                        // Audit G01, G08, H02: Production out-of-process OS sandbox! Never loads untrusted DLLs into host PID,
+                        // AND registers ALL nodes, custom portTypes, comfyMappings, and remote IModelFamilyProvider proxies!
                         string workerExe = options?.SandboxWorkerExecutable
                             ?? throw new InvalidOperationException("PluginLoadOptions.SandboxWorkerExecutable is required when IsolatePluginsOutOfProcess is enabled.");
                         IsolatedPluginProcess proc = IsolatedPluginProcess.Start(
@@ -189,8 +190,8 @@ public sealed class PluginHost : IDisposable
                             pluginDir,
                             options.SandboxForwardArgs);
                         isolated.Add(proc);
-                        IReadOnlyList<SandboxedNodeDescriptor> descriptors = proc.ListNodeDescriptors();
-                        foreach (SandboxedNodeDescriptor desc in descriptors)
+                        SandboxedPluginCapabilities caps = proc.ListCapabilities();
+                        foreach (SandboxedNodeDescriptor desc in caps.Nodes)
                         {
                             if (nodeFactories.ContainsKey(desc.TypeId))
                             {
@@ -200,6 +201,18 @@ public sealed class PluginHost : IDisposable
                             SandboxedNodeDescriptor captured = desc;
                             nodeFactories[desc.TypeId] = () => proc.CreateProxyNode(captured);
                             nodeOwners[desc.TypeId] = proc.PluginId;
+                        }
+                        foreach (string portType in caps.PortTypes)
+                        {
+                            if (portTypeSet.Add(portType)) portTypes.Add(portType);
+                        }
+                        foreach ((string mapKey, ComfyNodeMapping mapping) in caps.ComfyMappings)
+                        {
+                            comfyMappings.TryAdd(mapKey, mapping);
+                        }
+                        foreach (SandboxedModelProviderDescriptor mp in caps.ModelProviders)
+                        {
+                            modelFamilyProviders.Add(proc.CreateModelFamilyProxy(mp));
                         }
                         continue;
                     }

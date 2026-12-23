@@ -1,3 +1,5 @@
+using System.Collections.Concurrent;
+using System.IO.MemoryMappedFiles;
 using System.Runtime.InteropServices;
 using System.Text.Json.Nodes;
 using MxEngine.Nodes.Sdk;
@@ -5,17 +7,20 @@ using MxEngine.Nodes.Sdk;
 namespace MxEngine.Plugins;
 
 /// <summary>
-/// Full-fidelity binary payload codec for out-of-process plugin sandbox IPC (Audit G01).
+/// Full-fidelity shared-memory binary payload codec for out-of-process plugin sandbox IPC (Audit G01, H02).
 /// Preserves exact floating-point / BF16 tensor bytes for <see cref="LatentPayload"/>,
 /// <see cref="ImagePayload"/>, <see cref="AudioPayload"/>, <see cref="ConditioningPayload"/>,
-/// and opaque GPU handles across OS process boundaries without truncating or calling <c>ToString()</c>.
-/// Large payloads (&gt; 32 KiB) transfer via temporary binary files in <c>Path.GetTempPath()/mxengine_ipc</c>
-/// rather than bloated JSON text.
+/// and opaque GPU handles across OS process boundaries without truncating, calling <c>ToString()</c>,
+/// or writing temporary disk files to <c>/tmp</c>.
+/// Large payloads (&gt; 32 KiB) transfer via OS RAM-backed shared memory (named kernel section on Windows,
+/// <c>/dev/shm</c> POSIX tmpfs on Linux) with automatic lease cleanup.
 /// </summary>
 public static class SandboxPayloadCodec
 {
     private const int InlineBytesThreshold = 32 * 1024;
-    private static readonly string s_ipcBlobDir = Path.Combine(Path.GetTempPath(), "mxengine_ipc");
+    private const int MaxActiveOutboundShm = 64;
+    private static readonly ConcurrentQueue<(string Name, MemoryMappedFile Mmf)> s_outboundShm = new();
+    private static readonly ConcurrentDictionary<string, MemoryMappedFile> s_outboundMap = new(StringComparer.Ordinal);
 
     /// <summary>Serializes a node input/output value into a lossless JSON + binary-blob descriptor.</summary>
     public static JsonNode? SerializeValue(
@@ -216,6 +221,15 @@ public static class SandboxPayloadCodec
         }
     }
 
+    /// <summary>Releases any named shared-memory sections retained from outbound RPC requests.</summary>
+    public static void ReleaseOutboundSharedMemory(string shmName)
+    {
+        if (s_outboundMap.TryRemove(shmName, out MemoryMappedFile? mmf))
+        {
+            mmf.Dispose();
+        }
+    }
+
     private static JsonObject EncodeBytes(ReadOnlySpan<byte> bytes)
     {
         if (bytes.Length <= InlineBytesThreshold)
@@ -226,16 +240,50 @@ public static class SandboxPayloadCodec
                 ["b64"] = Convert.ToBase64String(bytes),
             };
         }
-        Directory.CreateDirectory(s_ipcBlobDir);
-        string blobPath = Path.Combine(s_ipcBlobDir, $"{Guid.NewGuid():N}.bin");
-        using (FileStream fs = new(blobPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+
+        // Audit H02: Zero-disk RAM-backed shared memory transport!
+        string id = $"mx_shm_{Guid.NewGuid():N}";
+        if (OperatingSystem.IsWindows())
         {
-            fs.Write(bytes);
+            string mapName = $"Local\\{id}";
+            MemoryMappedFile mmf = MemoryMappedFile.CreateNew(mapName, bytes.Length, MemoryMappedFileAccess.ReadWrite);
+            using (MemoryMappedViewStream stream = mmf.CreateViewStream(0, bytes.Length, MemoryMappedFileAccess.Write))
+            {
+                stream.Write(bytes);
+                stream.Flush();
+            }
+            s_outboundMap[mapName] = mmf;
+            s_outboundShm.Enqueue((mapName, mmf));
+            while (s_outboundShm.Count > MaxActiveOutboundShm && s_outboundShm.TryDequeue(out (string Name, MemoryMappedFile Old) evicted))
+            {
+                if (s_outboundMap.TryRemove(evicted.Name, out MemoryMappedFile? toDispose))
+                {
+                    toDispose.Dispose();
+                }
+            }
+            return new JsonObject
+            {
+                ["mode"] = "shm_win",
+                ["name"] = mapName,
+                ["length"] = bytes.Length,
+            };
+        }
+
+        // POSIX RAM-backed /dev/shm tmpfs (zero disk I/O!)
+        string shmDir = Directory.Exists("/dev/shm") ? "/dev/shm" : Path.GetTempPath();
+        string shmPath = Path.Combine(shmDir, $"{id}.shm");
+        using (var fs = new FileStream(shmPath, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.ReadWrite))
+        {
+            fs.SetLength(bytes.Length);
+            using MemoryMappedFile mmf = MemoryMappedFile.CreateFromFile(fs, null, bytes.Length, MemoryMappedFileAccess.ReadWrite, HandleInheritability.None, leaveOpen: false);
+            using MemoryMappedViewStream view = mmf.CreateViewStream(0, bytes.Length, MemoryMappedFileAccess.Write);
+            view.Write(bytes);
+            view.Flush();
         }
         return new JsonObject
         {
-            ["mode"] = "file",
-            ["path"] = blobPath,
+            ["mode"] = "shm_posix",
+            ["path"] = shmPath,
             ["length"] = bytes.Length,
         };
     }
@@ -244,13 +292,32 @@ public static class SandboxPayloadCodec
     {
         if (desc is null) return [];
         string mode = desc["mode"]?.GetValue<string>() ?? "b64";
-        if (string.Equals(mode, "file", StringComparison.Ordinal))
+        if (string.Equals(mode, "shm_win", StringComparison.Ordinal) && OperatingSystem.IsWindows())
+        {
+            string name = desc["name"]?.GetValue<string>()
+                ?? throw new InvalidDataException("Shared-memory IPC descriptor missing name.");
+            int len = desc["length"]?.GetValue<int>() ?? 0;
+            if (len <= 0) return [];
+            using MemoryMappedFile mmf = MemoryMappedFile.OpenExisting(name, MemoryMappedFileRights.Read);
+            using MemoryMappedViewStream view = mmf.CreateViewStream(0, len, MemoryMappedFileAccess.Read);
+            byte[] buf = new byte[len];
+            view.ReadExactly(buf);
+            return buf;
+        }
+        if (string.Equals(mode, "shm_posix", StringComparison.Ordinal))
         {
             string path = desc["path"]?.GetValue<string>()
-                ?? throw new InvalidDataException("Binary IPC descriptor missing file path.");
+                ?? throw new InvalidDataException("POSIX shared-memory IPC descriptor missing path.");
+            int len = desc["length"]?.GetValue<int>() ?? 0;
             try
             {
-                return File.ReadAllBytes(path);
+                if (len <= 0) return [];
+                using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                using MemoryMappedFile mmf = MemoryMappedFile.CreateFromFile(fs, null, len, MemoryMappedFileAccess.Read, HandleInheritability.None, leaveOpen: false);
+                using MemoryMappedViewStream view = mmf.CreateViewStream(0, len, MemoryMappedFileAccess.Read);
+                byte[] buf = new byte[len];
+                view.ReadExactly(buf);
+                return buf;
             }
             finally
             {
