@@ -119,7 +119,17 @@ public interface IGpuWeightStore : IDisposable
 }
 
 /// <summary>
-/// Multi-GPU collective communication group (NCCL on Linux, CUDA Peer-to-Peer <c>cudaMemcpyPeerAsync</c> fallback; Audit H03).
+/// Opaque, zero-host-block GPU stream synchronization event (<c>cudaEvent_t</c>, Audit J03).
+/// Used to enforce strict cross-stream and cross-device ordering between compute streams and <see cref="IGpuCommGroup"/> streams.
+/// </summary>
+public interface IGpuEvent : IDisposable
+{
+    /// <summary>Gets the CUDA device ordinal where this event was created.</summary>
+    int DeviceIndex { get; }
+}
+
+/// <summary>
+/// Multi-GPU collective communication group (NCCL on Linux, CUDA Peer-to-Peer <c>cudaMemcpyPeerAsync</c> fallback; Audit H03, J03).
 /// Enables real Pipeline Parallel, Tensor Parallel, and multi-GPU CFG parallel execution from SDK-only plugins.
 /// </summary>
 public interface IGpuCommGroup : IDisposable
@@ -135,6 +145,12 @@ public interface IGpuCommGroup : IDisposable
 
     /// <summary>Performs in-place FP32 sum AllReduce across all participating rank buffers.</summary>
     void AllReduceF32(IReadOnlyList<IGpuBuffer> rankBuffers, long count);
+
+    /// <summary>Records an event on <paramref name="rank"/>'s communication stream without blocking the host (Audit J03).</summary>
+    void RecordEvent(int rank, IGpuEvent gpuEvent);
+
+    /// <summary>Makes <paramref name="rank"/>'s communication stream wait on <paramref name="gpuEvent"/> without blocking the host (Audit J03).</summary>
+    void WaitEvent(int rank, IGpuEvent gpuEvent);
 }
 
 /// <summary>
@@ -292,6 +308,9 @@ public interface IGpuWeightPatch : IDisposable
 
     /// <summary>Gets the number of adapted linear layers.</summary>
     int LayerCount { get; }
+
+    /// <summary>Gets all adapted base linear layer keys contained in this LoRA patch (Audit J02).</summary>
+    IReadOnlyCollection<string> LayerKeys { get; }
 
     /// <summary>Returns whether this patch adapts <paramref name="baseLinearKey"/>.</summary>
     bool HasLayer(string baseLinearKey);
@@ -609,6 +628,12 @@ public interface IGpuComputeService
 
     /// <summary>Synchronizes the active GPU compute stream.</summary>
     void Sync();
+
+    /// <summary>Creates and records a zero-host-block GPU event on this compute service's active stream (Audit J03).</summary>
+    IGpuEvent RecordEvent() => throw new NotSupportedException("GPU stream events are not supported by this compute host.");
+
+    /// <summary>Makes this compute service's active stream wait on <paramref name="gpuEvent"/> without blocking the host (Audit J03).</summary>
+    void WaitEvent(IGpuEvent gpuEvent) => throw new NotSupportedException("GPU stream events are not supported by this compute host.");
 
     /// <summary>Loads a <c>.safetensors</c> checkpoint directly into GPU weight memory.</summary>
     IGpuWeightStore LoadSafeTensors(string filePath, Func<string, bool>? tensorFilter = null);

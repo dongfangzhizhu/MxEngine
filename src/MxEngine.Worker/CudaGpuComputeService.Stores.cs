@@ -186,6 +186,7 @@ public sealed partial class CudaGpuComputeService
         public float Strength => Inner.Strength;
         public int MaxRank => Inner.MaxRank;
         public int LayerCount => Inner.LayerCount;
+        public IReadOnlyCollection<string> LayerKeys => Inner.LayerKeys;
         public bool HasLayer(string baseLinearKey) => Inner.TryGetLayer(baseLinearKey, out _);
         public void Dispose() => Inner.Dispose();
     }

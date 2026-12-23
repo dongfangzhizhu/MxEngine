@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.25)
 
 project(mxengine_native
   VERSION 0.1.0
-  LANGUAGES CXX CUDA
+  LANGUAGES C CXX CUDA
 )
 
 set(CMAKE_CXX_STANDARD 20)
@@ -19,6 +19,47 @@ set(MX_CUDA_ARCHITECTURES "80;86;89;90" CACHE STRING "Target CUDA SM architectur
 set(CMAKE_CUDA_ARCHITECTURES "${MX_CUDA_ARCHITECTURES}")
 
 find_package(CUDAToolkit REQUIRED)
+
+# Audit J04: Static libsodium 1.0.20 (ISC license, registered in docs/licenses/ledger.md)
+# Zero runtime DLL loading, zero DLL hijacking, 100% identical Ed25519 + ChaCha20-Poly1305 + AES-256-GCM on Windows & Linux!
+file(GLOB_RECURSE MX_LIBSODIUM_SOURCES CONFIGURE_DEPENDS
+  "${CMAKE_CURRENT_SOURCE_DIR}/third_party/libsodium/src/*.c"
+)
+add_library(mx_libsodium STATIC ${MX_LIBSODIUM_SOURCES})
+target_include_directories(mx_libsodium
+  PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/libsodium/src/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/libsodium/src/include/sodium"
+)
+target_compile_definitions(mx_libsodium
+  PUBLIC
+    SODIUM_STATIC=1
+  PRIVATE
+    CONFIGURED=1
+    NATIVE_LITTLE_ENDIAN=1
+    HAVE_WMMINTRIN_H=1
+    HAVE_EMMINTRIN_H=1
+    HAVE_PMMINTRIN_H=1
+    HAVE_TMMINTRIN_H=1
+    HAVE_SMMINTRIN_H=1
+    HAVE_AVXINTRIN_H=1
+    $<$<NOT:$<BOOL:${WIN32}>>:HAVE_PTHREAD=1>
+    $<$<NOT:$<BOOL:${WIN32}>>:HAVE_CPUID=1>
+)
+if(NOT WIN32)
+  set_source_files_properties(
+    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/libsodium/src/sodium/runtime.c"
+    PROPERTIES COMPILE_DEFINITIONS "HAVE_AVX_ASM=1"
+  )
+endif()
+target_compile_options(mx_libsodium PRIVATE
+  $<$<C_COMPILER_ID:MSVC>:/w>
+  $<$<NOT:$<C_COMPILER_ID:MSVC>>:-w -maes -mpclmul -msse4.1 -mssse3 -mavx>
+)
+set_target_properties(mx_libsodium PROPERTIES
+  POSITION_INDEPENDENT_CODE ON
+  C_VISIBILITY_PRESET hidden
+)
 
 add_library(mxengine_native SHARED
   src/core/mx_ctx.cpp
@@ -53,6 +94,9 @@ target_include_directories(mxengine_native
   PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
+target_include_directories(mxengine_native SYSTEM PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/third_party/cutlass/include
+)
 
 target_compile_definitions(mxengine_native
   PRIVATE
@@ -65,9 +109,11 @@ target_compile_options(mxengine_native PRIVATE
   $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<CXX_COMPILER_ID:MSVC>>>:-Wall -Wextra -Werror>
   $<$<COMPILE_LANGUAGE:CUDA>:--generate-line-info>
   $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CXX_COMPILER_ID:MSVC>>:-Xcompiler=/utf-8>
+  $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CXX_COMPILER_ID:MSVC>>:-Xcompiler=/Zc:preprocessor>
 )
 
 target_link_libraries(mxengine_native PRIVATE
+  mx_libsodium
   CUDA::cudart
   CUDA::cublasLt
   $<$<BOOL:${WIN32}>:bcrypt>

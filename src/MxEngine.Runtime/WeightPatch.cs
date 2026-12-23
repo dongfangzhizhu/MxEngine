@@ -44,6 +44,9 @@ public sealed class WeightPatch : IDisposable
     /// <summary>Gets the number of adapted linear layers.</summary>
     public int LayerCount => _entries.Count;
 
+    /// <summary>Gets all adapted base linear layer keys contained in this LoRA patch (Audit J02).</summary>
+    public IReadOnlyCollection<string> LayerKeys => _entries.Keys;
+
     private WeightPatch(
         MxContextHandle ctx,
         string fingerprint,

@@ -122,6 +122,15 @@ public sealed partial class CudaGpuComputeService
 
         public void CopyD2D(IGpuBuffer dst, IGpuBuffer src, ulong sizeBytes) => _copyD2D(dst, src, sizeBytes);
         public void Sync() => _sync();
+        public IGpuEvent RecordEvent()
+        {
+            Check(MxNativeMethods.EventCreate(_ctx, out IntPtr h), "EventCreate");
+            var ev = new CudaGpuEvent(_ctx, h, _deviceIndex);
+            try { Check(MxNativeMethods.CtxRecordEvent(_ctx, h), "CtxRecordEvent"); return ev; }
+            catch { ev.Dispose(); throw; }
+        }
+        public void WaitEvent(IGpuEvent gpuEvent) =>
+            Check(MxNativeMethods.CtxWaitEvent(_ctx, UnwrapEvent(gpuEvent).NativeHandle), "CtxWaitEvent");
         public IGpuWeightStore LoadSafeTensors(string filePath, Func<string, bool>? tensorFilter = null) => _loadSafeTensors(filePath, tensorFilter);
         public IGpuWeightStore LoadGguf(string filePath, Func<string, bool>? tensorFilter = null) => _loadGguf(filePath, tensorFilter);
         public IGpuOffloadableWeightStore LoadSafeTensorsOffloaded(string filePath, Func<string, bool>? tensorFilter = null) => _loadOffloaded(filePath, tensorFilter);

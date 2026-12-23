@@ -1,0 +1,180 @@
+{
+  "schema_version": 1,
+  "name": "z_image_dit_block",
+  "symbolic_dims": {
+    "seq": 256,
+    "hidden": 3840,
+    "qkv_dim": 11520,
+    "num_heads": 30,
+    "head_dim": 128,
+    "ffn_dim": 10240,
+    "modulated": 1,
+    "adaln_convrot": 0,
+    "qkv_convrot": 1,
+    "out_convrot": 1,
+    "w1_convrot": 1,
+    "w3_convrot": 1,
+    "w2_convrot": 1,
+    "seg": 0
+  },
+  "buffers": [],
+  "inputs": ["x", "ada_in", "rope_cos_sin"],
+  "outputs": ["x"],
+  "ops": [
+    {
+      "op": "convrot_linear",
+      "when": "adaln_convrot",
+      "segment": "seg",
+      "args": { "x": "ada_in", "y": "ada_out", "act_i8": "act_i8", "act_scale": "act_scale", "gemm_i32": "gemm_i32" },
+      "attrs": { "prefix": "{p}.adaLN_modulation.0", "rows": 1, "in_dim": 256, "out_dim": 15360, "has_bias": true }
+    },
+    {
+      "op": "gemm",
+      "when": "adaln_dense",
+      "segment": "seg",
+      "args": { "a": "ada_in", "b": "w:{p}.adaLN_modulation.0.weight", "c": "ada_out" },
+      "attrs": { "m": 1, "n": 15360, "k": 256 }
+    },
+    {
+      "op": "add_bias",
+      "when": "adaln_dense",
+      "segment": "seg",
+      "args": { "x": "ada_out", "bias": "w:{p}.adaLN_modulation.0.bias", "y": "ada_out" },
+      "attrs": { "rows": 1, "cols": 15360 }
+    },
+    {
+      "op": "tanh",
+      "when": "modulated",
+      "segment": "seg",
+      "args": { "x": "gate_msa", "y": "gate_msa" },
+      "attrs": { "count": "hidden" }
+    },
+    {
+      "op": "tanh",
+      "when": "modulated",
+      "segment": "seg",
+      "args": { "x": "gate_mlp", "y": "gate_mlp" },
+      "attrs": { "count": "hidden" }
+    },
+    {
+      "op": "rmsnorm",
+      "when": "modulated",
+      "segment": "seg",
+      "args": { "x": "x", "weight": "w:{p}.attention_norm1.weight", "y": "norm", "shift": "zero_shift", "scale": "scale_msa" },
+      "attrs": { "rows": "seq", "dim": "hidden", "eps": 1e-5 }
+    },
+    {
+      "op": "rmsnorm",
+      "when": "!modulated",
+      "segment": "seg",
+      "args": { "x": "x", "weight": "w:{p}.attention_norm1.weight", "y": "norm" },
+      "attrs": { "rows": "seq", "dim": "hidden", "eps": 1e-5 }
+    },
+    {
+      "op": "convrot_linear",
+      "when": "qkv_convrot",
+      "segment": "seg",
+      "args": { "x": "norm", "y": "qkv", "act_i8": "act_i8", "act_scale": "act_scale", "gemm_i32": "gemm_i32" },
+      "attrs": { "prefix": "{p}.attention.qkv", "rows": "seq", "in_dim": "hidden", "out_dim": "qkv_dim", "has_bias": false }
+    },
+    {
+      "op": "gemm",
+      "when": "!qkv_convrot",
+      "segment": "seg",
+      "args": { "a": "norm", "b": "w:{p}.attention.qkv.weight", "c": "qkv" },
+      "attrs": { "m": "seq", "n": "qkv_dim", "k": "hidden" }
+    },
+    { "op": "lora_bypass", "when": "has_lora", "segment": "seg", "args": { "x": "norm", "y": "qkv", "mid": "lora_mid" }, "attrs": { "key": "{p}.attention.qkv", "rows": "seq" } },
+    { "op": "split_qkv", "segment": "seg", "args": { "qkv": "qkv", "q": "q", "k": "k", "v": "v" }, "attrs": { "rows": "seq", "dim": "hidden" } },
+    { "op": "lora_bypass", "when": "has_lora", "segment": "seg", "args": { "x": "norm", "y": "q", "mid": "lora_mid" }, "attrs": { "key": "{p}.attention.to_q", "rows": "seq" } },
+    { "op": "lora_bypass", "when": "has_lora", "segment": "seg", "args": { "x": "norm", "y": "k", "mid": "lora_mid" }, "attrs": { "key": "{p}.attention.to_k", "rows": "seq" } },
+    { "op": "lora_bypass", "when": "has_lora", "segment": "seg", "args": { "x": "norm", "y": "v", "mid": "lora_mid" }, "attrs": { "key": "{p}.attention.to_v", "rows": "seq" } },
+    { "op": "rmsnorm", "segment": "seg", "args": { "x": "q", "weight": "w:{p}.attention.q_norm.weight", "y": "q" }, "attrs": { "rows": "seq * num_heads", "dim": "head_dim", "eps": 1e-5 } },
+    { "op": "rmsnorm", "segment": "seg", "args": { "x": "k", "weight": "w:{p}.attention.k_norm.weight", "y": "k" }, "attrs": { "rows": "seq * num_heads", "dim": "head_dim", "eps": 1e-5 } },
+    { "op": "rope_interleaved", "segment": "seg", "args": { "x": "q", "cos_sin": "rope_cos_sin", "y": "q" }, "attrs": { "seq": "seq", "num_heads": "num_heads", "head_dim": "head_dim" } },
+    { "op": "rope_interleaved", "segment": "seg", "args": { "x": "k", "cos_sin": "rope_cos_sin", "y": "k" }, "attrs": { "seq": "seq", "num_heads": "num_heads", "head_dim": "head_dim" } },
+    { "op": "sdpa", "segment": "seg", "args": { "q": "q", "k": "k", "v": "v", "y": "attn_out" }, "attrs": { "seq": "seq", "num_heads": "num_heads", "head_dim": "head_dim" } },
+    {
+      "op": "convrot_linear",
+      "when": "out_convrot",
+      "segment": "seg",
+      "args": { "x": "attn_out", "y": "proj", "act_i8": "act_i8", "act_scale": "act_scale", "gemm_i32": "gemm_i32" },
+      "attrs": { "prefix": "{p}.attention.out", "rows": "seq", "in_dim": "hidden", "out_dim": "hidden", "has_bias": false }
+    },
+    {
+      "op": "gemm",
+      "when": "!out_convrot",
+      "segment": "seg",
+      "args": { "a": "attn_out", "b": "w:{p}.attention.out.weight", "c": "proj" },
+      "attrs": { "m": "seq", "n": "hidden", "k": "hidden" }
+    },
+    { "op": "lora_bypass", "when": "has_lora", "segment": "seg", "args": { "x": "attn_out", "y": "proj", "mid": "lora_mid" }, "attrs": { "key": "{p}.attention.out", "rows": "seq" } },
+    { "op": "lora_bypass", "when": "has_lora", "segment": "seg", "args": { "x": "attn_out", "y": "proj", "mid": "lora_mid" }, "attrs": { "key": "{p}.attention.to_out.0", "rows": "seq" } },
+    { "op": "rmsnorm", "segment": "seg", "args": { "x": "proj", "weight": "w:{p}.attention_norm2.weight", "y": "post_norm" }, "attrs": { "rows": "seq", "dim": "hidden", "eps": 1e-5 } },
+    { "op": "residual_gate", "when": "modulated", "segment": "seg", "args": { "x": "x", "residual": "post_norm", "gate": "gate_msa", "y": "x" }, "attrs": { "rows": "seq", "dim": "hidden" } },
+    { "op": "residual", "when": "!modulated", "segment": "seg", "args": { "a": "x", "b": "post_norm", "y": "x" }, "attrs": { "count": "seq * hidden" } },
+    {
+      "op": "rmsnorm",
+      "when": "modulated",
+      "segment": "seg",
+      "args": { "x": "x", "weight": "w:{p}.ffn_norm1.weight", "y": "norm", "shift": "zero_shift", "scale": "scale_mlp" },
+      "attrs": { "rows": "seq", "dim": "hidden", "eps": 1e-5 }
+    },
+    {
+      "op": "rmsnorm",
+      "when": "!modulated",
+      "segment": "seg",
+      "args": { "x": "x", "weight": "w:{p}.ffn_norm1.weight", "y": "norm" },
+      "attrs": { "rows": "seq", "dim": "hidden", "eps": 1e-5 }
+    },
+    {
+      "op": "convrot_linear",
+      "when": "w1_convrot",
+      "segment": "seg",
+      "args": { "x": "norm", "y": "ffn_w1", "act_i8": "act_i8", "act_scale": "act_scale", "gemm_i32": "gemm_i32" },
+      "attrs": { "prefix": "{p}.feed_forward.w1", "rows": "seq", "in_dim": "hidden", "out_dim": "ffn_dim", "has_bias": false }
+    },
+    {
+      "op": "gemm",
+      "when": "!w1_convrot",
+      "segment": "seg",
+      "args": { "a": "norm", "b": "w:{p}.feed_forward.w1.weight", "c": "ffn_w1" },
+      "attrs": { "m": "seq", "n": "ffn_dim", "k": "hidden" }
+    },
+    { "op": "lora_bypass", "when": "has_lora", "segment": "seg", "args": { "x": "norm", "y": "ffn_w1", "mid": "lora_mid" }, "attrs": { "key": "{p}.feed_forward.w1", "rows": "seq" } },
+    {
+      "op": "convrot_linear",
+      "when": "w3_convrot",
+      "segment": "seg",
+      "args": { "x": "norm", "y": "ffn_w3", "act_i8": "act_i8", "act_scale": "act_scale", "gemm_i32": "gemm_i32" },
+      "attrs": { "prefix": "{p}.feed_forward.w3", "rows": "seq", "in_dim": "hidden", "out_dim": "ffn_dim", "has_bias": false }
+    },
+    {
+      "op": "gemm",
+      "when": "!w3_convrot",
+      "segment": "seg",
+      "args": { "a": "norm", "b": "w:{p}.feed_forward.w3.weight", "c": "ffn_w3" },
+      "attrs": { "m": "seq", "n": "ffn_dim", "k": "hidden" }
+    },
+    { "op": "lora_bypass", "when": "has_lora", "segment": "seg", "args": { "x": "norm", "y": "ffn_w3", "mid": "lora_mid" }, "attrs": { "key": "{p}.feed_forward.w3", "rows": "seq" } },
+    { "op": "swiglu", "segment": "seg", "args": { "gate": "ffn_w1", "up": "ffn_w3", "y": "ffn_swiglu" }, "attrs": { "count": "seq * ffn_dim" } },
+    {
+      "op": "convrot_linear",
+      "when": "w2_convrot",
+      "segment": "seg",
+      "args": { "x": "ffn_swiglu", "y": "proj", "act_i8": "act_i8", "act_scale": "act_scale", "gemm_i32": "gemm_i32" },
+      "attrs": { "prefix": "{p}.feed_forward.w2", "rows": "seq", "in_dim": "ffn_dim", "out_dim": "hidden", "has_bias": false }
+    },
+    {
+      "op": "gemm",
+      "when": "!w2_convrot",
+      "segment": "seg",
+      "args": { "a": "ffn_swiglu", "b": "w:{p}.feed_forward.w2.weight", "c": "proj" },
+      "attrs": { "m": "seq", "n": "hidden", "k": "ffn_dim" }
+    },
+    { "op": "lora_bypass", "when": "has_lora", "segment": "seg", "args": { "x": "ffn_swiglu", "y": "proj", "mid": "lora_mid" }, "attrs": { "key": "{p}.feed_forward.w2", "rows": "seq" } },
+    { "op": "rmsnorm", "segment": "seg", "args": { "x": "proj", "weight": "w:{p}.ffn_norm2.weight", "y": "post_norm" }, "attrs": { "rows": "seq", "dim": "hidden", "eps": 1e-5 } },
+    { "op": "residual_gate", "when": "modulated", "segment": "seg", "args": { "x": "x", "residual": "post_norm", "gate": "gate_mlp", "y": "x" }, "attrs": { "rows": "seq", "dim": "hidden" } },
+    { "op": "residual", "when": "!modulated", "segment": "seg", "args": { "a": "x", "b": "post_norm", "y": "x" }, "attrs": { "count": "seq * hidden" } }
+  ]
+}

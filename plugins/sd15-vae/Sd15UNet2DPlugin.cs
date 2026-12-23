@@ -1,3 +1,5 @@
+using System.Reflection;
+using System.Text;
 using MxEngine.Nodes.Sdk;
 
 namespace MxEngine.Plugins.Sd15Vae;
@@ -129,9 +131,12 @@ public sealed class Sd15UNet2DHandle : ISampleableModelHandle, ILoraCapableModel
     private readonly Dictionary<string, IGpuBuffer> _bf16Weights;
     private float[]? _timeLin1W, _timeLin1B, _timeLin2W, _timeLin2B;
     private readonly IGpuWeightPatch? _loraPatch;
+    private readonly string? _loraPath;
+    private readonly float _loraStrength;
     private readonly BoundedLruGpuCache<(int H, int W, int CtxLen), CompiledUNetPipeline> _pipelineCache = new(capacity: 2);
     private readonly BoundedLruGpuCache<string, Sd15UNet2DHandle> _loraOverlays = new(capacity: 4);
     private Sd15UNet2DHandle? _peerNegHandle;
+    private string? _peerNegLoraKey;
     private bool _disposed;
 
     /// <summary>Creates a standalone SD 1.5 UNet2D diffusion model handle.</summary>
@@ -151,7 +156,9 @@ public sealed class Sd15UNet2DHandle : ISampleableModelHandle, ILoraCapableModel
         Dictionary<string, IGpuBuffer> sharedF32,
         Dictionary<string, IGpuBuffer> sharedBf16,
         float[]? t1w, float[]? t1b, float[]? t2w, float[]? t2b,
-        IGpuWeightPatch loraPatch)
+        IGpuWeightPatch loraPatch,
+        string loraPath,
+        float loraStrength)
     {
         _gpu = gpu;
         _filePath = filePath;
@@ -161,6 +168,8 @@ public sealed class Sd15UNet2DHandle : ISampleableModelHandle, ILoraCapableModel
         _bf16Weights = sharedBf16;
         _timeLin1W = t1w; _timeLin1B = t1b; _timeLin2W = t2w; _timeLin2B = t2b;
         _loraPatch = loraPatch;
+        _loraPath = loraPath;
+        _loraStrength = loraStrength;
     }
 
     /// <inheritdoc />
@@ -186,7 +195,7 @@ public sealed class Sd15UNet2DHandle : ISampleableModelHandle, ILoraCapableModel
             EnsureWeights();
             IGpuWeightPatch patch = _gpu.LoadLoraPatch(loraPath, strength);
             return new Sd15UNet2DHandle(_gpu, _filePath, _rawWeights!, _f32Weights, _bf16Weights,
-                _timeLin1W, _timeLin1B, _timeLin2W, _timeLin2B, patch);
+                _timeLin1W, _timeLin1B, _timeLin2W, _timeLin2B, patch, loraPath, strength);
         });
     }
 
@@ -330,6 +339,7 @@ public sealed class Sd15UNet2DHandle : ISampleableModelHandle, ILoraCapableModel
         LastSampleUsedMultiGpuCfg = useDualGpuCfg;
 
         IGpuCommGroup? comm = null;
+        IGpuComputeService? peerGpu = null;
         CompiledUNetPipeline? peerPipe = null;
         IGpuBuffer? dGpu0Uncond = null;
         IGpuBuffer? dPeerOut = null;
@@ -343,15 +353,25 @@ public sealed class Sd15UNet2DHandle : ISampleableModelHandle, ILoraCapableModel
                 dGpu0Uncond = _gpu.Alloc(GpuMemoryPool.Activation, (ulong)latElems * sizeof(float));
                 if (devices.Count >= 2)
                 {
-                    IGpuComputeService peerGpu = _gpu.CreateForDevice(devices[1].DeviceIndex);
-                    _peerNegHandle ??= new Sd15UNet2DHandle(peerGpu, _filePath);
+                    peerGpu = _gpu.CreateForDevice(devices[1].DeviceIndex);
+                    string desiredLoraKey = _loraPath is not null ? $"{Path.GetFullPath(_loraPath)}|{_loraStrength:R}" : string.Empty;
+                    if (_peerNegHandle is null || !string.Equals(_peerNegLoraKey, desiredLoraKey, StringComparison.Ordinal))
+                    {
+                        _peerNegHandle?.Dispose();
+                        var peerBase = new Sd15UNet2DHandle(peerGpu, _filePath);
+                        // Audit J03: mirror active LoRA patch onto GPU 1 so both CFG branches stay 100% symmetric!
+                        _peerNegHandle = _loraPath is not null
+                            ? (Sd15UNet2DHandle)peerBase.ApplyLora(_loraPath, _loraStrength)
+                            : peerBase;
+                        _peerNegLoraKey = desiredLoraKey;
+                    }
                     _peerNegHandle.EnsureWeights();
                     peerPipe = _peerNegHandle._pipelineCache.GetOrAdd((latH, latW, ctxLen), k => _peerNegHandle.CompilePipeline(k.H, k.W, k.CtxLen));
                     dPeerOut = peerPipe.DLatOut;
                 }
                 else
                 {
-                    // Single-GPU verification path (MXENGINE_TEST_MULTIGPU_SIM=1): exercises real CreateCommGroup + CopyPeerAsync!
+                    // Single-GPU cross-stream verification path: exercises real CreateCommGroup + CUDA Events + CopyPeerAsync!
                     dPeerOut = pipe.DLatOut;
                 }
             }
@@ -395,20 +415,31 @@ public sealed class Sd15UNet2DHandle : ISampleableModelHandle, ILoraCapableModel
                     float[] eps;
                     if (useDualGpuCfg && comm is not null && dGpu0Uncond is not null && dPeerOut is not null)
                     {
-                        if (peerPipe is not null)
+                        if (peerPipe is not null && peerGpu is not null)
                         {
-                            // True dual-GPU concurrent execution: GPU 0 Positive || GPU 1 Negative -> P2P DMA CopyPeerAsync!
+                            // Audit J03: True dual-GPU concurrent execution with explicit CUDA Event cross-stream sync!
                             Task posTask = Task.Run(() => pipe.Forward(x, timeEmbSilu, posCtx, epsCond), cancellationToken);
                             Task negTask = Task.Run(() => peerPipe.ForwardOnDevice(x, timeEmbSilu, negCtx), cancellationToken);
                             Task.WaitAll([posTask, negTask], cancellationToken);
+
+                            using IGpuEvent evNegDone = peerGpu.RecordEvent();
+                            comm.WaitEvent(rank: 0, evNegDone);
                             comm.CopyPeerAsync(dstRank: 0, dGpu0Uncond, srcRank: 1, dPeerOut, (ulong)latElems * sizeof(float));
+                            using IGpuEvent evGatherDone = _gpu.RecordEvent();
+                            comm.RecordEvent(rank: 0, evGatherDone);
+                            _gpu.WaitEvent(evGatherDone);
                             _gpu.CopyD2H<float>(epsUncond, dGpu0Uncond);
                         }
                         else
                         {
                             pipe.Forward(x, timeEmbSilu, posCtx, epsCond);
                             pipe.ForwardOnDevice(x, timeEmbSilu, negCtx);
+                            using IGpuEvent evNegDone = _gpu.RecordEvent();
+                            comm.WaitEvent(rank: 0, evNegDone);
                             comm.CopyPeerAsync(dstRank: 0, dGpu0Uncond, srcRank: 0, dPeerOut, (ulong)latElems * sizeof(float));
+                            using IGpuEvent evGatherDone = _gpu.RecordEvent();
+                            comm.RecordEvent(rank: 0, evGatherDone);
+                            _gpu.WaitEvent(evGatherDone);
                             _gpu.CopyD2H<float>(epsUncond, dGpu0Uncond);
                         }
                         eps = epsCond;
@@ -592,16 +623,6 @@ public sealed class Sd15UNet2DHandle : ISampleableModelHandle, ILoraCapableModel
                 ? AllocBf16(Math.Max(maxHw, ctxLen) * (long)_loraPatch.MaxRank)
                 : null;
 
-            void MaybeLora(IGpuPlanBuilder targetPb, string linearPrefix, IGpuBuffer xBuf, IGpuBuffer yBuf, int rows, int seg)
-            {
-                if (_loraPatch is null || dLoraMid is null) return;
-                string? matchedKey = Sd15CheckpointKeyMapper.ResolveLoraKey(_loraPatch, linearPrefix);
-                if (matchedKey is not null)
-                {
-                    targetPb.AddLoraLinearBypass(_loraPatch, matchedKey, xBuf, yBuf, dLoraMid, rows, seg);
-                }
-            }
-
             // 12 skip-connection buffers (LIFO stack)
             IGpuBuffer[] skips =
             [
@@ -623,6 +644,13 @@ public sealed class Sd15UNet2DHandle : ISampleableModelHandle, ILoraCapableModel
             IGpuPlanBuilder? curPb = _gpu.CreatePlanBuilder();
             int segCounter = 0;
 
+            // Audit J01: load embedded declarative MxGraph v1 subgraphs for ResBlock & SpatialTransformer
+            MxGraphDocument resBlockGraph = LoadEmbeddedGraph("MxEngine.Plugins.Sd15Vae.graphs.sd15_resblock.mxgraph.json");
+            MxGraphDocument stGraph = LoadEmbeddedGraph("MxEngine.Plugins.Sd15Vae.graphs.sd15_spatial_transformer.mxgraph.json");
+            var allWeights = new Dictionary<string, IGpuBuffer>(_f32Weights.Count + _bf16Weights.Count, StringComparer.Ordinal);
+            foreach (KeyValuePair<string, IGpuBuffer> kv in _f32Weights) allWeights[kv.Key] = kv.Value;
+            foreach (KeyValuePair<string, IGpuBuffer> kv in _bf16Weights) allWeights[kv.Key] = kv.Value;
+
             void FlushPlan()
             {
                 if (curPb is null) return;
@@ -640,28 +668,18 @@ public sealed class Sd15UNet2DHandle : ISampleableModelHandle, ILoraCapableModel
             void ResBlock(IGpuBuffer xIn, string p, int ci, int co, int h, int w)
             {
                 segCounter++;
-                int hw = h * w;
-                IGpuPlanBuilder pb = Pb();
-                pb.AddGroupNorm(xIn, _f32Weights[$"{p}.norm1.weight"], _f32Weights[$"{p}.norm1.bias"], dTmp1, ci, h, w, numGroups: 32, applySilu: true, eps: 1e-5f, segmentId: segCounter);
-                pb.AddConv2d(dTmp1, _f32Weights[$"{p}.conv1.weight"], _f32Weights[$"{p}.conv1.bias"], dTmp2, ci, co, h, w, 3, 1, segCounter);
-
-                // Broadcast time_emb_proj(t_emb_silu) across all HW pixels on GPU
-                pb.AddGemm(dTimeEmb, _f32Weights[$"{p}.time_emb_proj.weight"], dTimeProj, 1, co, TimeEmbDim, GpuDType.F32, GpuDType.F32, GpuDType.F32, transA: false, transB: true, alpha: 1.0f, beta: 0.0f, segmentId: segCounter);
-                pb.AddResidual(dTimeProj, _f32Weights[$"{p}.time_emb_proj.bias"], dTimeProj, co, segCounter, GpuDType.F32);
-                pb.AddGemm(dTimeProj, dOnes, dTmp2, co, hw, 1, GpuDType.F32, GpuDType.F32, GpuDType.F32, transA: false, transB: false, alpha: 1.0f, beta: 1.0f, segmentId: segCounter);
-
-                pb.AddGroupNorm(dTmp2, _f32Weights[$"{p}.norm2.weight"], _f32Weights[$"{p}.norm2.bias"], dTmp1, co, h, w, numGroups: 32, applySilu: true, eps: 1e-5f, segmentId: segCounter);
-                pb.AddConv2d(dTmp1, _f32Weights[$"{p}.conv2.weight"], _f32Weights[$"{p}.conv2.bias"], dTmp2, co, co, h, w, 3, 1, segCounter);
-
-                if (ci != co)
+                var bufs = new Dictionary<string, IGpuBuffer>(StringComparer.Ordinal)
                 {
-                    pb.AddConv2d(xIn, _f32Weights[$"{p}.conv_shortcut.weight"], _f32Weights[$"{p}.conv_shortcut.bias"], dShort, ci, co, h, w, 1, 0, segCounter);
-                    pb.AddResidual(dShort, dTmp2, dCur, (long)co * hw, segCounter, GpuDType.F32);
-                }
-                else
+                    ["x_in"] = xIn, ["time_emb"] = dTimeEmb, ["time_proj"] = dTimeProj, ["ones"] = dOnes,
+                    ["tmp1"] = dTmp1, ["tmp2"] = dTmp2, ["short"] = dShort, ["cur"] = dCur,
+                };
+                var dims = new Dictionary<string, int>(StringComparer.Ordinal)
                 {
-                    pb.AddResidual(xIn, dTmp2, dCur, (long)co * hw, segCounter, GpuDType.F32);
-                }
+                    ["ci"] = ci, ["co"] = co, ["h"] = h, ["w"] = w, ["hw"] = h * w,
+                    ["time_emb_dim"] = TimeEmbDim, ["has_shortcut"] = ci != co ? 1 : 0, ["seg"] = segCounter,
+                };
+                MxGraphPlanCompiler.EmitIntoBuilder(Pb(), resBlockGraph, bufs, weightOverrides: allWeights,
+                    symbolicDimOverrides: dims, stringTemplates: new Dictionary<string, string>(StringComparer.Ordinal) { ["p"] = p });
             }
 
             void SpatialTransformer(string p, int c, int h, int w)
@@ -682,55 +700,27 @@ public sealed class Sd15UNet2DHandle : ISampleableModelHandle, ILoraCapableModel
                 long tokElems = (long)hw * c;
                 stepsList.Add(PipelineStage.FromCast(dHwF32, dHwBf16, tokElems));
 
-                // 3. Transformer block: Self-Attn + Cross-Attn (CLIP 77x768) + GEGLU FFN + transpose-cast BF16 [HW, C] -> FP32 [C, HW] + proj_out + residual
+                // 3. Emit FULL SpatialTransformer (Self-Attn + Cross-Attn + GEGLU + Kohya/Diffusers LoRA + proj_out) via Declarative MxGraph v1!
                 segCounter++;
-                pb = Pb();
-                // Self-Attention (attn1) + optional LoRA bypass (Diffusers & Kohya lora_unet_*)
-                pb.AddLayerNorm(dHwBf16, dNormBf16, hw, c, eps: 1e-5f, weight: _bf16Weights[$"{tb}.norm1.weight"], bias: _bf16Weights[$"{tb}.norm1.bias"], segmentId: segCounter);
-                pb.AddGemm(dNormBf16, _bf16Weights[$"{tb}.attn1.to_q.weight"], dQ, hw, c, c, segmentId: segCounter);
-                MaybeLora(pb, $"{tb}.attn1.to_q", dNormBf16, dQ, hw, segCounter);
-                pb.AddGemm(dNormBf16, _bf16Weights[$"{tb}.attn1.to_k.weight"], dK, hw, c, c, segmentId: segCounter);
-                MaybeLora(pb, $"{tb}.attn1.to_k", dNormBf16, dK, hw, segCounter);
-                pb.AddGemm(dNormBf16, _bf16Weights[$"{tb}.attn1.to_v.weight"], dV, hw, c, c, segmentId: segCounter);
-                MaybeLora(pb, $"{tb}.attn1.to_v", dNormBf16, dV, hw, segCounter);
-                pb.AddSdpa(dQ, dK, dV, dAttnOut, hw, NumHeads, headDim, segCounter);
-                pb.AddGemm(dAttnOut, _bf16Weights[$"{tb}.attn1.to_out.0.weight"], dProjBf16, hw, c, c, segmentId: segCounter);
-                MaybeLora(pb, $"{tb}.attn1.to_out.0", dAttnOut, dProjBf16, hw, segCounter);
-                pb.AddAddBias(dProjBf16, _bf16Weights[$"{tb}.attn1.to_out.0.bias"], dProjBf16, hw, c, segCounter);
-                pb.AddResidual(dHwBf16, dProjBf16, dHwBf16, tokElems, segCounter);
-
-                // Cross-Attention (attn2: Q from image [hw, c], K/V from CLIP [ctxLen, 768]) + optional LoRA bypass
-                pb.AddLayerNorm(dHwBf16, dNormBf16, hw, c, eps: 1e-5f, weight: _bf16Weights[$"{tb}.norm2.weight"], bias: _bf16Weights[$"{tb}.norm2.bias"], segmentId: segCounter);
-                pb.AddGemm(dNormBf16, _bf16Weights[$"{tb}.attn2.to_q.weight"], dQ, hw, c, c, segmentId: segCounter);
-                MaybeLora(pb, $"{tb}.attn2.to_q", dNormBf16, dQ, hw, segCounter);
-                pb.AddGemm(dContext, _bf16Weights[$"{tb}.attn2.to_k.weight"], dK, ctxLen, c, ContextDim, segmentId: segCounter);
-                MaybeLora(pb, $"{tb}.attn2.to_k", dContext, dK, ctxLen, segCounter);
-                pb.AddGemm(dContext, _bf16Weights[$"{tb}.attn2.to_v.weight"], dV, ctxLen, c, ContextDim, segmentId: segCounter);
-                MaybeLora(pb, $"{tb}.attn2.to_v", dContext, dV, ctxLen, segCounter);
-                pb.AddCrossAttn(dQ, dK, dV, dAttnOut, hw, ctxLen, NumHeads, headDim, 1.0f / MathF.Sqrt(headDim), segmentId: segCounter);
-                pb.AddGemm(dAttnOut, _bf16Weights[$"{tb}.attn2.to_out.0.weight"], dProjBf16, hw, c, c, segmentId: segCounter);
-                MaybeLora(pb, $"{tb}.attn2.to_out.0", dAttnOut, dProjBf16, hw, segCounter);
-                pb.AddAddBias(dProjBf16, _bf16Weights[$"{tb}.attn2.to_out.0.bias"], dProjBf16, hw, c, segCounter);
-                pb.AddResidual(dHwBf16, dProjBf16, dHwBf16, tokElems, segCounter);
-
-                // GEGLU Feed-Forward + optional LoRA bypass
-                int ffDim = 4 * c;
-                pb.AddLayerNorm(dHwBf16, dNormBf16, hw, c, eps: 1e-5f, weight: _bf16Weights[$"{tb}.norm3.weight"], bias: _bf16Weights[$"{tb}.norm3.bias"], segmentId: segCounter);
-                pb.AddGemm(dNormBf16, _bf16Weights[$"{tb}.ff.net.0.proj.weight"], dFfProj, hw, 2 * ffDim, c, segmentId: segCounter);
-                MaybeLora(pb, $"{tb}.ff.net.0.proj", dNormBf16, dFfProj, hw, segCounter);
-                pb.AddAddBias(dFfProj, _bf16Weights[$"{tb}.ff.net.0.proj.bias"], dFfProj, hw, 2 * ffDim, segCounter);
-                pb.AddCopySubmatrix(dFfProj, dFfVal, hw, ffDim, 2 * ffDim, 0, 0, segCounter);
-                pb.AddCopySubmatrix(dFfProj, dFfGate, hw, ffDim, 2 * ffDim, 0, ffDim, segCounter);
-                pb.AddGegluPair(dFfGate, dFfVal, dFfMid, (long)hw * ffDim, segCounter); // gelu(gate) * val
-                pb.AddGemm(dFfMid, _bf16Weights[$"{tb}.ff.net.2.weight"], dProjBf16, hw, c, ffDim, segmentId: segCounter);
-                MaybeLora(pb, $"{tb}.ff.net.2", dFfMid, dProjBf16, hw, segCounter);
-                pb.AddAddBias(dProjBf16, _bf16Weights[$"{tb}.ff.net.2.bias"], dProjBf16, hw, c, segCounter);
-                pb.AddResidual(dHwBf16, dProjBf16, dHwBf16, tokElems, segCounter);
-
-                // Transpose + BF16->F32 cast: I_bf16[C, C] @ X_bf16[HW, C]^T = Out_f32[C, HW] via cuBLASLt!
-                pb.AddGemm(eyeBf16[c], dHwBf16, dTmp1, c, hw, c, GpuDType.Bf16, GpuDType.Bf16, GpuDType.F32, transA: false, transB: true, alpha: 1.0f, beta: 0.0f, segmentId: segCounter);
-                pb.AddConv2d(dTmp1, _f32Weights[$"{p}.proj_out.weight"], _f32Weights[$"{p}.proj_out.bias"], dTmp2, c, c, h, w, 1, 0, segCounter);
-                pb.AddResidual(dCur, dTmp2, dCur, tokElems, segCounter, GpuDType.F32);
+                var bufs = new Dictionary<string, IGpuBuffer>(StringComparer.Ordinal)
+                {
+                    ["hw_bf16"] = dHwBf16, ["norm_bf16"] = dNormBf16, ["q"] = dQ, ["k"] = dK, ["v"] = dV,
+                    ["attn_out"] = dAttnOut, ["proj_bf16"] = dProjBf16, ["context"] = dContext,
+                    ["ff_proj"] = dFfProj, ["ff_val"] = dFfVal, ["ff_gate"] = dFfGate, ["ff_mid"] = dFfMid,
+                    ["eye_bf16"] = eyeBf16[c], ["tmp1"] = dTmp1, ["tmp2"] = dTmp2, ["cur"] = dCur,
+                };
+                if (dLoraMid is not null) bufs["lora_mid"] = dLoraMid;
+                var dims = new Dictionary<string, int>(StringComparer.Ordinal)
+                {
+                    ["c"] = c, ["h"] = h, ["w"] = w, ["hw"] = hw, ["tok_elems"] = checked((int)tokElems),
+                    ["ctx_len"] = ctxLen, ["ctx_dim"] = ContextDim, ["num_heads"] = NumHeads, ["head_dim"] = headDim,
+                    ["ff_dim"] = 4 * c, ["ff_dim2"] = 8 * c, ["seg"] = segCounter,
+                };
+                MxGraphPlanCompiler.EmitIntoBuilder(Pb(), stGraph, bufs, weightOverrides: allWeights,
+                    symbolicDimOverrides: dims,
+                    stringTemplates: new Dictionary<string, string>(StringComparer.Ordinal) { ["p"] = p, ["tb"] = tb },
+                    loraPatch: _loraPatch,
+                    loraKeyResolver: Sd15CheckpointKeyMapper.ResolveLoraKey);
             }
 
             void SaveSkip(int idx, int c, int h, int w) =>
@@ -835,6 +825,15 @@ public sealed class Sd15UNet2DHandle : ISampleableModelHandle, ILoraCapableModel
             foreach (IGpuBuffer b in owned) b.Dispose();
             throw;
         }
+    }
+
+    private static MxGraphDocument LoadEmbeddedGraph(string resourceName)
+    {
+        Assembly asm = typeof(Sd15UNet2DHandle).Assembly;
+        using Stream stream = asm.GetManifestResourceStream(resourceName)
+            ?? throw new FileNotFoundException($"Embedded MxGraph resource '{resourceName}' not found.");
+        using var reader = new StreamReader(stream, Encoding.UTF8);
+        return MxGraphDocument.Parse(reader.ReadToEnd());
     }
 
     private static float[] ReadAsF32(IGpuComputeService gpu, IGpuBuffer raw, GpuTensorInfo info)

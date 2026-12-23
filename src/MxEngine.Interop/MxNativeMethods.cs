@@ -1321,6 +1321,48 @@ public static partial class MxNativeMethods
     /// <summary>Executes a compiled Plan on the context stream (zero allocations on hot path).</summary>
     public static MxStatus PlanRun(MxPlanHandle plan) => NativePlanRun(plan);
 
+    [LibraryImport(LibraryName, EntryPoint = "mx_event_create")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativeEventCreate(MxContextHandle context, out IntPtr ev);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_event_destroy")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativeEventDestroy(MxContextHandle context, IntPtr ev);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_ctx_record_event")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativeCtxRecordEvent(MxContextHandle context, IntPtr ev);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_ctx_wait_event")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativeCtxWaitEvent(MxContextHandle context, IntPtr ev);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_comm_record_event")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativeCommRecordEvent(MxCommHandle comm, int rank, IntPtr ev);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_comm_wait_event")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativeCommWaitEvent(MxCommHandle comm, int rank, IntPtr ev);
+
+    /// <summary>Creates a lightweight zero-timing GPU CUDA event on <paramref name="context"/> (Audit J03).</summary>
+    public static MxStatus EventCreate(MxContextHandle context, out IntPtr ev) => NativeEventCreate(context, out ev);
+
+    /// <summary>Destroys a GPU CUDA event created on <paramref name="context"/> (Audit J03).</summary>
+    public static MxStatus EventDestroy(MxContextHandle context, IntPtr ev) => NativeEventDestroy(context, ev);
+
+    /// <summary>Records <paramref name="ev"/> on <paramref name="context"/>'s compute stream without host blocking (Audit J03).</summary>
+    public static MxStatus CtxRecordEvent(MxContextHandle context, IntPtr ev) => NativeCtxRecordEvent(context, ev);
+
+    /// <summary>Makes <paramref name="context"/>'s compute stream wait on <paramref name="ev"/> without host blocking (Audit J03).</summary>
+    public static MxStatus CtxWaitEvent(MxContextHandle context, IntPtr ev) => NativeCtxWaitEvent(context, ev);
+
+    /// <summary>Records <paramref name="ev"/> on <paramref name="comm"/> rank stream without host blocking (Audit J03).</summary>
+    public static MxStatus CommRecordEvent(MxCommHandle comm, int rank, IntPtr ev) => NativeCommRecordEvent(comm, rank, ev);
+
+    /// <summary>Makes <paramref name="comm"/> rank stream wait on <paramref name="ev"/> without host blocking (Audit J03).</summary>
+    public static MxStatus CommWaitEvent(MxCommHandle comm, int rank, IntPtr ev) => NativeCommWaitEvent(comm, rank, ev);
+
     /// <summary>Returns the thread-local last error message as a managed string.</summary>
     public static string GetLastError()
     {

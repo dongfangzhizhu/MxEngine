@@ -345,25 +345,31 @@ public sealed class ArchitectureRulesTests
     {
         string repoRoot = FindRepoRoot();
 
-        // I01: fused_quant_gemm.cu MUST use real Tensor Core MMA (mma.sync) and ZERO scalar ldexpf()
+        // I01 & J05: fused_quant_gemm.cu MUST use CUTLASS 3.x CuTe Tensor Core MMA atoms and ZERO scalar ldexpf()
         string fusedCu = File.ReadAllText(Path.Combine(repoRoot, "native", "src", "kernels", "quant", "fused_quant_gemm.cu"));
-        Assert.Contains("mma.sync", fusedCu, StringComparison.Ordinal);
-        Assert.Contains("cp.async", fusedCu, StringComparison.Ordinal);
+        Assert.Contains("cute::SM80_16x8x16_F32BF16BF16F32_TN", fusedCu, StringComparison.Ordinal);
+        Assert.Contains("cute::SM80_CP_ASYNC_CACHEGLOBAL", fusedCu, StringComparison.Ordinal);
+        Assert.Contains("fused_w8a16_fp8_small_m_splitk_kernel", fusedCu, StringComparison.Ordinal);
         Assert.DoesNotContain("ldexpf(", fusedCu, StringComparison.Ordinal);
+        Assert.DoesNotContain("asm volatile(\"mma.sync", fusedCu, StringComparison.Ordinal);
 
-        // I03: ZERO hand-rolled crypto (Ed25519Crypto.cs deleted, mx_secure_weights.cpp uses Windows CNG + OpenSSL 3, .mxenc wired in production)
+        // I03 & J04: ZERO hand-rolled crypto, ZERO LoadLibraryA("libcrypto-3-x64.dll"), static libsodium linked cleanly
         Assert.False(File.Exists(Path.Combine(repoRoot, "src", "MxEngine.Plugins", "Ed25519Crypto.cs")),
             "Audit I03 violation: hand-rolled Ed25519Crypto.cs must never exist.");
         string secureCpp = File.ReadAllText(Path.Combine(repoRoot, "native", "src", "core", "mx_secure_weights.cpp"));
-        Assert.Contains("BCryptDecrypt", secureCpp, StringComparison.Ordinal);
-        Assert.Contains("EVP_DecryptInit_ex", secureCpp, StringComparison.Ordinal);
+        Assert.Contains("#include <sodium.h>", secureCpp, StringComparison.Ordinal);
+        Assert.Contains("crypto_sign_ed25519_verify_detached", secureCpp, StringComparison.Ordinal);
+        Assert.Contains("crypto_aead_chacha20poly1305_ietf_decrypt_detached", secureCpp, StringComparison.Ordinal);
+        Assert.Contains("sodium_memzero", secureCpp, StringComparison.Ordinal);
+        Assert.DoesNotContain("LoadLibraryA", secureCpp, StringComparison.Ordinal);
+        Assert.DoesNotContain("libcrypto-3-x64.dll", secureCpp, StringComparison.Ordinal);
         Assert.DoesNotContain("chacha20_block", secureCpp, StringComparison.Ordinal);
         Assert.DoesNotContain("poly1305_mac", secureCpp, StringComparison.Ordinal);
         string storesCs = File.ReadAllText(Path.Combine(repoRoot, "src", "MxEngine.Worker", "CudaGpuComputeService.Stores.cs"));
         Assert.Contains("EncryptedWeightContainer", storesCs, StringComparison.Ordinal);
         Assert.Contains("BufUploadEncryptedAead", storesCs, StringComparison.Ordinal);
 
-        // I04: RunPluginSandboxMode MUST NOT create a child CUDA context; MUST use RemoteHostGpuComputeService
+        // I04 & J02: RunPluginSandboxMode has 0 local CUDA Contexts; HostGpuRpcDispatcher enforces path whitelist, VRAM quota & real LoRA layers
         string workerProg = File.ReadAllText(Path.Combine(repoRoot, "src", "MxEngine.Worker", "Program.cs"));
         int sbxStart = workerProg.IndexOf("private static int RunPluginSandboxMode(", StringComparison.Ordinal);
         Assert.True(sbxStart > 0);
@@ -371,23 +377,43 @@ public sealed class ArchitectureRulesTests
         Assert.DoesNotContain("ContextCreate", sbxBody, StringComparison.Ordinal);
         Assert.Contains("RemoteHostGpuComputeService", sbxBody, StringComparison.Ordinal);
         Assert.Contains("\"has_local_cuda_context\"] = false", sbxBody, StringComparison.Ordinal);
+        string dispatcherCs = File.ReadAllText(Path.Combine(repoRoot, "src", "MxEngine.Plugins", "HostGpuRpcDispatcher.cs"));
+        Assert.Contains("ValidateAssetPath", dispatcherCs, StringComparison.Ordinal);
+        Assert.Contains("ReserveVramQuota", dispatcherCs, StringComparison.Ordinal);
+        Assert.Contains("patch.LayerKeys", dispatcherCs, StringComparison.Ordinal);
 
-        // I02: Declarative MxGraph IR + strict CLIP vocab + single-file SD 1.5 checkpoint mapper
-        Assert.True(File.Exists(Path.Combine(repoRoot, "src", "MxEngine.Nodes.Sdk", "MxGraphIr.cs")));
-        Assert.True(File.Exists(Path.Combine(repoRoot, "src", "MxEngine.Nodes.Sdk", "MxGraphPlanCompiler.cs")));
+        // I02 & J01: Declarative MxGraph 1:1 op parity, real torch.export in export_mxgraph.py, flagship SD1.5 + Z-Image graphs
+        string compilerCs = File.ReadAllText(Path.Combine(repoRoot, "src", "MxEngine.Nodes.Sdk", "MxGraphPlanCompiler.cs"));
+        foreach (string reqOp in new[] { "\"lora_bypass\"", "\"fp8_gemm\"", "\"fused_w8a16_fp8\"", "\"w4a16_gemm\"", "\"conv1d\"", "\"conv3d_causal\"", "\"gqa_cache\"", "\"convrot_linear\"" })
+        {
+            Assert.Contains(reqOp, compilerCs, StringComparison.Ordinal);
+        }
+        string exportPy = File.ReadAllText(Path.Combine(repoRoot, "tools", "export_mxgraph.py"));
+        Assert.Contains("import torch", exportPy, StringComparison.Ordinal);
+        Assert.Contains("torch.export.export(", exportPy, StringComparison.Ordinal);
         Assert.True(File.Exists(Path.Combine(repoRoot, "plugins", "sd15-vae", "graphs", "sd15_clip_vit_l14.mxgraph.json")));
-        Assert.True(File.Exists(Path.Combine(repoRoot, "plugins", "sd15-vae", "Sd15CheckpointKeyMapper.cs")));
+        Assert.True(File.Exists(Path.Combine(repoRoot, "plugins", "sd15-vae", "graphs", "sd15_resblock.mxgraph.json")));
+        Assert.True(File.Exists(Path.Combine(repoRoot, "plugins", "sd15-vae", "graphs", "sd15_spatial_transformer.mxgraph.json")));
+        Assert.True(File.Exists(Path.Combine(repoRoot, "plugins", "z-image", "graphs", "z_image_dit_block.mxgraph.json")));
         string sd15Clip = File.ReadAllText(Path.Combine(repoRoot, "plugins", "sd15-vae", "Sd15ClipTextEncoderPlugin.cs"));
         Assert.Contains("MxGraphPlanCompiler.Compile", sd15Clip, StringComparison.Ordinal);
         Assert.Contains("throw new FileNotFoundException", sd15Clip, StringComparison.Ordinal);
 
-        // I05: Real production Multi-GPU CFG Parallel wired in official plugins (not test-only!)
+        // I05 & J03: Real production Multi-GPU CFG Parallel with explicit CUDA Event cross-stream sync & LoRA symmetry
         string zImgDit = File.ReadAllText(Path.Combine(repoRoot, "plugins", "z-image", "ZImagePluginDit.cs"));
         string sd15Unet = File.ReadAllText(Path.Combine(repoRoot, "plugins", "sd15-vae", "Sd15UNet2DPlugin.cs"));
         Assert.Contains("CreateCommGroup", zImgDit, StringComparison.Ordinal);
         Assert.Contains("CopyPeerAsync", zImgDit, StringComparison.Ordinal);
+        Assert.Contains("RecordEvent", zImgDit, StringComparison.Ordinal);
+        Assert.Contains("WaitEvent", zImgDit, StringComparison.Ordinal);
+        Assert.Contains("peerBase.ApplyLora(_loraPath, _loraStrength)", zImgDit, StringComparison.Ordinal);
+        Assert.Contains("MxGraphPlanCompiler.EmitIntoBuilder", zImgDit, StringComparison.Ordinal);
         Assert.Contains("CreateCommGroup", sd15Unet, StringComparison.Ordinal);
         Assert.Contains("CopyPeerAsync", sd15Unet, StringComparison.Ordinal);
+        Assert.Contains("RecordEvent", sd15Unet, StringComparison.Ordinal);
+        Assert.Contains("WaitEvent", sd15Unet, StringComparison.Ordinal);
+        Assert.Contains("peerBase.ApplyLora(_loraPath, _loraStrength)", sd15Unet, StringComparison.Ordinal);
+        Assert.Contains("MxGraphPlanCompiler.EmitIntoBuilder", sd15Unet, StringComparison.Ordinal);
     }
 
     [Fact]

@@ -1367,6 +1367,21 @@ public static class Program
                             resp["latent"] = SandboxPayloadCodec.SerializeValue(outLat, pluginId);
                             break;
                         }
+                        case "invoke_apply_lora":
+                        {
+                            string hid = req["handle_id"]?.GetValue<string>() ?? string.Empty;
+                            if (!handleTable.TryGetValue(hid, out object? obj) || obj is not ILoraCapableModelHandle loraModel)
+                                throw new NotSupportedException($"Sandboxed model handle '{hid}' does not support LoRA.");
+                            string loraPath = req["lora_path"]?.GetValue<string>() ?? string.Empty;
+                            float strength = req["strength"]?.GetValue<float>() ?? 1.0f;
+                            IModelHandle adapted = loraModel.ApplyLora(loraPath, strength);
+                            string newHid = RegisterHandle(adapted);
+                            resp["ok"] = true;
+                            resp["handle_id"] = newHid;
+                            resp["fingerprint"] = adapted.Fingerprint;
+                            resp["architecture_id"] = adapted.ArchitectureId;
+                            break;
+                        }
                         case "dispose_handle":
                         {
                             string hid = req["handle_id"]?.GetValue<string>() ?? string.Empty;

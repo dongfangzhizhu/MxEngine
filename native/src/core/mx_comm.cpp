@@ -277,4 +277,80 @@ MX_API mx_status mx_comm_all_reduce_f32(
     return st;
 }
 
+struct mx_event_t {
+    int32_t device_index = 0;
+    cudaEvent_t event = nullptr;
+};
+
+MX_API mx_status mx_event_create(mx_ctx ctx, mx_event* out_event)
+{
+    mx::detail::set_last_error("");
+    if (!ctx || !out_event) return MX_ERR_INVALID_ARGUMENT;
+    *out_event = nullptr;
+    mx_status st = mx::detail::map_cuda_error(cudaSetDevice(ctx->device_index), "cudaSetDevice(event_create)");
+    if (st != MX_STATUS_OK) return st;
+    cudaEvent_t ev = nullptr;
+    st = mx::detail::map_cuda_error(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "cudaEventCreateWithFlags");
+    if (st != MX_STATUS_OK) return st;
+    auto* wrap = new (std::nothrow) mx_event_t();
+    if (!wrap) {
+        cudaEventDestroy(ev);
+        return MX_ERR_RESOURCE_EXHAUSTED;
+    }
+    wrap->device_index = ctx->device_index;
+    wrap->event = ev;
+    *out_event = wrap;
+    return MX_STATUS_OK;
+}
+
+MX_API mx_status mx_event_destroy(mx_ctx ctx, mx_event ev)
+{
+    if (!ev) return MX_STATUS_OK;
+    int32_t dev = ctx ? ctx->device_index : ev->device_index;
+    cudaSetDevice(dev);
+    if (ev->event) cudaEventDestroy(ev->event);
+    delete ev;
+    return MX_STATUS_OK;
+}
+
+MX_API mx_status mx_ctx_record_event(mx_ctx ctx, mx_event ev)
+{
+    mx::detail::set_last_error("");
+    if (!ctx || !ev || !ev->event) return MX_ERR_INVALID_ARGUMENT;
+    mx_status st = mx::detail::map_cuda_error(cudaSetDevice(ctx->device_index), "cudaSetDevice(ctx_record_event)");
+    if (st != MX_STATUS_OK) return st;
+    return mx::detail::map_cuda_error(cudaEventRecord(ev->event, ctx->compute_stream), "cudaEventRecord(ctx)");
+}
+
+MX_API mx_status mx_ctx_wait_event(mx_ctx ctx, mx_event ev)
+{
+    mx::detail::set_last_error("");
+    if (!ctx || !ev || !ev->event) return MX_ERR_INVALID_ARGUMENT;
+    mx_status st = mx::detail::map_cuda_error(cudaSetDevice(ctx->device_index), "cudaSetDevice(ctx_wait_event)");
+    if (st != MX_STATUS_OK) return st;
+    return mx::detail::map_cuda_error(cudaStreamWaitEvent(ctx->compute_stream, ev->event, 0), "cudaStreamWaitEvent(ctx)");
+}
+
+MX_API mx_status mx_comm_record_event(mx_comm comm, int32_t rank, mx_event ev)
+{
+    mx::detail::set_last_error("");
+    if (!comm || !ev || !ev->event || rank < 0 || rank >= static_cast<int32_t>(comm->device_indices.size())) {
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    mx_status st = mx::detail::map_cuda_error(cudaSetDevice(comm->device_indices[rank]), "cudaSetDevice(comm_record_event)");
+    if (st != MX_STATUS_OK) return st;
+    return mx::detail::map_cuda_error(cudaEventRecord(ev->event, comm->streams[rank]), "cudaEventRecord(comm)");
+}
+
+MX_API mx_status mx_comm_wait_event(mx_comm comm, int32_t rank, mx_event ev)
+{
+    mx::detail::set_last_error("");
+    if (!comm || !ev || !ev->event || rank < 0 || rank >= static_cast<int32_t>(comm->device_indices.size())) {
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    mx_status st = mx::detail::map_cuda_error(cudaSetDevice(comm->device_indices[rank]), "cudaSetDevice(comm_wait_event)");
+    if (st != MX_STATUS_OK) return st;
+    return mx::detail::map_cuda_error(cudaStreamWaitEvent(comm->streams[rank], ev->event, 0), "cudaStreamWaitEvent(comm)");
+}
+
 } // extern "C"

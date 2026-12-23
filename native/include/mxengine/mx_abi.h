@@ -1278,14 +1278,23 @@ typedef struct mx_ipc_mem_handle {
 MX_API mx_status mx_buf_export_ipc_handle(mx_ctx ctx, mx_buf buf, mx_ipc_mem_handle* out_handle);
 MX_API mx_status mx_buf_import_ipc_handle(mx_ctx ctx, const mx_ipc_mem_handle* handle, uint64_t size_bytes, mx_buf* out_view);
 
-/* Multi-GPU Collective Communication Group (NCCL on Linux + CUDA P2P fallback; Audit H03) */
+/* Multi-GPU Collective Communication Group (NCCL on Linux + CUDA P2P fallback; Audit H03, J03) */
 typedef struct mx_comm_t* mx_comm;
+typedef struct mx_event_t* mx_event;
 
 MX_API mx_status mx_comm_create(int32_t num_devices, const int32_t* device_indices, mx_comm* out_comm);
 MX_API void      mx_comm_destroy(mx_comm comm);
 MX_API mx_status mx_comm_get_backend(mx_comm comm, char* out_name, uint32_t cap);
 MX_API mx_status mx_comm_copy_peer_async(mx_comm comm, int32_t dst_rank, mx_buf dst_buf, int32_t src_rank, mx_buf src_buf, uint64_t bytes);
 MX_API mx_status mx_comm_all_reduce_f32(mx_comm comm, int32_t num_ranks, mx_buf* rank_bufs, int64_t count);
+
+/* Explicit zero-host-block GPU cross-stream / cross-device CUDA Event primitives (Audit J03) */
+MX_API mx_status mx_event_create(mx_ctx ctx, mx_event* out_event);
+MX_API mx_status mx_event_destroy(mx_ctx ctx, mx_event ev);
+MX_API mx_status mx_ctx_record_event(mx_ctx ctx, mx_event ev);
+MX_API mx_status mx_ctx_wait_event(mx_ctx ctx, mx_event ev);
+MX_API mx_status mx_comm_record_event(mx_comm comm, int32_t rank, mx_event ev);
+MX_API mx_status mx_comm_wait_event(mx_comm comm, int32_t rank, mx_event ev);
 
 /* Native authenticated AEAD weight decrypt straight to VRAM using audited OS crypto (Windows CNG AES-256-GCM / OpenSSL 3; Audit H08, I03) */
 MX_API mx_status mx_buf_upload_encrypted_aead(

@@ -6,7 +6,9 @@
   <ItemGroup>
     <!-- A-03: brand-new non-built-in model family referencing ONLY MxEngine.Nodes.Sdk! -->
     <ProjectReference Include="..\..\src\MxEngine.Nodes.Sdk\MxEngine.Nodes.Sdk.csproj" Private="false" />
-    <!-- I02: Declarative MxGraph v1 topology embedded directly in the plugin assembly -->
+    <!-- I02 & J01: Declarative MxGraph v1 topologies embedded directly in the plugin assembly -->
     <EmbeddedResource Include="graphs\sd15_clip_vit_l14.mxgraph.json" LogicalName="MxEngine.Plugins.Sd15Vae.graphs.sd15_clip_vit_l14.mxgraph.json" />
+    <EmbeddedResource Include="graphs\sd15_resblock.mxgraph.json" LogicalName="MxEngine.Plugins.Sd15Vae.graphs.sd15_resblock.mxgraph.json" />
+    <EmbeddedResource Include="graphs\sd15_spatial_transformer.mxgraph.json" LogicalName="MxEngine.Plugins.Sd15Vae.graphs.sd15_spatial_transformer.mxgraph.json" />
   </ItemGroup>
 </Project>

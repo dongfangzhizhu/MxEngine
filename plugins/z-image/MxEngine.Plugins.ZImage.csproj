@@ -6,5 +6,7 @@
   <ItemGroup>
     <!-- A-03: plugins may only reference the public Nodes.Sdk. -->
     <ProjectReference Include="..\..\src\MxEngine.Nodes.Sdk\MxEngine.Nodes.Sdk.csproj" Private="false" />
+    <!-- J01: Declarative MxGraph v1 DiT block topology embedded directly in the Z-Image plugin -->
+    <EmbeddedResource Include="graphs\z_image_dit_block.mxgraph.json" LogicalName="MxEngine.Plugins.ZImage.graphs.z_image_dit_block.mxgraph.json" />
   </ItemGroup>
 </Project>

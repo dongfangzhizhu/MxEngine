@@ -199,7 +199,8 @@ public sealed class PluginHost : IDisposable
                             options.SandboxWorkerAssembly ?? string.Empty,
                             pluginDir,
                             options.SandboxForwardArgs,
-                            hostGpuCompute: options.HostGpuCompute);
+                            hostGpuCompute: options.HostGpuCompute,
+                            quota: options.SandboxQuota);
                         isolated.Add(proc);
                         SandboxedPluginCapabilities caps = proc.ListCapabilities();
                         foreach (SandboxedNodeDescriptor desc in caps.Nodes)

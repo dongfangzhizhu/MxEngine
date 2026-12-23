@@ -60,6 +60,7 @@ public sealed class IsolatedPluginProcess : IDisposable
     private readonly Queue<string> _stderrRing = new();
     private readonly Task _stderrDrainTask;
     private HostGpuRpcDispatcher? _hostGpuDispatcher;
+    private SandboxResourceQuota? _quota;
     private long _totalStderrBytes;
     private bool _disposed;
 
@@ -78,20 +79,24 @@ public sealed class IsolatedPluginProcess : IDisposable
     /// <summary>Gets the number of control-plane GPU RPCs executed on the Host's SINGLE CUDA Context by this sandbox (Audit I04).</summary>
     public long HostGpuCallsExecuted => _hostGpuDispatcher?.CallsExecuted ?? 0L;
 
+    /// <summary>Gets currently tracked VRAM bytes charged against this plugin's zero-trust quota (Audit J02).</summary>
+    public ulong TrackedVramBytes => _hostGpuDispatcher?.TrackedVramBytes ?? 0UL;
+
     /// <summary>Gets total bytes drained asynchronously from child <c>stderr</c>.</summary>
     public long DrainedStderrBytes => Volatile.Read(ref _totalStderrBytes);
 
     /// <summary>
     /// Binds this isolated plugin sandbox's control-plane GPU RPCs to the Host's SINGLE <see cref="IGpuComputeService"/>
-    /// (Audit I04: zero child CUDA Contexts, single global VRAM arbiter).
+    /// with optional per-plugin zero-trust <see cref="SandboxResourceQuota"/> enforcement (Audit I04, J02).
     /// </summary>
-    public void AttachHostGpu(IGpuComputeService hostGpu)
+    public void AttachHostGpu(IGpuComputeService hostGpu, SandboxResourceQuota? quota = null)
     {
         ArgumentNullException.ThrowIfNull(hostGpu);
         lock (_rpcLock)
         {
+            if (quota is not null) _quota = quota;
             if (_hostGpuDispatcher is not null) return;
-            _hostGpuDispatcher = new HostGpuRpcDispatcher(hostGpu);
+            _hostGpuDispatcher = new HostGpuRpcDispatcher(hostGpu, PluginId, _quota);
         }
     }
 
@@ -144,7 +149,8 @@ public sealed class IsolatedPluginProcess : IDisposable
         string pluginDirectory,
         IEnumerable<string>? extraSecurityArgs = null,
         int startupTimeoutMs = 20000,
-        IGpuComputeService? hostGpuCompute = null)
+        IGpuComputeService? hostGpuCompute = null,
+        SandboxResourceQuota? quota = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(workerExecutable);
         ArgumentException.ThrowIfNullOrWhiteSpace(pluginDirectory);
@@ -183,10 +189,11 @@ public sealed class IsolatedPluginProcess : IDisposable
         Process proc = Process.Start(psi)
             ?? throw new InvalidOperationException($"Failed to start isolated plugin sandbox process for '{fullPluginDir}'.");
 
-        IsolatedPluginProcess client = new(proc, proc.StandardInput, proc.StandardOutput, proc.Id, string.Empty);
+        IsolatedPluginProcess client = new(proc, proc.StandardInput, proc.StandardOutput, proc.Id, Path.GetFileName(fullPluginDir));
+        client._quota = quota;
         if (hostGpuCompute is not null)
         {
-            client.AttachHostGpu(hostGpuCompute);
+            client.AttachHostGpu(hostGpuCompute, quota);
         }
         try
         {
@@ -502,6 +509,24 @@ public sealed class IsolatedPluginProcess : IDisposable
             ?? throw new InvalidDataException("Sandbox invoke_diffusion_sample returned invalid latent payload.");
     }
 
+    internal SandboxedRemoteHandle InvokeRemoteApplyLora(string handleId, string loraPath, float strength)
+    {
+        JsonObject resp = SendCommand(new JsonObject
+        {
+            ["cmd"] = "invoke_apply_lora",
+            ["handle_id"] = handleId,
+            ["lora_path"] = loraPath,
+            ["strength"] = strength,
+        }, 120000);
+        EnsureOk(resp, "invoke_apply_lora");
+        return new SandboxedRemoteHandle(
+            PluginId,
+            resp["handle_id"]?.GetValue<string>() ?? string.Empty,
+            "diffusion",
+            resp["fingerprint"]?.GetValue<string>() ?? handleId,
+            resp["architecture_id"]?.GetValue<string>() ?? "diffusion");
+    }
+
     internal void DisposeRemoteHandle(string handleId)
     {
         if (_disposed || string.IsNullOrWhiteSpace(handleId)) return;
@@ -719,11 +744,17 @@ public sealed class IsolatedPluginProcess : IDisposable
         }
     }
 
-    private sealed class SandboxedDiffusionModelHandleProxy(IsolatedPluginProcess sandbox, SandboxedRemoteHandle remote) : ISampleableModelHandle, IDisposable
+    private sealed class SandboxedDiffusionModelHandleProxy(IsolatedPluginProcess sandbox, SandboxedRemoteHandle remote) : ISampleableModelHandle, ILoraCapableModelHandle, IDisposable
     {
         private bool _disposed;
         public string ArchitectureId => remote.ArchitectureId;
         public string Fingerprint => remote.Fingerprint;
+        public IModelHandle ApplyLora(string loraPath, float strength)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            SandboxedRemoteHandle adapted = sandbox.InvokeRemoteApplyLora(remote.HandleId, loraPath, strength);
+            return new SandboxedDiffusionModelHandleProxy(sandbox, adapted);
+        }
         public LatentPayload Sample(
             IModelHandle wrappedModel, ConditioningPayload positive, ConditioningPayload? negative,
             LatentPayload initialLatent, long seed, int steps, float cfgScale, SamplerOptions options, CancellationToken cancellationToken)

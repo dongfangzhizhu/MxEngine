@@ -116,6 +116,10 @@ public sealed class MxGraphOpDef
     /// <summary>For <c>op == "repeat"</c>: nested operator body executed for <c>0..count-1</c>.</summary>
     [JsonPropertyName("body")]
     public List<MxGraphOpDef>? Body { get; init; }
+
+    /// <summary>Optional compile-time guard expression (e.g. <c>"has_shortcut"</c> or <c>"!has_shortcut"</c>); op is skipped when false (Audit J01).</summary>
+    [JsonPropertyName("when")]
+    public string? When { get; init; }
 }
 
 /// <summary>Compiled CUDA-Graph-backed instance of an <see cref="MxGraphDocument"/> (Audit I02).</summary>

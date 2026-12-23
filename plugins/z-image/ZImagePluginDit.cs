@@ -1,3 +1,5 @@
+using System.Reflection;
+using System.Text;
 using MxEngine.Nodes.Sdk;
 
 namespace MxEngine.Plugins.ZImage;
@@ -84,12 +86,15 @@ public sealed class ZImagePluginDitHandle : ISampleableModelHandle, ILoraCapable
     private IGpuOffloadableWeightStore? _offloadedWeights;
     private readonly bool _ownsWeights;
     private readonly IGpuWeightPatch? _loraPatch;
+    private readonly string? _loraPath;
+    private readonly float _loraStrength;
     private readonly BoundedLruGpuCache<(int LH, int LW, int CapLen), CompiledGraph> _graphCache = new(capacity: 2);
     private readonly BoundedLruGpuCache<string, ZImagePluginDitHandle> _loraOverlays = new(capacity: 4);
     private ZImagePluginDitHandle? _peerNegHandle;
+    private string? _peerNegLoraKey;
     private bool _disposed;
 
-    /// <summary>Gets whether the last <see cref="Sample"/> call executed Multi-GPU CFG Parallel via <see cref="IGpuCommGroup"/> (Audit I05).</summary>
+    /// <summary>Gets whether the last <see cref="Sample"/> call executed Multi-GPU CFG Parallel via <see cref="IGpuCommGroup"/> (Audit I05, J03).</summary>
     public bool LastSampleUsedMultiGpuCfg { get; private set; }
 
     /// <summary>Creates a plugin-managed 34-block Z-Image DiT handle.</summary>
@@ -100,13 +105,21 @@ public sealed class ZImagePluginDitHandle : ISampleableModelHandle, ILoraCapable
         _ownsWeights = true;
     }
 
-    private ZImagePluginDitHandle(IGpuComputeService gpu, string filePath, IGpuWeightStore sharedWeights, IGpuWeightPatch loraPatch)
+    private ZImagePluginDitHandle(
+        IGpuComputeService gpu,
+        string filePath,
+        IGpuWeightStore sharedWeights,
+        IGpuWeightPatch loraPatch,
+        string loraPath,
+        float loraStrength)
     {
         _gpu = gpu;
         _filePath = filePath;
         _weights = sharedWeights;
         _ownsWeights = false;
         _loraPatch = loraPatch;
+        _loraPath = loraPath;
+        _loraStrength = loraStrength;
     }
 
     /// <inheritdoc />
@@ -156,7 +169,7 @@ public sealed class ZImagePluginDitHandle : ISampleableModelHandle, ILoraCapable
         {
             IGpuWeightStore shared = EnsureWeights();
             IGpuWeightPatch patch = _gpu.LoadLoraPatch(loraPath, strength);
-            return new ZImagePluginDitHandle(_gpu, _filePath, shared, patch);
+            return new ZImagePluginDitHandle(_gpu, _filePath, shared, patch, loraPath, strength);
         });
     }
 
@@ -297,23 +310,33 @@ public sealed class ZImagePluginDitHandle : ISampleableModelHandle, ILoraCapable
         float[] xPatchesF32 = PatchifyToF32(xInit, latH, latW);
         int elemCount = xPatchesF32.Length;
 
-        // Audit I05: real Multi-GPU CFG Parallel via IGpuCommGroup (GPU 0 Positive || GPU 1 Negative + CopyPeerAsync!)
+        // Audit I05 & J03: real Multi-GPU CFG Parallel via IGpuCommGroup with STRICT GPU-side CUDA Event
+        // cross-stream synchronization (ZERO data race) AND full GPU 0 <-> GPU 1 LoRA state symmetry!
         IReadOnlyList<GpuDeviceInfo> availDevices = _gpu.GetAvailableDevices();
-        bool simMultiGpu = string.Equals(Environment.GetEnvironmentVariable("MXENGINE_TEST_MULTIGPU_SIM"), "1", StringComparison.Ordinal);
-        bool useDualGpuCfg = useCfg && (availDevices.Count >= 2 || simMultiGpu);
+        bool useDualGpuCfg = useCfg && availDevices.Count >= 2;
         LastSampleUsedMultiGpuCfg = useDualGpuCfg;
 
         using IGpuBuffer dLatentF32 = _gpu.Alloc(GpuMemoryPool.Activation, (ulong)elemCount * sizeof(float));
         using IGpuBuffer? dCondScratch = (sameGraph || useDualGpuCfg) ? _gpu.Alloc(GpuMemoryPool.Activation, (ulong)elemCount * 2UL) : null;
         using IGpuCommGroup? comm = useDualGpuCfg
-            ? _gpu.CreateCommGroup(availDevices.Count >= 2 ? [availDevices[0].DeviceIndex, availDevices[1].DeviceIndex] : [_gpu.DeviceIndex])
+            ? _gpu.CreateCommGroup([availDevices[0].DeviceIndex, availDevices[1].DeviceIndex])
             : null;
         CompiledGraph? peerNegGraph = null;
         IGpuComputeService? peerGpu = null;
-        if (useDualGpuCfg && availDevices.Count >= 2)
+        if (useDualGpuCfg)
         {
             peerGpu = _gpu.CreateForDevice(availDevices[1].DeviceIndex);
-            _peerNegHandle ??= new ZImagePluginDitHandle(peerGpu, _filePath);
+            string desiredLoraKey = _loraPath is not null ? $"{Path.GetFullPath(_loraPath)}|{_loraStrength:R}" : string.Empty;
+            if (_peerNegHandle is null || !string.Equals(_peerNegLoraKey, desiredLoraKey, StringComparison.Ordinal))
+            {
+                _peerNegHandle?.Dispose();
+                var peerBase = new ZImagePluginDitHandle(peerGpu, _filePath);
+                // Audit J03: mirror active LoRA patch onto GPU 1 so Positive (GPU 0) and Negative (GPU 1) have identical LoRA state!
+                _peerNegHandle = _loraPath is not null
+                    ? (ZImagePluginDitHandle)peerBase.ApplyLora(_loraPath, _loraStrength)
+                    : peerBase;
+                _peerNegLoraKey = desiredLoraKey;
+            }
             IGpuWeightStore peerWeights = _peerNegHandle.EnsureWeights();
             peerNegGraph = _peerNegHandle.GetOrCompileGraph(peerWeights, latH, latW, negPaddedLen);
             peerNegGraph.SetCaption(peerGpu, negCap!);
@@ -349,9 +372,15 @@ public sealed class ZImagePluginDitHandle : ISampleableModelHandle, ILoraCapable
                     _gpu.CopyD2D(negGraph.DControlHint, posGraph.DControlHint, (ulong)posGraph.XLen * HiddenDim * 2UL);
                     negGraph.MarkControlHintDirty();
                 }
-                if (peerNegGraph is not null && comm is not null)
+                if (peerNegGraph is not null && comm is not null && peerGpu is not null)
                 {
+                    // Audit J03: explicit CUDA Event ordering GPU0 compute -> comm P2P -> GPU1 compute
+                    using IGpuEvent evHintReady = _gpu.RecordEvent();
+                    comm.WaitEvent(rank: 1, evHintReady);
                     comm.CopyPeerAsync(dstRank: 1, peerNegGraph.DControlHint, srcRank: 0, posGraph.DControlHint, (ulong)posGraph.XLen * HiddenDim * 2UL);
+                    using IGpuEvent evHintCopied = peerGpu.RecordEvent();
+                    comm.RecordEvent(rank: 1, evHintCopied);
+                    peerGpu.WaitEvent(evHintCopied);
                     peerNegGraph.MarkControlHintDirty();
                 }
             }
@@ -361,12 +390,27 @@ public sealed class ZImagePluginDitHandle : ISampleableModelHandle, ILoraCapable
 
             if (useDualGpuCfg && comm is not null && peerNegGraph is not null && peerGpu is not null && dCondScratch is not null)
             {
-                // True dual-GPU concurrent CFG: copy x_t to GPU 1 via P2P DMA, run Positive(GPU 0) || Negative(GPU 1), gather via CopyPeerAsync!
+                // Audit J03: Strict GPU-side CUDA Event dependency chain (ZERO data race, ZERO host sync stalls!):
+                //   1. GPU0 SamplerF32ToBf16 -> evLatReady -> comm[1] CopyPeerAsync(GPU0 -> GPU1) -> evLatCopied -> GPU1 RunOnDevice
+                //   2. GPU1 RunOnDevice      -> evNegDone  -> comm[0] CopyPeerAsync(GPU1 -> GPU0) -> evGatherDone -> GPU0 SamplerEulerStep
+                using IGpuEvent evLatReady = _gpu.RecordEvent();
+                comm.WaitEvent(rank: 1, evLatReady);
                 comm.CopyPeerAsync(dstRank: 1, peerNegGraph.DXPatches, srcRank: 0, posGraph.DXPatches, (ulong)elemCount * 2UL);
+                using IGpuEvent evLatCopied = peerGpu.RecordEvent();
+                comm.RecordEvent(rank: 1, evLatCopied);
+                peerGpu.WaitEvent(evLatCopied);
+
                 Task posTask = Task.Run(() => posGraph.RunOnDevice(_gpu, tSin), cancellationToken);
                 Task negTask = Task.Run(() => peerNegGraph.RunOnDevice(peerGpu, tSin), cancellationToken);
                 Task.WaitAll([posTask, negTask], cancellationToken);
+
+                using IGpuEvent evNegDone = peerGpu.RecordEvent();
+                comm.WaitEvent(rank: 0, evNegDone);
                 comm.CopyPeerAsync(dstRank: 0, dCondScratch, srcRank: 1, peerNegGraph.DOutPatches, (ulong)elemCount * 2UL);
+                using IGpuEvent evGatherDone = _gpu.RecordEvent();
+                comm.RecordEvent(rank: 0, evGatherDone);
+                _gpu.WaitEvent(evGatherDone);
+
                 _gpu.SamplerEulerStep(dLatentF32, posGraph.DOutPatches, dCondScratch, cfgScale, dtNeg, elemCount);
             }
             else if (useCfg && negGraph is not null)
@@ -381,13 +425,7 @@ public sealed class ZImagePluginDitHandle : ISampleableModelHandle, ILoraCapable
                 }
                 _gpu.SamplerF32ToBf16(dLatentF32, negGraph.DXPatches, elemCount);
                 negGraph.RunOnDevice(_gpu, tSin);
-                IGpuBuffer uncondOut = negGraph.DOutPatches;
-                if (useDualGpuCfg && comm is not null && dCondScratch is not null && !sameGraph)
-                {
-                    comm.CopyPeerAsync(dstRank: 0, dCondScratch, srcRank: 0, negGraph.DOutPatches, (ulong)elemCount * 2UL);
-                    uncondOut = dCondScratch;
-                }
-                _gpu.SamplerEulerStep(dLatentF32, condOut, uncondOut, cfgScale, dtNeg, elemCount);
+                _gpu.SamplerEulerStep(dLatentF32, condOut, negGraph.DOutPatches, cfgScale, dtNeg, elemCount);
             }
             else
             {
@@ -546,76 +584,41 @@ public sealed class ZImagePluginDitHandle : ISampleableModelHandle, ILoraCapable
             gpu.CopyH2D<float>(dUniRope, uniRope);
 
             using IGpuPlanBuilder pb = gpu.CreatePlanBuilder();
-
-            void LinearMaybeConvRot(string prefix, IGpuBuffer x, IGpuBuffer y, int rows, int inDim, int outDim, int seg, bool hasBias = false)
-            {
-                if (w.HasWeight($"{prefix}.weight_scale"))
-                {
-                    pb.AddConvRotLinear(w, prefix, x, y, dActI8, dActScale, dGemmI32, rows, inDim, outDim, seg, hasBias);
-                }
-                else
-                {
-                    pb.AddGemm(x, w.GetWeight($"{prefix}.weight"), y, rows, outDim, inDim, segmentId: seg);
-                    if (hasBias && w.HasWeight($"{prefix}.bias")) pb.AddAddBias(y, w.GetWeight($"{prefix}.bias"), y, rows, outDim, seg);
-                }
-            }
-
-            void AddLora(string key, IGpuBuffer x, IGpuBuffer y, int rows, int seg)
-            {
-                if (loraPatch is not null && dLoraMid is not null && loraPatch.HasLayer(key))
-                {
-                    pb.AddLoraLinearBypass(loraPatch, key, x, y, dLoraMid, rows, seg);
-                }
-            }
+            MxGraphDocument ditBlockGraph = LoadEmbeddedDitBlockGraph();
 
             void AddBlock(string bp, IGpuBuffer seqBuf, IGpuBuffer ropeBuf, int seq, bool modulation, int seg)
             {
-                if (modulation)
+                // Audit J01: emit every Z-Image DiT refiner & joint transformer block via Declarative MxGraph v1!
+                var bufs = new Dictionary<string, IGpuBuffer>(StringComparer.Ordinal)
                 {
-                    LinearMaybeConvRot($"{bp}.adaLN_modulation.0", dAdaIn, dAdaOut, 1, 256, 15360, seg, hasBias: true);
-                    pb.AddTanh(dGateMsa, dGateMsa, HiddenDim, seg);
-                    pb.AddTanh(dGateMlp, dGateMlp, HiddenDim, seg);
-                    pb.AddRmsNorm(seqBuf, w.GetWeight($"{bp}.attention_norm1.weight"), dNorm, seq, HiddenDim, NormEps, dZeroShift, dScaleMsa, seg);
-                }
-                else
+                    ["x"] = seqBuf, ["ada_in"] = dAdaIn, ["ada_out"] = dAdaOut,
+                    ["zero_shift"] = dZeroShift, ["scale_msa"] = dScaleMsa, ["gate_msa"] = dGateMsa,
+                    ["scale_mlp"] = dScaleMlp, ["gate_mlp"] = dGateMlp, ["rope_cos_sin"] = ropeBuf,
+                    ["norm"] = dNorm, ["qkv"] = dQkv, ["q"] = dQ, ["k"] = dK, ["v"] = dV,
+                    ["attn_out"] = dAttn, ["proj"] = dProj, ["post_norm"] = dPostNorm,
+                    ["ffn_w1"] = dW1, ["ffn_w3"] = dW3, ["ffn_swiglu"] = dSwiglu,
+                    ["act_i8"] = dActI8, ["act_scale"] = dActScale, ["gemm_i32"] = dGemmI32,
+                };
+                if (dLoraMid is not null) bufs["lora_mid"] = dLoraMid;
+                bool adalnConvRot = modulation && w.HasWeight($"{bp}.adaLN_modulation.0.weight_scale");
+                var dims = new Dictionary<string, int>(StringComparer.Ordinal)
                 {
-                    pb.AddRmsNorm(seqBuf, w.GetWeight($"{bp}.attention_norm1.weight"), dNorm, seq, HiddenDim, NormEps, segmentId: seg);
-                }
-
-                LinearMaybeConvRot($"{bp}.attention.qkv", dNorm, dQkv, seq, HiddenDim, QkvDim, seg);
-                AddLora($"{bp}.attention.qkv", dNorm, dQkv, seq, seg);
-                pb.AddSplitQkv(dQkv, dQ, dK, dV, seq, HiddenDim, seg);
-                AddLora($"{bp}.attention.to_q", dNorm, dQ, seq, seg);
-                AddLora($"{bp}.attention.to_k", dNorm, dK, seq, seg);
-                AddLora($"{bp}.attention.to_v", dNorm, dV, seq, seg);
-
-                pb.AddRmsNorm(dQ, w.GetWeight($"{bp}.attention.q_norm.weight"), dQ, seq * NumHeads, HeadDim, NormEps, segmentId: seg);
-                pb.AddRmsNorm(dK, w.GetWeight($"{bp}.attention.k_norm.weight"), dK, seq * NumHeads, HeadDim, NormEps, segmentId: seg);
-                pb.AddRopeInterleaved(dQ, ropeBuf, dQ, seq, NumHeads, HeadDim, seg);
-                pb.AddRopeInterleaved(dK, ropeBuf, dK, seq, NumHeads, HeadDim, seg);
-                pb.AddSdpa(dQ, dK, dV, dAttn, seq, NumHeads, HeadDim, seg);
-                LinearMaybeConvRot($"{bp}.attention.out", dAttn, dProj, seq, HiddenDim, HiddenDim, seg);
-                AddLora($"{bp}.attention.out", dAttn, dProj, seq, seg);
-                AddLora($"{bp}.attention.to_out.0", dAttn, dProj, seq, seg);
-                pb.AddRmsNorm(dProj, w.GetWeight($"{bp}.attention_norm2.weight"), dPostNorm, seq, HiddenDim, NormEps, segmentId: seg);
-                if (modulation) pb.AddResidualGate(seqBuf, dPostNorm, dGateMsa, seqBuf, seq, HiddenDim, seg);
-                else pb.AddResidual(seqBuf, dPostNorm, seqBuf, (long)seq * HiddenDim, seg);
-
-                if (modulation)
-                    pb.AddRmsNorm(seqBuf, w.GetWeight($"{bp}.ffn_norm1.weight"), dNorm, seq, HiddenDim, NormEps, dZeroShift, dScaleMlp, seg);
-                else
-                    pb.AddRmsNorm(seqBuf, w.GetWeight($"{bp}.ffn_norm1.weight"), dNorm, seq, HiddenDim, NormEps, segmentId: seg);
-
-                LinearMaybeConvRot($"{bp}.feed_forward.w1", dNorm, dW1, seq, HiddenDim, FfnDim, seg);
-                AddLora($"{bp}.feed_forward.w1", dNorm, dW1, seq, seg);
-                LinearMaybeConvRot($"{bp}.feed_forward.w3", dNorm, dW3, seq, HiddenDim, FfnDim, seg);
-                AddLora($"{bp}.feed_forward.w3", dNorm, dW3, seq, seg);
-                pb.AddSwigluPair(dW1, dW3, dSwiglu, (long)seq * FfnDim, seg);
-                LinearMaybeConvRot($"{bp}.feed_forward.w2", dSwiglu, dProj, seq, FfnDim, HiddenDim, seg);
-                AddLora($"{bp}.feed_forward.w2", dSwiglu, dProj, seq, seg);
-                pb.AddRmsNorm(dProj, w.GetWeight($"{bp}.ffn_norm2.weight"), dPostNorm, seq, HiddenDim, NormEps, segmentId: seg);
-                if (modulation) pb.AddResidualGate(seqBuf, dPostNorm, dGateMlp, seqBuf, seq, HiddenDim, seg);
-                else pb.AddResidual(seqBuf, dPostNorm, seqBuf, (long)seq * HiddenDim, seg);
+                    ["seq"] = seq, ["hidden"] = HiddenDim, ["qkv_dim"] = QkvDim,
+                    ["num_heads"] = NumHeads, ["head_dim"] = HeadDim, ["ffn_dim"] = FfnDim,
+                    ["modulated"] = modulation ? 1 : 0,
+                    ["adaln_convrot"] = adalnConvRot ? 1 : 0,
+                    ["adaln_dense"] = (modulation && !adalnConvRot) ? 1 : 0,
+                    ["qkv_convrot"] = w.HasWeight($"{bp}.attention.qkv.weight_scale") ? 1 : 0,
+                    ["out_convrot"] = w.HasWeight($"{bp}.attention.out.weight_scale") ? 1 : 0,
+                    ["w1_convrot"] = w.HasWeight($"{bp}.feed_forward.w1.weight_scale") ? 1 : 0,
+                    ["w3_convrot"] = w.HasWeight($"{bp}.feed_forward.w3.weight_scale") ? 1 : 0,
+                    ["w2_convrot"] = w.HasWeight($"{bp}.feed_forward.w2.weight_scale") ? 1 : 0,
+                    ["seg"] = seg,
+                };
+                MxGraphPlanCompiler.EmitIntoBuilder(
+                    pb, ditBlockGraph, bufs, weights: w, symbolicDimOverrides: dims,
+                    stringTemplates: new Dictionary<string, string>(StringComparer.Ordinal) { ["p"] = bp },
+                    loraPatch: loraPatch);
             }
 
             // Segment 0: embedders
@@ -655,6 +658,16 @@ public sealed class ZImagePluginDitHandle : ISampleableModelHandle, ILoraCapable
             foreach (IGpuBuffer b in owned) b.Dispose();
             throw;
         }
+    }
+
+    private static MxGraphDocument LoadEmbeddedDitBlockGraph()
+    {
+        const string resName = "MxEngine.Plugins.ZImage.graphs.z_image_dit_block.mxgraph.json";
+        Assembly asm = typeof(ZImagePluginDitHandle).Assembly;
+        using Stream stream = asm.GetManifestResourceStream(resName)
+            ?? throw new FileNotFoundException($"Embedded MxGraph resource '{resName}' not found.");
+        using var reader = new StreamReader(stream, Encoding.UTF8);
+        return MxGraphDocument.Parse(reader.ReadToEnd());
     }
 
     private static bool TryGetModifier(IModelHandle handle, string key, out object? value)

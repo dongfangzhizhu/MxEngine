@@ -140,6 +140,12 @@ public sealed class PluginLoadOptions
     /// </summary>
     public IGpuComputeService? HostGpuCompute { get; init; }
 
+    /// <summary>
+    /// Zero-trust resource quota and asset-root whitelist enforced by <c>HostGpuRpcDispatcher</c> per isolated
+    /// sandboxed plugin (Audit J02: prevents path traversal and single-plugin VRAM/handle exhaustion DoS).
+    /// </summary>
+    public SandboxResourceQuota? SandboxQuota { get; init; }
+
     /// <summary>Optional host machine fingerprint used to validate machine-bound offline licenses (Audit E09).</summary>
     public string? HostMachineFingerprint { get; init; }
 
@@ -148,14 +154,15 @@ public sealed class PluginLoadOptions
 
     /// <summary>
     /// Creates a hardened commercial production preset enforcing out-of-process plugin sandboxing, mandatory
-    /// whole-directory SHA-256 verification, and mandatory Ed25519/ECDSA/RSA-PSS cryptographic signatures (Audit H02, H08).
+    /// whole-directory SHA-256 verification, and mandatory Ed25519/ECDSA/RSA-PSS cryptographic signatures (Audit H02, H08, J02).
     /// </summary>
     public static PluginLoadOptions DefaultProduction(
         IReadOnlyDictionary<string, string> trustedPublicKeysPem,
         string? sandboxWorkerExecutable = null,
         string? sandboxWorkerAssembly = null,
         bool requireValidLicense = false,
-        IReadOnlySet<string>? allowedPermissions = null)
+        IReadOnlySet<string>? allowedPermissions = null,
+        SandboxResourceQuota? sandboxQuota = null)
     {
         ArgumentNullException.ThrowIfNull(trustedPublicKeysPem);
         return new PluginLoadOptions
@@ -168,8 +175,31 @@ public sealed class PluginLoadOptions
             AllowedPermissions = allowedPermissions,
             SandboxWorkerExecutable = sandboxWorkerExecutable,
             SandboxWorkerAssembly = sandboxWorkerAssembly,
+            SandboxQuota = sandboxQuota ?? SandboxResourceQuota.Default,
         };
     }
+}
+
+/// <summary>
+/// Zero-trust resource quota and filesystem asset-root whitelist enforced per out-of-process sandboxed plugin
+/// by <c>HostGpuRpcDispatcher</c> (Audit J02: blocks path traversal, symlink escape, and single-plugin VRAM/handle DoS).
+/// </summary>
+/// <param name="AllowedAssetRoots">Canonical directory roots the sandboxed plugin is permitted to load weights/LoRAs/tokenizers from. When non-null (or when <paramref name="EnforceAssetRootWhitelist"/> is true), any path outside these roots is rejected with <see cref="UnauthorizedAccessException"/>.</param>
+/// <param name="MaxVramBytes">Maximum aggregate GPU VRAM bytes (buffers + weight stores) this plugin may hold simultaneously on the Host's SINGLE CUDA Context.</param>
+/// <param name="MaxLiveBuffers">Maximum live owned GPU buffer handles this plugin may hold simultaneously.</param>
+/// <param name="MaxCompiledPlans">Maximum compiled CUDA Graph Plans this plugin may hold simultaneously.</param>
+/// <param name="MaxWeightStores">Maximum open weight stores this plugin may hold simultaneously.</param>
+/// <param name="EnforceAssetRootWhitelist">When <c>true</c>, requires <paramref name="AllowedAssetRoots"/> to be non-empty and rejects all file-loading RPCs outside those roots.</param>
+public sealed record SandboxResourceQuota(
+    IReadOnlyList<string>? AllowedAssetRoots = null,
+    ulong MaxVramBytes = 16UL * 1024 * 1024 * 1024,
+    int MaxLiveBuffers = 4096,
+    int MaxCompiledPlans = 256,
+    int MaxWeightStores = 32,
+    bool EnforceAssetRootWhitelist = false)
+{
+    /// <summary>Default bounded per-plugin resource quota (16 GiB VRAM, 4096 buffers, 256 plans, 32 weight stores).</summary>
+    public static SandboxResourceQuota Default { get; } = new();
 }
 
 /// <summary>Service lookup exposed to plugin service factories so plugins can compose over host services.</summary>

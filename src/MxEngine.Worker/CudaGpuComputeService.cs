@@ -167,6 +167,53 @@ public sealed partial class CudaGpuComputeService : IGpuComputeService, IHostNat
     public void Sync() => Check(MxNativeMethods.ContextSync(_ctx), "ContextSync");
 
     /// <inheritdoc />
+    public IGpuEvent RecordEvent()
+    {
+        Check(MxNativeMethods.EventCreate(_ctx, out IntPtr handle), "EventCreate");
+        var ev = new CudaGpuEvent(_ctx, handle, _deviceIndex);
+        try
+        {
+            Check(MxNativeMethods.CtxRecordEvent(_ctx, handle), "CtxRecordEvent");
+            return ev;
+        }
+        catch
+        {
+            ev.Dispose();
+            throw;
+        }
+    }
+
+    /// <inheritdoc />
+    public void WaitEvent(IGpuEvent gpuEvent)
+    {
+        CudaGpuEvent ev = UnwrapEvent(gpuEvent);
+        Check(MxNativeMethods.CtxWaitEvent(_ctx, ev.NativeHandle), "CtxWaitEvent");
+    }
+
+    internal static CudaGpuEvent UnwrapEvent(IGpuEvent gpuEvent)
+    {
+        ArgumentNullException.ThrowIfNull(gpuEvent);
+        if (gpuEvent is not CudaGpuEvent ce)
+            throw new ArgumentException($"Unsupported IGpuEvent implementation: {gpuEvent.GetType().Name}.", nameof(gpuEvent));
+        ce.ThrowIfDisposed();
+        return ce;
+    }
+
+    internal sealed class CudaGpuEvent(MxContextHandle ctx, IntPtr nativeHandle, int deviceIndex) : IGpuEvent
+    {
+        private bool _disposed;
+        internal IntPtr NativeHandle { get; } = nativeHandle;
+        public int DeviceIndex => deviceIndex;
+        public void ThrowIfDisposed() => ObjectDisposedException.ThrowIf(_disposed, this);
+        public void Dispose()
+        {
+            if (_disposed) return;
+            _disposed = true;
+            if (NativeHandle != IntPtr.Zero) _ = MxNativeMethods.EventDestroy(ctx, NativeHandle);
+        }
+    }
+
+    /// <inheritdoc />
     public IGpuWeightStore LoadSafeTensors(string filePath, Func<string, bool>? tensorFilter = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(filePath);
@@ -349,6 +396,18 @@ public sealed partial class CudaGpuComputeService : IGpuComputeService, IHostNat
             IntPtr[] handles = new IntPtr[rankBuffers.Count];
             for (int i = 0; i < rankBuffers.Count; i++) handles[i] = Unwrap(rankBuffers[i]).NativeHandle;
             Check(MxNativeMethods.CommAllReduceF32(_comm, handles, count), "CommAllReduceF32");
+        }
+
+        public void RecordEvent(int rank, IGpuEvent gpuEvent)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            Check(MxNativeMethods.CommRecordEvent(_comm, rank, UnwrapEvent(gpuEvent).NativeHandle), "CommRecordEvent");
+        }
+
+        public void WaitEvent(int rank, IGpuEvent gpuEvent)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            Check(MxNativeMethods.CommWaitEvent(_comm, rank, UnwrapEvent(gpuEvent).NativeHandle), "CommWaitEvent");
         }
 
         public void Dispose()

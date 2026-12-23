@@ -17,6 +17,8 @@
 |---|---|---|---|---|---|
 | CUDA Runtime / Driver API / cuBLASLt / NVTX | 见 `docs/toolchain.lock.md` | NVIDIA CUDA EULA | L0 GPU 运行时、GEMM、Profiling | `native/` | AGENTS.md §16.5 |
 | cuDNN | `v9.17`（D-01） | NVIDIA cuDNN EULA | SDPA / Attention（M0 spike 验证） | `native/` | AGENTS.md §16.5 + 用户 M0 确认 |
+| `libsodium` | `1.0.20-RELEASE` | ISC | 静态链接跨平台加密（RFC-8032 Ed25519 验签、ChaCha20-Poly1305-IETF、AES-256-GCM、`sodium_memzero`），消除 DLL 劫持（Audit J04） | `native/third_party/libsodium/` | 用户指令执行 `mxengine_audit_and_architecture_guide_ba1ca46.md`（2026-12-24） |
+| NVIDIA CUTLASS | `v3.6.0` | BSD-3-Clause | Header-only CuTe Tensor Core MMA / `cp.async` / Hopper 模板库，用于融合量化 GEMM（Audit J05） | `native/third_party/cutlass/` | 用户指令执行 `mxengine_audit_and_architecture_guide_ba1ca46.md`（2026-12-24） |
 
 ## 3. 开发期 Python 依赖（仅 `tools/`，不进入运行时，C-01）
 

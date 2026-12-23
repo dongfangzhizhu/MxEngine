@@ -1,0 +1,79 @@
+{
+  "schema_version": 1,
+  "name": "sd15_spatial_transformer",
+  "symbolic_dims": {
+    "c": 320,
+    "h": 64,
+    "w": 64,
+    "hw": 4096,
+    "tok_elems": 1310720,
+    "ctx_len": 77,
+    "ctx_dim": 768,
+    "num_heads": 8,
+    "head_dim": 40,
+    "ff_dim": 1280,
+    "ff_dim2": 2560,
+    "seg": 1
+  },
+  "buffers": [],
+  "inputs": ["hw_bf16", "context", "cur", "eye_bf16"],
+  "outputs": ["cur"],
+  "ops": [
+    {
+      "op": "layernorm",
+      "segment": "seg",
+      "args": { "x": "hw_bf16", "y": "norm_bf16", "weight": "w:{tb}.norm1.weight", "bias": "w:{tb}.norm1.bias" },
+      "attrs": { "rows": "hw", "dim": "c", "eps": 1e-5 }
+    },
+    { "op": "gemm", "segment": "seg", "args": { "a": "norm_bf16", "b": "w:{tb}.attn1.to_q.weight", "c": "q" }, "attrs": { "m": "hw", "n": "c", "k": "c" } },
+    { "op": "lora_bypass", "when": "has_lora", "segment": "seg", "args": { "x": "norm_bf16", "y": "q", "mid": "lora_mid" }, "attrs": { "key": "{tb}.attn1.to_q", "rows": "hw" } },
+    { "op": "gemm", "segment": "seg", "args": { "a": "norm_bf16", "b": "w:{tb}.attn1.to_k.weight", "c": "k" }, "attrs": { "m": "hw", "n": "c", "k": "c" } },
+    { "op": "lora_bypass", "when": "has_lora", "segment": "seg", "args": { "x": "norm_bf16", "y": "k", "mid": "lora_mid" }, "attrs": { "key": "{tb}.attn1.to_k", "rows": "hw" } },
+    { "op": "gemm", "segment": "seg", "args": { "a": "norm_bf16", "b": "w:{tb}.attn1.to_v.weight", "c": "v" }, "attrs": { "m": "hw", "n": "c", "k": "c" } },
+    { "op": "lora_bypass", "when": "has_lora", "segment": "seg", "args": { "x": "norm_bf16", "y": "v", "mid": "lora_mid" }, "attrs": { "key": "{tb}.attn1.to_v", "rows": "hw" } },
+    { "op": "sdpa", "segment": "seg", "args": { "q": "q", "k": "k", "v": "v", "y": "attn_out" }, "attrs": { "seq": "hw", "num_heads": "num_heads", "head_dim": "head_dim" } },
+    { "op": "gemm", "segment": "seg", "args": { "a": "attn_out", "b": "w:{tb}.attn1.to_out.0.weight", "c": "proj_bf16" }, "attrs": { "m": "hw", "n": "c", "k": "c" } },
+    { "op": "lora_bypass", "when": "has_lora", "segment": "seg", "args": { "x": "attn_out", "y": "proj_bf16", "mid": "lora_mid" }, "attrs": { "key": "{tb}.attn1.to_out.0", "rows": "hw" } },
+    { "op": "add_bias", "segment": "seg", "args": { "x": "proj_bf16", "bias": "w:{tb}.attn1.to_out.0.bias", "y": "proj_bf16" }, "attrs": { "rows": "hw", "cols": "c" } },
+    { "op": "residual", "segment": "seg", "args": { "a": "hw_bf16", "b": "proj_bf16", "y": "hw_bf16" }, "attrs": { "count": "tok_elems" } },
+
+    {
+      "op": "layernorm",
+      "segment": "seg",
+      "args": { "x": "hw_bf16", "y": "norm_bf16", "weight": "w:{tb}.norm2.weight", "bias": "w:{tb}.norm2.bias" },
+      "attrs": { "rows": "hw", "dim": "c", "eps": 1e-5 }
+    },
+    { "op": "gemm", "segment": "seg", "args": { "a": "norm_bf16", "b": "w:{tb}.attn2.to_q.weight", "c": "q" }, "attrs": { "m": "hw", "n": "c", "k": "c" } },
+    { "op": "lora_bypass", "when": "has_lora", "segment": "seg", "args": { "x": "norm_bf16", "y": "q", "mid": "lora_mid" }, "attrs": { "key": "{tb}.attn2.to_q", "rows": "hw" } },
+    { "op": "gemm", "segment": "seg", "args": { "a": "context", "b": "w:{tb}.attn2.to_k.weight", "c": "k" }, "attrs": { "m": "ctx_len", "n": "c", "k": "ctx_dim" } },
+    { "op": "lora_bypass", "when": "has_lora", "segment": "seg", "args": { "x": "context", "y": "k", "mid": "lora_mid" }, "attrs": { "key": "{tb}.attn2.to_k", "rows": "ctx_len" } },
+    { "op": "gemm", "segment": "seg", "args": { "a": "context", "b": "w:{tb}.attn2.to_v.weight", "c": "v" }, "attrs": { "m": "ctx_len", "n": "c", "k": "ctx_dim" } },
+    { "op": "lora_bypass", "when": "has_lora", "segment": "seg", "args": { "x": "context", "y": "v", "mid": "lora_mid" }, "attrs": { "key": "{tb}.attn2.to_v", "rows": "ctx_len" } },
+    { "op": "cross_attn", "segment": "seg", "args": { "q": "q", "k": "k", "v": "v", "y": "attn_out" }, "attrs": { "seq_q": "hw", "seq_kv": "ctx_len", "num_heads": "num_heads", "head_dim": "head_dim", "scale": 0.0 } },
+    { "op": "gemm", "segment": "seg", "args": { "a": "attn_out", "b": "w:{tb}.attn2.to_out.0.weight", "c": "proj_bf16" }, "attrs": { "m": "hw", "n": "c", "k": "c" } },
+    { "op": "lora_bypass", "when": "has_lora", "segment": "seg", "args": { "x": "attn_out", "y": "proj_bf16", "mid": "lora_mid" }, "attrs": { "key": "{tb}.attn2.to_out.0", "rows": "hw" } },
+    { "op": "add_bias", "segment": "seg", "args": { "x": "proj_bf16", "bias": "w:{tb}.attn2.to_out.0.bias", "y": "proj_bf16" }, "attrs": { "rows": "hw", "cols": "c" } },
+    { "op": "residual", "segment": "seg", "args": { "a": "hw_bf16", "b": "proj_bf16", "y": "hw_bf16" }, "attrs": { "count": "tok_elems" } },
+
+    {
+      "op": "layernorm",
+      "segment": "seg",
+      "args": { "x": "hw_bf16", "y": "norm_bf16", "weight": "w:{tb}.norm3.weight", "bias": "w:{tb}.norm3.bias" },
+      "attrs": { "rows": "hw", "dim": "c", "eps": 1e-5 }
+    },
+    { "op": "gemm", "segment": "seg", "args": { "a": "norm_bf16", "b": "w:{tb}.ff.net.0.proj.weight", "c": "ff_proj" }, "attrs": { "m": "hw", "n": "ff_dim2", "k": "c" } },
+    { "op": "lora_bypass", "when": "has_lora", "segment": "seg", "args": { "x": "norm_bf16", "y": "ff_proj", "mid": "lora_mid" }, "attrs": { "key": "{tb}.ff.net.0.proj", "rows": "hw" } },
+    { "op": "add_bias", "segment": "seg", "args": { "x": "ff_proj", "bias": "w:{tb}.ff.net.0.proj.bias", "y": "ff_proj" }, "attrs": { "rows": "hw", "cols": "ff_dim2" } },
+    { "op": "copy_submatrix", "segment": "seg", "args": { "src": "ff_proj", "y": "ff_val" }, "attrs": { "rows": "hw", "cols": "ff_dim", "src_stride_cols": "ff_dim2", "src_row_offset": 0, "src_col_offset": 0 } },
+    { "op": "copy_submatrix", "segment": "seg", "args": { "src": "ff_proj", "y": "ff_gate" }, "attrs": { "rows": "hw", "cols": "ff_dim", "src_stride_cols": "ff_dim2", "src_row_offset": 0, "src_col_offset": "ff_dim" } },
+    { "op": "geglu", "segment": "seg", "args": { "a": "ff_gate", "b": "ff_val", "y": "ff_mid" }, "attrs": { "count": "hw * ff_dim" } },
+    { "op": "gemm", "segment": "seg", "args": { "a": "ff_mid", "b": "w:{tb}.ff.net.2.weight", "c": "proj_bf16" }, "attrs": { "m": "hw", "n": "c", "k": "ff_dim" } },
+    { "op": "lora_bypass", "when": "has_lora", "segment": "seg", "args": { "x": "ff_mid", "y": "proj_bf16", "mid": "lora_mid" }, "attrs": { "key": "{tb}.ff.net.2", "rows": "hw" } },
+    { "op": "add_bias", "segment": "seg", "args": { "x": "proj_bf16", "bias": "w:{tb}.ff.net.2.bias", "y": "proj_bf16" }, "attrs": { "rows": "hw", "cols": "c" } },
+    { "op": "residual", "segment": "seg", "args": { "a": "hw_bf16", "b": "proj_bf16", "y": "hw_bf16" }, "attrs": { "count": "tok_elems" } },
+
+    { "op": "gemm", "segment": "seg", "args": { "a": "eye_bf16", "b": "hw_bf16", "c": "tmp1" }, "attrs": { "m": "c", "n": "hw", "k": "c", "dt_a": "bf16", "dt_b": "bf16", "dt_c": "f32", "trans_a": false, "trans_b": true, "alpha": 1.0, "beta": 0.0 } },
+    { "op": "conv2d", "segment": "seg", "args": { "x": "tmp1", "weight": "w:{p}.proj_out.weight", "bias": "w:{p}.proj_out.bias", "y": "tmp2" }, "attrs": { "c_in": "c", "c_out": "c", "h": "h", "w": "w", "k_size": 1, "pad": 0 } },
+    { "op": "residual", "segment": "seg", "args": { "a": "cur", "b": "tmp2", "y": "cur" }, "attrs": { "count": "tok_elems", "dtype": "f32" } }
+  ]
+}

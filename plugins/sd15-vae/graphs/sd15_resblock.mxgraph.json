@@ -1,0 +1,82 @@
+{
+  "schema_version": 1,
+  "name": "sd15_resblock",
+  "symbolic_dims": {
+    "ci": 320,
+    "co": 320,
+    "h": 64,
+    "w": 64,
+    "hw": 4096,
+    "time_emb_dim": 1280,
+    "has_shortcut": 0,
+    "seg": 1
+  },
+  "buffers": [],
+  "inputs": ["x_in", "time_emb", "ones"],
+  "outputs": ["cur"],
+  "ops": [
+    {
+      "op": "groupnorm",
+      "segment": "seg",
+      "args": { "x": "x_in", "weight": "w:{p}.norm1.weight", "bias": "w:{p}.norm1.bias", "y": "tmp1" },
+      "attrs": { "c": "ci", "h": "h", "w": "w", "num_groups": 32, "apply_silu": true, "eps": 1e-5 }
+    },
+    {
+      "op": "conv2d",
+      "segment": "seg",
+      "args": { "x": "tmp1", "weight": "w:{p}.conv1.weight", "bias": "w:{p}.conv1.bias", "y": "tmp2" },
+      "attrs": { "c_in": "ci", "c_out": "co", "h": "h", "w": "w", "k_size": 3, "pad": 1 }
+    },
+    {
+      "op": "gemm",
+      "segment": "seg",
+      "args": { "a": "time_emb", "b": "w:{p}.time_emb_proj.weight", "c": "time_proj" },
+      "attrs": { "m": 1, "n": "co", "k": "time_emb_dim", "dt_a": "f32", "dt_b": "f32", "dt_c": "f32", "trans_a": false, "trans_b": true, "alpha": 1.0, "beta": 0.0 }
+    },
+    {
+      "op": "residual",
+      "segment": "seg",
+      "args": { "a": "time_proj", "b": "w:{p}.time_emb_proj.bias", "y": "time_proj" },
+      "attrs": { "count": "co", "dtype": "f32" }
+    },
+    {
+      "op": "gemm",
+      "segment": "seg",
+      "args": { "a": "time_proj", "b": "ones", "c": "tmp2" },
+      "attrs": { "m": "co", "n": "hw", "k": 1, "dt_a": "f32", "dt_b": "f32", "dt_c": "f32", "trans_a": false, "trans_b": false, "alpha": 1.0, "beta": 1.0 }
+    },
+    {
+      "op": "groupnorm",
+      "segment": "seg",
+      "args": { "x": "tmp2", "weight": "w:{p}.norm2.weight", "bias": "w:{p}.norm2.bias", "y": "tmp1" },
+      "attrs": { "c": "co", "h": "h", "w": "w", "num_groups": 32, "apply_silu": true, "eps": 1e-5 }
+    },
+    {
+      "op": "conv2d",
+      "segment": "seg",
+      "args": { "x": "tmp1", "weight": "w:{p}.conv2.weight", "bias": "w:{p}.conv2.bias", "y": "tmp2" },
+      "attrs": { "c_in": "co", "c_out": "co", "h": "h", "w": "w", "k_size": 3, "pad": 1 }
+    },
+    {
+      "op": "conv2d",
+      "when": "has_shortcut",
+      "segment": "seg",
+      "args": { "x": "x_in", "weight": "w:{p}.conv_shortcut.weight", "bias": "w:{p}.conv_shortcut.bias", "y": "short" },
+      "attrs": { "c_in": "ci", "c_out": "co", "h": "h", "w": "w", "k_size": 1, "pad": 0 }
+    },
+    {
+      "op": "residual",
+      "when": "has_shortcut",
+      "segment": "seg",
+      "args": { "a": "short", "b": "tmp2", "y": "cur" },
+      "attrs": { "count": "co * hw", "dtype": "f32" }
+    },
+    {
+      "op": "residual",
+      "when": "!has_shortcut",
+      "segment": "seg",
+      "args": { "a": "x_in", "b": "tmp2", "y": "cur" },
+      "attrs": { "count": "co * hw", "dtype": "f32" }
+    }
+  ]
+}

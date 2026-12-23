@@ -11,23 +11,144 @@ namespace MxEngine.Plugins;
 /// </summary>
 internal sealed class HostGpuRpcDispatcher : IDisposable
 {
+    private static readonly StringComparison PathComparison =
+        OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+
     private readonly IGpuComputeService _hostGpu;
+    private readonly string _pluginId;
+    private readonly SandboxResourceQuota _quota;
+    private readonly string[] _normalizedAllowedRoots;
     private readonly Dictionary<string, IGpuBuffer> _buffers = new(StringComparer.Ordinal);
-    private readonly HashSet<string> _ownedBuffers = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, ulong> _ownedBufferSizes = new(StringComparer.Ordinal);
     private readonly Dictionary<string, IGpuWeightStore> _stores = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, ulong> _storeSizes = new(StringComparer.Ordinal);
     private readonly Dictionary<string, IGpuWeightPatch> _patches = new(StringComparer.Ordinal);
     private readonly Dictionary<string, IGpuPlan> _plans = new(StringComparer.Ordinal);
     private readonly Dictionary<string, ITokenizerService> _tokenizers = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, IGpuEvent> _events = new(StringComparer.Ordinal);
+    private ulong _trackedVramBytes;
     private int _seq;
     private long _callsExecuted;
     private bool _disposed;
 
-    public HostGpuRpcDispatcher(IGpuComputeService hostGpu)
+    public HostGpuRpcDispatcher(IGpuComputeService hostGpu, string pluginId = "plugin", SandboxResourceQuota? quota = null)
     {
         _hostGpu = hostGpu ?? throw new ArgumentNullException(nameof(hostGpu));
+        _pluginId = string.IsNullOrWhiteSpace(pluginId) ? "plugin" : pluginId;
+        _quota = quota ?? SandboxResourceQuota.Default;
+        _normalizedAllowedRoots = NormalizeRoots(_quota.AllowedAssetRoots);
     }
 
     public long CallsExecuted => Volatile.Read(ref _callsExecuted);
+    public ulong TrackedVramBytes => Volatile.Read(ref _trackedVramBytes);
+
+    private static string[] NormalizeRoots(IReadOnlyList<string>? rawRoots)
+    {
+        if (rawRoots is null || rawRoots.Count == 0) return [];
+        var list = new List<string>(rawRoots.Count);
+        foreach (string raw in rawRoots)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) continue;
+            string full = Path.GetFullPath(raw.Trim());
+            if (!full.EndsWith(Path.DirectorySeparatorChar)) full += Path.DirectorySeparatorChar;
+            list.Add(full);
+        }
+        return list.ToArray();
+    }
+
+    /// <summary>
+    /// Zero-trust filesystem boundary check (Audit J02): rejects NUL bytes, resolves symlinks, and enforces
+    /// strict containment inside <see cref="SandboxResourceQuota.AllowedAssetRoots"/> whenever configured.
+    /// </summary>
+    private string ValidateAssetPath(string rawPath, string op)
+    {
+        if (string.IsNullOrWhiteSpace(rawPath) || rawPath.Contains('\0', StringComparison.Ordinal))
+        {
+            throw new UnauthorizedAccessException($"[{_pluginId}] Rejected invalid asset path in '{op}'.");
+        }
+        string full = Path.GetFullPath(rawPath);
+        string resolved = ResolveRealPath(full);
+
+        bool enforce = _quota.EnforceAssetRootWhitelist || _normalizedAllowedRoots.Length > 0;
+        if (!enforce) return resolved;
+
+        if (_normalizedAllowedRoots.Length == 0)
+        {
+            throw new UnauthorizedAccessException(
+                $"[{_pluginId}] Asset access denied in '{op}': AllowedAssetRoots whitelist is empty.");
+        }
+
+        foreach (string root in _normalizedAllowedRoots)
+        {
+            string rootTrimmed = root.TrimEnd(Path.DirectorySeparatorChar);
+            if (string.Equals(resolved, rootTrimmed, PathComparison) ||
+                resolved.StartsWith(root, PathComparison))
+            {
+                return resolved;
+            }
+        }
+        throw new UnauthorizedAccessException(
+            $"[{_pluginId}] Path traversal blocked in '{op}': '{rawPath}' (resolved '{resolved}') is outside AllowedAssetRoots.");
+    }
+
+    private static string ResolveRealPath(string fullPath)
+    {
+        try
+        {
+            if (File.Exists(fullPath))
+            {
+                FileSystemInfo? target = File.ResolveLinkTarget(fullPath, returnFinalTarget: true);
+                if (target is not null) return Path.GetFullPath(target.FullName);
+            }
+            else if (Directory.Exists(fullPath))
+            {
+                FileSystemInfo? target = Directory.ResolveLinkTarget(fullPath, returnFinalTarget: true);
+                if (target is not null) return Path.GetFullPath(target.FullName);
+            }
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+        return fullPath;
+    }
+
+    private void ReserveVramQuota(ulong addBytes, string op)
+    {
+        if (_quota.MaxVramBytes == 0) return;
+        ulong next = checked(_trackedVramBytes + addBytes);
+        if (next > _quota.MaxVramBytes)
+        {
+            throw new InvalidOperationException(
+                $"[{_pluginId}] ResourceExhausted in '{op}': requested {addBytes:N0} bytes would exceed plugin VRAM quota " +
+                $"({next:N0} > {_quota.MaxVramBytes:N0} bytes).");
+        }
+    }
+
+    private void EnforceBufferCountQuota(string op)
+    {
+        if (_quota.MaxLiveBuffers > 0 && _ownedBufferSizes.Count >= _quota.MaxLiveBuffers)
+        {
+            throw new InvalidOperationException(
+                $"[{_pluginId}] ResourceExhausted in '{op}': live buffer limit ({_quota.MaxLiveBuffers}) exceeded.");
+        }
+    }
+
+    private void EnforcePlanCountQuota(string op)
+    {
+        if (_quota.MaxCompiledPlans > 0 && _plans.Count >= _quota.MaxCompiledPlans)
+        {
+            throw new InvalidOperationException(
+                $"[{_pluginId}] ResourceExhausted in '{op}': compiled plan limit ({_quota.MaxCompiledPlans}) exceeded.");
+        }
+    }
+
+    private void EnforceStoreCountQuota(string op)
+    {
+        if (_quota.MaxWeightStores > 0 && _stores.Count >= _quota.MaxWeightStores)
+        {
+            throw new InvalidOperationException(
+                $"[{_pluginId}] ResourceExhausted in '{op}': weight store limit ({_quota.MaxWeightStores}) exceeded.");
+        }
+    }
 
     private string NextId(string prefix) => $"{prefix}_{++_seq}";
 
@@ -96,22 +217,26 @@ internal sealed class HostGpuRpcDispatcher : IDisposable
                 {
                     var pool = (GpuMemoryPool)(req["pool"]?.GetValue<int>() ?? (int)GpuMemoryPool.Activation);
                     ulong size = req["size"]?.GetValue<ulong>() ?? 0UL;
+                    EnforceBufferCountQuota("alloc");
+                    ReserveVramQuota(size, "alloc");
                     IGpuBuffer buf = gpu.Alloc(pool, size);
                     string id = NextId("b");
                     _buffers[id] = buf;
-                    _ownedBuffers.Add(id);
+                    _ownedBufferSizes[id] = size;
+                    _trackedVramBytes += size;
                     resp["id"] = id;
                     break;
                 }
                 case "slice":
                 {
+                    EnforceBufferCountQuota("slice");
                     IGpuBuffer parent = GetBuf(req, "parent");
                     ulong offset = req["offset"]?.GetValue<ulong>() ?? 0UL;
                     ulong size = req["size"]?.GetValue<ulong>() ?? 0UL;
                     IGpuBuffer view = gpu.Slice(parent, offset, size);
                     string id = NextId("b");
                     _buffers[id] = view;
-                    _ownedBuffers.Add(id);
+                    _ownedBufferSizes[id] = 0UL; // zero-copy view does not consume extra VRAM
                     resp["id"] = id;
                     break;
                 }
@@ -141,6 +266,20 @@ internal sealed class HostGpuRpcDispatcher : IDisposable
                 case "sync":
                     gpu.Sync();
                     break;
+                case "record_event":
+                {
+                    IGpuEvent ev = gpu.RecordEvent();
+                    string id = NextId("ev");
+                    _events[id] = ev;
+                    resp["id"] = id;
+                    break;
+                }
+                case "wait_event":
+                {
+                    string id = req["id"]?.GetValue<string>() ?? string.Empty;
+                    gpu.WaitEvent(_events[id]);
+                    break;
+                }
                 case "zero":
                     gpu.ZeroBuffer(GetBuf(req, "dst"), req["size"]?.GetValue<ulong>() ?? 0UL);
                     break;
@@ -148,7 +287,12 @@ internal sealed class HostGpuRpcDispatcher : IDisposable
                 case "load_gguf":
                 case "load_encrypted_safetensors":
                 {
-                    string filePath = req["file_path"]?.GetValue<string>() ?? string.Empty;
+                    EnforceStoreCountQuota(op);
+                    string filePath = ValidateAssetPath(req["file_path"]?.GetValue<string>() ?? string.Empty, op);
+                    if (File.Exists(filePath))
+                    {
+                        ReserveVramQuota((ulong)new FileInfo(filePath).Length, op);
+                    }
                     IGpuWeightStore store = op switch
                     {
                         "load_gguf" => gpu.LoadGguf(filePath),
@@ -157,6 +301,7 @@ internal sealed class HostGpuRpcDispatcher : IDisposable
                     };
                     string storeId = NextId("st");
                     _stores[storeId] = store;
+                    ulong storeBytes = 0;
                     var arr = new JsonArray();
                     foreach (string name in store.TensorNames)
                     {
@@ -164,6 +309,7 @@ internal sealed class HostGpuRpcDispatcher : IDisposable
                         IGpuBuffer wbuf = store.GetWeight(name);
                         string bid = NextId("wb");
                         _buffers[bid] = wbuf;
+                        storeBytes += info.ByteLength;
                         var shapeArr = new JsonArray();
                         foreach (long d in info.Shape) shapeArr.Add(d);
                         arr.Add(new JsonObject
@@ -175,6 +321,8 @@ internal sealed class HostGpuRpcDispatcher : IDisposable
                             ["shape"] = shapeArr,
                         });
                     }
+                    _storeSizes[storeId] = storeBytes;
+                    _trackedVramBytes += storeBytes;
                     resp["id"] = storeId;
                     resp["fingerprint"] = store.Fingerprint;
                     resp["tensors"] = arr;
@@ -182,20 +330,30 @@ internal sealed class HostGpuRpcDispatcher : IDisposable
                 }
                 case "load_lora":
                 {
-                    string path = req["path"]?.GetValue<string>() ?? string.Empty;
+                    string path = ValidateAssetPath(req["path"]?.GetValue<string>() ?? string.Empty, "load_lora");
+                    if (File.Exists(path))
+                    {
+                        ReserveVramQuota((ulong)new FileInfo(path).Length, "load_lora");
+                    }
                     float strength = req["strength"]?.GetValue<float>() ?? 1.0f;
                     IGpuWeightPatch patch = gpu.LoadLoraPatch(path, strength);
                     string id = NextId("lp");
                     _patches[id] = patch;
+                    // Audit J02: return ALL real adapted layer keys so sandboxed plugins' patch.HasLayer(...) works 100%!
+                    var layersArr = new JsonArray();
+                    foreach (string layerKey in patch.LayerKeys)
+                    {
+                        layersArr.Add(layerKey);
+                    }
                     resp["id"] = id;
                     resp["fingerprint"] = patch.Fingerprint;
                     resp["max_rank"] = patch.MaxRank;
-                    resp["layers"] = new JsonArray();
+                    resp["layers"] = layersArr;
                     break;
                 }
                 case "load_tokenizer":
                 {
-                    string path = req["path"]?.GetValue<string>() ?? string.Empty;
+                    string path = ValidateAssetPath(req["path"]?.GetValue<string>() ?? string.Empty, "load_tokenizer");
                     ITokenizerService tok = gpu.LoadTokenizer(path);
                     string id = NextId("tk");
                     _tokenizers[id] = tok;
@@ -230,6 +388,7 @@ internal sealed class HostGpuRpcDispatcher : IDisposable
                 }
                 case "plan_compile":
                 {
+                    EnforcePlanCountQuota("plan_compile");
                     bool enableGraph = req["enable_cuda_graph"]?.GetValue<bool>() != false;
                     using IGpuPlanBuilder pb = gpu.CreatePlanBuilder();
                     if (req["ops"] is JsonArray opsArr)
@@ -398,19 +557,33 @@ internal sealed class HostGpuRpcDispatcher : IDisposable
         switch (kind)
         {
             case "buf":
-                if (_buffers.Remove(id, out IGpuBuffer? b) && _ownedBuffers.Remove(id)) b.Dispose();
+                if (_buffers.Remove(id, out IGpuBuffer? b) && _ownedBufferSizes.Remove(id, out ulong sz))
+                {
+                    _trackedVramBytes = _trackedVramBytes >= sz ? _trackedVramBytes - sz : 0UL;
+                    b.Dispose();
+                }
                 break;
             case "plan":
                 if (_plans.Remove(id, out IGpuPlan? p)) p.Dispose();
                 break;
             case "store":
-                if (_stores.Remove(id, out IGpuWeightStore? s)) s.Dispose();
+                if (_stores.Remove(id, out IGpuWeightStore? s))
+                {
+                    if (_storeSizes.Remove(id, out ulong ssz))
+                    {
+                        _trackedVramBytes = _trackedVramBytes >= ssz ? _trackedVramBytes - ssz : 0UL;
+                    }
+                    s.Dispose();
+                }
                 break;
             case "patch":
                 if (_patches.Remove(id, out IGpuWeightPatch? lp)) lp.Dispose();
                 break;
             case "tok":
                 if (_tokenizers.Remove(id, out ITokenizerService? tk) && tk is IDisposable td) td.Dispose();
+                break;
+            case "ev":
+                if (_events.Remove(id, out IGpuEvent? ev)) ev.Dispose();
                 break;
         }
     }
@@ -419,19 +592,23 @@ internal sealed class HostGpuRpcDispatcher : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        foreach (IGpuEvent ev in _events.Values) { try { ev.Dispose(); } catch { } }
+        _events.Clear();
         foreach (IGpuPlan p in _plans.Values) { try { p.Dispose(); } catch { } }
         _plans.Clear();
-        foreach (string bid in _ownedBuffers)
+        foreach (string bid in _ownedBufferSizes.Keys)
         {
             if (_buffers.TryGetValue(bid, out IGpuBuffer? b)) { try { b.Dispose(); } catch { } }
         }
-        _ownedBuffers.Clear();
+        _ownedBufferSizes.Clear();
         _buffers.Clear();
         foreach (IGpuWeightPatch lp in _patches.Values) { try { lp.Dispose(); } catch { } }
         _patches.Clear();
         foreach (IGpuWeightStore st in _stores.Values) { try { st.Dispose(); } catch { } }
         _stores.Clear();
+        _storeSizes.Clear();
         foreach (ITokenizerService tk in _tokenizers.Values) { if (tk is IDisposable td) { try { td.Dispose(); } catch { } } }
         _tokenizers.Clear();
+        _trackedVramBytes = 0;
     }
 }

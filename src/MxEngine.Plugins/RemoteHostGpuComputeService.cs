@@ -134,6 +134,21 @@ public sealed class RemoteHostGpuComputeService : IGpuComputeService
     public void Sync() => _ = Call("sync");
 
     /// <inheritdoc />
+    public IGpuEvent RecordEvent()
+    {
+        JsonObject r = Call("record_event");
+        string id = r["id"]?.GetValue<string>() ?? throw new InvalidDataException("Missing event id.");
+        return new RemoteGpuEvent(this, id, _deviceIndex);
+    }
+
+    /// <inheritdoc />
+    public void WaitEvent(IGpuEvent gpuEvent)
+    {
+        if (gpuEvent is not RemoteGpuEvent re) throw new ArgumentException("Event does not belong to RemoteHostGpuComputeService.", nameof(gpuEvent));
+        _ = Call("wait_event", new JsonObject { ["id"] = re.RemoteId });
+    }
+
+    /// <inheritdoc />
     public void ZeroBuffer(IGpuBuffer dst, ulong sizeBytes) =>
         _ = Call("zero", new JsonObject { ["dst"] = RequireBufId(dst), ["size"] = sizeBytes });
 
@@ -320,6 +335,19 @@ public sealed class RemoteHostGpuComputeService : IGpuComputeService
     internal static string RequirePatchId(IGpuWeightPatch patch) =>
         patch is RemoteGpuWeightPatch rp ? rp.RemoteId : throw new ArgumentException("WeightPatch does not belong to RemoteHostGpuComputeService.", nameof(patch));
 
+    private sealed class RemoteGpuEvent(RemoteHostGpuComputeService owner, string id, int deviceIndex) : IGpuEvent
+    {
+        private bool _disposed;
+        public string RemoteId => id;
+        public int DeviceIndex => deviceIndex;
+        public void Dispose()
+        {
+            if (_disposed) return;
+            _disposed = true;
+            owner.TryDisposeRemote("ev", id);
+        }
+    }
+
     private sealed class RemoteGpuBuffer(RemoteHostGpuComputeService owner, string id, ulong sizeBytes, GpuMemoryPool pool, bool ownsHandle) : IGpuBuffer
     {
         private bool _disposed;
@@ -378,6 +406,7 @@ public sealed class RemoteHostGpuComputeService : IGpuComputeService
         public float Strength => strength;
         public int MaxRank => maxRank;
         public int LayerCount => layers.Count;
+        public IReadOnlyCollection<string> LayerKeys => layers;
         public bool HasLayer(string baseLinearKey) => layers.Contains(baseLinearKey);
         public void Dispose()
         {
