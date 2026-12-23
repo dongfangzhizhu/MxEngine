@@ -899,6 +899,47 @@ public static class Program
         HashSet<string>? revokedLicenses = ParseCsvSet(
             FindArgValue(args, "--revoked-license-ids") ?? Environment.GetEnvironmentVariable("MXENGINE_REVOKED_LICENSE_IDS"));
         string? machineFp = FindArgValue(args, "--machine-fingerprint") ?? Environment.GetEnvironmentVariable("MXENGINE_MACHINE_FINGERPRINT");
+        bool isolatePlugins = !args.Contains("--plugin-sandbox", StringComparer.OrdinalIgnoreCase) &&
+            (args.Contains("--isolated-plugins", StringComparer.OrdinalIgnoreCase) ||
+             string.Equals(Environment.GetEnvironmentVariable("MXENGINE_ISOLATED_PLUGINS"), "1", StringComparison.Ordinal));
+
+        List<string>? sandboxForwardArgs = null;
+        string? sandboxExe = null;
+        string? sandboxAsm = null;
+        if (isolatePlugins)
+        {
+            sandboxExe = Environment.ProcessPath ?? "dotnet";
+            string workerDll = typeof(Program).Assembly.Location;
+            if (Path.GetFileNameWithoutExtension(sandboxExe).Equals("dotnet", StringComparison.OrdinalIgnoreCase) &&
+                !string.IsNullOrWhiteSpace(workerDll))
+            {
+                sandboxAsm = workerDll;
+            }
+            sandboxForwardArgs = [];
+            string? nativeLib = FindArgValue(args, "--native-lib");
+            if (!string.IsNullOrWhiteSpace(nativeLib) && !args.Contains("--no-gpu", StringComparer.OrdinalIgnoreCase))
+            {
+                sandboxForwardArgs.Add("--native-lib");
+                sandboxForwardArgs.Add(nativeLib);
+            }
+            if (requireHashes) sandboxForwardArgs.Add("--require-plugin-hashes");
+            if (requireSigned) sandboxForwardArgs.Add("--require-signed-plugins");
+            if (requireLicense) sandboxForwardArgs.Add("--require-plugin-license");
+            foreach (string flag in new[]
+            {
+                "--trusted-plugin-keys", "--allowed-plugin-permissions",
+                "--trusted-license-keys", "--revoked-plugin-keys",
+                "--revoked-license-ids", "--machine-fingerprint", "--vram-budget-gb",
+            })
+            {
+                string? val = FindArgValue(args, flag);
+                if (!string.IsNullOrWhiteSpace(val))
+                {
+                    sandboxForwardArgs.Add(flag);
+                    sandboxForwardArgs.Add(val);
+                }
+            }
+        }
 
         return new PluginLoadOptions
         {
@@ -911,6 +952,10 @@ public static class Program
             RevokedKeyIds = revokedKeys,
             RevokedLicenseIds = revokedLicenses,
             HostMachineFingerprint = machineFp,
+            IsolatePluginsOutOfProcess = isolatePlugins,
+            SandboxWorkerExecutable = sandboxExe,
+            SandboxWorkerAssembly = sandboxAsm,
+            SandboxForwardArgs = sandboxForwardArgs,
         };
     }
 
@@ -948,12 +993,18 @@ public static class Program
     }
 
     /// <summary>
-    /// Dedicated OS child process sandbox loop (<c>--plugin-sandbox &lt;pluginDir&gt;</c>, Audit F03).
-    /// Runs ONLY the single target plugin in its own address space with zero host secrets.
+    /// Dedicated OS child process sandbox loop (<c>--plugin-sandbox &lt;pluginDir&gt;</c>, Audit F03, G01, G08).
+    /// Runs ONLY the single target plugin in its own address space with zero host secrets, optional dedicated
+    /// permission-scoped CUDA context (<c>--native-lib</c>), full binary payload IPC (<see cref="SandboxPayloadCodec"/>),
+    /// and a per-sandbox opaque GPU handle table.
     /// </summary>
     private static int RunPluginSandboxMode(string pluginDir, string[] args)
     {
         PluginHost? sandboxHost = null;
+        MxContextHandle? sandboxCtx = null;
+        var handleTable = new Dictionary<string, object>(StringComparer.Ordinal);
+        int nextHandleSeq = 0;
+
         try
         {
             PluginLoadOptions opts = BuildPluginLoadOptions(args);
@@ -961,6 +1012,49 @@ public static class Program
             string pluginId = sandboxHost.Plugins.Count > 0
                 ? sandboxHost.Plugins[0].Manifest.PluginId
                 : Path.GetFileName(pluginDir);
+
+            // Audit G01: initialize a real per-plugin scoped GPU compute context inside the isolated OS child process!
+            IGpuComputeService? scopedGpu = null;
+            string? nativeLib = FindArgValue(args, "--native-lib");
+            if (!string.IsNullOrWhiteSpace(nativeLib) && !args.Contains("--no-gpu", StringComparer.OrdinalIgnoreCase))
+            {
+                MxNativeMethods.SetNativeLibrarySearchPath(nativeLib);
+                SelfCheckReport check = StartupSelfCheck.Run(deviceIndex: 0);
+                if (!check.Passed)
+                {
+                    Console.Error.WriteLine($"[PluginSandbox:{pluginId}] GPU self-check failed: {check.ToJson()}");
+                    return SelfCheckFailedExitCode;
+                }
+                ulong budget = ComputeVramBudgetBytes(args, deviceIndex: 0);
+                var ctxOpts = new MxCtxOptions
+                {
+                    StructSize = (uint)Marshal.SizeOf<MxCtxOptions>(),
+                    AbiVersion = MxNativeMethods.ExpectedAbiVersion,
+                    DeviceIndex = 0,
+                    VramBudgetBytes = budget,
+                };
+                MxStatus st = MxNativeMethods.ContextCreate(in ctxOpts, out sandboxCtx);
+                if (st != MxStatus.Ok || sandboxCtx is null)
+                {
+                    Console.Error.WriteLine($"[PluginSandbox:{pluginId}] CUDA context create failed: {st}");
+                    return SelfCheckFailedExitCode;
+                }
+                var rawGpu = new CudaGpuComputeService(sandboxCtx);
+                sandboxHost.LoadNativeExtensions(rawGpu);
+                PluginHost.PluginExecutionScope scope = sandboxHost.GetAggregateVerifiedScope();
+                scopedGpu = rawGpu.CreateScoped(pluginId, scope.GrantedPermissions, scope.AllowedPtxModules);
+            }
+
+            var baseServices = new Dictionary<Type, object>();
+            if (scopedGpu is not null) baseServices[typeof(IGpuComputeService)] = scopedGpu;
+            IReadOnlyDictionary<Type, object> resolvedServices = sandboxHost.ResolveServices(baseServices);
+
+            string RegisterHandle(object obj)
+            {
+                string id = $"sbx_h_{++nextHandleSeq}";
+                handleTable[id] = obj;
+                return id;
+            }
 
             string? line;
             while ((line = Console.ReadLine()) is not null)
@@ -978,6 +1072,7 @@ public static class Program
                             resp["ok"] = true;
                             resp["pid"] = Environment.ProcessId;
                             resp["plugin_id"] = pluginId;
+                            resp["has_gpu"] = scopedGpu is not null;
                             break;
                         case "list_nodes":
                         {
@@ -990,11 +1085,67 @@ public static class Program
                             resp["nodes"] = arr;
                             break;
                         }
+                        case "list_node_descriptors":
+                        {
+                            var arr = new JsonArray();
+                            foreach ((string id, Func<NodeBase> factory) in sandboxHost.NodeFactories.OrderBy(static kv => kv.Key, StringComparer.Ordinal))
+                            {
+                                NodeBase sample = factory();
+                                var inArr = new JsonArray();
+                                foreach (PortDescriptor p in sample.Inputs)
+                                {
+                                    inArr.Add(new JsonObject
+                                    {
+                                        ["name"] = p.Name,
+                                        ["port_type"] = p.PortType,
+                                        ["optional"] = p.Optional,
+                                        ["default_value"] = SandboxPayloadCodec.SerializeValue(p.DefaultValue, pluginId),
+                                        ["asset_root"] = p.AssetRoot,
+                                    });
+                                }
+                                var outArr = new JsonArray();
+                                foreach (PortDescriptor p in sample.Outputs)
+                                {
+                                    outArr.Add(new JsonObject
+                                    {
+                                        ["name"] = p.Name,
+                                        ["port_type"] = p.PortType,
+                                        ["optional"] = p.Optional,
+                                    });
+                                }
+                                arr.Add(new JsonObject
+                                {
+                                    ["type_id"] = sample.TypeId,
+                                    ["display_name"] = sample.DisplayName,
+                                    ["category"] = sample.Category,
+                                    ["inputs"] = inArr,
+                                    ["outputs"] = outArr,
+                                });
+                            }
+                            resp["ok"] = true;
+                            resp["descriptors"] = arr;
+                            break;
+                        }
                         case "check_env":
                         {
                             string varName = req["name"]?.GetValue<string>() ?? string.Empty;
                             resp["ok"] = true;
                             resp["present"] = !string.IsNullOrEmpty(Environment.GetEnvironmentVariable(varName));
+                            break;
+                        }
+                        case "stderr_burst":
+                        {
+                            int targetBytes = Math.Clamp(req["bytes"]?.GetValue<int>() ?? 0, 0, 2 * 1024 * 1024);
+                            string chunk = new('S', 1020);
+                            int written = 0;
+                            while (written < targetBytes)
+                            {
+                                Console.Error.WriteLine(chunk);
+                                written += chunk.Length + 1;
+                            }
+                            Console.Error.Flush();
+                            resp["ok"] = true;
+                            resp["written"] = written;
                             break;
                         }
                         case "execute_node":
@@ -1009,38 +1160,18 @@ public static class Program
                             {
                                 foreach (KeyValuePair<string, JsonNode?> kv in inObj)
                                 {
-                                    if (kv.Value is JsonValue jv)
-                                    {
-                                        if (jv.TryGetValue(out int iv)) inputs[kv.Key] = iv;
-                                        else if (jv.TryGetValue(out float fv)) inputs[kv.Key] = fv;
-                                        else if (jv.TryGetValue(out bool bv)) inputs[kv.Key] = bv;
-                                        else if (jv.TryGetValue(out string? sv)) inputs[kv.Key] = sv;
-                                    }
+                                    inputs[kv.Key] = SandboxPayloadCodec.DeserializeValue(
+                                        kv.Value,
+                                        hid => handleTable.TryGetValue(hid, out object? obj) ? obj : null);
                                 }
                             }
                             NodeBase node = factory();
-                            IReadOnlyDictionary<string, object?> outputs = node.Execute(new NodeExecutionContext(inputs));
+                            IReadOnlyDictionary<string, object?> outputs = node.Execute(
+                                new NodeExecutionContext(inputs, resolvedServices));
                             var outObj = new JsonObject();
                             foreach (KeyValuePair<string, object?> kv in outputs)
                             {
-                                outObj[kv.Key] = kv.Value switch
-                                {
-                                    null => null,
-                                    string s => JsonValue.Create(s),
-                                    int i => JsonValue.Create(i),
-                                    float f => JsonValue.Create(f),
-                                    bool b => JsonValue.Create(b),
-                                    LatentPayload lp => new JsonObject
-                                    {
-                                        ["kind"] = "latent",
-                                        ["family"] = lp.Format.ModelFamilyId,
-                                        ["channels"] = lp.Format.Channels,
-                                        ["height"] = lp.Height,
-                                        ["width"] = lp.Width,
-                                        ["length"] = lp.Data.Length,
-                                    },
-                                    _ => JsonValue.Create(kv.Value.ToString()),
-                                };
+                                outObj[kv.Key] = SandboxPayloadCodec.SerializeValue(kv.Value, pluginId, RegisterHandle);
                             }
                             resp["ok"] = true;
                             resp["outputs"] = outObj;
@@ -1074,6 +1205,12 @@ public static class Program
         }
         finally
         {
+            foreach (object obj in handleTable.Values)
+            {
+                if (obj is IDisposable d) d.Dispose();
+            }
+            handleTable.Clear();
+            sandboxCtx?.Dispose();
             sandboxHost?.Dispose();
         }
     }

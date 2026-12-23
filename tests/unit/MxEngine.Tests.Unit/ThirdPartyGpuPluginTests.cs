@@ -1360,41 +1360,178 @@ public sealed class ThirdPartyGpuPluginTests
     [Fact]
     public void PluginSecurity_OutOfProcessIsolatedSandbox_RunsInSeparateOsPidWithScrubbedEnvAndExecutesNode()
     {
-        // Audit F03: prove untrusted plugins can run in a dedicated OS child process with a separate virtual
-        // address space and scrubbed host secrets (MXENGINE_API_KEY), communicating strictly over NDJSON IPC!
+        // Audit F03, G01, G08: prove production PluginHost.LoadFromDirectories(..., IsolatePluginsOutOfProcess = true)
+        // spawns a separate OS child PID, scrubs MXENGINE_API_KEY, drains >256 KiB stderr without pipe deadlock,
+        // and executes SandboxedProxyNode inside GraphExecutor with FULL lossless binary LatentPayload.Data!
         string repoRoot = GpuTestSupport.FindRepoRoot()!;
         string workerDll = Path.Combine(AppContext.BaseDirectory, "MxEngine.Worker.dll");
         string zPluginDir = Path.Combine(repoRoot, "plugins", "z-image");
         Assert.True(File.Exists(workerDll), $"Expected built MxEngine.Worker.dll at {workerDll}");
 
         string? prevKey = Environment.GetEnvironmentVariable("MXENGINE_API_KEY");
-        Environment.SetEnvironmentVariable("MXENGINE_API_KEY", "top-secret-host-api-key-f03");
+        Environment.SetEnvironmentVariable("MXENGINE_API_KEY", "top-secret-host-api-key-g01");
         try
         {
-            using IsolatedPluginProcess sandbox = IsolatedPluginProcess.Start("dotnet", workerDll, zPluginDir);
+            using PluginHost isolatedHost = PluginHost.LoadFromDirectories([zPluginDir], new PluginLoadOptions
+            {
+                IsolatePluginsOutOfProcess = true,
+                SandboxWorkerExecutable = "dotnet",
+                SandboxWorkerAssembly = workerDll,
+            });
+            Assert.Empty(isolatedHost.Plugins); // ZERO untrusted DLLs loaded into host process!
+            Assert.Single(isolatedHost.IsolatedProcesses);
+
+            IsolatedPluginProcess sandbox = isolatedHost.IsolatedProcesses[0];
             Assert.NotEqual(Environment.ProcessId, sandbox.ChildProcessId);
             Assert.Equal("com.mxengine.z-image", sandbox.PluginId);
             Assert.False(sandbox.HasEnvironmentVariable("MXENGINE_API_KEY"),
-                "Host MXENGINE_API_KEY MUST be scrubbed from isolated plugin child process environment (Audit F03)!");
+                "Host MXENGINE_API_KEY MUST be scrubbed from isolated plugin child process environment (Audit F03/G01)!");
 
-            IReadOnlyList<string> nodeTypes = sandbox.ListNodeTypes();
-            Assert.Contains("z_image.empty_latent", nodeTypes);
+            // Audit G01: prove 256 KiB stderr burst (4x the 64 KiB OS pipe buffer!) NEVER deadlocks!
+            int writtenBytes = sandbox.WriteStderrBurst(256 * 1024);
+            Assert.True(writtenBytes >= 256 * 1024);
 
-            var outObj = sandbox.ExecuteNode("z_image.empty_latent", new System.Text.Json.Nodes.JsonObject
-            {
-                ["width"] = 512,
-                ["height"] = 512,
-                ["batch_size"] = 1,
-            });
-            Assert.NotNull(outObj["latent"]);
-            Assert.Equal(64, outObj["latent"]!["height"]!.GetValue<int>());
-            Assert.Equal(64, outObj["latent"]!["width"]!.GetValue<int>());
-            Assert.Equal(16, outObj["latent"]!["channels"]!.GetValue<int>());
-            _output.WriteLine($"[Audit F03 Out-of-Process Plugin Sandbox] hostPid={Environment.ProcessId}, childPid={sandbox.ChildProcessId}, envScrubbed=True, nodeExec=OK");
+            // Execute through PRODUCTION GraphExecutor -> SandboxedProxyNode -> child OS PID -> binary LatentPayload!
+            Assert.True(isolatedHost.NodeFactories.TryGetValue("z_image.empty_latent", out Func<NodeBase>? factory));
+            var executor = new GraphExecutor(new PortTypeRegistry());
+            var graph = new WorkflowGraph(
+                1,
+                [
+                    new GraphNodeInstance("lat", factory(), new Dictionary<string, object?>
+                    {
+                        ["width"] = 512,
+                        ["height"] = 512,
+                        ["batch_size"] = 1,
+                    }),
+                ],
+                []);
+            GraphExecutionResult res = executor.Execute(graph, new Dictionary<Type, object>());
+            LatentPayload lp = Assert.IsType<LatentPayload>(res.Outputs["lat"]["latent"]);
+            Assert.Equal(64, lp.Height);
+            Assert.Equal(64, lp.Width);
+            Assert.Equal(16, lp.Format.Channels);
+            Assert.Equal(16 * 64 * 64, lp.Data.Length); // Full 256 KiB float[] payload preserved losslessly via binary file IPC!
+
+            _output.WriteLine($"[Audit G01 Production Out-of-Process PluginHost] hostPid={Environment.ProcessId}, childPid={sandbox.ChildProcessId}, stderrBurst={writtenBytes}B (0 deadlock), latentFloats={lp.Data.Length}");
         }
         finally
         {
             Environment.SetEnvironmentVariable("MXENGINE_API_KEY", prevKey);
         }
+    }
+
+    [Fact]
+    public void GpuComputeService_NativeFp8TensorCore_BlockwiseFp8_Offload_AndMultiGpuEnumeration_WorkOnRealGpu()
+    {
+        // Audit G02 & G05: verify native Ada/Hopper CUDA_R_8F_E4M3 Tensor Core GEMM (AddQuantFp8 + AddFp8Gemm),
+        // 128x128 Blockwise FP8, Q2_K/Q3_K/NF4, ZeroBuffer, SamplerLinearCombineF32, Multi-GPU device query,
+        // and Layer-wise CPU->GPU weight offload staging/eviction on real RTX 4090!
+        MxNativeMethods.SetNativeLibrarySearchPath(GpuTestSupport.ResolveNativeLib());
+        var ctxOpts = new MxCtxOptions
+        {
+            StructSize = (uint)Marshal.SizeOf<MxCtxOptions>(),
+            AbiVersion = MxNativeMethods.ExpectedAbiVersion,
+            DeviceIndex = 0,
+            VramBudgetBytes = 4UL * 1024UL * 1024UL * 1024UL,
+        };
+        Assert.Equal(MxStatus.Ok, MxNativeMethods.ContextCreate(in ctxOpts, out MxContextHandle ctx));
+        using (ctx)
+        {
+        var gpu = new CudaGpuComputeService(ctx);
+
+        // 1. Multi-GPU device enumeration & same-device targeting
+        IReadOnlyList<GpuDeviceInfo> devices = gpu.GetAvailableDevices();
+        Assert.NotEmpty(devices);
+        Assert.Equal(0, gpu.DeviceIndex);
+        Assert.Same(gpu, gpu.CreateForDevice(0));
+
+        // 2. Native Ada/Hopper FP8 Tensor Core GEMM (CUDA_R_8F_E4M3 x CUDA_R_8F_E4M3 -> BF16) + AddQuantFp8
+        const int m = 64, n = 64, k = 64;
+        ushort[] hostA = new ushort[m * k];
+        for (int i = 0; i < hostA.Length; i++)
+        {
+            float v = ((i % 5) - 2) * 0.5f;
+            hostA[i] = (ushort)(BitConverter.SingleToUInt32Bits(v) >> 16);
+        }
+        byte[] hostBFp8 = new byte[n * k];
+        Array.Fill(hostBFp8, (byte)0x38); // 1.0 in OCP FP8 E4M3FN
+        float[] bScale = [2.0f];
+
+        using IGpuBuffer dABf16 = gpu.Alloc(GpuMemoryPool.Activation, (ulong)hostA.Length * 2UL);
+        using IGpuBuffer dAFp8 = gpu.Alloc(GpuMemoryPool.Activation, (ulong)(m * k));
+        using IGpuBuffer dAScale = gpu.Alloc(GpuMemoryPool.Activation, sizeof(float));
+        using IGpuBuffer dBFp8 = gpu.Alloc(GpuMemoryPool.Weight, (ulong)hostBFp8.Length);
+        using IGpuBuffer dBScale = gpu.Alloc(GpuMemoryPool.Weight, sizeof(float));
+        using IGpuBuffer dOut = gpu.Alloc(GpuMemoryPool.Activation, (ulong)(m * n) * 2UL);
+
+        gpu.CopyH2D<ushort>(dABf16, hostA);
+        gpu.CopyH2D<byte>(dBFp8, hostBFp8);
+        gpu.CopyH2D<float>(dBScale, bScale);
+        gpu.ZeroBuffer(dOut, (ulong)(m * n) * 2UL);
+
+        using (IGpuPlanBuilder pb = gpu.CreatePlanBuilder())
+        {
+            pb.AddQuantFp8(dABf16, dAFp8, dAScale, m, k);
+            pb.AddFp8Gemm(dAFp8, dBFp8, dOut, m, n, k, GpuDType.Fp8E4M3, GpuDType.Fp8E4M3, GpuDType.Bf16, dAScale, dBScale, fastAccum: true);
+            using IGpuPlan plan = pb.Compile(enableCudaGraph: true);
+            Assert.True(plan.UsingCudaGraph);
+            plan.Run();
+        }
+        ushort[] outBf16 = new ushort[m * n];
+        gpu.CopyD2H<ushort>(outBf16, dOut);
+        float expectedRow0 = 0f;
+        for (int kk = 0; kk < k; kk++) expectedRow0 += BitConverter.UInt32BitsToSingle((uint)hostA[kk] << 16);
+        expectedRow0 *= 2.0f;
+        float gotRow0 = BitConverter.UInt32BitsToSingle((uint)outBf16[0] << 16);
+        Assert.True(MathF.Abs(gotRow0 - expectedRow0) <= MathF.Max(1.0f, MathF.Abs(expectedRow0)) * 0.08f,
+            $"Native FP8 TC GEMM mismatch: got={gotRow0}, expected={expectedRow0}");
+
+        // 3. SamplerLinearCombineF32 (general ODE/SDE multi-step sampler primitive)
+        using IGpuBuffer dS1 = gpu.Alloc(GpuMemoryPool.Activation, 64 * sizeof(float));
+        using IGpuBuffer dS2 = gpu.Alloc(GpuMemoryPool.Activation, 64 * sizeof(float));
+        using IGpuBuffer dSDst = gpu.Alloc(GpuMemoryPool.Activation, 64 * sizeof(float));
+        float[] aF = Enumerable.Repeat(2.0f, 64).ToArray();
+        float[] bF = Enumerable.Repeat(3.0f, 64).ToArray();
+        gpu.CopyH2D<float>(dS1, aF);
+        gpu.CopyH2D<float>(dS2, bF);
+        gpu.SamplerLinearCombineF32(dSDst, dS1, 1.5f, dS2, -0.5f, null, 0f, 64);
+        float[] sOut = new float[64];
+        gpu.CopyD2H<float>(sOut, dSDst);
+        Assert.True(MathF.Abs(sOut[0] - 1.5f) < 1e-5f);
+
+        // 4. Layer-wise CPU->GPU weight offload (stage layers.0, verify VRAM increases, evict, verify VRAM drops to 0!)
+        string tmpSt = Path.Combine(Path.GetTempPath(), $"mx_offload_{Guid.NewGuid():N}.safetensors");
+        try
+        {
+            WriteMinimalTwoLayerSafeTensors(tmpSt);
+            using IGpuOffloadableWeightStore offloaded = gpu.LoadSafeTensorsOffloaded(tmpSt);
+            Assert.Equal(0UL, offloaded.StagedVramBytes);
+            Assert.True(offloaded.TotalHostBytes > 0);
+            Assert.Equal(1, offloaded.StagePrefixToGpu("layers.0."));
+            ulong staged0 = offloaded.StagedVramBytes;
+            Assert.True(staged0 > 0);
+            Assert.Equal(1, offloaded.EvictPrefix("layers.0."));
+            Assert.Equal(0UL, offloaded.StagedVramBytes);
+        }
+        finally
+        {
+            try { File.Delete(tmpSt); } catch (IOException) { }
+        }
+
+        _output.WriteLine($"[Audit G02/G05 Real GPU] devices={devices.Count} ({devices[0].Name} sm_{devices[0].ComputeMajor}{devices[0].ComputeMinor}), NativeFP8TC={gotRow0:F2} vs {expectedRow0:F2}, OffloadStageEvict=OK");
+        }
+    }
+
+    private static void WriteMinimalTwoLayerSafeTensors(string path)
+    {
+        byte[] w0 = new byte[4096];
+        byte[] w1 = new byte[4096];
+        string headerJson = "{\"layers.0.weight\":{\"dtype\":\"BF16\",\"shape\":[32,64],\"data_offsets\":[0,4096]},\"layers.1.weight\":{\"dtype\":\"BF16\",\"shape\":[32,64],\"data_offsets\":[4096,8192]}}";
+        byte[] hdrBytes = System.Text.Encoding.UTF8.GetBytes(headerJson);
+        using FileStream fs = File.Create(path);
+        fs.Write(BitConverter.GetBytes((ulong)hdrBytes.Length));
+        fs.Write(hdrBytes);
+        fs.Write(w0);
+        fs.Write(w1);
     }
 }

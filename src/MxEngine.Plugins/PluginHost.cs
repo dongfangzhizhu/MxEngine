@@ -14,6 +14,7 @@ namespace MxEngine.Plugins;
 public sealed class PluginHost : IDisposable
 {
     private readonly List<LoadedPlugin> _plugins;
+    private readonly List<IsolatedPluginProcess> _isolatedProcesses;
     private readonly Dictionary<string, Func<NodeBase>> _nodeFactories;
     private readonly List<string> _portTypes;
     private readonly Dictionary<Type, Func<IPluginServiceProvider, object>> _serviceFactories;
@@ -25,6 +26,7 @@ public sealed class PluginHost : IDisposable
 
     private PluginHost(
         List<LoadedPlugin> plugins,
+        List<IsolatedPluginProcess> isolatedProcesses,
         Dictionary<string, Func<NodeBase>> nodeFactories,
         List<string> portTypes,
         Dictionary<Type, Func<IPluginServiceProvider, object>> serviceFactories,
@@ -35,6 +37,7 @@ public sealed class PluginHost : IDisposable
         List<string> nativeOpLibraries)
     {
         _plugins = plugins;
+        _isolatedProcesses = isolatedProcesses;
         _nodeFactories = nodeFactories;
         _portTypes = portTypes;
         _serviceFactories = serviceFactories;
@@ -45,8 +48,11 @@ public sealed class PluginHost : IDisposable
         _nativeOpLibraries = nativeOpLibraries;
     }
 
-    /// <summary>Gets the loaded plugins in load order.</summary>
+    /// <summary>Gets the loaded in-process plugins in load order.</summary>
     public IReadOnlyList<LoadedPlugin> Plugins => _plugins;
+
+    /// <summary>Gets the active out-of-process OS sandboxed plugin child processes (Audit G01, G08).</summary>
+    public IReadOnlyList<IsolatedPluginProcess> IsolatedProcesses => _isolatedProcesses;
 
     /// <summary>Gets merged node factories from all plugins.</summary>
     public IReadOnlyDictionary<string, Func<NodeBase>> NodeFactories => _nodeFactories;
@@ -147,23 +153,10 @@ public sealed class PluginHost : IDisposable
     {
         ArgumentNullException.ThrowIfNull(directories);
         var loaded = new List<LoadedPlugin>();
+        var isolated = new List<IsolatedPluginProcess>();
+        bool isolateOutOfProcess = options?.IsolatePluginsOutOfProcess == true;
         try
         {
-            foreach (string rawDir in directories)
-            {
-                if (string.IsNullOrWhiteSpace(rawDir)) continue;
-                string fullDir = Path.GetFullPath(rawDir);
-                if (!Directory.Exists(fullDir))
-                {
-                    throw new DirectoryNotFoundException($"Plugins directory not found: '{fullDir}'.");
-                }
-                foreach (string pluginDir in EnumeratePluginDirectories(fullDir))
-                {
-                    LoadedPlugin plugin = PluginLoader.LoadFromDirectory(pluginDir, options);
-                    loaded.Add(plugin);
-                }
-            }
-
             var nodeFactories = new Dictionary<string, Func<NodeBase>>(StringComparer.Ordinal);
             var portTypes = new List<string>();
             var portTypeSet = new HashSet<string>(StringComparer.Ordinal);
@@ -174,6 +167,47 @@ public sealed class PluginHost : IDisposable
             var ptxModules = new List<PluginPtxModule>();
             var ptxModuleIds = new HashSet<string>(StringComparer.Ordinal);
             var nativeOpLibraries = new List<string>();
+
+            foreach (string rawDir in directories)
+            {
+                if (string.IsNullOrWhiteSpace(rawDir)) continue;
+                string fullDir = Path.GetFullPath(rawDir);
+                if (!Directory.Exists(fullDir))
+                {
+                    throw new DirectoryNotFoundException($"Plugins directory not found: '{fullDir}'.");
+                }
+                foreach (string pluginDir in EnumeratePluginDirectories(fullDir))
+                {
+                    if (isolateOutOfProcess)
+                    {
+                        // Audit G01, G08: Production out-of-process OS sandbox! Never loads untrusted DLLs into host PID.
+                        string workerExe = options?.SandboxWorkerExecutable
+                            ?? throw new InvalidOperationException("PluginLoadOptions.SandboxWorkerExecutable is required when IsolatePluginsOutOfProcess is enabled.");
+                        IsolatedPluginProcess proc = IsolatedPluginProcess.Start(
+                            workerExe,
+                            options.SandboxWorkerAssembly ?? string.Empty,
+                            pluginDir,
+                            options.SandboxForwardArgs);
+                        isolated.Add(proc);
+                        IReadOnlyList<SandboxedNodeDescriptor> descriptors = proc.ListNodeDescriptors();
+                        foreach (SandboxedNodeDescriptor desc in descriptors)
+                        {
+                            if (nodeFactories.ContainsKey(desc.TypeId))
+                            {
+                                throw new InvalidDataException(
+                                    $"Duplicate isolated plugin node type_id '{desc.TypeId}' (plugin '{proc.PluginId}' conflicts with '{nodeOwners[desc.TypeId]}').");
+                            }
+                            SandboxedNodeDescriptor captured = desc;
+                            nodeFactories[desc.TypeId] = () => proc.CreateProxyNode(captured);
+                            nodeOwners[desc.TypeId] = proc.PluginId;
+                        }
+                        continue;
+                    }
+
+                    LoadedPlugin plugin = PluginLoader.LoadFromDirectory(pluginDir, options);
+                    loaded.Add(plugin);
+                }
+            }
 
             foreach (LoadedPlugin plugin in loaded)
             {
@@ -248,10 +282,11 @@ public sealed class PluginHost : IDisposable
                 }
             }
 
-            return new PluginHost(loaded, nodeFactories, portTypes, serviceFactories, comfyMappings, nodeOwners, modelFamilyProviders, ptxModules, nativeOpLibraries);
+            return new PluginHost(loaded, isolated, nodeFactories, portTypes, serviceFactories, comfyMappings, nodeOwners, modelFamilyProviders, ptxModules, nativeOpLibraries);
         }
         catch
         {
+            foreach (IsolatedPluginProcess proc in isolated) proc.Dispose();
             foreach (LoadedPlugin plugin in loaded) plugin.Dispose();
             throw;
         }
@@ -300,6 +335,8 @@ public sealed class PluginHost : IDisposable
     /// <inheritdoc />
     public void Dispose()
     {
+        foreach (IsolatedPluginProcess proc in _isolatedProcesses) proc.Dispose();
+        _isolatedProcesses.Clear();
         foreach (LoadedPlugin plugin in _plugins) plugin.Dispose();
         _plugins.Clear();
     }

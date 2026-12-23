@@ -119,6 +119,21 @@ public sealed class PluginLoadOptions
     /// <summary>Offline CRL of revoked commercial <c>licenseId</c> values (Audit E09).</summary>
     public IReadOnlySet<string>? RevokedLicenseIds { get; init; }
 
+    /// <summary>
+    /// When <c>true</c>, <see cref="PluginHost.LoadFromDirectories"/> spawns each plugin in its own OS child
+    /// process via <see cref="IsolatedPluginProcess"/> instead of loading untrusted DLLs into the host process (Audit G01, G08).
+    /// </summary>
+    public bool IsolatePluginsOutOfProcess { get; init; }
+
+    /// <summary>Executable used to spawn isolated plugin sandbox child processes (e.g. <c>dotnet</c> or <c>MxEngine.Worker</c>; Audit G01).</summary>
+    public string? SandboxWorkerExecutable { get; init; }
+
+    /// <summary>Optional assembly path passed as first argument when <see cref="SandboxWorkerExecutable"/> is <c>dotnet</c> (Audit G01).</summary>
+    public string? SandboxWorkerAssembly { get; init; }
+
+    /// <summary>Extra CLI arguments forwarded to each isolated sandbox child (e.g. <c>--native-lib</c>, security flags; Audit G01).</summary>
+    public IReadOnlyList<string>? SandboxForwardArgs { get; init; }
+
     /// <summary>Optional host machine fingerprint used to validate machine-bound offline licenses (Audit E09).</summary>
     public string? HostMachineFingerprint { get; init; }
 
