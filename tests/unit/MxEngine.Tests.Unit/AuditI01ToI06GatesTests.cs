@@ -279,6 +279,11 @@ public sealed class AuditI01ToI06GatesTests
             SandboxWorkerExecutable = "dotnet",
             SandboxWorkerAssembly = workerDll,
             HostGpuCompute = hostGpu,
+            SandboxQuota = new SandboxResourceQuota
+            {
+                AllowedAssetRoots = [@"C:\AI_Models\MuseTalk\sd-vae"],
+                EnforceAssetRootWhitelist = true,
+            },
         };
 
         using (PluginHost sandboxedPlugins = PluginHost.LoadFromDirectories([sd15Dir, zImgDir], opts))

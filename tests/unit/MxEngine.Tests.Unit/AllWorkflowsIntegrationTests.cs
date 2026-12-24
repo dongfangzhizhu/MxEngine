@@ -56,7 +56,8 @@ public sealed class AllWorkflowsIntegrationTests
         // 1. Direct PluginHost load of all 6 production plugins (experimental yue2 quarantined in plugins-experimental/, Audit H06)
         using (PluginHost host = PluginHost.LoadFromDirectories([pluginsRoot, expPluginsRoot]))
         {
-            Assert.Equal(7, host.Plugins.Count);
+            Assert.Equal(8, host.Plugins.Count);
+            Assert.Contains(host.Plugins, p => p.Manifest.Id == "com.mxengine.sdxl");
             Assert.True(host.NodeFactories.Count >= 30, $"Expected >=30 plugin nodes, got {host.NodeFactories.Count}");
             Assert.Contains(host.Plugins, p => p.Manifest.PluginId == "com.mxengine.sd15-vae");
             // Verify conditional 'when' mappings coexist across families (ace-music + yue2; qwen-image + z-image)
