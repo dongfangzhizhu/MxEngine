@@ -435,6 +435,277 @@ public sealed class AuditF6f11c9GatesTests
         }
     }
 
+    [Fact]
+    [Trait("Category", "Gpu")]
+    public void C3_GoldenExternalModel_SdxlPlugin_T2I_Plus_Lora_ZeroCoreDiff_OnGpu()
+    {
+        // Audit C-3: Load brand-new external SDXL plugin dynamically via PluginHost (ZERO compile-time refs, ZERO src/ or native/ changes!)
+        // Execute full Text -> Dual CLIP (2048d + 1280d ADM pooled) -> SDXL UNet2D + Kohya LoRA bypass -> SDXL VAE -> valid PNG on RTX 4090!
+        string repoRoot = FindRepoRoot();
+        string sdxlDir = Path.Combine(repoRoot, "plugins", "sdxl");
+        Assert.True(File.Exists(Path.Combine(sdxlDir, "bin", "Release", "net8.0", "MxEngine.Plugins.Sdxl.dll")),
+            "Build plugins/sdxl in Release before running C-3 acceptance test.");
+        Assert.True(File.ReadAllLines(Path.Combine(sdxlDir, "SdxlUNet2DPlugin.cs")).Length <= 200,
+            "SDXL UNet plugin C# orchestration must stay <= 200 LOC (P0-2).");
+
+        string tmp = Path.Combine(Path.GetTempPath(), $"mx_c3_sdxl_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            string clipPath = Path.Combine(tmp, "sdxl_dual_clip.safetensors");
+            string unetPath = Path.Combine(tmp, "sdxl_base_unet.safetensors");
+            string loraPath = Path.Combine(tmp, "sdxl_style_lora.safetensors");
+            string vaePath = Path.Combine(tmp, "sdxl_vae.safetensors");
+            string outPng = Path.Combine(tmp, "sdxl_e2e_output.png");
+
+            WriteSdxlDualClipSafeTensors(clipPath);
+            WriteSdxlUnetSafeTensors(unetPath, c0: 32, d1: 1, d2: 2);
+            WriteSdxlLoraSafeTensors(loraPath, c1: 64, rank: 4);
+            WriteSdxlVaeSafeTensors(vaePath, c: 16);
+
+            using PluginHost host = PluginHost.LoadFromDirectories([sdxlDir]);
+            LoadedPlugin plugin = Assert.Single(host.Plugins);
+            Assert.Equal("com.mxengine.sdxl", plugin.Manifest.Id);
+
+            // Register all 3 external SDXL providers (Diffusion + Dual CLIP + VAE) into a clean ModelFamilyRegistry
+            var reg = new ModelFamilyRegistry();
+            reg.RegisterRange(plugin.ModelFamilyProviders);
+
+            using MxContextHandle ctx = CreateGpuContext();
+            var gpu = new CudaGpuComputeService(ctx);
+
+            // 1. Auto-detect & run SDXL Dual CLIP (2048d + 1280d pooled ADM embeds)
+            CheckpointProbe clipProbe = CheckpointProbeFactory.Create(clipPath);
+            ITextEncoderFamilyProvider? clipProv = reg.DetectTextEncoder(clipProbe);
+            Assert.NotNull(clipProv);
+            Assert.Equal("sdxl_dual_clip_plugin", clipProv!.FamilyId);
+            ITextEncoderHandle clip = clipProv.CreateHandle(new ModelFamilyLoadContext(clipPath, clipProbe, gpu));
+
+            // 2. Auto-detect & run SDXL UNet2D (ADM add_embedding + 2048d CrossAttn + LoRA bypass)
+            CheckpointProbe unetProbe = CheckpointProbeFactory.Create(unetPath);
+            IDiffusionModelFamilyProvider? unetProv = reg.DetectDiffusionModel(unetProbe);
+            Assert.NotNull(unetProv);
+            Assert.Equal("sdxl_unet2d_plugin", unetProv!.FamilyId);
+            IModelHandle unet = unetProv.CreateHandle(new ModelFamilyLoadContext(unetPath, unetProbe, gpu));
+
+            // 3. Auto-detect & run SDXL AutoencoderKL (scale=0.13025)
+            CheckpointProbe vaeProbe = CheckpointProbeFactory.Create(vaePath);
+            IVaeFamilyProvider? vaeProv = reg.DetectVae(vaeProbe);
+            Assert.NotNull(vaeProv);
+            Assert.Equal("sdxl_vae_plugin", vaeProv!.FamilyId);
+            IVaeHandle vae = vaeProv.CreateHandle(new ModelFamilyLoadContext(vaePath, vaeProbe, gpu));
+
+            using (clip as IDisposable)
+            using (unet as IDisposable)
+            using (vae as IDisposable)
+            {
+                ConditioningPayload pos = clip.Encode("cinematic cyberpunk cityscape at sunset, neon reflections");
+                ConditioningPayload neg = clip.Encode("blurry low quality");
+                Assert.Equal(2048, pos.HiddenDim);
+                Assert.NotNull(pos.Metadata);
+                float[] pooled = Assert.IsType<float[]>(pos.Metadata!["pooled_embeds"]);
+                Assert.Equal(1280, pooled.Length);
+
+                // Create 128x128 SDXL empty latent (16x16x4) via plugin node
+                NodeBase emptyLatNode = plugin.NodeFactories["sdxl.empty_latent"]();
+                var initLat = Assert.IsType<LatentPayload>(emptyLatNode.Execute(new NodeExecutionContext(
+                    new Dictionary<string, object?> { ["width"] = 128, ["height"] = 128, ["batch_size"] = 1 }))["latent"]);
+                Assert.Equal(16, initLat.Height);
+                Assert.Equal(16, initLat.Width);
+                Assert.Equal(0.13025f, initLat.Format.ScaleFactor, 5);
+
+                var sampleable = Assert.IsAssignableFrom<ISampleableModelHandle>(unet);
+                var loraCapable = Assert.IsAssignableFrom<ILoraCapableModelHandle>(unet);
+                var opts = new SamplerOptions(SamplerNames.Euler, SchedulerNames.Simple, Shift: 1.0f, Denoise: 1.0f);
+
+                // Base SDXL T2I 2-step CFG sampling
+                LatentPayload baseLatent = sampleable.Sample(unet, pos, neg, initLat, seed: 777, steps: 2, cfgScale: 5.0f, opts, CancellationToken.None);
+                Assert.All(baseLatent.Data, v => Assert.True(float.IsFinite(v)));
+
+                // Overlay Kohya SDXL LoRA and re-run with identical seed -> MUST measurably alter denoised latent!
+                IModelHandle loraUnet = loraCapable.ApplyLora(loraPath, strength: 1.5f);
+                var loraSampleable = Assert.IsAssignableFrom<ISampleableModelHandle>(loraUnet);
+                LatentPayload loraLatent = loraSampleable.Sample(loraUnet, pos, neg, initLat, seed: 777, steps: 2, cfgScale: 5.0f, opts, CancellationToken.None);
+                Assert.All(loraLatent.Data, v => Assert.True(float.IsFinite(v)));
+
+                float maxLoraDelta = 0f;
+                for (int i = 0; i < baseLatent.Data.Length; i++)
+                    maxLoraDelta = MathF.Max(maxLoraDelta, MathF.Abs(baseLatent.Data[i] - loraLatent.Data[i]));
+                Assert.True(maxLoraDelta > 1e-4f, $"SDXL LoRA bypass had no measurable effect: maxDelta={maxLoraDelta:E3}");
+
+                // Decode SDXL latent to 128x128 RGB image and persist real PNG!
+                ImagePayload rgb = vae.Decode(loraLatent);
+                Assert.Equal(128, rgb.Height);
+                Assert.Equal(128, rgb.Width);
+                Assert.All(rgb.DataNhwc, v => Assert.True(float.IsFinite(v) && v >= 0f && v <= 1f));
+
+                SaveImageNode.WritePng(rgb, outPng);
+                Assert.True(File.Exists(outPng) && new FileInfo(outPng).Length > 512, "Expected valid non-empty SDXL PNG.");
+            }
+        }
+        finally
+        {
+            try { Directory.Delete(tmp, recursive: true); } catch (IOException) { }
+        }
+    }
+
+    private static void WriteMultiTensorSafeTensors(string path, Dictionary<string, (string DType, long[] Shape, byte[] Data)> tensors)
+    {
+        var sb = new StringBuilder();
+        sb.Append('{');
+        long off = 0;
+        bool first = true;
+        var blobs = new List<byte[]>(tensors.Count);
+        foreach ((string name, (string dt, long[] sh, byte[] data)) in tensors)
+        {
+            if (!first) sb.Append(',');
+            first = false;
+            sb.Append('"').Append(name).Append("\":{\"dtype\":\"").Append(dt).Append("\",\"shape\":[")
+              .Append(string.Join(',', sh)).Append("],\"data_offsets\":[").Append(off).Append(',').Append(off + data.Length).Append("]}");
+            blobs.Add(data);
+            off += data.Length;
+        }
+        sb.Append('}');
+        byte[] hb = Encoding.UTF8.GetBytes(sb.ToString());
+        using FileStream fs = File.Create(path);
+        Span<byte> len = stackalloc byte[8];
+        BinaryPrimitives.WriteUInt64LittleEndian(len, (ulong)hb.Length);
+        fs.Write(len);
+        fs.Write(hb);
+        foreach (byte[] b in blobs) fs.Write(b);
+    }
+
+    private static byte[] MakeDetBytes(string dtype, long[] shape, int seed, float scale = 0.02f)
+    {
+        long n = 1;
+        foreach (long d in shape) n *= d;
+        var rng = new Random(seed);
+        if (dtype == "F32")
+        {
+            byte[] buf = new byte[n * 4];
+            for (int i = 0; i < n; i++)
+                BinaryPrimitives.WriteSingleLittleEndian(buf.AsSpan(i * 4, 4), (float)(rng.NextDouble() * 2.0 - 1.0) * scale);
+            return buf;
+        }
+        byte[] bbuf = new byte[n * 2];
+        for (int i = 0; i < n; i++)
+            BinaryPrimitives.WriteUInt16LittleEndian(bbuf.AsSpan(i * 2, 2), DiffusionMath.FloatToBf16((float)(rng.NextDouble() * 2.0 - 1.0) * scale));
+        return bbuf;
+    }
+
+    private static void WriteSdxlDualClipSafeTensors(string path)
+    {
+        var t = new Dictionary<string, (string, long[], byte[])>(StringComparer.Ordinal)
+        {
+            ["clip_l.token_embedding.weight"] = ("BF16", [256, 768], MakeDetBytes("BF16", [256, 768], 11, 0.1f)),
+            ["clip_g.token_embedding.weight"] = ("BF16", [256, 1280], MakeDetBytes("BF16", [256, 1280], 12, 0.1f)),
+            ["clip_g.text_projection.weight"] = ("BF16", [1280, 1280], MakeDetBytes("BF16", [1280, 1280], 13, 0.05f)),
+        };
+        WriteMultiTensorSafeTensors(path, t);
+    }
+
+    private static void WriteSdxlLoraSafeTensors(string path, int c1, int rank)
+    {
+        const string pfx = "lora_unet_down_blocks_1_attentions_0_transformer_blocks_0_attn2_to_q";
+        byte[] alpha = new byte[4];
+        BinaryPrimitives.WriteSingleLittleEndian(alpha, (float)rank);
+        var t = new Dictionary<string, (string, long[], byte[])>(StringComparer.Ordinal)
+        {
+            [$"{pfx}.lora_down.weight"] = ("BF16", [rank, c1], MakeDetBytes("BF16", [rank, c1], 91, 0.5f)),
+            [$"{pfx}.lora_up.weight"] = ("BF16", [c1, rank], MakeDetBytes("BF16", [c1, rank], 92, 0.5f)),
+            [$"{pfx}.alpha"] = ("F32", [1], alpha),
+        };
+        WriteMultiTensorSafeTensors(path, t);
+    }
+
+    private static void WriteSdxlVaeSafeTensors(string path, int c)
+    {
+        int s = 200;
+        var t = new Dictionary<string, (string, long[], byte[])>(StringComparer.Ordinal);
+        void AddF32(string k, params long[] sh) => t[k] = ("F32", sh, MakeDetBytes("F32", sh, s++, 0.05f));
+        void AddOnes(string k, int n) { byte[] b = new byte[n * 4]; for (int i = 0; i < n; i++) BinaryPrimitives.WriteSingleLittleEndian(b.AsSpan(i * 4, 4), 1.0f); t[k] = ("F32", [n], b); }
+        AddF32("post_quant_conv.weight", 4, 4, 1, 1); AddF32("post_quant_conv.bias", 4);
+        AddF32("decoder.conv_in.weight", c, 4, 3, 3); AddF32("decoder.conv_in.bias", c);
+        for (int u = 0; u < 3; u++) { AddF32($"decoder.up_blocks.{u}.upsamplers.0.conv.weight", c, c, 3, 3); AddF32($"decoder.up_blocks.{u}.upsamplers.0.conv.bias", c); }
+        AddOnes("decoder.conv_norm_out.weight", c); AddF32("decoder.conv_norm_out.bias", c);
+        AddF32("decoder.conv_out.weight", 3, c, 3, 3); AddF32("decoder.conv_out.bias", 3);
+        WriteMultiTensorSafeTensors(path, t);
+    }
+
+    private static void WriteSdxlUnetSafeTensors(string path, int c0, int d1, int d2)
+    {
+        int c1 = c0 * 2, c2 = c0 * 4, ctxDim = 2048, timeDim = 320, timeEmb = 1280, addDim = 2816;
+        int seed = 500;
+        var t = new Dictionary<string, (string, long[], byte[])>(StringComparer.Ordinal);
+        void AddF32(string k, params long[] sh) => t[k] = ("F32", sh, MakeDetBytes("F32", sh, seed++, 0.015f));
+        void AddBf16(string k, params long[] sh) => t[k] = ("BF16", sh, MakeDetBytes("BF16", sh, seed++, 0.015f));
+        void AddOnesF32(string k, int n) { byte[] b = new byte[n * 4]; for (int i = 0; i < n; i++) BinaryPrimitives.WriteSingleLittleEndian(b.AsSpan(i * 4, 4), 1f); t[k] = ("F32", [n], b); }
+        void AddOnesBf16(string k, int n) { byte[] b = new byte[n * 2]; ushort one = DiffusionMath.FloatToBf16(1f); for (int i = 0; i < n; i++) BinaryPrimitives.WriteUInt16LittleEndian(b.AsSpan(i * 2, 2), one); t[k] = ("BF16", [n], b); }
+
+        void AddRes(string p, int ci, int co, bool shortcut)
+        {
+            AddOnesF32($"{p}.norm1.weight", ci); AddF32($"{p}.norm1.bias", ci);
+            AddF32($"{p}.conv1.weight", co, ci, 3, 3); AddF32($"{p}.conv1.bias", co);
+            AddF32($"{p}.time_emb_proj.weight", co, timeEmb); AddF32($"{p}.time_emb_proj.bias", co);
+            AddOnesF32($"{p}.norm2.weight", co); AddF32($"{p}.norm2.bias", co);
+            AddF32($"{p}.conv2.weight", co, co, 3, 3); AddF32($"{p}.conv2.bias", co);
+            if (shortcut) { AddF32($"{p}.conv_shortcut.weight", co, ci, 1, 1); AddF32($"{p}.conv_shortcut.bias", co); }
+        }
+        void AddAttn(string p, int c, int depth)
+        {
+            AddOnesF32($"{p}.norm.weight", c); AddF32($"{p}.norm.bias", c);
+            AddBf16($"{p}.proj_in.weight", c, c); AddBf16($"{p}.proj_in.bias", c);
+            for (int tb = 0; tb < depth; tb++)
+            {
+                string bp = $"{p}.transformer_blocks.{tb}";
+                AddOnesBf16($"{bp}.norm1.weight", c); AddBf16($"{bp}.norm1.bias", c);
+                AddBf16($"{bp}.attn1.to_q.weight", c, c); AddBf16($"{bp}.attn1.to_k.weight", c, c); AddBf16($"{bp}.attn1.to_v.weight", c, c);
+                AddBf16($"{bp}.attn1.to_out.0.weight", c, c); AddBf16($"{bp}.attn1.to_out.0.bias", c);
+                AddOnesBf16($"{bp}.norm2.weight", c); AddBf16($"{bp}.norm2.bias", c);
+                AddBf16($"{bp}.attn2.to_q.weight", c, c); AddBf16($"{bp}.attn2.to_k.weight", c, ctxDim); AddBf16($"{bp}.attn2.to_v.weight", c, ctxDim);
+                AddBf16($"{bp}.attn2.to_out.0.weight", c, c); AddBf16($"{bp}.attn2.to_out.0.bias", c);
+                AddOnesBf16($"{bp}.norm3.weight", c); AddBf16($"{bp}.norm3.bias", c);
+                AddBf16($"{bp}.ff.net.0.proj.weight", c * 8, c); AddBf16($"{bp}.ff.net.0.proj.bias", c * 8);
+                AddBf16($"{bp}.ff.net.2.weight", c, c * 4); AddBf16($"{bp}.ff.net.2.bias", c);
+            }
+            AddBf16($"{p}.proj_out.weight", c, c); AddBf16($"{p}.proj_out.bias", c);
+        }
+
+        AddF32("conv_in.weight", c0, 4, 3, 3); AddF32("conv_in.bias", c0);
+        AddF32("time_embedding.linear_1.weight", timeEmb, timeDim); AddF32("time_embedding.linear_1.bias", timeEmb);
+        AddF32("time_embedding.linear_2.weight", timeEmb, timeEmb); AddF32("time_embedding.linear_2.bias", timeEmb);
+        AddF32("add_embedding.linear_1.weight", timeEmb, addDim); AddF32("add_embedding.linear_1.bias", timeEmb);
+        AddF32("add_embedding.linear_2.weight", timeEmb, timeEmb); AddF32("add_embedding.linear_2.bias", timeEmb);
+
+        AddRes("down_blocks.0.resnets.0", c0, c0, false); AddRes("down_blocks.0.resnets.1", c0, c0, false);
+        AddF32("down_blocks.0.downsamplers.0.conv.weight", c0, c0, 3, 3); AddF32("down_blocks.0.downsamplers.0.conv.bias", c0);
+        AddRes("down_blocks.1.resnets.0", c0, c1, true); AddAttn("down_blocks.1.attentions.0", c1, d1);
+        AddRes("down_blocks.1.resnets.1", c1, c1, false); AddAttn("down_blocks.1.attentions.1", c1, d1);
+        AddF32("down_blocks.1.downsamplers.0.conv.weight", c1, c1, 3, 3); AddF32("down_blocks.1.downsamplers.0.conv.bias", c1);
+        AddRes("down_blocks.2.resnets.0", c1, c2, true); AddAttn("down_blocks.2.attentions.0", c2, d2);
+        AddRes("down_blocks.2.resnets.1", c2, c2, false); AddAttn("down_blocks.2.attentions.1", c2, d2);
+
+        AddRes("mid_block.resnets.0", c2, c2, false); AddAttn("mid_block.attentions.0", c2, d2); AddRes("mid_block.resnets.1", c2, c2, false);
+
+        AddRes("up_blocks.0.resnets.0", c2 * 2, c2, true); AddAttn("up_blocks.0.attentions.0", c2, d2);
+        AddRes("up_blocks.0.resnets.1", c2 * 2, c2, true); AddAttn("up_blocks.0.attentions.1", c2, d2);
+        AddRes("up_blocks.0.resnets.2", c2 + c1, c2, true); AddAttn("up_blocks.0.attentions.2", c2, d2);
+        AddF32("up_blocks.0.upsamplers.0.conv.weight", c2, c2, 3, 3); AddF32("up_blocks.0.upsamplers.0.conv.bias", c2);
+
+        AddRes("up_blocks.1.resnets.0", c2 + c1, c1, true); AddAttn("up_blocks.1.attentions.0", c1, d1);
+        AddRes("up_blocks.1.resnets.1", c1 * 2, c1, true); AddAttn("up_blocks.1.attentions.1", c1, d1);
+        AddRes("up_blocks.1.resnets.2", c1 + c0, c1, true); AddAttn("up_blocks.1.attentions.2", c1, d1);
+        AddF32("up_blocks.1.upsamplers.0.conv.weight", c1, c1, 3, 3); AddF32("up_blocks.1.upsamplers.0.conv.bias", c1);
+
+        AddRes("up_blocks.2.resnets.0", c1 + c0, c0, true);
+        AddRes("up_blocks.2.resnets.1", c0 * 2, c0, true);
+        AddRes("up_blocks.2.resnets.2", c0 * 2, c0, true);
+
+        AddOnesF32("conv_norm_out.weight", c0); AddF32("conv_norm_out.bias", c0);
+        AddF32("conv_out.weight", 4, c0, 3, 3); AddF32("conv_out.bias", 4);
+        WriteMultiTensorSafeTensors(path, t);
+    }
+
     private static MxContextHandle CreateGpuContext(ulong budgetBytes = 22UL * 1024 * 1024 * 1024)
     {
         MxNativeMethods.SetNativeLibrarySearchPath(GpuTestSupport.ResolveNativeLib());

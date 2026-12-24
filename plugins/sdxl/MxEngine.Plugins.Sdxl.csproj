@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <AssemblyName>MxEngine.Plugins.Sdxl</AssemblyName>
+    <RootNamespace>MxEngine.Plugins.Sdxl</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- A-03 & Audit C-3: External SDXL plugin ONLY references MxEngine.Nodes.Sdk (ZERO core changes!) -->
+    <ProjectReference Include="..\..\src\MxEngine.Nodes.Sdk\MxEngine.Nodes.Sdk.csproj" Private="false" />
+    <EmbeddedResource Include="graphs\sdxl_unet2d.mxgraph.json" />
+    <EmbeddedResource Include="graphs\sdxl_unet2d.pipeline.json" />
+    <EmbeddedResource Include="graphs\sdxl_unet2d.mapping.json" />
+    <EmbeddedResource Include="graphs\sdxl_vae_decoder.mxgraph.json" />
+  </ItemGroup>
+</Project>

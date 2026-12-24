@@ -1,0 +1,38 @@
+{
+  "manifestVersion": 1,
+  "pluginId": "com.mxengine.sdxl",
+  "version": "1.0.0",
+  "entryAssembly": "bin/Release/net8.0/MxEngine.Plugins.Sdxl.dll",
+  "description": "External zero-core-code Stable Diffusion XL (SDXL) plugin: Dual CLIP (CLIP-L + OpenCLIP-bigG 2048d + pooled ADM), declarative MxGraph SDXL UNet2DConditionModel with ADM add_embedding & Kohya/Diffusers LoRA bypass, and 4ch AutoencoderKL (scale=0.13025).",
+  "format_version": 1,
+  "id": "com.mxengine.sdxl",
+  "sdkVersionRange": ">=0.1.0 <1.0.0",
+  "hostVersionRange": ">=0.1.0 <1.0.0",
+  "nodes": [
+    "sdxl.unet_loader",
+    "sdxl.dual_clip_loader",
+    "sdxl.vae_loader",
+    "sdxl.empty_latent"
+  ],
+  "requiredCapabilities": [
+    "cuda.sm_89"
+  ],
+  "license": "Apache-2.0",
+  "comfyMappings": {
+    "UNETLoader": {
+      "type_id": "sdxl.unet_loader",
+      "outputs": ["model"],
+      "when": { "unet_name": "*sdxl*" }
+    },
+    "DualCLIPLoader": {
+      "type_id": "sdxl.dual_clip_loader",
+      "outputs": ["text_encoder"],
+      "when": { "type": "sdxl" }
+    },
+    "VAELoader": {
+      "type_id": "sdxl.vae_loader",
+      "outputs": ["vae"],
+      "when": { "vae_name": "*sdxl*" }
+    }
+  }
+}

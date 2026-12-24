@@ -66,10 +66,9 @@
     { "op": "gemm", "segment": "0", "args": { "a": "t_emb", "b": "w:modulation.1.weight", "c": "mod_out" }, "attrs": { "m": 1, "n": 16384, "k": "dim" } },
     { "op": "concat_seq", "segment": "0", "args": { "a": "img_emb", "b": "txt_emb", "y": "hidden" }, "attrs": { "count_a": "x_len * dim", "count_b": "cap_len * dim" } },
     {
-      "op": "for",
+      "op": "repeat",
       "var": "li",
-      "from": "0",
-      "to": "32",
+      "count": "32",
       "body": [
         { "op": "layernorm", "segment": "li + 1", "args": { "x": "hidden", "y": "norm", "shift": "zero_shift", "scale": "s_msa" }, "attrs": { "rows": "total_len", "dim": "dim", "eps": 1e-6 } },
         { "op": "convrot_linear", "segment": "li + 1", "args": { "x": "norm", "y": "q", "act_i8": "act_i8", "act_scale": "act_scale", "gemm_i32": "gemm_i32" }, "attrs": { "prefix": "transformer_blocks.{li}.attn.to_q", "rows": "total_len", "in_dim": "dim", "out_dim": "dim" } },
