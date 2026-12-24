@@ -17,6 +17,7 @@ namespace MxEngine.Tests.Unit;
 /// int8 ConvRot checkpoint (ADR-0005 M3-6).
 /// </summary>
 [Collection("GpuSerial")]
+[Trait("Category", "Gpu")]
 public sealed class AceMusicEndToEndTests
 {
     private readonly ITestOutputHelper _output;

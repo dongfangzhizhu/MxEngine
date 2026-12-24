@@ -365,7 +365,7 @@ public interface IGpuPlanBuilder : IDisposable
     // --- Activations, Elementwise & Tensor Transforms ---
 
     /// <summary>Appends an elementwise SiLU activation.</summary>
-    void AddSilu(IGpuBuffer x, IGpuBuffer y, long count, int segmentId = 0);
+    void AddSilu(IGpuBuffer x, IGpuBuffer y, long count, int segmentId = 0, GpuDType dtype = GpuDType.Bf16);
 
     /// <summary>Appends an elementwise GELU activation.</summary>
     void AddGelu(IGpuBuffer x, IGpuBuffer y, long count, int segmentId = 0);
@@ -380,7 +380,7 @@ public interface IGpuPlanBuilder : IDisposable
     void AddGegluPair(IGpuBuffer a, IGpuBuffer b, IGpuBuffer y, long count, int segmentId = 0);
 
     /// <summary>Appends a row-broadcast bias addition (<c>y[r, c] = x[r, c] + bias[c]</c>).</summary>
-    void AddAddBias(IGpuBuffer x, IGpuBuffer bias, IGpuBuffer y, int rows, int cols, int segmentId = 0);
+    void AddAddBias(IGpuBuffer x, IGpuBuffer bias, IGpuBuffer y, int rows, int cols, int segmentId = 0, GpuDType dtype = GpuDType.Bf16);
 
     /// <summary>Appends an elementwise residual add (<c>y = a + b</c>) supporting BF16 or FP32.</summary>
     void AddResidual(IGpuBuffer a, IGpuBuffer b, IGpuBuffer y, long count, int segmentId = 0, GpuDType dtype = GpuDType.Bf16);
@@ -457,7 +457,7 @@ public interface IGpuPlanBuilder : IDisposable
     /// <summary>Appends an asymmetric-padded stride-2 3×3 2D convolution op for VAE encoders.</summary>
     void AddConv2dStride2(
         IGpuBuffer x, IGpuBuffer weight, IGpuBuffer? bias, IGpuBuffer y,
-        int cIn, int cOut, int h, int w, int segmentId = 0);
+        int cIn, int cOut, int h, int w, int segmentId = 0, int pad = 0);
 
     /// <summary>Appends an NCHW 2× nearest-neighbor spatial upsample op.</summary>
     void AddUpsample2x(IGpuBuffer x, IGpuBuffer y, int c, int h, int w, int segmentId = 0);
@@ -629,8 +629,27 @@ public interface IGpuComputeService
     /// <summary>Synchronizes the active GPU compute stream.</summary>
     void Sync();
 
+    /// <summary>Creates an unrecorded reusable GPU stream synchronization event (<c>cudaEvent_t</c>, Audit P0-3, J03).</summary>
+    IGpuEvent CreateEvent() => throw new NotSupportedException("GPU stream events are not supported by this compute host.");
+
+    /// <summary>Records an existing <paramref name="gpuEvent"/> on this compute service's active stream without allocating a new event (Audit P0-3).</summary>
+    void RecordEvent(IGpuEvent gpuEvent) => throw new NotSupportedException("GPU stream events are not supported by this compute host.");
+
     /// <summary>Creates and records a zero-host-block GPU event on this compute service's active stream (Audit J03).</summary>
-    IGpuEvent RecordEvent() => throw new NotSupportedException("GPU stream events are not supported by this compute host.");
+    IGpuEvent RecordEvent()
+    {
+        IGpuEvent ev = CreateEvent();
+        try
+        {
+            RecordEvent(ev);
+            return ev;
+        }
+        catch
+        {
+            ev.Dispose();
+            throw;
+        }
+    }
 
     /// <summary>Makes this compute service's active stream wait on <paramref name="gpuEvent"/> without blocking the host (Audit J03).</summary>
     void WaitEvent(IGpuEvent gpuEvent) => throw new NotSupportedException("GPU stream events are not supported by this compute host.");

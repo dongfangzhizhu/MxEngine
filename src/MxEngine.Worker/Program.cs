@@ -1,18 +1,17 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Threading.Channels;
 using MxEngine.Engine;
+using MxEngine.Formats;
 using MxEngine.Interop;
 using MxEngine.Nodes.Core;
-using MxEngine.Nodes.LongCatAvatar;
-using MxEngine.Nodes.MiniMaxH3;
 using MxEngine.Nodes.MossImage;
 using MxEngine.Nodes.QwenImage;
 using MxEngine.Nodes.Sdk;
-using MxEngine.Nodes.YuE2;
 using MxEngine.Nodes.ZImage;
 using MxEngine.Platform;
 using MxEngine.Plugins;
@@ -31,9 +30,86 @@ public static class Program
     private const int SelfCheckFailedExitCode = 71;
     private const int PluginLoadFailedExitCode = 72;
 
+    /// <summary>
+    /// Offline CLI packaging tool converting a <c>.safetensors</c> checkpoint into a versioned <c>.mxenc</c>
+    /// (MXENC001, AES-256-GCM per-tensor AEAD) encrypted weight container (Audit C-5, C-21).
+    /// Usage: <c>MxEngine.Worker --encrypt-weights &lt;in.safetensors&gt; &lt;out.mxenc&gt; (--key-hex &lt;64-hex&gt; | --key-file &lt;path&gt;)</c>
+    /// </summary>
+    public static int RunEncryptWeightsCli(string[] args)
+    {
+        int flagIdx = Array.FindIndex(args, static a => a.Equals("--encrypt-weights", StringComparison.OrdinalIgnoreCase));
+        if (flagIdx < 0 || flagIdx + 2 >= args.Length)
+        {
+            Console.Error.WriteLine("Usage: MxEngine.Worker --encrypt-weights <input.safetensors> <output.mxenc> (--key-hex <64-hex> | --key-file <path>)");
+            return 2;
+        }
+        string inputPath = args[flagIdx + 1];
+        string outputPath = args[flagIdx + 2];
+        string? keyHex = FindArgValue(args, "--key-hex");
+        string? keyFile = FindArgValue(args, "--key-file");
+        if (string.IsNullOrWhiteSpace(keyHex) && !string.IsNullOrWhiteSpace(keyFile))
+        {
+            keyHex = File.ReadAllText(keyFile).Trim();
+        }
+        if (string.IsNullOrWhiteSpace(keyHex))
+        {
+            Console.Error.WriteLine("Error: specify --key-hex <64-hex-chars> or --key-file <path>.");
+            return 2;
+        }
+
+        byte[] key32;
+        try
+        {
+            key32 = Convert.FromHexString(keyHex.Trim());
+        }
+        catch (FormatException ex)
+        {
+            Console.Error.WriteLine($"Error: invalid --key-hex format: {ex.Message}");
+            return 2;
+        }
+        if (key32.Length != 32)
+        {
+            CryptographicOperations.ZeroMemory(key32);
+            Console.Error.WriteLine($"Error: AES-256-GCM key must be exactly 32 bytes (64 hex chars), got {key32.Length} bytes.");
+            return 2;
+        }
+
+        try
+        {
+            EncryptedWeightContainer.EncryptSafeTensors(inputPath, outputPath, key32);
+            EncryptedWeightHeader hdr = EncryptedWeightContainer.ReadHeader(outputPath);
+            Console.WriteLine(JsonSerializer.Serialize(new
+            {
+                status = "ok",
+                input = Path.GetFullPath(inputPath),
+                output = Path.GetFullPath(outputPath),
+                container_version = hdr.ContainerVersion,
+                algorithm = hdr.Algorithm,
+                fingerprint = hdr.Fingerprint,
+                tensors = hdr.Tensors.Count,
+            }));
+            return 0;
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"Error encrypting weights: {ex.Message}");
+            return 1;
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(key32);
+        }
+    }
+
     /// <summary>Worker entry point supporting <c>--ipc</c>, <c>--self-check</c>, and <c>--plugins-dir</c>.</summary>
     public static int Main(string[] args)
     {
+        // Audit C-5: Offline CLI packaging tool for AES-256-GCM encrypted .mxenc commercial weights
+        if (args.Contains("--encrypt-weights", StringComparer.OrdinalIgnoreCase))
+        {
+            return RunEncryptWeightsCli(args);
+        }
+
         // Audit F03: Out-of-process OS sandbox mode for untrusted third-party plugins!
         string? sandboxPluginDir = FindArgValue(args, "--plugin-sandbox");
         if (!string.IsNullOrWhiteSpace(sandboxPluginDir))
@@ -480,13 +556,6 @@ public static class Program
         ["core.concatenate_video"] = static () => new ConcatenateVideoNode(),
         ["core.save_video"] = static () => new SaveVideoNode(),
         ["core.split_sigmas"] = static () => new SplitSigmasNode(),
-        // LongCat-Video-Avatar
-        ["longcat.avatar_to_video"] = static () => new LongCatAvatarToVideoNode(),
-        ["longcat.cache"] = static () => new LongCatCacheNode(),
-        // MiniMax-H3-V8
-        ["minimax.hyperflow_sigmas"] = static () => new HyperFlowSigmasNode(),
-        ["minimax.image_to_video"] = static () => new MiniMaxH3ImageToVideoNode(),
-        ["minimax.reference_to_video"] = static () => new MiniMaxH3ReferenceToVideoNode(),
         // Z-Image (V6 / ControlNet / Nunchaku)
         ["zimage.sampling_auraflow"] = static () => new ModelSamplingAuraFlowNode(),
         ["zimage.conditioning_zero_out"] = static () => new MxEngine.Nodes.ZImage.ConditioningZeroOutNode(),
@@ -496,11 +565,6 @@ public static class Program
         // Qwen-Image 2.1 / 2.1-V4
         ["qwen_image.text_encode_21"] = static () => new TextEncodeQwenImage21Node(),
         ["qwen_image.cache_21"] = static () => new QwenImage21CacheNode(),
-        // YuE2 Music
-        ["yue2.empty_latent_audio"] = static () => new EmptyYuE2LatentAudioNode(),
-        ["yue2.sheetsage2_audio_to_abc"] = static () => new SheetSage2AudioToAbcNode(),
-        ["yue2.generate_abc"] = static () => new YuE2GenerateAbcNode(),
-        ["yue2.generate_music"] = static () => new YuE2GenerateMusicNode(),
     };
 
     private static Dictionary<string, Func<NodeBase>> s_nodeFactory = s_builtInNodeFactory;
@@ -848,11 +912,36 @@ public static class Program
         return 20UL * 1024UL * 1024UL * 1024UL;
     }
 
-    /// <summary>Builds <see cref="PluginLoadOptions"/> from CLI flags and environment variables (Audit P0-06).</summary>
-    internal static PluginLoadOptions BuildPluginLoadOptions(string[] args)
+    /// <summary>
+    /// Builds <see cref="PluginLoadOptions"/> from CLI flags and environment variables (Audit P0-1, P0-06, C-4).
+    /// Production mode defaults to fail-closed security: out-of-process plugin isolation, mandatory plugin integrity
+    /// hash verification, and strict <c>AllowedAssetRoots</c> whitelist (locked to <c>--models-dir</c> + <c>--plugins-dir</c>
+    /// unless overridden by <c>--allowed-asset-roots</c>). Downgrading requires explicit <c>--dev-unsafe</c> or
+    /// <c>--dev-unsafe-disable-sandbox</c>, which logs a prominent security degradation warning.
+    /// </summary>
+    public static PluginLoadOptions BuildPluginLoadOptions(string[] args)
     {
-        bool requireHashes = args.Contains("--require-plugin-hashes", StringComparer.OrdinalIgnoreCase) ||
+        bool isSandboxChild = args.Contains("--plugin-sandbox", StringComparer.OrdinalIgnoreCase);
+        bool devUnsafe = args.Contains("--dev-unsafe", StringComparer.OrdinalIgnoreCase) ||
+            string.Equals(Environment.GetEnvironmentVariable("MXENGINE_DEV_UNSAFE"), "1", StringComparison.Ordinal);
+        bool devUnsafeDisableSandbox = args.Contains("--dev-unsafe-disable-sandbox", StringComparer.OrdinalIgnoreCase) ||
+            string.Equals(Environment.GetEnvironmentVariable("MXENGINE_DEV_UNSAFE_DISABLE_SANDBOX"), "1", StringComparison.Ordinal);
+        bool devAllowUnhashed = devUnsafe ||
+            args.Contains("--dev-unsafe-allow-unhashed", StringComparer.OrdinalIgnoreCase) ||
+            string.Equals(Environment.GetEnvironmentVariable("MXENGINE_DEV_UNSAFE_ALLOW_UNHASHED"), "1", StringComparison.Ordinal);
+
+        if ((devUnsafe || devUnsafeDisableSandbox || devAllowUnhashed) && !isSandboxChild)
+        {
+            Console.Error.WriteLine(
+                "[SECURITY WARNING] MxEngine.Worker is running with degraded plugin security " +
+                $"(devUnsafe={devUnsafe}, disableSandbox={devUnsafeDisableSandbox}, allowUnhashed={devAllowUnhashed}). " +
+                "NEVER use --dev-unsafe* flags in production!");
+        }
+
+        bool explicitRequireHashes = args.Contains("--require-plugin-hashes", StringComparer.OrdinalIgnoreCase) ||
             string.Equals(Environment.GetEnvironmentVariable("MXENGINE_REQUIRE_PLUGIN_HASHES"), "1", StringComparison.Ordinal);
+        bool requireHashes = explicitRequireHashes || !devAllowUnhashed;
+
         bool requireSigned = args.Contains("--require-signed-plugins", StringComparer.OrdinalIgnoreCase) ||
             string.Equals(Environment.GetEnvironmentVariable("MXENGINE_REQUIRE_SIGNED_PLUGINS"), "1", StringComparison.Ordinal);
 
@@ -899,9 +988,54 @@ public static class Program
         HashSet<string>? revokedLicenses = ParseCsvSet(
             FindArgValue(args, "--revoked-license-ids") ?? Environment.GetEnvironmentVariable("MXENGINE_REVOKED_LICENSE_IDS"));
         string? machineFp = FindArgValue(args, "--machine-fingerprint") ?? Environment.GetEnvironmentVariable("MXENGINE_MACHINE_FINGERPRINT");
-        bool isolatePlugins = !args.Contains("--plugin-sandbox", StringComparer.OrdinalIgnoreCase) &&
-            (args.Contains("--isolated-plugins", StringComparer.OrdinalIgnoreCase) ||
-             string.Equals(Environment.GetEnvironmentVariable("MXENGINE_ISOLATED_PLUGINS"), "1", StringComparison.Ordinal));
+
+        bool explicitIsolate = args.Contains("--isolated-plugins", StringComparer.OrdinalIgnoreCase) ||
+            args.Contains("--isolate-plugins", StringComparer.OrdinalIgnoreCase) ||
+            string.Equals(Environment.GetEnvironmentVariable("MXENGINE_ISOLATED_PLUGINS"), "1", StringComparison.Ordinal);
+        bool isolatePlugins = !isSandboxChild && (explicitIsolate || !devUnsafe);
+
+        // Audit P0-1 & C-4: Wire --allowed-asset-roots and --max-plugin-vram-gb directly into SandboxResourceQuota!
+        var allowedRoots = new List<string>();
+        string? explicitRootsArg = FindArgValue(args, "--allowed-asset-roots") ??
+            Environment.GetEnvironmentVariable("MXENGINE_ALLOWED_ASSET_ROOTS");
+        if (!string.IsNullOrWhiteSpace(explicitRootsArg))
+        {
+            foreach (string rawRoot in explicitRootsArg.Split([Path.PathSeparator, ','], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            {
+                if (!string.IsNullOrWhiteSpace(rawRoot)) allowedRoots.Add(Path.GetFullPath(rawRoot));
+            }
+        }
+        else
+        {
+            // Default lock-down: only the configured --models-dir and --plugins-dir directories are readable.
+            string? modelsDir = FindArgValue(args, "--models-dir") ?? Environment.GetEnvironmentVariable("MXENGINE_MODELS_DIR");
+            if (!string.IsNullOrWhiteSpace(modelsDir)) allowedRoots.Add(Path.GetFullPath(modelsDir));
+            string? pluginsDir = FindArgValue(args, "--plugins-dir");
+            if (!string.IsNullOrWhiteSpace(pluginsDir))
+            {
+                foreach (string pd in SplitPluginDirs(pluginsDir))
+                {
+                    if (!string.IsNullOrWhiteSpace(pd)) allowedRoots.Add(Path.GetFullPath(pd));
+                }
+            }
+        }
+
+        ulong maxPluginVramBytes = SandboxResourceQuota.Default.MaxVramBytes;
+        string? maxVramGbArg = FindArgValue(args, "--max-plugin-vram-gb") ??
+            Environment.GetEnvironmentVariable("MXENGINE_MAX_PLUGIN_VRAM_GB");
+        if (!string.IsNullOrWhiteSpace(maxVramGbArg) &&
+            double.TryParse(maxVramGbArg, System.Globalization.CultureInfo.InvariantCulture, out double maxGb) &&
+            maxGb > 0.0)
+        {
+            maxPluginVramBytes = checked((ulong)(maxGb * 1024.0 * 1024.0 * 1024.0));
+        }
+
+        bool enforceWhitelist = !devUnsafeDisableSandbox && (!devUnsafe || explicitIsolate || !string.IsNullOrWhiteSpace(explicitRootsArg));
+        var sandboxQuota = new SandboxResourceQuota(
+            AllowedAssetRoots: allowedRoots,
+            MaxVramBytes: maxPluginVramBytes,
+            EnforceAssetRootWhitelist: enforceWhitelist,
+            AllowZeroFileAccess: enforceWhitelist && allowedRoots.Count == 0);
 
         List<string>? sandboxForwardArgs = null;
         string? sandboxExe = null;
@@ -923,13 +1057,16 @@ public static class Program
                 sandboxForwardArgs.Add(nativeLib);
             }
             if (requireHashes) sandboxForwardArgs.Add("--require-plugin-hashes");
+            else sandboxForwardArgs.Add("--dev-unsafe-allow-unhashed");
             if (requireSigned) sandboxForwardArgs.Add("--require-signed-plugins");
             if (requireLicense) sandboxForwardArgs.Add("--require-plugin-license");
+            if (devUnsafeDisableSandbox) sandboxForwardArgs.Add("--dev-unsafe-disable-sandbox");
             foreach (string flag in new[]
             {
                 "--trusted-plugin-keys", "--allowed-plugin-permissions",
                 "--trusted-license-keys", "--revoked-plugin-keys",
                 "--revoked-license-ids", "--machine-fingerprint", "--vram-budget-gb",
+                "--allowed-asset-roots", "--max-plugin-vram-gb", "--models-dir",
             })
             {
                 string? val = FindArgValue(args, flag);
@@ -956,6 +1093,7 @@ public static class Program
             SandboxWorkerExecutable = sandboxExe,
             SandboxWorkerAssembly = sandboxAsm,
             SandboxForwardArgs = sandboxForwardArgs,
+            SandboxQuota = sandboxQuota,
         };
     }
 
@@ -1224,7 +1362,41 @@ public static class Program
                             var cmObj = new JsonObject();
                             foreach ((string k, ComfyNodeMapping m) in sandboxHost.ComfyMappings)
                             {
-                                cmObj[k] = new JsonObject { ["type_id"] = m.TypeId, ["class_type"] = m.ClassType };
+                                var mo = new JsonObject
+                                {
+                                    ["type_id"] = m.TypeId,
+                                    ["class_type"] = m.ClassType ?? k,
+                                };
+                                if (m.WidgetMap is { Count: > 0 })
+                                {
+                                    var wm = new JsonObject();
+                                    foreach ((string wk, string wv) in m.WidgetMap) wm[wk] = wv;
+                                    mo["widget_map"] = wm;
+                                }
+                                if (m.PortMap is { Count: > 0 })
+                                {
+                                    var pm = new JsonObject();
+                                    foreach ((string pk, string pv) in m.PortMap) pm[pk] = pv;
+                                    mo["port_map"] = pm;
+                                }
+                                if (m.Outputs is { Count: > 0 })
+                                {
+                                    var oa = new JsonArray();
+                                    foreach (string o in m.Outputs) oa.Add(o);
+                                    mo["outputs"] = oa;
+                                }
+                                if (m.When is { Count: > 0 })
+                                {
+                                    var wo = new JsonObject();
+                                    foreach ((string wk, IReadOnlyList<string> wvs) in m.When)
+                                    {
+                                        var wa = new JsonArray();
+                                        foreach (string wv in wvs) wa.Add(wv);
+                                        wo[wk] = wa;
+                                    }
+                                    mo["when"] = wo;
+                                }
+                                cmObj[k] = mo;
                             }
                             var mpArr = new JsonArray();
                             foreach (IModelFamilyProvider mp in sandboxHost.ModelFamilyProviders)
@@ -1404,6 +1576,7 @@ public static class Program
                 {
                     resp["ok"] = false;
                     resp["error"] = ex.Message;
+                    resp["error_type"] = ex.GetType().Name;
                 }
                 Console.WriteLine(resp.ToJsonString());
                 Console.Out.Flush();

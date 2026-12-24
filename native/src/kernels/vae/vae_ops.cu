@@ -555,7 +555,8 @@ __global__ __launch_bounds__(256) void im2col_nchw_k3s2_asym_kernel(
     int h_in,
     int w_in,
     int h_out_start,
-    int strip_h_out) {
+    int strip_h_out,
+    int pad) {
     const int w_out = w_in >> 1;
     const size_t strip_hw = static_cast<size_t>(strip_h_out) * w_out;
     const size_t k_dim = static_cast<size_t>(c_in) * 9;
@@ -573,10 +574,10 @@ __global__ __launch_bounds__(256) void im2col_nchw_k3s2_asym_kernel(
     const int ky = k_rem / 3;
     const int kx = k_rem % 3;
 
-    const int ih = oh * 2 + ky; // asym pad (0,1,0,1): no top/left pad, 1-pixel zero pad on bottom/right
-    const int iw = ow * 2 + kx;
+    const int ih = oh * 2 + ky - pad; // pad=0: asym (0,1,0,1) for VAE; pad=1: symmetric padding=1 for UNet Conv2d(k=3,s=2,p=1)
+    const int iw = ow * 2 + kx - pad;
     float val = 0.0f;
-    if (ih < h_in && iw < w_in) {
+    if (ih >= 0 && ih < h_in && iw >= 0 && iw < w_in) {
         val = x[(static_cast<size_t>(ci) * h_in + ih) * w_in + iw];
     }
     col_out[idx] = val;
@@ -637,12 +638,13 @@ mx_status launch_im2col_nchw_k3s2_asym(
     int32_t h_in,
     int32_t w_in,
     int32_t h_out_start,
-    int32_t strip_h_out) noexcept {
+    int32_t strip_h_out,
+    int32_t pad) noexcept {
     if (c_in <= 0 || h_in <= 0 || w_in <= 0 || strip_h_out <= 0 || !x || !col_out) return MX_ERR_INVALID_ARGUMENT;
     nvtxRangePushA("vae.im2col_k3s2");
     const size_t total = static_cast<size_t>(c_in) * 9 * strip_h_out * (w_in >> 1);
     const dim3 grid(static_cast<unsigned int>((total + 255) / 256));
-    im2col_nchw_k3s2_asym_kernel<<<grid, 256, 0, stream>>>(x, col_out, c_in, h_in, w_in, h_out_start, strip_h_out);
+    im2col_nchw_k3s2_asym_kernel<<<grid, 256, 0, stream>>>(x, col_out, c_in, h_in, w_in, h_out_start, strip_h_out, pad);
     cudaError_t err = cudaGetLastError();
     nvtxRangePop();
     return mx::detail::map_cuda_error(err, "im2col_nchw_k3s2_asym_kernel");

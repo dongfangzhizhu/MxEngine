@@ -1,9 +1,6 @@
 using System.Text.RegularExpressions;
-using MxEngine.Nodes.LongCatAvatar;
-using MxEngine.Nodes.MiniMaxH3;
 using MxEngine.Nodes.QwenImage;
 using MxEngine.Nodes.Sdk;
-using MxEngine.Nodes.YuE2;
 using MxEngine.Nodes.ZImage;
 using Xunit;
 
@@ -56,7 +53,7 @@ public sealed partial class WorkerParityAndNodeSemanticsTests
 
         string src = File.ReadAllText(nodesJs!);
         var webUiIds = WebUiTypeIdRegex().Matches(src).Select(m => m.Groups[1].Value).Distinct(StringComparer.Ordinal).ToList();
-        Assert.True(webUiIds.Count >= 30, $"Expected >= 30 WebUI nodes, found {webUiIds.Count}");
+        Assert.True(webUiIds.Count >= 25, $"Expected >= 25 WebUI nodes, found {webUiIds.Count}");
 
         IReadOnlyDictionary<string, Func<NodeBase>> workerFactories = MxEngine.Worker.Program.RegisteredNodeFactories;
         foreach (string typeId in webUiIds)
@@ -74,8 +71,6 @@ public sealed partial class WorkerParityAndNodeSemanticsTests
         var m = new DummyModel();
         var vae = new DummyVae();
         var img = new ImagePayload(1, 64, 64, new float[64 * 64 * 3]);
-        var cond = new ConditioningPayload(64, 4096, new ushort[64 * 4096], new byte[64]);
-        var audioCond = new AudioConditioningPayload(32, 1280, new float[32 * 1280]);
 
         var aura = Assert.IsType<ConfiguredModelHandle>(
             new ModelSamplingAuraFlowNode().Execute(new NodeExecutionContext(new Dictionary<string, object?> { ["model"] = m, ["shift"] = 4.5f }))["model"]);
@@ -90,37 +85,8 @@ public sealed partial class WorkerParityAndNodeSemanticsTests
         Assert.Equal(0.75f, (float)cn.Parameters["control_strength"]!);
         Assert.Equal("canny", (string)cn.Parameters["control_type"]!);
 
-        var lcCache = Assert.IsType<ConfiguredModelHandle>(
-            new LongCatCacheNode().Execute(new NodeExecutionContext(new Dictionary<string, object?>
-            {
-                ["model"] = m, ["offload_device"] = "cuda", ["cache_dtype"] = "bf16",
-            }))["model"]);
-        Assert.Equal("cuda", (string)lcCache.Parameters["offload_device"]!);
-
-        var lcVid = new LongCatAvatarToVideoNode().Execute(new NodeExecutionContext(new Dictionary<string, object?>
-        {
-            ["positive"] = cond, ["negative"] = cond, ["vae"] = vae, ["ref_image"] = img, ["audio_cond"] = audioCond, ["mode"] = "two_speakers",
-        }));
-        var lcPos = Assert.IsType<ConditioningPayload>(lcVid["positive"]);
-        Assert.NotNull(lcPos.Metadata);
-        Assert.Same(img, lcPos.Metadata!["ref_image"]);
-        Assert.Same(audioCond, lcPos.Metadata["audio_cond"]);
-        Assert.Equal("two_speakers", lcPos.Metadata["mode"]);
-
         var qCache = Assert.IsType<ConfiguredModelHandle>(
             new QwenImage21CacheNode().Execute(new NodeExecutionContext(new Dictionary<string, object?> { ["model"] = m, ["threshold"] = 0.25f }))["model"]);
         Assert.Equal(0.25f, (float)qCache.Parameters["cache_threshold"]!);
-
-        var mmVid = new MiniMaxH3ImageToVideoNode().Execute(new NodeExecutionContext(new Dictionary<string, object?>
-        {
-            ["positive"] = cond, ["vae"] = vae, ["first_frame"] = img,
-        }));
-        Assert.Same(img, Assert.IsType<ConditioningPayload>(mmVid["positive"]).Metadata!["first_frame"]);
-
-        var yue = new YuE2GenerateMusicNode().Execute(new NodeExecutionContext(new Dictionary<string, object?>
-        {
-            ["model"] = m, ["tags"] = "rock", ["lyrics"] = "la la la",
-        }));
-        Assert.Equal("rock", Assert.IsType<ConditioningPayload>(yue["positive"]).Metadata!["tags"]);
     }
 }

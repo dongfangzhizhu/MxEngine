@@ -123,8 +123,9 @@ public sealed class ModelExtensionContractTests
         var teProbe = new CheckpointProbe("qwen35.safetensors", "qwen35.safetensors", ["model.language_model.layers.0.weight"]);
         Assert.Equal("qwen35", registry.DetectTextEncoder(teProbe)?.FamilyId);
 
+        // Audit C-2: Experimental audio encoders (Whisper, SheetSage2) are quarantined outside production built-ins.
         var aeProbe = new CheckpointProbe("whisper.safetensors", "whisper.safetensors", ["model.encoder.conv1.weight"]);
-        Assert.Equal("whisper", registry.DetectAudioEncoder(aeProbe)?.FamilyId);
+        Assert.Null(registry.DetectAudioEncoder(aeProbe));
 
         // Unknown checkpoints are not claimed by any built-in provider.
         var unknownProbe = new CheckpointProbe("mystery.safetensors", "mystery.safetensors", ["foo.bar"]);
@@ -145,11 +146,11 @@ public sealed class ModelExtensionContractTests
         // Duplicate family ids in the same component bucket are rejected.
         Assert.Throws<InvalidDataException>(() => registry.Register(new TestDiffusionFamilyProvider()));
 
-        // Provider listing exposes every bucket.
+        // Provider listing exposes production buckets (Audit C-2: experimental umt5/sheetsage2 quarantined in experimental/).
         Assert.Contains(registry.Providers, p => p.FamilyId == "moss_image" && p.ComponentKind == ModelComponentKind.DiffusionModel);
         Assert.Contains(registry.Providers, p => p.FamilyId == "flux2" && p.ComponentKind == ModelComponentKind.Vae);
-        Assert.Contains(registry.Providers, p => p.FamilyId == "umt5" && p.ComponentKind == ModelComponentKind.TextEncoder);
-        Assert.Contains(registry.Providers, p => p.FamilyId == "sheetsage2" && p.ComponentKind == ModelComponentKind.AudioEncoder);
+        Assert.Contains(registry.Providers, p => p.FamilyId == "qwen35" && p.ComponentKind == ModelComponentKind.TextEncoder);
+        Assert.Contains(registry.Providers, p => p.FamilyId == "ace_music_audio_vae" && p.ComponentKind == ModelComponentKind.Vae);
         Assert.NotNull(registry.Find("test_diffusion", ModelComponentKind.DiffusionModel));
     }
 

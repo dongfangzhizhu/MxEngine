@@ -6,5 +6,8 @@
   <ItemGroup>
     <!-- A-03: plugins may only reference the public Nodes.Sdk. -->
     <ProjectReference Include="..\..\src\MxEngine.Nodes.Sdk\MxEngine.Nodes.Sdk.csproj" Private="false" />
+    <EmbeddedResource Include="graphs\qwen_image_21_dit.mxgraph.json" />
+    <EmbeddedResource Include="graphs\qwen_image_21_dit.pipeline.json" />
+    <EmbeddedResource Include="graphs\qwen_image_21_dit.mapping.json" />
   </ItemGroup>
 </Project>

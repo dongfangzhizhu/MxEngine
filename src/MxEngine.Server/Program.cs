@@ -90,6 +90,9 @@ public static class Program
         }
 
         AppendValueFlag("--plugins-dir");
+        AppendValueFlag("--models-dir");
+        AppendValueFlag("--allowed-asset-roots");
+        AppendValueFlag("--max-plugin-vram-gb");
         AppendSwitchFlag("--require-plugin-hashes");
         AppendSwitchFlag("--require-signed-plugins");
         AppendValueFlag("--trusted-plugin-keys");
@@ -100,6 +103,10 @@ public static class Program
         AppendValueFlag("--revoked-license-ids");
         AppendValueFlag("--machine-fingerprint");
         AppendSwitchFlag("--isolated-plugins");
+        AppendSwitchFlag("--isolate-plugins");
+        AppendSwitchFlag("--dev-unsafe");
+        AppendSwitchFlag("--dev-unsafe-disable-sandbox");
+        AppendSwitchFlag("--dev-unsafe-allow-unhashed");
         return workerArgs;
     }
 

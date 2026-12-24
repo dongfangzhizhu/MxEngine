@@ -4,6 +4,9 @@
     "net8.0": {
       "mxengine.nodes.sdk": {
         "type": "Project"
+      },
+      "mxengine.platform": {
+        "type": "Project"
       }
     }
   }

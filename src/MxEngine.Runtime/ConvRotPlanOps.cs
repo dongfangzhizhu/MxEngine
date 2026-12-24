@@ -368,14 +368,14 @@ public static class ConvRotPlanOps
         Check(MxNativeMethods.PlanAddRopeInterleaved(plan, in desc), "rope_interleaved");
     }
 
-    /// <summary>Appends an elementwise BF16 SiLU activation op.</summary>
-    public static void AddSilu(MxPlanHandle plan, IntPtr x, IntPtr outBuf, long count, int segmentId)
+    /// <summary>Appends an elementwise SiLU activation op (BF16 or F32).</summary>
+    public static void AddSilu(MxPlanHandle plan, IntPtr x, IntPtr outBuf, long count, int segmentId, MxDType dtype = MxDType.BF16)
     {
         var desc = new MxElemUnaryDesc
         {
             StructSize = (uint)Marshal.SizeOf<MxElemUnaryDesc>(),
             AbiVersion = MxNativeMethods.ExpectedAbiVersion,
-            DType = MxDType.BF16,
+            DType = dtype,
             Count = count,
             SegmentId = segmentId,
             X = x,

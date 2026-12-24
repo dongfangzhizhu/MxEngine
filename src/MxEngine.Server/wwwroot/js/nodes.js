@@ -294,113 +294,6 @@ export class MxSplitSigmasNode extends MxNodeBase {
     static widgetSpecs = [{ name: 'step', label: 'Split Step', control: 'int', default: 4, min: 1, max: 100 }];
 }
 
-export class MxLongCatAvatarToVideoNode extends MxNodeBase {
-    static typeId = 'longcat.avatar_to_video';
-    static title = 'LongCat Avatar Conditioning + Empty Latent';
-    static experimental = true;
-    static experimentalNote = 'LongCat-Avatar is GPU kernel-verified only; full 3D RoPE/AdaLN sampling and 8x/4x Wan 2.1 upsampling are not wired yet.';
-    static category = 'LongCat Avatar';
-    static headerColor = '#0369a1';
-    static inputPorts = [
-        { name: 'positive', type: 'CONDITIONING' },
-        { name: 'negative', type: 'CONDITIONING' },
-        { name: 'vae', type: 'VAE' },
-        { name: 'ref_image', type: 'IMAGE' },
-        { name: 'audio_cond', type: 'AUDIO_COND' },
-        { name: 'audio_cond_2', type: 'AUDIO_COND', optional: true },
-    ];
-    static outputPorts = [
-        { name: 'positive', type: 'CONDITIONING' },
-        { name: 'negative', type: 'CONDITIONING' },
-        { name: 'latent', type: 'LATENT' },
-    ];
-    static widgetSpecs = [
-        { name: 'width', label: 'Width', control: 'int', default: 768, min: 256, max: 1280, step: 16 },
-        { name: 'height', label: 'Height', control: 'int', default: 512, min: 256, max: 1280, step: 16 },
-        { name: 'length', label: 'Frames', control: 'int', default: 125, min: 17, max: 257, step: 4 },
-        { name: 'mode', label: 'Mode', control: 'text', default: 'single_speaker' },
-        { name: 'overlap_frames', label: 'Overlap', control: 'int', default: 17, min: 1, max: 65, step: 4 },
-    ];
-}
-
-export class MxLongCatCacheNode extends MxNodeBase {
-    static typeId = 'longcat.cache';
-    static experimental = true;
-    static experimentalNote = 'LongCat-Avatar is GPU kernel-verified only; end-to-end video sampling is not wired yet.';
-    static title = 'LongCat Cache';
-    static category = 'LongCat Avatar';
-    static headerColor = '#0369a1';
-    static inputPorts = [{ name: 'model', type: 'MODEL' }];
-    static outputPorts = [{ name: 'model', type: 'MODEL' }];
-    static widgetSpecs = [
-        { name: 'offload_device', label: 'Offload', control: 'text', default: 'cpu' },
-        { name: 'cache_dtype', label: 'Cache DType', control: 'text', default: 'int8' },
-    ];
-}
-
-export class MxHyperFlowSigmasNode extends MxNodeBase {
-    static typeId = 'minimax.hyperflow_sigmas';
-    static experimental = true;
-    static experimentalNote = 'MiniMax-H3-V8 is GPU kernel-verified only; end-to-end video/audio sampling is not wired yet.';
-    static title = 'HyperFlow Sigmas';
-    static category = 'MiniMax H3';
-    static headerColor = '#9333ea';
-    static inputPorts = [];
-    static outputPorts = [{ name: 'sigmas', type: 'SIGMAS' }];
-    static widgetSpecs = [{ name: 'steps', label: 'Steps (4/6/8)', control: 'int', default: 6, min: 1, max: 64 }];
-}
-
-export class MxMiniMaxH3ImageToVideoNode extends MxNodeBase {
-    static typeId = 'minimax.image_to_video';
-    static title = 'MiniMax H3 Image Conditioning + Empty Latents (FL2VA)';
-    static experimental = true;
-    static experimentalNote = 'MiniMax-H3-V8 is GPU kernel-verified only; end-to-end video/audio sampling is not wired yet.';
-    static category = 'MiniMax H3';
-    static headerColor = '#9333ea';
-    static inputPorts = [
-        { name: 'positive', type: 'CONDITIONING' },
-        { name: 'vae', type: 'VAE' },
-        { name: 'first_frame', type: 'IMAGE' },
-        { name: 'last_frame', type: 'IMAGE', optional: true },
-    ];
-    static outputPorts = [
-        { name: 'positive', type: 'CONDITIONING' },
-        { name: 'video_latent', type: 'LATENT' },
-        { name: 'audio_latent', type: 'LATENT' },
-    ];
-    static widgetSpecs = [
-        { name: 'width', label: 'Width', control: 'int', default: 1344, min: 256, max: 1920, step: 16 },
-        { name: 'height', label: 'Height', control: 'int', default: 768, min: 256, max: 1088, step: 16 },
-        { name: 'length', label: 'Frames (24fps)', control: 'int', default: 124, min: 16, max: 244, step: 4 },
-    ];
-}
-
-export class MxMiniMaxH3ReferenceToVideoNode extends MxNodeBase {
-    static typeId = 'minimax.reference_to_video';
-    static title = 'MiniMax H3 Reference Conditioning + Empty Latents (Ref2VA)';
-    static experimental = true;
-    static experimentalNote = 'MiniMax-H3-V8 is GPU kernel-verified only; end-to-end video/audio sampling is not wired yet.';
-    static category = 'MiniMax H3';
-    static headerColor = '#9333ea';
-    static inputPorts = [
-        { name: 'positive', type: 'CONDITIONING' },
-        { name: 'vae', type: 'VAE' },
-        { name: 'ref_image_1', type: 'IMAGE' },
-        { name: 'ref_image_2', type: 'IMAGE', optional: true },
-        { name: 'ref_audio', type: 'AUDIO', optional: true },
-    ];
-    static outputPorts = [
-        { name: 'positive', type: 'CONDITIONING' },
-        { name: 'video_latent', type: 'LATENT' },
-        { name: 'audio_latent', type: 'LATENT' },
-    ];
-    static widgetSpecs = [
-        { name: 'width', label: 'Width', control: 'int', default: 1344, min: 256, max: 1920, step: 16 },
-        { name: 'height', label: 'Height', control: 'int', default: 768, min: 256, max: 1088, step: 16 },
-        { name: 'length', label: 'Frames (24fps)', control: 'int', default: 124, min: 16, max: 244, step: 4 },
-    ];
-}
-
 export class MxModelSamplingAuraFlowNode extends MxNodeBase {
     static typeId = 'zimage.sampling_auraflow';
     static title = 'Model Sampling AuraFlow';
@@ -500,69 +393,6 @@ export class MxQwenImage21CacheNode extends MxNodeBase {
     static widgetSpecs = [{ name: 'threshold', label: 'Threshold', control: 'number', default: 0.1, min: 0, max: 1, step: 0.01 }];
 }
 
-export class MxEmptyYuE2LatentAudioNode extends MxNodeBase {
-    static typeId = 'yue2.empty_latent_audio';
-    static experimental = true;
-    static experimentalNote = 'YuE2 is GPU kernel-verified only; autoregressive ABC/conditioning LM and music sampling are not wired yet.';
-    static title = 'Empty YuE2 Latent Audio';
-    static category = 'YuE2 Music';
-    static headerColor = '#059669';
-    static inputPorts = [];
-    static outputPorts = [{ name: 'latent', type: 'LATENT' }];
-    static widgetSpecs = [{ name: 'duration_sec', label: 'Duration (s)', control: 'number', default: 30.0, min: 5, max: 300, step: 5 }];
-}
-
-export class MxSheetSage2AudioToAbcNode extends MxNodeBase {
-    static typeId = 'yue2.sheetsage2_audio_to_abc';
-    static experimental = true;
-    static experimentalNote = 'YuE2/SheetSage2 is GPU kernel-verified only; autoregressive ABC transcription is not wired yet.';
-    static title = 'SheetSage2 Audio To ABC';
-    static category = 'YuE2 Music';
-    static headerColor = '#059669';
-    static inputPorts = [
-        { name: 'audio_encoder', type: 'AUDIO_ENCODER' },
-        { name: 'audio', type: 'AUDIO' },
-    ];
-    static outputPorts = [{ name: 'abc_notation', type: 'STRING' }];
-    static widgetSpecs = [];
-}
-
-export class MxYuE2GenerateAbcNode extends MxNodeBase {
-    static typeId = 'yue2.generate_abc';
-    static experimental = true;
-    static experimentalNote = 'YuE2 is GPU kernel-verified only; autoregressive ABC generation is not wired yet.';
-    static title = 'YuE2 Generate ABC';
-    static category = 'YuE2 Music';
-    static headerColor = '#059669';
-    static inputPorts = [{ name: 'model', type: 'MODEL' }];
-    static outputPorts = [{ name: 'abc_notation', type: 'STRING' }];
-    static widgetSpecs = [
-        { name: 'tags', label: 'Genre Tags', control: 'text', default: 'pop, energetic, female vocal' },
-        { name: 'lyrics', label: 'Lyrics', control: 'textarea', default: '' },
-    ];
-}
-
-export class MxYuE2GenerateMusicNode extends MxNodeBase {
-    static typeId = 'yue2.generate_music';
-    static experimental = true;
-    static experimentalNote = 'YuE2 is GPU kernel-verified only; music text conditioning is not wired yet.';
-    static title = 'YuE2 Generate Music';
-    static category = 'YuE2 Music';
-    static headerColor = '#059669';
-    static inputPorts = [
-        { name: 'model', type: 'MODEL' },
-        { name: 'abc_notation', type: 'STRING', optional: true },
-    ];
-    static outputPorts = [
-        { name: 'positive', type: 'CONDITIONING' },
-        { name: 'negative', type: 'CONDITIONING' },
-    ];
-    static widgetSpecs = [
-        { name: 'tags', label: 'Genre Tags', control: 'text', default: 'pop, energetic, female vocal' },
-        { name: 'lyrics', label: 'Lyrics', control: 'textarea', default: '' },
-    ];
-}
-
 export class MxPrimitiveStringNode extends MxNodeBase {
     static typeId = 'core.primitive_string';
     static title = 'String (Multiline)';
@@ -636,11 +466,6 @@ export function registerBuiltInNodes() {
         MxCreateVideoNode,
         MxConcatenateVideoNode,
         MxSaveVideoNode,
-        MxLongCatAvatarToVideoNode,
-        MxLongCatCacheNode,
-        MxHyperFlowSigmasNode,
-        MxMiniMaxH3ImageToVideoNode,
-        MxMiniMaxH3ReferenceToVideoNode,
         MxModelSamplingAuraFlowNode,
         MxConditioningZeroOutNode,
         MxLegacyConditioningZeroOutNode,
@@ -654,9 +479,5 @@ export function registerBuiltInNodes() {
         MxNunchakuZImageLoraLoaderNode,
         MxTextEncodeQwenImage21Node,
         MxQwenImage21CacheNode,
-        MxEmptyYuE2LatentAudioNode,
-        MxSheetSage2AudioToAbcNode,
-        MxYuE2GenerateAbcNode,
-        MxYuE2GenerateMusicNode,
     ].forEach(cls => MxNodeRegistry.register(cls));
 }

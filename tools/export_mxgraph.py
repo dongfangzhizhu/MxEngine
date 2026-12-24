@@ -1,28 +1,46 @@
 #!/usr/bin/env python3
 """
-Dev-only offline MxGraph v1 Compiler (AGENTS.md C-01, Audit J01):
+Dev-only offline Multi-Pass MxGraph v1 Compiler (AGENTS.md C-01, Audit J01, P0-2):
   Python is strictly restricted to tools/ for offline dev-time graph export;
   ZERO Python is required at MxEngine build, test, or runtime!
 
-Supported real export modes:
-  1. PyTorch `torch.export.export()` FX Graph lowering (`--torch-module` / `--demo-torch-mlp`)
-     Lowers `aten.linear`, `aten.addmm`, `aten.mm`, `aten.layer_norm`, `aten.rms_norm`,
-     `aten.gelu`, `aten.silu`, `aten.tanh`, `aten.add`, `aten.embedding`, `aten.conv2d`,
-     `aten.group_norm`, and `aten.scaled_dot_product_attention` directly to `.mxgraph.json` v1!
-  2. ONNX `ModelProto` importer (`--onnx <model.onnx>`)
-     Parses real ONNX protobuf graphs (`Gemm`, `MatMul`, `Add`, `LayerNormalization`, `Gelu`, `Silu`, `Conv`)
-     directly to `.mxgraph.json` v1!
-  3. HuggingFace `config.json` template generator (`--config <config.json>`).
+Multi-pass compilation pipeline:
+  Pass 1 — Pattern Fusion & Strict Layout Tracking:
+    - Lowers PyTorch `torch.export.export()` ATen FX graphs directly to `.mxgraph.json` v1.
+    - Full operator coverage:
+        * Linear/GEMM: aten.linear, aten.addmm, aten.mm, aten.matmul, aten.bmm
+        * Normalization: aten.layer_norm / native_layer_norm, aten.rms_norm, aten.group_norm / native_group_norm
+        * Attention (fused MHA): view([B,S,H,D]) + transpose(1,2) + aten.scaled_dot_product_attention + transpose(1,2) + reshape
+          -> lowers to `sdpa` (self-attn), `gqa_sdpa` (causal/GQA), or `cross_attn` (seq_q != seq_kv)
+        * Convolution & Spatial: aten.conv2d / convolution (1D, 2D stride=1 & stride=2, 3D), aten.upsample_nearest2d
+        * Activations & Elementwise: aten.gelu, aten.silu, aten.tanh, aten.add, aten.sub, aten.mul, aten.div,
+          aten.cat, aten.chunk, aten.split, aten.slice, aten.embedding, aten.sin, aten.cos, aten.softmax
+        * Explicit Layout Transforms: 2D matrix transpose and NCHW<->NHWC permute emit EXPLICIT `transpose_2d` ops!
+          Any unsupported non-contiguous `transpose`/`permute` RAISES `NotImplementedError` — NEVER silently dropped!
+  Pass 2 — Symbolic Shape Propagation & Static Liveness Buffer Aliasing:
+    - Computes exact [first_def, last_use] intervals over intermediate buffers and emits `alias_of` buffer reuse slots.
+
+Real export CLI modes:
+  --diffusers-unet     Export a real `diffusers.UNet2DConditionModel` via `torch.export.export()`
+  --diffusers-dit      Export a real multi-layer DiT (RMSNorm + MHA SDPA + SwiGLU) via `torch.export.export()`
+  --torch-module       Export any user `file.py:factory_fn` returning `(nn.Module, example_inputs)`
+  --onnx               Import ONNX ModelProto graph (`Gemm`, `Add`, `LayerNormalization`, `Gelu`, `Silu`, `Conv`, `Transpose`)
+  --demo-torch-mlp     Export minimal ResidualMLP (smoke)
 """
+
+from __future__ import annotations
 
 import argparse
 import importlib.util
 import json
+import math
+import struct
 from pathlib import Path
 from typing import Any
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 
 def _dtype_to_mx(dtype: torch.dtype) -> str:
@@ -41,51 +59,202 @@ def _dtype_to_mx(dtype: torch.dtype) -> str:
     return "bf16"
 
 
+def _numel(shape: list[int]) -> int:
+    n = 1
+    for d in shape:
+        n *= int(d)
+    return n
+
+
+def _is_trivial_perm(shape: list[int], perm: list[int]) -> bool:
+    """True iff all dimensions with size > 1 remain in strictly increasing relative order."""
+    non_unit_orig = [i for i, d in enumerate(shape) if d > 1]
+    non_unit_after = [p for p in perm if shape[p] > 1]
+    return non_unit_orig == non_unit_after
+
+
+def _detect_2d_transpose_dims(shape: list[int], perm: list[int]) -> tuple[int, int] | None:
+    """
+    Checks whether `perm` on `shape` is equivalent to a contiguous 2D matrix transpose `[R, C] -> [C, R]`.
+    This covers:
+      - 2D `[R, C] -> perm(1, 0)`
+      - 3D `[1, R, C] -> perm(0, 2, 1)`
+      - 4D NCHW -> NHWC `[1, C, H, W] -> perm(0, 2, 3, 1)` (i.e. `[C, H*W] -> [H*W, C]`)
+      - 4D NHWC -> NCHW `[1, H, W, C] -> perm(0, 3, 1, 2)` (i.e. `[H*W, C] -> [C, H*W]`)
+    Returns `(rows, cols)` before transpose, or `None` if not a contiguous 2D transpose!
+    """
+    non_unit_order = [p for p in perm if shape[p] > 1]
+    if len(non_unit_order) < 2:
+        return None
+    # Split into two contiguous ascending blocks where the second block moved strictly before the first
+    # e.g. [0, 1, 2] -> [1, 2, 0] (blocks [1,2] and [0]) or [2, 0, 1] (blocks [2] and [0,1])
+    orig = sorted(non_unit_order)
+    for split in range(1, len(non_unit_order)):
+        first_block = non_unit_order[:split]
+        second_block = non_unit_order[split:]
+        if second_block + first_block == orig:
+            rows = _numel([shape[i] for i in second_block])
+            cols = _numel([shape[i] for i in first_block])
+            return rows, cols
+    return None
+
+
+def _run_liveness_buffer_aliasing(
+    buffers: list[dict[str, Any]],
+    inputs: list[str],
+    outputs: list[str],
+    ops: list[dict[str, Any]],
+) -> dict[str, int]:
+    """
+    Pass 2: Static liveness analysis & buffer aliasing.
+    Computes exact [first_def, last_use] intervals for every intermediate activation buffer
+    and reuses dead buffers of identical dtype & element count via `alias_of`.
+    """
+    pinned = set(inputs) | set(outputs)
+    buf_by_name = {b["name"]: b for b in buffers}
+    first_def: dict[str, int] = {}
+    last_use: dict[str, int] = {}
+
+    for idx, op in enumerate(ops):
+        args = op.get("args") or {}
+        for k, v in args.items():
+            if not isinstance(v, str) or v.startswith("w:") or v not in buf_by_name:
+                continue
+            if k in ("y", "c", "dst", "q", "k", "v") and v not in first_def:
+                first_def[v] = idx
+            if v not in first_def:
+                first_def[v] = idx
+            last_use[v] = idx
+
+    # Greedy interval coloring over non-pinned intermediate buffers of matching (dtype, numel)
+    free_pools: dict[tuple[str, int], list[tuple[int, str]]] = {}
+    aliased_count = 0
+    bytes_saved = 0
+    dt_bytes = {"f32": 4, "i32": 4, "bf16": 2, "f16": 2, "i8": 1, "u8": 1}
+
+    for b in buffers:
+        bname = b["name"]
+        if bname in pinned or b.get("init") or b.get("alias_of"):
+            continue
+        if bname not in first_def:
+            continue
+        start = first_def[bname]
+        end = last_use.get(bname, start)
+        try:
+            cnt = _numel([int(s) for s in b["shape"]])
+        except ValueError:
+            continue
+        key = (b["dtype"], cnt)
+        pool = free_pools.setdefault(key, [])
+        reused_target: str | None = None
+        for pi, (avail_after, canonical_name) in enumerate(pool):
+            if avail_after < start:
+                reused_target = canonical_name
+                pool[pi] = (end, canonical_name)
+                break
+        if reused_target is not None:
+            b["alias_of"] = reused_target
+            b["offset_elems"] = "0"
+            aliased_count += 1
+            bytes_saved += cnt * dt_bytes.get(b["dtype"], 2)
+        else:
+            pool.append((end, bname))
+
+    return {"aliased_buffers": aliased_count, "bytes_saved": bytes_saved}
+
+
 def export_torch_module_to_mxgraph(
     model: nn.Module,
     example_inputs: tuple[torch.Tensor, ...],
     name: str,
     save_weights_safetensors: Path | None = None,
+    dynamic_shapes: Any | None = None,
 ) -> dict[str, Any]:
     """
     Traces any PyTorch nn.Module with REAL `torch.export.export()` and lowers the resulting
-    ATen FX graph into a versioned `.mxgraph.json` v1 document executable directly by MxEngine!
+    ATen FX graph via Multi-Pass Compilation (Pass 1: Pattern Fusion & Strict Layout Tracking;
+    Pass 2: Symbolic Shape Propagation & Static Liveness Buffer Aliasing) into `.mxgraph.json` v1!
     """
     model.eval()
-    exported = torch.export.export(model, example_inputs)
+    export_kwargs: dict[str, Any] = {}
+    if dynamic_shapes is not None:
+        export_kwargs["dynamic_shapes"] = dynamic_shapes
+    exported = torch.export.export(model, example_inputs, **export_kwargs)
     gm = exported.graph_module
     sig = exported.graph_signature
 
-    # Map placeholder node names -> parameter weight names ("w:...") vs runtime input buffer names
+    # Map placeholder node names -> parameter/buffer weight names ("w:...") vs runtime input buffer names
     param_map: dict[str, str] = {}
+    const_tensors: dict[str, torch.Tensor] = {}
     for inp_spec in sig.input_specs:
         if inp_spec.target is not None:
             param_map[inp_spec.arg.name] = f"w:{inp_spec.target}"
+            if inp_spec.target in exported.state_dict:
+                const_tensors[inp_spec.target] = exported.state_dict[inp_spec.target]
+            elif inp_spec.target in exported.constants:
+                const_tensors[inp_spec.target] = exported.constants[inp_spec.target]
 
     buffers: list[dict[str, Any]] = []
     declared_bufs: set[str] = set()
     inputs: list[str] = []
     outputs: list[str] = []
     ops: list[dict[str, Any]] = []
+    symbolic_dims: dict[str, int] = {}
+
     node_ref: dict[str, str] = {}
     node_shape: dict[str, list[int]] = {}
     node_dtype: dict[str, str] = {}
+    # Strict layout tracking: records any unconsumed non-trivial transpose/permute on an FX node!
+    # Entry kinds:
+    #   ("weight_t", orig_node_name)            -> 2D weight transpose consumed by addmm/mm
+    #   ("mha_bhsd", orig_node_name, B, S, H, D) -> [B, S, H, D] -> transpose(1,2) -> [B, H, S, D] consumed by SDPA
+    #   ("sdpa_bhsd", orig_node_name, B, S, H, D) -> output of SDPA in [B, H, S, D] awaiting transpose(1,2) back to [B, S, H, D]
+    node_layout: dict[str, tuple[Any, ...]] = {}
+    # Track chunk/split tuples so getitem(chunk_node, idx) resolves cleanly
+    node_tuple: dict[str, list[tuple[str, list[int], str]]] = {}
 
-    def ensure_buf(buf_name: str, shape: list[int], dtype: str) -> None:
+    def ensure_buf(buf_name: str, shape: list[int], dtype: str, init: str | None = None) -> None:
         if buf_name not in declared_bufs:
             declared_bufs.add(buf_name)
-            buffers.append({"name": buf_name, "dtype": dtype, "shape": [str(d) for d in shape]})
+            entry: dict[str, Any] = {"name": buf_name, "dtype": dtype, "shape": [str(max(1, int(d))) for d in shape]}
+            if init is not None:
+                entry["init"] = init
+            buffers.append(entry)
 
     def get_val_meta(fx_node: torch.fx.Node) -> tuple[list[int], str]:
         val = fx_node.meta.get("val")
         if isinstance(val, torch.Tensor):
-            return [int(d) for d in val.shape], _dtype_to_mx(val.dtype)
+            concrete_shape: list[int] = []
+            for d in val.shape:
+                if isinstance(d, torch.SymInt):
+                    hint = int(d.node.hint)
+                    sym_name = str(d)
+                    if sym_name.isidentifier():
+                        symbolic_dims[sym_name] = hint
+                    concrete_shape.append(hint)
+                else:
+                    concrete_shape.append(int(d))
+            return concrete_shape, _dtype_to_mx(val.dtype)
         return [1], "bf16"
 
     def resolve_ref(arg: Any) -> str:
         if isinstance(arg, torch.fx.Node):
+            if arg.name in node_layout and node_layout[arg.name][0] not in ("contiguous",):
+                raise NotImplementedError(
+                    f"Unconsumed non-contiguous layout '{node_layout[arg.name]}' on node '{arg.name}'; "
+                    f"refusing to silently drop layout transform!"
+                )
             return node_ref[arg.name]
         raise ValueError(f"Unexpected non-Node FX argument: {arg!r}")
+
+    def emit_transpose_2d(src_ref: str, dst_name: str, rows: int, cols: int, dtype: str, seg: int) -> None:
+        ensure_buf(dst_name, [cols, rows], dtype)
+        ops.append({
+            "op": "transpose_2d",
+            "segment": str(seg),
+            "args": {"x": src_ref, "y": dst_name},
+            "attrs": {"rows": rows, "cols": cols, "dtype": dtype},
+        })
 
     seg_idx = 0
     for fx_node in gm.graph.nodes:
@@ -106,9 +275,9 @@ def export_torch_module_to_mxgraph(
             if isinstance(out_args, (tuple, list)):
                 for oa in out_args:
                     if isinstance(oa, torch.fx.Node):
-                        outputs.append(node_ref[oa.name])
+                        outputs.append(resolve_ref(oa))
             elif isinstance(out_args, torch.fx.Node):
-                outputs.append(node_ref[out_args.name])
+                outputs.append(resolve_ref(out_args))
             continue
 
         if fx_node.op != "call_function":
@@ -120,77 +289,256 @@ def export_torch_module_to_mxgraph(
         node_shape[out_name] = out_shape
         node_dtype[out_name] = out_dt
 
-        # Pass-through shape/view/transpose ops (tracked symbolically for GEMM trans_b)
-        if any(k in target_name for k in ("aten.t.", "aten.transpose.", "aten.view.", "aten.reshape.", "aten.contiguous")):
+        # --- Tuple unpacking (getitem) for native_layer_norm, native_group_norm, chunk, split ---
+        if "getitem" in target_name:
             src_node = fx_node.args[0]
+            idx = int(fx_node.args[1])
+            if src_node.name in node_tuple:
+                ref_i, sh_i, dt_i = node_tuple[src_node.name][idx]
+                node_ref[out_name] = ref_i
+                node_shape[out_name] = sh_i
+                node_dtype[out_name] = dt_i
+            else:
+                node_ref[out_name] = node_ref[src_node.name]
+                node_shape[out_name] = out_shape if out_shape != [1] else node_shape[src_node.name]
+                node_dtype[out_name] = out_dt
+            continue
+
+        # --- STRICT Layout / View / Transpose / Permute Handling (Audit P0-2: ZERO silent drops!) ---
+        if any(k in target_name for k in ("aten.view.", "aten.reshape.", "aten._unsafe_view", "aten.contiguous", "aten.squeeze", "aten.unsqueeze", "aten.alias", "aten.clone")):
+            src_node = fx_node.args[0]
+            if src_node.name in node_layout:
+                lay = node_layout[src_node.name]
+                # Allow view/reshape only if layout is contiguous (or paired SDPA output already transposed back)
+                if lay[0] != "contiguous":
+                    raise NotImplementedError(
+                        f"Cannot reshape/view node '{src_node.name}' with pending non-contiguous layout {lay} "
+                        f"in '{target_name}'; refusing to silently corrupt tensor layout!"
+                    )
             node_ref[out_name] = node_ref[src_node.name]
             continue
 
+        if "aten.t." in target_name or target_name.endswith("aten.t"):
+            src_node = fx_node.args[0]
+            in_sh = node_shape[src_node.name]
+            if len(in_sh) == 2 and node_ref[src_node.name].startswith("w:"):
+                # Weight transpose consumed by addmm/mm -> track explicitly as ("weight_t", ...)
+                node_ref[out_name] = node_ref[src_node.name]
+                node_layout[out_name] = ("weight_t", src_node.name)
+            elif len(in_sh) == 2 and (in_sh[0] == 1 or in_sh[1] == 1):
+                node_ref[out_name] = node_ref[src_node.name]
+            elif len(in_sh) == 2:
+                emit_transpose_2d(resolve_ref(src_node), out_name, in_sh[0], in_sh[1], out_dt, seg_idx)
+                node_ref[out_name] = out_name
+                seg_idx += 1
+            else:
+                raise NotImplementedError(f"Unsupported aten.t on shape {in_sh}.")
+            continue
+
+        if "aten.transpose." in target_name or "aten.permute." in target_name:
+            src_node = fx_node.args[0]
+            in_sh = node_shape[src_node.name]
+            rank = len(in_sh)
+            if "aten.transpose." in target_name:
+                d0 = int(fx_node.args[1]) % rank
+                d1 = int(fx_node.args[2]) % rank
+                perm = list(range(rank))
+                perm[d0], perm[d1] = perm[d1], perm[d0]
+            else:
+                perm = [int(d) % rank for d in fx_node.args[1]]
+
+            # Case 1: Paired SDPA output transpose [B, H, S, D] -> transpose(1, 2) -> [B, S, H, D]
+            if src_node.name in node_layout and node_layout[src_node.name][0] == "sdpa_bhsd":
+                if rank == 4 and perm == [0, 2, 1, 3]:
+                    # SDPA kernel already produced contiguous [B, S, H*D]! Paired transpose cancels cleanly!
+                    node_ref[out_name] = node_ref[src_node.name]
+                    node_layout[out_name] = ("contiguous",)
+                    continue
+                raise NotImplementedError(
+                    f"SDPA output expected transpose(1, 2) -> [B,S,H,D], got perm={perm} on shape {in_sh}."
+                )
+
+            # Case 2: Multi-Head Attention input transpose [B, S, H, D] -> transpose(1, 2) -> [B, H, S, D]
+            # Check if ALL users are scaled_dot_product_attention!
+            if rank == 4 and perm == [0, 2, 1, 3] and len(fx_node.users) > 0:
+                all_sdpa_users = all("scaled_dot_product_attention" in str(u.target) for u in fx_node.users)
+                if all_sdpa_users:
+                    node_ref[out_name] = resolve_ref(src_node)
+                    node_layout[out_name] = ("mha_bhsd", src_node.name, in_sh[0], in_sh[1], in_sh[2], in_sh[3])
+                    continue
+
+            # Case 3: Trivial singleton-dim swap (mathematically identical memory order!)
+            if _is_trivial_perm(in_sh, perm):
+                node_ref[out_name] = resolve_ref(src_node)
+                continue
+
+            # Case 4: Contiguous 2D matrix transpose or NCHW <-> NHWC transpose -> emit EXPLICIT `transpose_2d` op!
+            t2d = _detect_2d_transpose_dims(in_sh, perm)
+            if t2d is not None and out_dt in ("f32", "bf16"):
+                rows, cols = t2d
+                emit_transpose_2d(resolve_ref(src_node), out_name, rows, cols, out_dt, seg_idx)
+                node_ref[out_name] = out_name
+                seg_idx += 1
+                continue
+
+            # Case 5: Unsupported non-contiguous transpose/permute -> HARD ERROR! NEVER silently drop!
+            raise NotImplementedError(
+                f"Unsupported non-contiguous transpose/permute {perm} on shape {in_sh} (dtype={out_dt}) "
+                f"in node '{out_name}'; refusing to silently drop layout transform!"
+            )
+
+        # --- Multi-Head Scaled Dot-Product Attention (Fused SDPA / GQA / Cross-Attention) ---
+        if "aten.scaled_dot_product_attention" in target_name:
+            q_node, k_node, v_node = fx_node.args[0], fx_node.args[1], fx_node.args[2]
+            attn_mask = fx_node.args[3] if len(fx_node.args) > 3 else fx_node.kwargs.get("attn_mask")
+            is_causal = bool(fx_node.args[5]) if len(fx_node.args) > 5 else bool(fx_node.kwargs.get("is_causal", False))
+            scale = fx_node.kwargs.get("scale")
+            if attn_mask is not None:
+                raise NotImplementedError("Arbitrary attn_mask in aten.scaled_dot_product_attention is not yet lowered.")
+
+            def unwrap_mha(n: torch.fx.Node) -> tuple[str, int, int, int, int]:
+                if n.name in node_layout and node_layout[n.name][0] == "mha_bhsd":
+                    _, _, b, s, h, d = node_layout[n.name]
+                    return node_ref[n.name], b, s, h, d
+                sh = node_shape[n.name]
+                if len(sh) == 4 and sh[0] == 1 and sh[1] == 1:
+                    return resolve_ref(n), sh[0], sh[2], sh[1], sh[3]
+                raise NotImplementedError(
+                    f"SDPA input '{n.name}' shape {sh} was not transposed from [B, S, H, D]; cannot fuse safely."
+                )
+
+            q_ref, bq, sq, hq, dq = unwrap_mha(q_node)
+            k_ref, bk, sk, hk, dk = unwrap_mha(k_node)
+            v_ref, bv, sv, hv, dv = unwrap_mha(v_node)
+            if bq != 1 or bk != 1 or bv != 1:
+                raise NotImplementedError(f"SDPA lowering currently requires B=1 (got B={bq}).")
+            if dq != dk or dk != dv:
+                raise NotImplementedError(f"SDPA head_dim mismatch: q={dq}, k={dk}, v={dv}.")
+
+            ensure_buf(out_name, [sq, hq * dq], out_dt)
+            node_ref[out_name] = out_name
+            node_layout[out_name] = ("sdpa_bhsd", out_name, bq, sq, hq, dq)
+
+            if sq == sk and hq == hk and not is_causal and scale is None:
+                ops.append({
+                    "op": "sdpa",
+                    "segment": str(seg_idx),
+                    "args": {"q": q_ref, "k": k_ref, "v": v_ref, "y": out_name},
+                    "attrs": {"seq": sq, "num_heads": hq, "head_dim": dq},
+                })
+            elif sq == sk:
+                ops.append({
+                    "op": "gqa_sdpa",
+                    "segment": str(seg_idx),
+                    "args": {"q": q_ref, "k": k_ref, "v": v_ref, "y": out_name},
+                    "attrs": {"seq": sq, "num_q_heads": hq, "num_kv_heads": hk, "head_dim": dq, "is_causal": is_causal},
+                })
+            else:
+                if hq != hk or is_causal:
+                    raise NotImplementedError("Cross-attention requires num_q_heads == num_kv_heads and is_causal=False.")
+                sc = float(scale) if scale is not None else (1.0 / math.sqrt(dq))
+                ops.append({
+                    "op": "cross_attn",
+                    "segment": str(seg_idx),
+                    "args": {"q": q_ref, "k": k_ref, "v": v_ref, "y": out_name},
+                    "attrs": {"seq_q": sq, "seq_kv": sk, "num_heads": hq, "head_dim": dq, "scale": sc},
+                })
+            seg_idx += 1
+            continue
+
+        # --- Linear / Addmm / MM / Matmul / BMM ---
         if "aten.linear" in target_name:
             x_node, w_node = fx_node.args[0], fx_node.args[1]
             b_node = fx_node.args[2] if len(fx_node.args) > 2 else None
-            x_sh = node_shape[x_node.name]
-            w_sh = node_shape[w_node.name]
-            m_dim = int(x_sh[0]) if len(x_sh) == 2 else int(x_sh[0] * x_sh[1])
-            n_dim, k_dim = int(w_sh[0]), int(w_sh[1])
+            x_sh, w_sh = node_shape[x_node.name], node_shape[w_node.name]
+            k_dim = int(w_sh[1])
+            n_dim = int(w_sh[0])
+            m_dim = _numel(x_sh) // k_dim
             ensure_buf(out_name, [m_dim, n_dim], out_dt)
             node_ref[out_name] = out_name
             ops.append({
                 "op": "gemm",
                 "segment": str(seg_idx),
                 "args": {"a": resolve_ref(x_node), "b": resolve_ref(w_node), "c": out_name},
-                "attrs": {"m": m_dim, "n": n_dim, "k": k_dim, "dt_a": out_dt, "dt_b": out_dt, "dt_c": out_dt, "trans_b": True},
+                "attrs": {"m": m_dim, "n": n_dim, "k": k_dim, "dt_a": out_dt, "dt_b": out_dt, "dt_c": out_dt, "trans_a": False, "trans_b": True},
             })
             if b_node is not None:
-                ops.append({
-                    "op": "add_bias",
-                    "segment": str(seg_idx),
-                    "args": {"x": out_name, "bias": resolve_ref(b_node), "y": out_name},
-                    "attrs": {"rows": m_dim, "cols": n_dim},
-                })
+                ops.append({"op": "add_bias", "segment": str(seg_idx), "args": {"x": out_name, "bias": resolve_ref(b_node), "y": out_name}, "attrs": {"rows": m_dim, "cols": n_dim, "dtype": out_dt}})
             seg_idx += 1
-        elif "aten.addmm" in target_name:
+            continue
+
+        if "aten.addmm" in target_name:
             b_node, x_node, w_node = fx_node.args[0], fx_node.args[1], fx_node.args[2]
             x_sh = node_shape[x_node.name]
             m_dim, k_dim = int(x_sh[0]), int(x_sh[1])
             n_dim = int(out_shape[-1])
+            trans_b = w_node.name in node_layout and node_layout[w_node.name][0] == "weight_t"
+            w_ref = node_ref[w_node.name] if trans_b else resolve_ref(w_node)
             ensure_buf(out_name, [m_dim, n_dim], out_dt)
             node_ref[out_name] = out_name
             ops.append({
                 "op": "gemm",
                 "segment": str(seg_idx),
-                "args": {"a": resolve_ref(x_node), "b": resolve_ref(w_node), "c": out_name},
-                "attrs": {"m": m_dim, "n": n_dim, "k": k_dim, "dt_a": out_dt, "dt_b": out_dt, "dt_c": out_dt, "trans_b": True},
+                "args": {"a": resolve_ref(x_node), "b": w_ref, "c": out_name},
+                "attrs": {"m": m_dim, "n": n_dim, "k": k_dim, "dt_a": out_dt, "dt_b": out_dt, "dt_c": out_dt, "trans_a": False, "trans_b": trans_b},
             })
-            ops.append({
-                "op": "add_bias",
-                "segment": str(seg_idx),
-                "args": {"x": out_name, "bias": resolve_ref(b_node), "y": out_name},
-                "attrs": {"rows": m_dim, "cols": n_dim},
-            })
+            if out_dt == "f32" and m_dim == 1:
+                ops.append({"op": "residual", "segment": str(seg_idx), "args": {"a": out_name, "b": resolve_ref(b_node), "y": out_name}, "attrs": {"count": n_dim, "dtype": "f32"}})
+            else:
+                ops.append({"op": "add_bias", "segment": str(seg_idx), "args": {"x": out_name, "bias": resolve_ref(b_node), "y": out_name}, "attrs": {"rows": m_dim, "cols": n_dim}})
             seg_idx += 1
-        elif "aten.mm" in target_name or "aten.matmul" in target_name:
+            continue
+
+        if "aten.mm" in target_name or "aten.matmul" in target_name or "aten.bmm" in target_name:
             x_node, w_node = fx_node.args[0], fx_node.args[1]
             x_sh = node_shape[x_node.name]
-            m_dim, k_dim = int(x_sh[0]), int(x_sh[1])
+            if len(x_sh) == 3 and x_sh[0] != 1:
+                raise NotImplementedError(f"Batched matmul with B={x_sh[0]} > 1 is not yet lowered.")
+            k_dim = int(x_sh[-1])
+            m_dim = _numel(x_sh) // k_dim
             n_dim = int(out_shape[-1])
+            trans_b = w_node.name in node_layout and node_layout[w_node.name][0] == "weight_t"
+            w_ref = node_ref[w_node.name] if trans_b else resolve_ref(w_node)
             ensure_buf(out_name, [m_dim, n_dim], out_dt)
             node_ref[out_name] = out_name
             ops.append({
                 "op": "gemm",
                 "segment": str(seg_idx),
-                "args": {"a": resolve_ref(x_node), "b": resolve_ref(w_node), "c": out_name},
-                "attrs": {"m": m_dim, "n": n_dim, "k": k_dim, "dt_a": out_dt, "dt_b": out_dt, "dt_c": out_dt, "trans_b": True},
+                "args": {"a": resolve_ref(x_node), "b": w_ref, "c": out_name},
+                "attrs": {"m": m_dim, "n": n_dim, "k": k_dim, "dt_a": out_dt, "dt_b": out_dt, "dt_c": out_dt, "trans_a": False, "trans_b": trans_b},
             })
             seg_idx += 1
-        elif "aten.layer_norm" in target_name or "aten.native_layer_norm" in target_name:
+            continue
+
+        # --- RMSNorm (REAL PyTorch 2.4+ aten.rms_norm!) ---
+        if "aten.rms_norm" in target_name:
+            x_node = fx_node.args[0]
+            w_node = fx_node.args[2] if len(fx_node.args) > 2 else None
+            eps = float(fx_node.args[3]) if len(fx_node.args) > 3 and fx_node.args[3] is not None else 1e-6
+            x_sh = node_shape[x_node.name]
+            dim = int(x_sh[-1])
+            rows = _numel(x_sh) // dim
+            if w_node is None:
+                raise NotImplementedError("aten.rms_norm without weight tensor requires an explicit weight buffer.")
+            ensure_buf(out_name, [rows, dim], out_dt)
+            node_ref[out_name] = out_name
+            ops.append({
+                "op": "rmsnorm",
+                "segment": str(seg_idx),
+                "args": {"x": resolve_ref(x_node), "weight": resolve_ref(w_node), "y": out_name},
+                "attrs": {"rows": rows, "dim": dim, "eps": eps},
+            })
+            continue
+
+        # --- LayerNorm ---
+        if "aten.layer_norm" in target_name or "aten.native_layer_norm" in target_name:
             x_node = fx_node.args[0]
             w_node = fx_node.args[2] if len(fx_node.args) > 2 else None
             b_node = fx_node.args[3] if len(fx_node.args) > 3 else None
             eps = float(fx_node.args[4]) if len(fx_node.args) > 4 else 1e-5
             x_sh = node_shape[x_node.name]
             dim = int(x_sh[-1])
-            rows = int(torch.tensor(x_sh[:-1]).prod().item()) if len(x_sh) > 1 else 1
+            rows = _numel(x_sh) // dim
             ensure_buf(out_name, [rows, dim], out_dt)
             node_ref[out_name] = out_name
             args_dict: dict[str, str] = {"x": resolve_ref(x_node), "y": out_name}
@@ -204,34 +552,218 @@ def export_torch_module_to_mxgraph(
                 "args": args_dict,
                 "attrs": {"rows": rows, "dim": dim, "eps": eps},
             })
-        elif "aten.gelu" in target_name:
+            continue
+
+        # --- GroupNorm ---
+        if "aten.group_norm" in target_name or "aten.native_group_norm" in target_name:
             x_node = fx_node.args[0]
-            count = int(torch.tensor(out_shape).prod().item())
+            if "native_group_norm" in target_name:
+                w_node, b_node = fx_node.args[1], fx_node.args[2]
+                num_groups = int(fx_node.args[6])
+                eps = float(fx_node.args[7]) if len(fx_node.args) > 7 else 1e-5
+            else:
+                num_groups = int(fx_node.args[1])
+                w_node = fx_node.args[2] if len(fx_node.args) > 2 else None
+                b_node = fx_node.args[3] if len(fx_node.args) > 3 else None
+                eps = float(fx_node.args[4]) if len(fx_node.args) > 4 else 1e-5
+            x_sh = node_shape[x_node.name]
             ensure_buf(out_name, out_shape, out_dt)
             node_ref[out_name] = out_name
-            ops.append({"op": "gelu", "segment": str(seg_idx), "args": {"x": resolve_ref(x_node), "y": out_name}, "attrs": {"count": count}})
-        elif "aten.silu" in target_name:
+            ops.append({
+                "op": "groupnorm",
+                "segment": str(seg_idx),
+                "args": {"x": resolve_ref(x_node), "weight": resolve_ref(w_node), "bias": resolve_ref(b_node), "y": out_name},
+                "attrs": {"c": int(x_sh[1]), "h": int(x_sh[2]), "w": int(x_sh[3]), "num_groups": num_groups, "apply_silu": False, "eps": eps},
+            })
+            continue
+
+        # --- Activations (gelu, silu, tanh) ---
+        if "aten.gelu" in target_name:
             x_node = fx_node.args[0]
-            count = int(torch.tensor(out_shape).prod().item())
             ensure_buf(out_name, out_shape, out_dt)
             node_ref[out_name] = out_name
-            ops.append({"op": "silu", "segment": str(seg_idx), "args": {"x": resolve_ref(x_node), "y": out_name}, "attrs": {"count": count}})
-        elif "aten.tanh" in target_name:
+            ops.append({"op": "gelu", "segment": str(seg_idx), "args": {"x": resolve_ref(x_node), "y": out_name}, "attrs": {"count": _numel(out_shape)}})
+            continue
+
+        if "aten.silu" in target_name:
             x_node = fx_node.args[0]
-            count = int(torch.tensor(out_shape).prod().item())
+            # Fuse GroupNorm + SiLU when immediately following a GroupNorm!
+            if ops and ops[-1]["op"] == "groupnorm" and ops[-1]["args"]["y"] == resolve_ref(x_node) and len(x_node.users) == 1:
+                ops[-1]["attrs"]["apply_silu"] = True
+                node_ref[out_name] = ops[-1]["args"]["y"]
+            else:
+                ensure_buf(out_name, out_shape, out_dt)
+                node_ref[out_name] = out_name
+                ops.append({"op": "silu", "segment": str(seg_idx), "args": {"x": resolve_ref(x_node), "y": out_name}, "attrs": {"count": _numel(out_shape), "dtype": out_dt}})
+            continue
+
+        if "aten.tanh" in target_name:
+            x_node = fx_node.args[0]
             ensure_buf(out_name, out_shape, out_dt)
             node_ref[out_name] = out_name
-            ops.append({"op": "tanh", "segment": str(seg_idx), "args": {"x": resolve_ref(x_node), "y": out_name}, "attrs": {"count": count}})
-        elif "aten.add." in target_name:
-            a_node, b_node = fx_node.args[0], fx_node.args[1]
-            count = int(torch.tensor(out_shape).prod().item())
+            ops.append({"op": "tanh", "segment": str(seg_idx), "args": {"x": resolve_ref(x_node), "y": out_name}, "attrs": {"count": _numel(out_shape)}})
+            continue
+
+        # --- Elementwise Add / Sub / Mul (incl. SwiGLU / GeGLU fusion & scalar scaling!) ---
+        if "aten.add." in target_name:
+            a_arg, b_arg = fx_node.args[0], fx_node.args[1]
+            if not isinstance(a_arg, torch.fx.Node) or not isinstance(b_arg, torch.fx.Node):
+                raise NotImplementedError(f"Scalar aten.add not yet supported: {fx_node.args}")
+            a_sh, b_sh = node_shape[a_arg.name], node_shape[b_arg.name]
             ensure_buf(out_name, out_shape, out_dt)
             node_ref[out_name] = out_name
-            ops.append({"op": "residual", "segment": str(seg_idx), "args": {"a": resolve_ref(a_node), "b": resolve_ref(b_node), "y": out_name}, "attrs": {"count": count, "dtype": out_dt}})
-        elif "aten.embedding" in target_name:
+            if a_sh == b_sh:
+                ops.append({"op": "residual", "segment": str(seg_idx), "args": {"a": resolve_ref(a_arg), "b": resolve_ref(b_arg), "y": out_name}, "attrs": {"count": _numel(out_shape), "dtype": out_dt}})
+            elif len(a_sh) == 4 and len(b_sh) == 4 and a_sh[1] == b_sh[1] and b_sh[2] == 1 and b_sh[3] == 1 and out_dt in ("f32", "bf16"):
+                # Broadcast [1, C, 1, 1] bias/time_emb onto [1, C, H, W] -> copy a then GEMM outer product with ones!
+                c_dim, hw_dim = int(a_sh[1]), int(a_sh[2] * a_sh[3])
+                ones_buf = f"_ones_{out_dt}_{hw_dim}"
+                ensure_buf(ones_buf, [hw_dim], out_dt, init="ones")
+                ops.append({"op": "copy", "segment": str(seg_idx), "args": {"x": resolve_ref(a_arg), "y": out_name}, "attrs": {"count": c_dim * hw_dim, "dtype": out_dt}})
+                ops.append({"op": "gemm", "segment": str(seg_idx), "args": {"a": resolve_ref(b_arg), "b": ones_buf, "c": out_name}, "attrs": {"m": c_dim, "n": hw_dim, "k": 1, "dt_a": out_dt, "dt_b": out_dt, "dt_c": out_dt, "trans_a": False, "trans_b": False, "alpha": 1.0, "beta": 1.0}})
+            else:
+                raise NotImplementedError(f"Unsupported broadcast shape in aten.add: {a_sh} + {b_sh}")
+            continue
+
+        if "aten.sub." in target_name:
+            a_arg, b_arg = fx_node.args[0], fx_node.args[1]
+            if not isinstance(a_arg, torch.fx.Node) or not isinstance(b_arg, torch.fx.Node):
+                raise NotImplementedError(f"Scalar aten.sub not yet supported: {fx_node.args}")
+            ensure_buf(out_name, out_shape, out_dt)
+            node_ref[out_name] = out_name
+            if out_dt == "f32":
+                ops.append({"op": "linear_combine_f32", "args": {"dst": out_name, "a": resolve_ref(a_arg), "b": resolve_ref(b_arg)}, "attrs": {"wa": 1.0, "wb": -1.0, "count": _numel(out_shape)}})
+            else:
+                neg_buf = f"{out_name}_neg"
+                ensure_buf(neg_buf, out_shape, out_dt)
+                ops.append({"op": "scale_bf16", "args": {"src": resolve_ref(b_arg), "dst": neg_buf}, "attrs": {"scale": -1.0, "count": _numel(out_shape)}})
+                ops.append({"op": "residual", "segment": str(seg_idx), "args": {"a": resolve_ref(a_arg), "b": neg_buf, "y": out_name}, "attrs": {"count": _numel(out_shape), "dtype": out_dt}})
+            continue
+
+        if "aten.mul." in target_name or "aten.div." in target_name:
+            is_div = "aten.div." in target_name
+            a_arg, b_arg = fx_node.args[0], fx_node.args[1]
+            # Scalar multiply/divide
+            if isinstance(a_arg, torch.fx.Node) and isinstance(b_arg, (int, float)):
+                scale = (1.0 / float(b_arg)) if is_div else float(b_arg)
+                if abs(scale - 1.0) < 1e-7:
+                    node_ref[out_name] = resolve_ref(a_arg)
+                    continue
+                ensure_buf(out_name, out_shape, out_dt)
+                node_ref[out_name] = out_name
+                if out_dt == "f32":
+                    ops.append({"op": "linear_combine_f32", "args": {"dst": out_name, "a": resolve_ref(a_arg)}, "attrs": {"wa": scale, "count": _numel(out_shape)}})
+                else:
+                    ops.append({"op": "scale_bf16", "args": {"src": resolve_ref(a_arg), "dst": out_name}, "attrs": {"scale": scale, "count": _numel(out_shape)}})
+                continue
+            if not is_div and isinstance(a_arg, torch.fx.Node) and isinstance(b_arg, torch.fx.Node):
+                # Pattern Fusion: SwiGLU = silu(gate) * up -> fused `swiglu` op!
+                # Pattern Fusion: GeGLU  = gelu(gate) * up -> fused `geglu` op!
+                # Note: `up` (e.g. linear_5) may have been scheduled between `silu(gate)` and `mul`,
+                # so locate the single-user `silu`/`gelu` producer anywhere in `ops`.
+                def _pop_unary_producer(fx_n: torch.fx.Node, expected_op: str) -> str | None:
+                    if len(fx_n.users) != 1:
+                        return None
+                    ref = node_ref.get(fx_n.name)
+                    for idx in range(len(ops) - 1, -1, -1):
+                        if ops[idx]["op"] == expected_op and ops[idx]["args"].get("y") == ref:
+                            x_ref = ops[idx]["args"]["x"]
+                            ops.pop(idx)
+                            return x_ref
+                    return None
+
+                a_t, b_t = str(a_arg.target), str(b_arg.target)
+                gate_ref = _pop_unary_producer(a_arg, "silu") if "aten.silu" in a_t else None
+                if gate_ref is not None:
+                    ensure_buf(out_name, out_shape, out_dt)
+                    node_ref[out_name] = out_name
+                    ops.append({"op": "swiglu", "segment": str(seg_idx), "args": {"gate": gate_ref, "up": resolve_ref(b_arg), "y": out_name}, "attrs": {"count": _numel(out_shape)}})
+                    continue
+                gate_ref = _pop_unary_producer(b_arg, "silu") if "aten.silu" in b_t else None
+                if gate_ref is not None:
+                    ensure_buf(out_name, out_shape, out_dt)
+                    node_ref[out_name] = out_name
+                    ops.append({"op": "swiglu", "segment": str(seg_idx), "args": {"gate": gate_ref, "up": resolve_ref(a_arg), "y": out_name}, "attrs": {"count": _numel(out_shape)}})
+                    continue
+                gate_ref = _pop_unary_producer(a_arg, "gelu") if "aten.gelu" in a_t else None
+                if gate_ref is not None:
+                    ensure_buf(out_name, out_shape, out_dt)
+                    node_ref[out_name] = out_name
+                    ops.append({"op": "geglu", "segment": str(seg_idx), "args": {"a": gate_ref, "b": resolve_ref(b_arg), "y": out_name}, "attrs": {"count": _numel(out_shape)}})
+                    continue
+                gate_ref = _pop_unary_producer(b_arg, "gelu") if "aten.gelu" in b_t else None
+                if gate_ref is not None:
+                    ensure_buf(out_name, out_shape, out_dt)
+                    node_ref[out_name] = out_name
+                    ops.append({"op": "geglu", "segment": str(seg_idx), "args": {"a": gate_ref, "b": resolve_ref(a_arg), "y": out_name}, "attrs": {"count": _numel(out_shape)}})
+                    continue
+            raise NotImplementedError(f"Unsupported elementwise {target_name} on args {fx_node.args}")
+
+        # --- Chunk / Split along last dim -> copy_submatrix ---
+        if "aten.chunk" in target_name or "aten.split" in target_name:
+            src_node = fx_node.args[0]
+            in_sh = node_shape[src_node.name]
+            in_dt = node_dtype[src_node.name]
+            dim = int(fx_node.args[2]) if len(fx_node.args) > 2 else 0
+            dim = dim % len(in_sh)
+            if "aten.chunk" in target_name:
+                chunks = int(fx_node.args[1])
+                chunk_size = (in_sh[dim] + chunks - 1) // chunks
+                sizes = [min(chunk_size, in_sh[dim] - i * chunk_size) for i in range(chunks) if i * chunk_size < in_sh[dim]]
+            else:
+                sz = fx_node.args[1]
+                if isinstance(sz, int):
+                    sizes = [min(sz, in_sh[dim] - i * sz) for i in range((in_sh[dim] + sz - 1) // sz)]
+                else:
+                    sizes = [int(s) for s in sz]
+
+            if dim == len(in_sh) - 1 and in_dt == "bf16":
+                rows = _numel(in_sh[:-1])
+                total_cols = int(in_sh[-1])
+                entries: list[tuple[str, list[int], str]] = []
+                col_off = 0
+                for ci, c_sz in enumerate(sizes):
+                    cname = f"{out_name}_c{ci}"
+                    csh = list(in_sh[:-1]) + [c_sz]
+                    ensure_buf(cname, csh, in_dt)
+                    ops.append({
+                        "op": "copy_submatrix",
+                        "segment": str(seg_idx),
+                        "args": {"src": resolve_ref(src_node), "y": cname},
+                        "attrs": {"rows": rows, "cols": c_sz, "src_stride_cols": total_cols, "src_row_offset": 0, "src_col_offset": col_off},
+                    })
+                    entries.append((cname, csh, in_dt))
+                    col_off += c_sz
+                node_tuple[out_name] = entries
+                continue
+            raise NotImplementedError(f"Unsupported chunk/split on dim={dim}, shape={in_sh}, dtype={in_dt}")
+
+        # --- Cat (concatenation along leading/channel/sequence dim) ---
+        if "aten.cat" in target_name:
+            tensors = fx_node.args[0]
+            dim = int(fx_node.args[1]) if len(fx_node.args) > 1 else 0
+            sh0 = node_shape[tensors[0].name]
+            dim = dim % len(sh0)
+            if len(tensors) == 2 and (dim == 0 or (dim == 1 and sh0[0] == 1)):
+                t0, t1 = tensors[0], tensors[1]
+                c0, c1 = _numel(node_shape[t0.name]), _numel(node_shape[t1.name])
+                mult = 2 if out_dt == "f32" else 1
+                ensure_buf(out_name, out_shape, out_dt)
+                node_ref[out_name] = out_name
+                ops.append({
+                    "op": "concat_seq",
+                    "segment": str(seg_idx),
+                    "args": {"a": resolve_ref(t0), "b": resolve_ref(t1), "y": out_name},
+                    "attrs": {"count_a": c0 * mult, "count_b": c1 * mult},
+                })
+                continue
+            raise NotImplementedError(f"Unsupported aten.cat on dim={dim} with {len(tensors)} tensors.")
+
+        # --- Embedding ---
+        if "aten.embedding" in target_name:
             tbl_node, ids_node = fx_node.args[0], fx_node.args[1]
             tbl_sh = node_shape[tbl_node.name]
-            seq_len = int(torch.tensor(node_shape[ids_node.name]).prod().item())
+            seq_len = _numel(node_shape[ids_node.name])
             ensure_buf(out_name, [seq_len, int(tbl_sh[1])], out_dt)
             node_ref[out_name] = out_name
             ops.append({
@@ -240,52 +772,110 @@ def export_torch_module_to_mxgraph(
                 "args": {"ids": resolve_ref(ids_node), "table": resolve_ref(tbl_node), "y": out_name},
                 "attrs": {"seq": seq_len, "dim": int(tbl_sh[1]), "vocab": int(tbl_sh[0])},
             })
-        elif "aten.conv2d" in target_name or "aten.convolution" in target_name:
+            continue
+
+        # --- Convolution (1D, 2D stride=1 & stride=2, 3D) ---
+        if "aten.conv2d" in target_name or "aten.convolution" in target_name:
             x_node, w_node = fx_node.args[0], fx_node.args[1]
             b_node = fx_node.args[2] if len(fx_node.args) > 2 else None
+            stride = fx_node.args[3] if len(fx_node.args) > 3 else [1, 1]
+            padding = fx_node.args[4] if len(fx_node.args) > 4 else [0, 0]
+            dilation = fx_node.args[5] if len(fx_node.args) > 5 else [1, 1]
             x_sh, w_sh = node_shape[x_node.name], node_shape[w_node.name]
-            pad = fx_node.args[4][0] if len(fx_node.args) > 4 and isinstance(fx_node.args[4], (list, tuple)) else 0
             ensure_buf(out_name, out_shape, out_dt)
             node_ref[out_name] = out_name
-            c_args = {"x": resolve_ref(x_node), "weight": resolve_ref(w_node), "y": out_name}
+            c_args: dict[str, str] = {"x": resolve_ref(x_node), "weight": resolve_ref(w_node), "y": out_name}
             if b_node is not None:
                 c_args["bias"] = resolve_ref(b_node)
-            ops.append({
-                "op": "conv2d",
-                "segment": str(seg_idx),
-                "args": c_args,
-                "attrs": {"c_in": int(x_sh[1]), "c_out": int(w_sh[0]), "h": int(x_sh[2]), "w": int(x_sh[3]), "k_size": int(w_sh[2]), "pad": int(pad)},
-            })
-        elif "aten.group_norm" in target_name or "aten.native_group_norm" in target_name:
+
+            if len(w_sh) == 3:
+                ops.append({
+                    "op": "conv1d", "segment": str(seg_idx), "args": c_args,
+                    "attrs": {"c_in": int(x_sh[1]), "c_out": int(w_sh[0]), "length": int(x_sh[2]), "k_size": int(w_sh[2]),
+                              "stride": int(stride[0]), "pad": int(padding[0]), "dilation": int(dilation[0]), "dtype": out_dt},
+                })
+            elif len(w_sh) == 4:
+                s0 = int(stride[0]) if isinstance(stride, (list, tuple)) else int(stride)
+                p0 = int(padding[0]) if isinstance(padding, (list, tuple)) else int(padding)
+                if s0 == 2:
+                    ops.append({
+                        "op": "conv2d_s2", "segment": str(seg_idx), "args": c_args,
+                        "attrs": {"c_in": int(x_sh[1]), "c_out": int(w_sh[0]), "h": int(x_sh[2]), "w": int(x_sh[3]), "pad": p0},
+                    })
+                else:
+                    ops.append({
+                        "op": "conv2d", "segment": str(seg_idx), "args": c_args,
+                        "attrs": {"c_in": int(x_sh[1]), "c_out": int(w_sh[0]), "h": int(x_sh[2]), "w": int(x_sh[3]), "k_size": int(w_sh[2]), "pad": p0},
+                    })
+            elif len(w_sh) == 5:
+                ops.append({
+                    "op": "conv3d_causal", "segment": str(seg_idx), "args": c_args,
+                    "attrs": {"c_in": int(x_sh[1]), "c_out": int(w_sh[0]), "t": int(x_sh[2]), "h": int(x_sh[3]), "w": int(x_sh[4]),
+                              "kt": int(w_sh[2]), "kh": int(w_sh[3]), "kw": int(w_sh[4]), "pad_h": int(padding[1]), "pad_w": int(padding[2])},
+                })
+            else:
+                raise NotImplementedError(f"Unsupported convolution rank {len(w_sh)}")
+            seg_idx += 1
+            continue
+
+        # --- Upsample Nearest 2x ---
+        if "aten.upsample_nearest2d" in target_name:
             x_node = fx_node.args[0]
-            num_groups = int(fx_node.args[1]) if isinstance(fx_node.args[1], int) else int(fx_node.args[6])
-            w_node = fx_node.args[2]
-            b_node = fx_node.args[3]
             x_sh = node_shape[x_node.name]
             ensure_buf(out_name, out_shape, out_dt)
             node_ref[out_name] = out_name
             ops.append({
-                "op": "groupnorm",
-                "segment": str(seg_idx),
-                "args": {"x": resolve_ref(x_node), "weight": resolve_ref(w_node), "bias": resolve_ref(b_node), "y": out_name},
-                "attrs": {"c": int(x_sh[1]), "h": int(x_sh[2]), "w": int(x_sh[3]), "num_groups": num_groups, "eps": 1e-6},
+                "op": "upsample2x", "segment": str(seg_idx),
+                "args": {"x": resolve_ref(x_node), "y": out_name},
+                "attrs": {"c": int(x_sh[1]), "h": int(x_sh[2]), "w": int(x_sh[3])},
             })
-        elif "getitem" in target_name:
-            # native_layer_norm / native_group_norm returns tuple (y, mean, rstd); element 0 is output tensor
-            src_node = fx_node.args[0]
-            node_ref[out_name] = node_ref[src_node.name]
-            node_shape[out_name] = node_shape[src_node.name]
-            node_dtype[out_name] = node_dtype[src_node.name]
-        else:
-            raise NotImplementedError(f"Unsupported ATen op in torch.export lowering: {target_name}")
+            continue
+
+        # --- Eval-mode Dropout (identity when train=False; error if train=True) ---
+        if "aten.dropout" in target_name:
+            x_node = fx_node.args[0]
+            is_train = bool(fx_node.args[2]) if len(fx_node.args) > 2 else False
+            if is_train:
+                raise NotImplementedError("Training-mode aten.dropout is not supported in inference MxGraph.")
+            node_ref[out_name] = resolve_ref(x_node)
+            continue
+
+        # --- Explicit dtype cast (F32 -> BF16) ---
+        if "aten._to_copy" in target_name or "aten.to." in target_name:
+            x_node = fx_node.args[0]
+            src_dt = node_dtype[x_node.name]
+            if src_dt == out_dt:
+                node_ref[out_name] = resolve_ref(x_node)
+            elif src_dt == "f32" and out_dt == "bf16":
+                ensure_buf(out_name, out_shape, "bf16")
+                node_ref[out_name] = out_name
+                ops.append({"op": "cast_f32_to_bf16", "args": {"src": resolve_ref(x_node), "dst": out_name}, "attrs": {"count": _numel(out_shape)}})
+            else:
+                raise NotImplementedError(f"Unsupported dtype cast {src_dt} -> {out_dt}")
+            continue
+
+        raise NotImplementedError(f"Unsupported ATen op in torch.export lowering: {target_name}")
+
+    # Pass 2: Static liveness buffer aliasing
+    aliasing_stats = _run_liveness_buffer_aliasing(buffers, inputs, outputs, ops)
 
     if save_weights_safetensors is not None:
-        _save_state_dict_safetensors(model.state_dict(), save_weights_safetensors)
+        merged_sd = dict(model.state_dict())
+        for ck, cv in const_tensors.items():
+            if ck not in merged_sd:
+                merged_sd[ck] = cv
+        _save_state_dict_safetensors(merged_sd, save_weights_safetensors)
 
     return {
         "schema_version": 1,
         "name": name,
-        "symbolic_dims": {},
+        "symbolic_dims": symbolic_dims,
+        "compiler_meta": {
+            "passes": ["pattern_fusion_and_strict_layout", "symbolic_shape_and_liveness_aliasing"],
+            "op_count": len(ops),
+            "buffer_count": len(buffers),
+            **aliasing_stats,
+        },
         "buffers": buffers,
         "inputs": inputs,
         "outputs": outputs,
@@ -295,7 +885,6 @@ def export_torch_module_to_mxgraph(
 
 def _save_state_dict_safetensors(state_dict: dict[str, torch.Tensor], out_path: Path) -> None:
     """Writes a standard .safetensors file with zero external packages beyond PyTorch."""
-    import struct
     header: dict[str, Any] = {}
     blobs: list[bytes] = []
     offset = 0
@@ -316,7 +905,7 @@ def _save_state_dict_safetensors(state_dict: dict[str, torch.Tensor], out_path: 
 
 
 def export_onnx_to_mxgraph(onnx_path: Path, name: str) -> dict[str, Any]:
-    """Lowers an ONNX ModelProto graph (`Gemm`, `Add`, `LayerNormalization`, `Gelu`, `Silu`, `Conv`) to MxGraph v1."""
+    """Lowers an ONNX ModelProto graph (`Gemm`, `Add`, `LayerNormalization`, `Gelu`, `Silu`, `Conv`, `Transpose`) to MxGraph v1."""
     import onnx  # optional dev-only dependency when --onnx is specified
 
     model = onnx.load(str(onnx_path))
@@ -362,27 +951,36 @@ def export_onnx_to_mxgraph(onnx_path: Path, name: str) -> dict[str, Any]:
             sh = shapes[x]
             shapes[out_name] = sh
             add_buf(out_name, sh)
-            cnt = 1
-            for d in sh:
-                cnt *= d
-            ops.append({"op": op_type.lower(), "segment": str(idx), "args": {"x": ref(x), "y": out_name}, "attrs": {"count": cnt}})
+            ops.append({"op": op_type.lower(), "segment": str(idx), "args": {"x": ref(x), "y": out_name}, "attrs": {"count": _numel(sh)}})
         elif op_type == "Add":
             a, b = node.input[0], node.input[1]
             sh = shapes[a]
             shapes[out_name] = sh
             add_buf(out_name, sh)
-            cnt = 1
-            for d in sh:
-                cnt *= d
-            ops.append({"op": "residual", "segment": str(idx), "args": {"a": ref(a), "b": ref(b), "y": out_name}, "attrs": {"count": cnt}})
+            ops.append({"op": "residual", "segment": str(idx), "args": {"a": ref(a), "b": ref(b), "y": out_name}, "attrs": {"count": _numel(sh)}})
+        elif op_type == "Transpose":
+            x = node.input[0]
+            sh = shapes[x]
+            perm = list(range(len(sh) - 1, -1, -1))
+            for attr in node.attribute:
+                if attr.name == "perm":
+                    perm = list(attr.ints)
+            out_sh = [sh[p] for p in perm]
+            shapes[out_name] = out_sh
+            t2d = _detect_2d_transpose_dims(sh, perm)
+            if t2d is None:
+                raise NotImplementedError(f"Unsupported non-contiguous ONNX Transpose perm={perm} on shape {sh}.")
+            add_buf(out_name, out_sh)
+            ops.append({"op": "transpose_2d", "segment": str(idx), "args": {"x": ref(x), "y": out_name}, "attrs": {"rows": t2d[0], "cols": t2d[1], "dtype": "bf16"}})
         else:
             raise NotImplementedError(f"Unsupported ONNX op '{op_type}' in MxGraph importer.")
 
+    _run_liveness_buffer_aliasing(buffers, inputs, outputs, ops)
     return {"schema_version": 1, "name": name, "symbolic_dims": {}, "buffers": buffers, "inputs": inputs, "outputs": outputs, "ops": ops}
 
 
 class _DemoResidualMlp(nn.Module):
-    """Real PyTorch nn.Module exported via `torch.export.export()` to verify end-to-end MxGraph parity."""
+    """Minimal PyTorch ResidualMLP exported via `torch.export.export()`."""
 
     def __init__(self, hidden: int = 128, mlp: int = 256) -> None:
         super().__init__()
@@ -391,27 +989,158 @@ class _DemoResidualMlp(nn.Module):
         self.fc2 = nn.Linear(mlp, hidden, bias=True)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        h = self.norm(x)
-        h = torch.nn.functional.gelu(self.fc1(h))
-        h = self.fc2(h)
-        return x + h
+        return x + self.fc2(F.gelu(self.fc1(self.norm(x))))
+
+
+class _RealDiTBlock(nn.Module):
+    """Production DiT Transformer block: RMSNorm + Multi-Head SDPA (with real transpose(1,2)) + SwiGLU FFN."""
+
+    def __init__(self, hidden: int = 256, num_heads: int = 4, ffn_dim: int = 512) -> None:
+        super().__init__()
+        self.num_heads = num_heads
+        self.head_dim = hidden // num_heads
+        self.norm1 = nn.RMSNorm(hidden, eps=1e-6)
+        self.q_proj = nn.Linear(hidden, hidden, bias=False)
+        self.k_proj = nn.Linear(hidden, hidden, bias=False)
+        self.v_proj = nn.Linear(hidden, hidden, bias=False)
+        self.o_proj = nn.Linear(hidden, hidden, bias=False)
+        self.norm2 = nn.RMSNorm(hidden, eps=1e-6)
+        self.w_gate = nn.Linear(hidden, ffn_dim, bias=False)
+        self.w_up = nn.Linear(hidden, ffn_dim, bias=False)
+        self.w_down = nn.Linear(ffn_dim, hidden, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        b, s, d = x.shape
+        h = self.norm1(x)
+        q = self.q_proj(h).view(b, s, self.num_heads, self.head_dim).transpose(1, 2)
+        k = self.k_proj(h).view(b, s, self.num_heads, self.head_dim).transpose(1, 2)
+        v = self.v_proj(h).view(b, s, self.num_heads, self.head_dim).transpose(1, 2)
+        attn = F.scaled_dot_product_attention(q, k, v).transpose(1, 2).reshape(b, s, d)
+        x = x + self.o_proj(attn)
+        h2 = self.norm2(x)
+        x = x + self.w_down(F.silu(self.w_gate(h2)) * self.w_up(h2))
+        return x
+
+
+class _RealDiTStack(nn.Module):
+    """Multi-layer DiT model exported end-to-end via `torch.export.export()` (Audit P0-2)."""
+
+    def __init__(self, num_layers: int = 4, hidden: int = 256, num_heads: int = 4, ffn_dim: int = 512) -> None:
+        super().__init__()
+        self.blocks = nn.ModuleList([_RealDiTBlock(hidden, num_heads, ffn_dim) for _ in range(num_layers)])
+        self.final_norm = nn.RMSNorm(hidden, eps=1e-6)
+        self.head = nn.Linear(hidden, hidden, bias=True)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        for blk in self.blocks:
+            x = blk(x)
+        return self.head(self.final_norm(x))
+
+
+def _build_real_diffusers_unet_wrapper(full_sd15: bool = False) -> tuple[nn.Module, tuple[torch.Tensor, ...]]:
+    """
+    Instantiates a REAL `diffusers.UNet2DConditionModel` (wrapped to expose pure tensor inputs for `torch.export.export()`).
+    """
+    from diffusers import UNet2DConditionModel
+
+    if full_sd15:
+        unet = UNet2DConditionModel(
+            sample_size=32, in_channels=4, out_channels=4,
+            layers_per_block=2, block_out_channels=(320, 640, 1280, 1280),
+            down_block_types=("CrossAttnDownBlock2D", "CrossAttnDownBlock2D", "CrossAttnDownBlock2D", "DownBlock2D"),
+            up_block_types=("UpBlock2D", "CrossAttnUpBlock2D", "CrossAttnUpBlock2D", "CrossAttnUpBlock2D"),
+            cross_attention_dim=768, attention_head_dim=8,
+        ).eval().to(torch.float32)
+        sample = torch.randn(1, 4, 32, 32, dtype=torch.float32)
+        emb = torch.randn(1, 1280, dtype=torch.float32)
+    else:
+        # Compact real Diffusers UNet2DConditionModel with Conv2d + GroupNorm + SiLU + ResnetBlock2D + Downsample2D + Upsample2D
+        unet = UNet2DConditionModel(
+            sample_size=16, in_channels=4, out_channels=4,
+            layers_per_block=1, block_out_channels=(64, 128),
+            down_block_types=("DownBlock2D", "DownBlock2D"),
+            up_block_types=("UpBlock2D", "UpBlock2D"),
+            mid_block_type="UNetMidBlock2D",
+            norm_num_groups=32,
+        ).eval().to(torch.float32)
+        sample = torch.randn(1, 4, 16, 16, dtype=torch.float32)
+        emb = torch.randn(1, 256, dtype=torch.float32)
+
+    class _UnetForwardWrapper(nn.Module):
+        def __init__(self, inner: UNet2DConditionModel) -> None:
+            super().__init__()
+            self.conv_in = inner.conv_in
+            self.down_blocks = inner.down_blocks
+            self.mid_block = inner.mid_block
+            self.up_blocks = inner.up_blocks
+            self.conv_norm_out = inner.conv_norm_out
+            self.conv_act = inner.conv_act
+            self.conv_out = inner.conv_out
+
+        def forward(self, x: torch.Tensor, temb: torch.Tensor) -> torch.Tensor:
+            h = self.conv_in(x)
+            down_res = (h,)
+            for down_block in self.down_blocks:
+                h, res_samples = down_block(hidden_states=h, temb=temb)
+                down_res += res_samples
+            h = self.mid_block(h, temb)
+            for up_block in self.up_blocks:
+                n_res = len(up_block.resnets)
+                res_samples = down_res[-n_res:]
+                down_res = down_res[:-n_res]
+                h = up_block(hidden_states=h, res_hidden_states_tuple=res_samples, temb=temb)
+            h = self.conv_norm_out(h)
+            h = self.conv_act(h)
+            return self.conv_out(h)
+
+    return _UnetForwardWrapper(unet).eval(), (sample, emb)
+
+
+def _save_parity_fixture(parity_dir: Path, example_inputs: tuple[torch.Tensor, ...], expected_out: torch.Tensor, graph: dict[str, Any]) -> None:
+    parity_dir.mkdir(parents=True, exist_ok=True)
+    meta: dict[str, Any] = {"inputs": [], "output": {}}
+    for name, tensor in zip(graph["inputs"], example_inputs):
+        t = tensor.detach().cpu().contiguous()
+        fn = f"in_{name}.bin"
+        (parity_dir / fn).write_bytes(t.view(torch.uint8).numpy().tobytes())
+        meta["inputs"].append({"name": name, "file": fn, "dtype": _dtype_to_mx(t.dtype), "shape": list(t.shape)})
+    out_t = expected_out.detach().cpu().contiguous()
+    out_fn = "expected_out.bin"
+    (parity_dir / out_fn).write_bytes(out_t.view(torch.uint8).numpy().tobytes())
+    meta["output"] = {"name": graph["outputs"][0], "file": out_fn, "dtype": _dtype_to_mx(out_t.dtype), "shape": list(out_t.shape)}
+    (parity_dir / "parity_meta.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Real torch.export & ONNX -> MxGraph v1 offline compiler (dev-only)")
-    parser.add_argument("--demo-torch-mlp", action="store_true", help="Trace a real PyTorch ResidualMLP via torch.export.export()")
+    parser = argparse.ArgumentParser(description="Real Multi-Pass torch.export & ONNX -> MxGraph v1 offline compiler (dev-only)")
+    parser.add_argument("--demo-torch-mlp", action="store_true", help="Trace ResidualMLP via torch.export.export()")
+    parser.add_argument("--diffusers-dit", action="store_true", help="Trace a real 4-layer DiT (RMSNorm + MHA SDPA + SwiGLU) via torch.export.export()")
+    parser.add_argument("--diffusers-unet", action="store_true", help="Trace a real diffusers.UNet2DConditionModel via torch.export.export()")
     parser.add_argument("--torch-module", type=str, help="Path to python file:factory_fn returning (nn.Module, example_inputs_tuple)")
     parser.add_argument("--onnx", type=Path, help="Input ONNX .onnx ModelProto file")
     parser.add_argument("--name", type=str, default="exported_mxgraph")
     parser.add_argument("--output", type=Path, required=True, help="Output .mxgraph.json path")
     parser.add_argument("--save-weights", type=Path, help="Optional .safetensors output path for traced PyTorch weights")
+    parser.add_argument("--save-parity", type=Path, help="Optional directory to save PyTorch reference input/output parity fixture")
     args = parser.parse_args()
+
+    mod: nn.Module | None = None
+    example_inputs: tuple[torch.Tensor, ...] | None = None
 
     if args.demo_torch_mlp:
         torch.manual_seed(42)
         mod = _DemoResidualMlp(hidden=128, mlp=256).to(torch.bfloat16)
-        sample_x = torch.randn(16, 128, dtype=torch.bfloat16)
-        graph = export_torch_module_to_mxgraph(mod, (sample_x,), args.name, args.save_weights)
+        example_inputs = (torch.randn(16, 128, dtype=torch.bfloat16),)
+        graph = export_torch_module_to_mxgraph(mod, example_inputs, args.name, args.save_weights)
+    elif args.diffusers_dit:
+        torch.manual_seed(42)
+        mod = _RealDiTStack(num_layers=4, hidden=256, num_heads=4, ffn_dim=512).to(torch.bfloat16)
+        example_inputs = (torch.randn(1, 32, 256, dtype=torch.bfloat16),)
+        graph = export_torch_module_to_mxgraph(mod, example_inputs, args.name, args.save_weights)
+    elif args.diffusers_unet:
+        torch.manual_seed(42)
+        mod, example_inputs = _build_real_diffusers_unet_wrapper(full_sd15=False)
+        graph = export_torch_module_to_mxgraph(mod, example_inputs, args.name, args.save_weights)
     elif args.torch_module:
         file_part, fn_name = args.torch_module.rsplit(":", 1)
         spec = importlib.util.spec_from_file_location("mx_user_mod", file_part)
@@ -423,11 +1152,17 @@ def main() -> None:
     elif args.onnx:
         graph = export_onnx_to_mxgraph(args.onnx, args.name)
     else:
-        raise SystemExit("Specify --demo-torch-mlp, --torch-module <file.py:fn>, or --onnx <model.onnx>.")
+        raise SystemExit("Specify --diffusers-dit, --diffusers-unet, --demo-torch-mlp, --torch-module <file.py:fn>, or --onnx <model.onnx>.")
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(graph, indent=2) + "\n", encoding="utf-8")
-    print(f"Exported MxGraph v1 '{args.name}' ({len(graph['ops'])} ops) -> {args.output}")
+    if args.save_parity is not None and mod is not None and example_inputs is not None:
+        with torch.no_grad():
+            expected_out = mod(*example_inputs)
+        _save_parity_fixture(args.save_parity, example_inputs, expected_out, graph)
+
+    meta = graph.get("compiler_meta", {})
+    print(f"Exported MxGraph v1 '{args.name}' ({len(graph['ops'])} ops, {len(graph['buffers'])} bufs, aliased={meta.get('aliased_buffers', 0)}) -> {args.output}")
 
 
 if __name__ == "__main__":

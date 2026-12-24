@@ -10,6 +10,7 @@ using Xunit.Abstractions;
 namespace MxEngine.Tests.Unit;
 
 [Collection("GpuSerial")]
+[Trait("Category", "Gpu")]
 public sealed class AceLayer1DebugTests
 {
     private readonly ITestOutputHelper _output;

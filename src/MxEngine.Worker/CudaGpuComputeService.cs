@@ -167,13 +167,26 @@ public sealed partial class CudaGpuComputeService : IGpuComputeService, IHostNat
     public void Sync() => Check(MxNativeMethods.ContextSync(_ctx), "ContextSync");
 
     /// <inheritdoc />
-    public IGpuEvent RecordEvent()
+    public IGpuEvent CreateEvent()
     {
         Check(MxNativeMethods.EventCreate(_ctx, out IntPtr handle), "EventCreate");
-        var ev = new CudaGpuEvent(_ctx, handle, _deviceIndex);
+        return new CudaGpuEvent(_ctx, handle, _deviceIndex);
+    }
+
+    /// <inheritdoc />
+    public void RecordEvent(IGpuEvent gpuEvent)
+    {
+        CudaGpuEvent ev = UnwrapEvent(gpuEvent);
+        Check(MxNativeMethods.CtxRecordEvent(_ctx, ev.NativeHandle), "CtxRecordEvent");
+    }
+
+    /// <inheritdoc />
+    public IGpuEvent RecordEvent()
+    {
+        IGpuEvent ev = CreateEvent();
         try
         {
-            Check(MxNativeMethods.CtxRecordEvent(_ctx, handle), "CtxRecordEvent");
+            RecordEvent(ev);
             return ev;
         }
         catch

@@ -33,6 +33,7 @@ public sealed class VaeAndNodeSdkTests
     }
 
     [GpuWeightsFact(Required = "ComfyUI_MOSS-Image-V3/ComfyUI/models|vae/flux2-vae_small.safetensors")]
+    [Trait("Category", "Gpu")]
     public void ReusableNodes_EmptyLatentAndRealFlux2SmallVaeDecode_ProduceValidRgbImage()
     {
         string modelsRoot = GpuTestSupport.ResolveModelsDir(

@@ -258,7 +258,7 @@ public sealed class MossImageHostServices
         {
             throw new InvalidDataException(
                 $"Unrecognized diffusion model checkpoint '{Path.GetFileName(filePath)}'. " +
-                "Supported families: MOSS-Image, Z-Image, Qwen-Image 2.1, LongCat-Video-Avatar, MiniMax-H3-V8, YuE2, plus any plugin-registered family.");
+                "Supported families: MOSS-Image, ACE-Music, plus plugin-registered families (Z-Image, Qwen-Image 2.1, SD 1.5, etc.).");
         }
 
         // Clear any LoRA overlays referencing a soon-to-be-evicted base model before evicting the diffusion cache.
@@ -272,26 +272,24 @@ public sealed class MossImageHostServices
     /// <summary>Materializes the built-in diffusion family handle selected by the registry (E-06).</summary>
     internal IModelHandle CreateDiffusionHandle(ModelFamilyKind family, ModelFamilyLoadContext context)
     {
-        if (family == ModelFamilyKind.ZImage && context.FilePath.EndsWith(".safetensors", StringComparison.OrdinalIgnoreCase))
+        if (family == ModelFamilyKind.ZImage)
         {
-            // Audit H05 (Single Source of Truth): Z-Image & Nunchaku SVDQ DiT are owned exclusively by official plugins.
+            // Audit H05 & C-1 (Single Source of Truth): Z-Image & Nunchaku SVDQ DiT are owned exclusively by official plugins.
             throw new InvalidOperationException(
                 "Z-Image / Z-Image-Nunchaku DiT is provided exclusively by the official plugins (plugins/z-image, plugins/z-image-nunchaku). " +
-                "Load plugins via --plugins-dir / PluginHost (Audit H05 Single Source of Truth).");
+                "Load plugins via --plugins-dir / PluginHost (Audit H05 & C-1).");
         }
-        if (family == ModelFamilyKind.QwenImage21 && context.FilePath.EndsWith(".safetensors", StringComparison.OrdinalIgnoreCase))
+        if (family == ModelFamilyKind.QwenImage21)
         {
-            return new QwenImage21DitModelHandle(_ctx, context.FilePath);
-        }
-        if (family == ModelFamilyKind.LongCatAvatar)
-        {
-            return LongCatAvatarHostService.CreateHandle(context);
+            // Audit C-1 (Single Source of Truth): Qwen-Image 2.1 DiT is owned exclusively by official plugin plugins/qwen-image.
+            throw new InvalidOperationException(
+                "Qwen-Image 2.1 DiT is provided exclusively by the official plugin (plugins/qwen-image). " +
+                "Load plugins via --plugins-dir / PluginHost (Audit C-1).");
         }
 
         if (family != ModelFamilyKind.MossImage)
         {
-            // Audit P0-01..P0-03: non-E2E families (MiniMaxH3, YuE2, LongCatAvatar) return honest KernelVerifiedModelHandle.
-            return new KernelVerifiedModelHandle(family, context.FilePath);
+            throw new InvalidDataException($"Unsupported built-in diffusion family '{family}' for '{Path.GetFileName(context.FilePath)}'.");
         }
 
         ResidentWeightStore weights = ResidentWeightStore.LoadFromSafeTensors(_ctx, context.FilePath);
@@ -315,7 +313,7 @@ public sealed class MossImageHostServices
         if (provider is null)
         {
             throw new InvalidDataException(
-                $"Unrecognized VAE checkpoint '{Path.GetFileName(filePath)}' (expected FLUX.2, Wan 2.1, MiniMax Sol/Audio VAE, or Flux-style image VAE).");
+                $"Unrecognized VAE checkpoint '{Path.GetFileName(filePath)}' (expected FLUX.2, FLUX.1 AE, or plugin-registered VAE).");
         }
 
         return _vaeCache.GetOrAdd(cacheKey, _ => provider.CreateHandle(new ModelFamilyLoadContext(filePath, probe, ResolveGpuComputeForProvider(provider))));
@@ -331,19 +329,15 @@ public sealed class MossImageHostServices
                 ResidentWeightStore weights = ResidentWeightStore.LoadFromSafeTensors(_ctx, context.FilePath);
                 return new Flux2VaeModelHandle(_ctx, weights);
             }
-            case VaeKind.Wan21:
-                return new Wan21VaeHandle(_ctx, context.FilePath);
             case VaeKind.FluxStyleImageVae when context.Probe.HasTensor("decoder.mid.block_1.conv1.weight"):
                 return new Flux1AeVaeHandle(_ctx, context.FilePath);
             case VaeKind.FluxStyleImageVae when context.Probe.HasTensor("decoder.conv1.weight") && context.Probe.HasTensor("decoder.head.2.weight"):
                 throw new InvalidOperationException(
                     "Qwen-Image 2.1 VAE is provided exclusively by the official plugin (plugins/qwen-image). " +
                     "Load plugins via --plugins-dir / PluginHost (Audit H05 Single Source of Truth).");
-            case VaeKind.Unknown:
-                throw new InvalidDataException(
-                    $"Unrecognized VAE checkpoint '{Path.GetFileName(context.FilePath)}' (expected FLUX.2, Wan 2.1, MiniMax Sol/Audio VAE, or Flux-style image VAE).");
             default:
-                return new KernelVerifiedVaeHandle(kind, context.FilePath);
+                throw new InvalidDataException(
+                    $"Unrecognized VAE checkpoint '{Path.GetFileName(context.FilePath)}' (expected FLUX.2, FLUX.1 AE, or plugin-registered VAE).");
         }
     }
 
@@ -364,7 +358,7 @@ public sealed class MossImageHostServices
         if (provider is null)
         {
             throw new InvalidDataException(
-                $"Unrecognized text encoder checkpoint '{Path.GetFileName(filePath)}' (expected Qwen3.5, UMT5-XXL, or Qwen3-VL).");
+                $"Unrecognized text encoder checkpoint '{Path.GetFileName(filePath)}' (expected Qwen3.5, Qwen3-4B/Qwen3-VL, or plugin-registered text encoder).");
         }
 
         return _textEncoderCache.GetOrAdd(cacheKey, _ => provider.CreateHandle(new ModelFamilyLoadContext(filePath, probe, ResolveGpuComputeForProvider(provider))));
@@ -383,18 +377,13 @@ public sealed class MossImageHostServices
                     tensorFilter: Qwen35TextEncoderPlan.LanguageModelOnlyFilter);
                 return new Qwen35TextEncoderHandle(_ctx, weights, _tokenizer);
             }
-            case TextEncoderKind.Umt5:
-                return new Umt5TextEncoderHandle(_ctx, context.FilePath);
             case TextEncoderKind.Qwen3Vl when context.Probe.HasTensor("model.embed_tokens.weight") && !context.Probe.HasPrefix("model.visual.") && !context.Probe.HasPrefix("visual."):
                 return new Qwen3TextEncoderHandle(_ctx, context.FilePath, _tokenizer);
             case TextEncoderKind.Qwen3Vl when context.Probe.HasTensor("model.embed_tokens.weight") && (context.Probe.HasPrefix("model.visual.") || context.Probe.HasPrefix("visual.")):
                 return new Qwen3VlTextEncoderHandle(_ctx, context.FilePath, _tokenizer);
-            case TextEncoderKind.Qwen3Vl:
-                return new KernelVerifiedTextEncoderHandle(kind, context.FilePath);
-            case TextEncoderKind.Unknown:
             default:
                 throw new InvalidDataException(
-                    $"Unrecognized text encoder checkpoint '{Path.GetFileName(context.FilePath)}' (expected Qwen3.5, UMT5-XXL, or Qwen3-VL).");
+                    $"Unrecognized text encoder checkpoint '{Path.GetFileName(context.FilePath)}' (expected Qwen3.5, Qwen3-4B/Qwen3-VL, or plugin-registered text encoder).");
         }
     }
 
@@ -415,31 +404,11 @@ public sealed class MossImageHostServices
         if (provider is null)
         {
             throw new InvalidDataException(
-                $"Unrecognized audio encoder checkpoint '{Path.GetFileName(filePath)}' (expected Whisper-Large-V3 or SheetSage2).");
+                $"Unrecognized audio encoder checkpoint '{Path.GetFileName(filePath)}'; load a plugin providing IAudioEncoderFamilyProvider.");
         }
 
         return _audioEncoderCache.GetOrAdd(cacheKey, _ => provider.CreateHandle(new ModelFamilyLoadContext(filePath, probe, ResolveGpuComputeForProvider(provider))));
     }
-
-    /// <summary>Materializes the built-in audio encoder handle selected by the registry (E-06).</summary>
-    internal IAudioEncoderHandle CreateAudioEncoderHandle(AudioEncoderKind kind, ModelFamilyLoadContext context)
-    {
-        switch (kind)
-        {
-            case AudioEncoderKind.Whisper:
-                return new WhisperAudioEncoderHandle(_ctx, context.FilePath);
-            case AudioEncoderKind.SheetSage2:
-                return YuE2HostService.CreateSheetSage2Handle(_ctx, context);
-            case AudioEncoderKind.Unknown:
-            default:
-                throw new InvalidDataException(
-                    $"Unrecognized audio encoder checkpoint '{Path.GetFileName(context.FilePath)}' (expected Whisper-Large-V3 or SheetSage2).");
-        }
-    }
-
-    /// <summary>Materializes the real Oobleck 1D Snake Audio VAE handle for YuE2 checkpoints (Audit P0-03).</summary>
-    internal IVaeHandle CreateYuE2VaeHandle(ModelFamilyLoadContext context) =>
-        YuE2HostService.CreateAudioVaeHandle(_ctx, context);
 
     /// <summary>Materializes standalone ACE-Music handles via <see cref="AceMusicHostService"/> (Audit P2-03).</summary>
     internal IModelHandle CreateAceDiffusionHandle(ModelFamilyLoadContext context) =>
@@ -588,12 +557,6 @@ public sealed class MossImageHostServices
             return baseModel;
         }
 
-        if (baseModel is KernelVerifiedModelHandle kv)
-        {
-            throw new NotSupportedException(
-                $"LoRA overlay is not supported for kernel-verified family '{kv.FamilyId}' ({kv.ArchitectureId}) in this build.");
-        }
-
         // Audit D05 & D08: polymorphic LoRA dispatch via public ILoraCapableModelHandle (supports third-party
         // plugin models cleanly and rejects models without genuine LoRA support instead of silently ignoring it!).
         if (baseModel is ILoraCapableModelHandle loraCapable)
@@ -641,10 +604,6 @@ public sealed class MossImageHostServices
         {
             var opts = new SamplerOptions(Shift: shift, Denoise: denoise, UncondSkipLayers: uncondSkipLayers);
             return sampleable.Sample(model, positive, negative, initialLatent, seed, steps, cfgScale, opts, cancellationToken);
-        }
-        if (effectiveModel is KernelVerifiedModelHandle kv)
-        {
-            throw new NotSupportedException(kv.BuildUnsupportedSamplingMessage());
         }
         if (effectiveModel is not MossImageDitModelHandle ditHandle)
         {

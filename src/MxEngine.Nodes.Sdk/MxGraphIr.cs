@@ -40,7 +40,11 @@ public sealed class MxGraphDocument
     [JsonPropertyName("outputs")]
     public List<string> Outputs { get; init; } = [];
 
-    /// <summary>Ordered operator list (supports nested <c>repeat</c> blocks for layered architectures).</summary>
+    /// <summary>Optional named reusable subgraphs invocable via <c>op == "call"</c> (Audit P0-2).</summary>
+    [JsonPropertyName("subgraphs")]
+    public Dictionary<string, MxGraphDocument>? Subgraphs { get; init; }
+
+    /// <summary>Ordered operator list (supports nested <c>repeat</c> blocks and subgraph <c>call</c> nodes).</summary>
     [JsonPropertyName("ops")]
     public List<MxGraphOpDef> Ops { get; init; } = [];
 
@@ -84,6 +88,18 @@ public sealed class MxGraphBufferDef
     /// <summary>Symbolic shape expressions (e.g. <c>["seq", "hidden"]</c>).</summary>
     [JsonPropertyName("shape")]
     public List<string> Shape { get; init; } = [];
+
+    /// <summary>Optional static buffer initialization (<c>"zeros"</c>, <c>"ones"</c>, or <c>"eye"</c>; Audit P0-2).</summary>
+    [JsonPropertyName("init")]
+    public string? Init { get; init; }
+
+    /// <summary>Optional parent buffer name for zero-copy static lifetime aliasing or sub-buffer slicing (Audit P0-2).</summary>
+    [JsonPropertyName("alias_of")]
+    public string? AliasOf { get; init; }
+
+    /// <summary>Optional element offset expression within <see cref="AliasOf"/> (defaults to <c>"0"</c>).</summary>
+    [JsonPropertyName("offset_elems")]
+    public string? OffsetElems { get; init; }
 }
 
 /// <summary>Declarative operator node (or <c>repeat</c> layer-loop macro) inside an <see cref="MxGraphDocument"/>.</summary>
@@ -120,6 +136,14 @@ public sealed class MxGraphOpDef
     /// <summary>Optional compile-time guard expression (e.g. <c>"has_shortcut"</c> or <c>"!has_shortcut"</c>); op is skipped when false (Audit J01).</summary>
     [JsonPropertyName("when")]
     public string? When { get; init; }
+
+    /// <summary>For <c>op == "call"</c>: name of the subgraph declared in <see cref="MxGraphDocument.Subgraphs"/> (Audit P0-2).</summary>
+    [JsonPropertyName("target")]
+    public string? Target { get; init; }
+
+    /// <summary>For <c>op == "call"</c>: string template bindings (e.g. layer prefix <c>{"p": "down_blocks.0.resnets.0"}</c>).</summary>
+    [JsonPropertyName("templates")]
+    public Dictionary<string, string>? Templates { get; init; }
 }
 
 /// <summary>Compiled CUDA-Graph-backed instance of an <see cref="MxGraphDocument"/> (Audit I02).</summary>

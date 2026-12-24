@@ -2,7 +2,6 @@ using System.Diagnostics;
 using System.Runtime.InteropServices;
 using MxEngine.Engine;
 using MxEngine.Interop;
-using MxEngine.Models.ZImage;
 using MxEngine.Nodes.Core;
 using MxEngine.Nodes.Sdk;
 using MxEngine.Plugins;
@@ -46,6 +45,7 @@ public sealed class ZImageGoldenTests
             "vae/ae.safetensors");
 
     [Fact]
+    [Trait("Category", "Gpu")]
     public void Qwen3_4B_SharedTextEncoder_MatchesPyTorchGolden()
     {
         string? modelsDir = ResolveZImageModelsDir();
@@ -87,6 +87,7 @@ public sealed class ZImageGoldenTests
     }
 
     [Fact]
+    [Trait("Category", "Gpu")]
     public void Flux1AeDecoder_SharedVae_MatchesPyTorchGolden()
     {
         string? modelsDir = ResolveZImageModelsDir();
@@ -135,6 +136,7 @@ public sealed class ZImageGoldenTests
     }
 
     [Fact]
+    [Trait("Category", "Gpu")]
     public void ZImage_V6_FullPipeline_1Step_512x512_ProducesRealRgbImage()
     {
         string? modelsDir = ResolveZImageModelsDir();

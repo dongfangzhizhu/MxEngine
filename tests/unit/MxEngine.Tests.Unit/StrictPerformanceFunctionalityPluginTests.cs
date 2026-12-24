@@ -5,7 +5,6 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using MxEngine.Interop;
-using MxEngine.Models.QwenImage;
 using MxEngine.Nodes.Sdk;
 using MxEngine.Plugins;
 using MxEngine.Plugins.AceMusic;
@@ -44,6 +43,7 @@ public sealed class StrictPerformanceFunctionalityPluginTests
     }
 
     [Fact]
+    [Trait("Category", "Gpu")]
     public void Perf_NativeAdaFp8TensorCoreGemm_BeatsBf16Gemm_AndHasZeroAllocCudaGraphHotPath()
     {
         using MxContextHandle ctx = CreateGpuContext();
@@ -167,6 +167,7 @@ public sealed class StrictPerformanceFunctionalityPluginTests
     }
 
     [Fact]
+    [Trait("Category", "Gpu")]
     public void Parity_ZImagePluginDit_Denoise_Progress_4ChAdapt_Validation_AndZeroCopyControlNet()
     {
         string? tePath = GpuTestSupport.ResolveModelFile("ComfyUI_Z-Image-V6/ComfyUI/models/text_encoders", "qwen_3_4b.safetensors");
@@ -275,6 +276,7 @@ public sealed class StrictPerformanceFunctionalityPluginTests
     }
 
     [Fact]
+    [Trait("Category", "Gpu")]
     public void Func_AceMusic_MultiSampler_MultiScheduler_Denoise_AndBatch2_AllExecuteOnRealGpu()
     {
         string? ckpt = GpuTestSupport.ResolveAceCheckpoint();
@@ -374,6 +376,7 @@ public sealed class StrictPerformanceFunctionalityPluginTests
     }
 
     [Fact]
+    [Trait("Category", "Gpu")]
     public void Func_QwenImage21_VaeEncodeDecode_CoreAndPlugin_MeasurePsnrAndLatency()
     {
         string? comfyVae = GpuTestSupport.ResolveModelFile("ComfyUI_Qwen-Image-2.1/ComfyUI/models/vae", "qwen_image_2.1_vae_bf16.safetensors");
@@ -463,8 +466,8 @@ public sealed class StrictPerformanceFunctionalityPluginTests
 
         try
         {
-            // Launch REAL Worker in production --isolated-plugins mode loading ALL 7 official plugins!
-            string workerArgs = $"\"{workerDll}\" --ipc --no-gpu --plugins-dir \"{pluginsDir}\" --isolated-plugins";
+            // Launch REAL Worker in production --isolated-plugins mode loading ALL 7 official plugins (dev-compiled unhashed DLLs)!
+            string workerArgs = $"\"{workerDll}\" --ipc --no-gpu --dev-unsafe-allow-unhashed --plugins-dir \"{pluginsDir}\" --isolated-plugins";
             using var supervisor = new WorkerSupervisor("dotnet", workerArgs);
             using var server = new MxHttpServer(baseUrl, supervisor, wwwroot, workflows, outputs, security);
             server.Start();

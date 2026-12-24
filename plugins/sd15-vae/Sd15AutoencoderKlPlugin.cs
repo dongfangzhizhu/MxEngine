@@ -64,6 +64,7 @@ public sealed class Sd15VaeLoaderNode : NodeBase
     public override IReadOnlyList<PortDescriptor> Inputs { get; } =
     [
         new("vae_path", PortTypes.Text, DefaultValue: "diffusion_pytorch_model.safetensors", AssetRoot: "vae"),
+        new("encryption_key_hex", PortTypes.Text, Optional: true, DefaultValue: ""),
     ];
     /// <inheritdoc />
     public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("vae", PortTypes.Vae)];
@@ -73,13 +74,15 @@ public sealed class Sd15VaeLoaderNode : NodeBase
     {
         IGpuComputeService gpu = context.GetRequiredService<IGpuComputeService>();
         string path = context.GetInput<string>("vae_path");
-        return new Dictionary<string, object?>(StringComparer.Ordinal) { ["vae"] = new Sd15AutoencoderKlHandle(gpu, path) };
+        string? keyHex = context.TryGetInput("encryption_key_hex", out string? kh) ? kh : null;
+        byte[]? key32 = !string.IsNullOrWhiteSpace(keyHex) ? Convert.FromHexString(keyHex.Trim()) : null;
+        return new Dictionary<string, object?>(StringComparer.Ordinal) { ["vae"] = new Sd15AutoencoderKlHandle(gpu, path, key32) };
     }
 }
 
 /// <summary>
 /// Full GPU CUDA Graph Stable Diffusion 1.5 AutoencoderKL (Encoder + Decoder, scale=0.18215) built exclusively
-/// on <see cref="IGpuComputeService"/> (Audit G03).
+/// on <see cref="IGpuComputeService"/> (Audit G03, C-5 <c>.mxenc</c> encrypted weights).
 /// </summary>
 public sealed class Sd15AutoencoderKlHandle : IVaeHandle, IDisposable
 {
@@ -89,17 +92,19 @@ public sealed class Sd15AutoencoderKlHandle : IVaeHandle, IDisposable
 
     private readonly IGpuComputeService _gpu;
     private readonly string _filePath;
+    private readonly byte[]? _encryptionKey32;
     private IGpuWeightStore? _weights;
     private readonly Dictionary<string, IGpuBuffer> _f32Weights = new(StringComparer.Ordinal);
     private readonly BoundedLruGpuCache<(int H, int W), CompiledPlan> _decodeCache = new(capacity: 2);
     private readonly BoundedLruGpuCache<(int H, int W), CompiledPlan> _encodeCache = new(capacity: 2);
     private bool _disposed;
 
-    /// <summary>Creates an SD 1.5 AutoencoderKL handle.</summary>
-    public Sd15AutoencoderKlHandle(IGpuComputeService gpu, string filePath)
+    /// <summary>Creates an SD 1.5 AutoencoderKL handle (optionally decrypting an <c>.mxenc</c> container).</summary>
+    public Sd15AutoencoderKlHandle(IGpuComputeService gpu, string filePath, byte[]? encryptionKey32 = null)
     {
         _gpu = gpu ?? throw new ArgumentNullException(nameof(gpu));
         _filePath = filePath ?? throw new ArgumentNullException(nameof(filePath));
+        _encryptionKey32 = encryptionKey32;
     }
 
     /// <inheritdoc />
@@ -110,7 +115,10 @@ public sealed class Sd15AutoencoderKlHandle : IVaeHandle, IDisposable
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (_weights is not null) return _f32Weights;
         _gpu.RequestVramHeadroom(512UL * 1024UL * 1024UL);
-        _weights = _gpu.LoadSafeTensors(_filePath, static k => Sd15CheckpointKeyMapper.MapVaeKey(k) is not null);
+        Func<string, bool> filter = static k => Sd15CheckpointKeyMapper.MapVaeKey(k) is not null;
+        _weights = _encryptionKey32 is not null
+            ? _gpu.LoadEncryptedSafeTensors(_filePath, _encryptionKey32, filter)
+            : _gpu.LoadSafeTensors(_filePath, filter);
         foreach (string rawName in _weights.TensorNames)
         {
             string? canonical = Sd15CheckpointKeyMapper.MapVaeKey(rawName);

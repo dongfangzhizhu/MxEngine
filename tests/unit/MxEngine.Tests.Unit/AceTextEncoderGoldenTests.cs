@@ -25,6 +25,7 @@ public sealed class AceTextEncoderGoldenTests
     }
 
     [Fact]
+    [Trait("Category", "Gpu")]
     public void TextEncode_MatchesComfyGolden()
     {
         string? repo = GpuTestSupport.FindRepoRoot();
@@ -146,6 +147,7 @@ public sealed class AceTextEncoderGoldenTests
     }
 
     [Fact]
+    [Trait("Category", "Gpu")]
     public void MusicDecode_LogitsMatchOracleTrajectory()
     {
         string? repo = GpuTestSupport.FindRepoRoot();

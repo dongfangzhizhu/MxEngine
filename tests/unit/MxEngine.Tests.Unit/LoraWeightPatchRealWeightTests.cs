@@ -10,6 +10,7 @@ using Xunit.Abstractions;
 namespace MxEngine.Tests.Unit;
 
 [Collection("GpuSerial")]
+[Trait("Category", "Gpu")]
 public sealed class LoraWeightPatchRealWeightTests
 {
     private readonly ITestOutputHelper _output;

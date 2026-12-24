@@ -76,6 +76,7 @@ public sealed class M1CoreTests
     }
 
     [Fact]
+    [Trait("Category", "Gpu")]
     public void StartupSelfCheck_PassesOnRtx4090AndProducesJsonReport()
     {
         // Native library resolver is configured by Spike1And3Tests or here

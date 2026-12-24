@@ -194,11 +194,21 @@ public sealed class PluginHost : IDisposable
                         // AND registers ALL nodes, custom portTypes, comfyMappings, and remote IModelFamilyProvider proxies!
                         string workerExe = options?.SandboxWorkerExecutable
                             ?? throw new InvalidOperationException("PluginLoadOptions.SandboxWorkerExecutable is required when IsolatePluginsOutOfProcess is enabled.");
+                        var forwardArgs = options.SandboxForwardArgs is not null
+                            ? new List<string>(options.SandboxForwardArgs)
+                            : new List<string>();
+                        if (!options.RequireIntegrityHash &&
+                            !forwardArgs.Contains("--require-plugin-hashes", StringComparer.OrdinalIgnoreCase) &&
+                            !forwardArgs.Contains("--dev-unsafe-allow-unhashed", StringComparer.OrdinalIgnoreCase) &&
+                            !forwardArgs.Contains("--dev-unsafe", StringComparer.OrdinalIgnoreCase))
+                        {
+                            forwardArgs.Add("--dev-unsafe-allow-unhashed");
+                        }
                         IsolatedPluginProcess proc = IsolatedPluginProcess.Start(
                             workerExe,
                             options.SandboxWorkerAssembly ?? string.Empty,
                             pluginDir,
-                            options.SandboxForwardArgs,
+                            forwardArgs,
                             hostGpuCompute: options.HostGpuCompute,
                             quota: options.SandboxQuota);
                         isolated.Add(proc);
@@ -220,7 +230,21 @@ public sealed class PluginHost : IDisposable
                         }
                         foreach ((string mapKey, ComfyNodeMapping mapping) in caps.ComfyMappings)
                         {
-                            comfyMappings.TryAdd(mapKey, mapping);
+                            string effectiveClassType = string.IsNullOrWhiteSpace(mapping.ClassType) ? mapKey : mapping.ClassType;
+                            ComfyNodeMapping normalized = mapping with { ClassType = effectiveClassType };
+                            if (!comfyMappings.TryGetValue(mapKey, out ComfyNodeMapping? existing))
+                            {
+                                comfyMappings[mapKey] = normalized;
+                            }
+                            else if (existing.When is { Count: > 0 } && normalized.When is { Count: > 0 })
+                            {
+                                string disambiguatedKey = $"{effectiveClassType}@{proc.PluginId}";
+                                comfyMappings.TryAdd(disambiguatedKey, normalized);
+                            }
+                            else
+                            {
+                                comfyMappings.TryAdd($"{mapKey}@{proc.PluginId}", normalized);
+                            }
                         }
                         foreach (SandboxedModelProviderDescriptor mp in caps.ModelProviders)
                         {

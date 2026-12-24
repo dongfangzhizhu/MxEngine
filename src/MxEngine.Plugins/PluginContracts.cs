@@ -154,17 +154,42 @@ public sealed class PluginLoadOptions
 
     /// <summary>
     /// Creates a hardened commercial production preset enforcing out-of-process plugin sandboxing, mandatory
-    /// whole-directory SHA-256 verification, and mandatory Ed25519/ECDSA/RSA-PSS cryptographic signatures (Audit H02, H08, J02).
+    /// whole-directory SHA-256 verification, mandatory Ed25519/ECDSA/RSA-PSS cryptographic signatures, AND
+    /// a mandatory non-empty asset-root whitelist (or explicit zero-file-access declaration; Audit P0-1, H02, H08, J02).
     /// </summary>
-    public static PluginLoadOptions DefaultProduction(
+    /// <exception cref="ArgumentException">
+    /// Thrown at construction if <paramref name="sandboxQuota"/> is null, disables <c>EnforceAssetRootWhitelist</c>,
+    /// or provides an empty <c>AllowedAssetRoots</c> without explicitly setting <c>AllowZeroFileAccess = true</c>.
+    /// </exception>
+    public static PluginLoadOptions CreateHardened(
         IReadOnlyDictionary<string, string> trustedPublicKeysPem,
+        SandboxResourceQuota sandboxQuota,
         string? sandboxWorkerExecutable = null,
         string? sandboxWorkerAssembly = null,
         bool requireValidLicense = false,
-        IReadOnlySet<string>? allowedPermissions = null,
-        SandboxResourceQuota? sandboxQuota = null)
+        IReadOnlySet<string>? allowedPermissions = null)
     {
         ArgumentNullException.ThrowIfNull(trustedPublicKeysPem);
+        if (sandboxQuota is null)
+        {
+            throw new ArgumentException(
+                "CreateHardened requires an explicit SandboxResourceQuota with non-empty AllowedAssetRoots (or AllowZeroFileAccess = true).",
+                nameof(sandboxQuota));
+        }
+        if (!sandboxQuota.EnforceAssetRootWhitelist)
+        {
+            throw new ArgumentException(
+                "CreateHardened cannot disable EnforceAssetRootWhitelist.",
+                nameof(sandboxQuota));
+        }
+        bool hasRoots = sandboxQuota.AllowedAssetRoots is { Count: > 0 } &&
+                        sandboxQuota.AllowedAssetRoots.Any(static r => !string.IsNullOrWhiteSpace(r));
+        if (!hasRoots && !sandboxQuota.AllowZeroFileAccess)
+        {
+            throw new ArgumentException(
+                "CreateHardened requires non-empty SandboxResourceQuota.AllowedAssetRoots unless AllowZeroFileAccess is explicitly set to true.",
+                nameof(sandboxQuota));
+        }
         return new PluginLoadOptions
         {
             IsolatePluginsOutOfProcess = true,
@@ -175,30 +200,53 @@ public sealed class PluginLoadOptions
             AllowedPermissions = allowedPermissions,
             SandboxWorkerExecutable = sandboxWorkerExecutable,
             SandboxWorkerAssembly = sandboxWorkerAssembly,
-            SandboxQuota = sandboxQuota ?? SandboxResourceQuota.Default,
+            SandboxQuota = sandboxQuota,
         };
     }
+
+    /// <summary>
+    /// Creates a hardened commercial production preset (alias of <see cref="CreateHardened"/>; Audit P0-1, H02, H08, J02).
+    /// Throws <see cref="ArgumentException"/> if <paramref name="sandboxQuota"/> lacks <c>AllowedAssetRoots</c>
+    /// without explicitly declaring <c>AllowZeroFileAccess = true</c>.
+    /// </summary>
+    public static PluginLoadOptions DefaultProduction(
+        IReadOnlyDictionary<string, string> trustedPublicKeysPem,
+        string? sandboxWorkerExecutable = null,
+        string? sandboxWorkerAssembly = null,
+        bool requireValidLicense = false,
+        IReadOnlySet<string>? allowedPermissions = null,
+        SandboxResourceQuota? sandboxQuota = null) =>
+        CreateHardened(
+            trustedPublicKeysPem,
+            sandboxQuota!,
+            sandboxWorkerExecutable,
+            sandboxWorkerAssembly,
+            requireValidLicense,
+            allowedPermissions);
 }
 
 /// <summary>
 /// Zero-trust resource quota and filesystem asset-root whitelist enforced per out-of-process sandboxed plugin
-/// by <c>HostGpuRpcDispatcher</c> (Audit J02: blocks path traversal, symlink escape, and single-plugin VRAM/handle DoS).
+/// by <c>HostGpuRpcDispatcher</c> (Audit P0-1, J02: blocks path traversal, parent-directory symlink/junction escape,
+/// and single-plugin VRAM/handle DoS).
 /// </summary>
-/// <param name="AllowedAssetRoots">Canonical directory roots the sandboxed plugin is permitted to load weights/LoRAs/tokenizers from. When non-null (or when <paramref name="EnforceAssetRootWhitelist"/> is true), any path outside these roots is rejected with <see cref="UnauthorizedAccessException"/>.</param>
+/// <param name="AllowedAssetRoots">Canonical directory roots the sandboxed plugin is permitted to load weights/LoRAs/tokenizers from. When <paramref name="EnforceAssetRootWhitelist"/> is true (default), any path outside these roots is rejected with <see cref="UnauthorizedAccessException"/>.</param>
 /// <param name="MaxVramBytes">Maximum aggregate GPU VRAM bytes (buffers + weight stores) this plugin may hold simultaneously on the Host's SINGLE CUDA Context.</param>
 /// <param name="MaxLiveBuffers">Maximum live owned GPU buffer handles this plugin may hold simultaneously.</param>
 /// <param name="MaxCompiledPlans">Maximum compiled CUDA Graph Plans this plugin may hold simultaneously.</param>
 /// <param name="MaxWeightStores">Maximum open weight stores this plugin may hold simultaneously.</param>
-/// <param name="EnforceAssetRootWhitelist">When <c>true</c>, requires <paramref name="AllowedAssetRoots"/> to be non-empty and rejects all file-loading RPCs outside those roots.</param>
+/// <param name="EnforceAssetRootWhitelist">Defaults to <c>true</c> (fail-closed): rejects all file-loading RPCs outside <paramref name="AllowedAssetRoots"/>.</param>
+/// <param name="AllowZeroFileAccess">Explicitly declares that a sandboxed plugin has zero filesystem asset read permissions (allows empty <paramref name="AllowedAssetRoots"/> in <see cref="PluginLoadOptions.CreateHardened"/>).</param>
 public sealed record SandboxResourceQuota(
     IReadOnlyList<string>? AllowedAssetRoots = null,
     ulong MaxVramBytes = 16UL * 1024 * 1024 * 1024,
     int MaxLiveBuffers = 4096,
     int MaxCompiledPlans = 256,
     int MaxWeightStores = 32,
-    bool EnforceAssetRootWhitelist = false)
+    bool EnforceAssetRootWhitelist = true,
+    bool AllowZeroFileAccess = false)
 {
-    /// <summary>Default bounded per-plugin resource quota (16 GiB VRAM, 4096 buffers, 256 plans, 32 weight stores).</summary>
+    /// <summary>Default fail-closed per-plugin resource quota (16 GiB VRAM, 4096 buffers, 256 plans, 32 weight stores, whitelist enforced with empty roots = deny-all).</summary>
     public static SandboxResourceQuota Default { get; } = new();
 }
 

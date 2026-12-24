@@ -12,6 +12,7 @@ namespace MxEngine.Tests.Unit;
 /// M0 Spike 1 (C# -> C ABI -> cuBLASLt GEMM + CUDA Graph + overhead + zero-alloc)
 /// and Spike 3 (safetensors -> pinned staging -> async H2D throughput).
 /// </summary>
+[Trait("Category", "Gpu")]
 public sealed class Spike1And3Tests
 {
     private static bool s_resolverConfigured;

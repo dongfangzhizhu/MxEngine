@@ -6,7 +6,9 @@ namespace MxEngine.Nodes.Sdk;
 /// <summary>
 /// Compiles a declarative <see cref="MxGraphDocument"/> (<c>.mxgraph.json</c> v1) into a CUDA-Graph-backed
 /// <see cref="IGpuCompiledMxGraph"/> or emits reusable declarative subgraphs into an existing <see cref="IGpuPlanBuilder"/>
-/// with <b>1:1 full operator parity</b> across every <see cref="IGpuPlanBuilder"/> primitive (Audit I02, J01).
+/// with <b>1:1 full operator parity</b> across every <see cref="IGpuPlanBuilder"/> primitive, explicit 2D layout
+/// transposes, static buffer aliasing/slicing, named subgraph calls, and automatic multi-stage cast pipelines
+/// (Audit I02, J01, P0-2).
 /// Works identically in-process and across out-of-process sandboxes (<c>RemoteHostGpuComputeService</c>).
 /// </summary>
 public static class MxGraphPlanCompiler
@@ -39,9 +41,16 @@ public static class MxGraphPlanCompiler
         {
             foreach (KeyValuePair<string, int> kv in symbolicDimOverrides) dims[kv.Key] = kv.Value;
         }
+        if (loraPatch is not null && !dims.ContainsKey("lora_max_rank"))
+        {
+            dims["lora_max_rank"] = Math.Max(1, loraPatch.MaxRank);
+        }
 
         var buffers = new Dictionary<string, IGpuBuffer>(StringComparer.Ordinal);
         var ownedBuffers = new List<IGpuBuffer>();
+        var stages = new List<CompiledStage>();
+        IGpuPlanBuilder? activeBuilder = null;
+
         try
         {
             foreach (MxGraphBufferDef bdef in document.Buffers)
@@ -49,26 +58,82 @@ public static class MxGraphPlanCompiler
                 if (string.IsNullOrWhiteSpace(bdef.Name))
                     throw new InvalidDataException("MxGraph buffer definition missing 'name'.");
                 long elems = 1;
-                foreach (string dimExpr in bdef.Shape)
+                long firstDim = 1;
+                for (int di = 0; di < bdef.Shape.Count; di++)
                 {
-                    long v = EvalIntExpr(dimExpr, dims);
-                    if (v <= 0) throw new InvalidDataException($"Buffer '{bdef.Name}' dimension '{dimExpr}' evaluated to {v}.");
+                    long v = EvalIntExpr(bdef.Shape[di], dims);
+                    if (v <= 0) throw new InvalidDataException($"Buffer '{bdef.Name}' dimension '{bdef.Shape[di]}' evaluated to {v}.");
+                    if (di == 0) firstDim = v;
                     elems = checked(elems * v);
                 }
                 GpuDType dt = ParseDType(bdef.DType);
-                ulong bytes = checked((ulong)elems * DTypeBytes(dt));
-                IGpuBuffer buf = gpu.Alloc(GpuMemoryPool.Activation, bytes);
-                ownedBuffers.Add(buf);
+                ulong elemBytes = DTypeBytes(dt);
+                ulong bytes = checked((ulong)elems * elemBytes);
+
+                IGpuBuffer buf;
+                if (!string.IsNullOrWhiteSpace(bdef.AliasOf))
+                {
+                    if (!buffers.TryGetValue(bdef.AliasOf!, out IGpuBuffer? parent))
+                        throw new KeyNotFoundException($"Buffer '{bdef.Name}' alias_of '{bdef.AliasOf}' not declared yet.");
+                    long offElems = string.IsNullOrWhiteSpace(bdef.OffsetElems) ? 0L : EvalIntExpr(bdef.OffsetElems!, dims);
+                    ulong offBytes = checked((ulong)offElems * elemBytes);
+                    if (offBytes == 0 && bytes == parent.SizeBytes)
+                    {
+                        buf = parent;
+                    }
+                    else
+                    {
+                        buf = gpu.Slice(parent, offBytes, bytes);
+                        ownedBuffers.Add(buf);
+                    }
+                }
+                else
+                {
+                    buf = gpu.Alloc(GpuMemoryPool.Activation, bytes);
+                    ownedBuffers.Add(buf);
+                    InitializeBuffer(gpu, buf, dt, elems, firstDim, bdef.Init);
+                }
                 buffers[bdef.Name] = buf;
             }
 
-            using IGpuPlanBuilder pb = gpu.CreatePlanBuilder();
-            EmitOps(pb, document.Ops, dims, stringTemplates, buffers, weights, weightOverrides, loraPatch, loraKeyResolver);
-            IGpuPlan plan = pb.Compile(enableCudaGraph);
-            return new CompiledMxGraph(document.Name, plan, dims, buffers, ownedBuffers);
+            var helperCache = new HelperBufferCache(gpu, ownedBuffers);
+
+            IGpuPlanBuilder GetBuilder() => activeBuilder ??= gpu.CreatePlanBuilder();
+            void FlushBuilder()
+            {
+                if (activeBuilder is null) return;
+                IGpuPlan compiled = activeBuilder.Compile(enableCudaGraph);
+                activeBuilder.Dispose();
+                activeBuilder = null;
+                stages.Add(CompiledStage.FromPlan(compiled));
+            }
+            void EmitStage(CompiledStage stage)
+            {
+                FlushBuilder();
+                stages.Add(stage);
+            }
+
+            EmitOpsCore(
+                GetBuilder,
+                EmitStage,
+                helperCache,
+                document.Subgraphs,
+                document.Ops,
+                dims,
+                stringTemplates,
+                buffers,
+                weights,
+                weightOverrides,
+                loraPatch,
+                loraKeyResolver);
+            FlushBuilder();
+
+            return new CompiledMxGraph(document.Name, gpu, stages, dims, buffers, ownedBuffers);
         }
         catch
         {
+            activeBuilder?.Dispose();
+            foreach (CompiledStage s in stages) s.Plan?.Dispose();
             foreach (IGpuBuffer b in ownedBuffers) b.Dispose();
             throw;
         }
@@ -103,10 +168,73 @@ public static class MxGraphPlanCompiler
         {
             foreach (KeyValuePair<string, int> kv in symbolicDimOverrides) dims[kv.Key] = kv.Value;
         }
-        EmitOps(pb, document.Ops, dims, stringTemplates, buffers, weights, weightOverrides, loraPatch, loraKeyResolver);
+        EmitOpsCore(
+            () => pb,
+            emitStage: null,
+            helperCache: null,
+            document.Subgraphs,
+            document.Ops,
+            dims,
+            stringTemplates,
+            buffers,
+            weights,
+            weightOverrides,
+            loraPatch,
+            loraKeyResolver);
     }
 
-    private static bool EvalGuard(string? whenExpr, Dictionary<string, int> dims, IGpuWeightPatch? loraPatch)
+    private static void InitializeBuffer(IGpuComputeService gpu, IGpuBuffer buf, GpuDType dt, long elems, long sideDim, string? init)
+    {
+        if (string.IsNullOrWhiteSpace(init)) return;
+        switch (init.Trim().ToLowerInvariant())
+        {
+            case "zeros":
+                gpu.ZeroBuffer(buf, buf.SizeBytes);
+                break;
+            case "ones":
+                if (dt == GpuDType.F32)
+                {
+                    float[] arr = new float[elems];
+                    Array.Fill(arr, 1.0f);
+                    gpu.CopyH2D<float>(buf, arr);
+                }
+                else if (dt == GpuDType.Bf16)
+                {
+                    ushort[] arr = new ushort[elems];
+                    Array.Fill(arr, DiffusionMath.FloatToBf16(1.0f));
+                    gpu.CopyH2D<ushort>(buf, arr);
+                }
+                break;
+            case "eye":
+            {
+                int dim = checked((int)sideDim);
+                if (dt == GpuDType.F32)
+                {
+                    float[] arr = new float[(long)dim * dim];
+                    for (int i = 0; i < dim; i++) arr[i * dim + i] = 1.0f;
+                    gpu.CopyH2D<float>(buf, arr);
+                }
+                else if (dt == GpuDType.Bf16)
+                {
+                    ushort[] arr = new ushort[(long)dim * dim];
+                    ushort one = DiffusionMath.FloatToBf16(1.0f);
+                    for (int i = 0; i < dim; i++) arr[i * dim + i] = one;
+                    gpu.CopyH2D<ushort>(buf, arr);
+                }
+                break;
+            }
+            default:
+                throw new NotSupportedException($"Unsupported MxGraph buffer init '{init}'.");
+        }
+    }
+
+    private static bool EvalGuard(
+        string? whenExpr,
+        Dictionary<string, int> dims,
+        IReadOnlyDictionary<string, string>? stringTemplates,
+        IGpuWeightStore? weights,
+        IReadOnlyDictionary<string, IGpuBuffer>? weightOverrides,
+        IGpuWeightPatch? loraPatch)
     {
         if (string.IsNullOrWhiteSpace(whenExpr)) return true;
         string expr = whenExpr.Trim();
@@ -116,14 +244,29 @@ public static class MxGraphPlanCompiler
             negate = true;
             expr = expr[1..].Trim();
         }
-        bool val = string.Equals(expr, "has_lora", StringComparison.OrdinalIgnoreCase)
-            ? loraPatch is not null
-            : EvalIntExpr(expr, dims) != 0;
+        bool val;
+        if (string.Equals(expr, "has_lora", StringComparison.OrdinalIgnoreCase))
+        {
+            val = loraPatch is not null;
+        }
+        else if (expr.StartsWith("has_weight:", StringComparison.OrdinalIgnoreCase))
+        {
+            string wKey = ExpandTemplate(expr["has_weight:".Length..].Trim(), dims, stringTemplates);
+            val = (weightOverrides is not null && weightOverrides.ContainsKey(wKey)) ||
+                  (weights is not null && weights.HasWeight(wKey));
+        }
+        else
+        {
+            val = EvalIntExpr(expr, dims) != 0;
+        }
         return negate ? !val : val;
     }
 
-    private static void EmitOps(
-        IGpuPlanBuilder pb,
+    private static void EmitOpsCore(
+        Func<IGpuPlanBuilder> getBuilder,
+        Action<CompiledStage>? emitStage,
+        HelperBufferCache? helperCache,
+        Dictionary<string, MxGraphDocument>? subgraphs,
         IReadOnlyList<MxGraphOpDef> ops,
         Dictionary<string, int> dims,
         IReadOnlyDictionary<string, string>? stringTemplates,
@@ -135,7 +278,7 @@ public static class MxGraphPlanCompiler
     {
         foreach (MxGraphOpDef op in ops)
         {
-            if (!EvalGuard(op.When, dims, loraPatch)) continue;
+            if (!EvalGuard(op.When, dims, stringTemplates, weights, weightOverrides, loraPatch)) continue;
 
             if (string.Equals(op.Op, "repeat", StringComparison.OrdinalIgnoreCase))
             {
@@ -148,7 +291,7 @@ public static class MxGraphPlanCompiler
                     for (int idx = 0; idx < count; idx++)
                     {
                         dims[varName] = idx;
-                        EmitOps(pb, op.Body, dims, stringTemplates, buffers, weights, weightOverrides, loraPatch, loraKeyResolver);
+                        EmitOpsCore(getBuilder, emitStage, helperCache, subgraphs, op.Body, dims, stringTemplates, buffers, weights, weightOverrides, loraPatch, loraKeyResolver);
                     }
                 }
                 finally
@@ -156,6 +299,48 @@ public static class MxGraphPlanCompiler
                     if (hadPrev) dims[varName] = prevVal;
                     else dims.Remove(varName);
                 }
+                continue;
+            }
+
+            if (string.Equals(op.Op, "call", StringComparison.OrdinalIgnoreCase))
+            {
+                string target = ExpandTemplate(op.Target ?? string.Empty, dims, stringTemplates);
+                if (subgraphs is null || !subgraphs.TryGetValue(target, out MxGraphDocument? subDoc))
+                {
+                    throw new KeyNotFoundException($"MxGraph call target subgraph '{target}' not found.");
+                }
+                var subDims = new Dictionary<string, int>(subDoc.SymbolicDims, StringComparer.Ordinal);
+                foreach (KeyValuePair<string, int> kv in dims) subDims[kv.Key] = kv.Value;
+                if (op.Attrs is not null)
+                {
+                    foreach (KeyValuePair<string, JsonElement> kv in op.Attrs)
+                    {
+                        if (kv.Value.ValueKind == JsonValueKind.Number) subDims[kv.Key] = kv.Value.GetInt32();
+                        else if (kv.Value.ValueKind == JsonValueKind.String) subDims[kv.Key] = checked((int)EvalIntExpr(kv.Value.GetString()!, dims));
+                    }
+                }
+                Dictionary<string, string>? subTemplates = stringTemplates is not null
+                    ? new Dictionary<string, string>(stringTemplates, StringComparer.Ordinal)
+                    : new Dictionary<string, string>(StringComparer.Ordinal);
+                if (op.Templates is not null)
+                {
+                    foreach (KeyValuePair<string, string> kv in op.Templates)
+                    {
+                        subTemplates[kv.Key] = ExpandTemplate(kv.Value, dims, stringTemplates);
+                    }
+                }
+                IReadOnlyDictionary<string, IGpuBuffer> subBuffers = buffers;
+                if (op.Args is { Count: > 0 })
+                {
+                    var mapped = new Dictionary<string, IGpuBuffer>(buffers, StringComparer.Ordinal);
+                    foreach (KeyValuePair<string, string> kv in op.Args)
+                    {
+                        IGpuBuffer resolved = ResolveBuffer(op, kv.Key, required: true, dims, stringTemplates, buffers, weights, weightOverrides)!;
+                        mapped[kv.Key] = resolved;
+                    }
+                    subBuffers = mapped;
+                }
+                EmitOpsCore(getBuilder, emitStage, helperCache, subgraphs, subDoc.Ops, subDims, subTemplates, subBuffers, weights, weightOverrides, loraPatch, loraKeyResolver);
                 continue;
             }
 
@@ -169,8 +354,87 @@ public static class MxGraphPlanCompiler
             string AttrStr(string key, string def = "") => ExpandTemplate(ReadAttrStr(op, key, def), dims, stringTemplates);
             GpuDType AttrDType(string key, GpuDType def) => ReadAttrDType(op, key, def);
 
-            switch (op.Op.ToLowerInvariant())
+            string opLower = op.Op.ToLowerInvariant();
+
+            // --- Stage-boundary GPU ops (auto-flushed around CUDA Graph Plans; Audit P0-2) ---
+            if (opLower is "cast_f32_to_bf16" or "scale_bf16" or "linear_combine_f32" or "copy_d2d" or "zero_buffer")
             {
+                if (emitStage is null)
+                {
+                    throw new NotSupportedException($"MxGraph op '{op.Op}' requires MxGraphPlanCompiler.Compile(...) multi-stage execution.");
+                }
+                switch (opLower)
+                {
+                    case "cast_f32_to_bf16":
+                        emitStage(CompiledStage.FromCastF32ToBf16(Arg("src"), Arg("dst"), AttrLong("count")));
+                        break;
+                    case "scale_bf16":
+                        emitStage(CompiledStage.FromScaleBf16(Arg("src"), Arg("dst"), AttrFloat("scale", 1f), AttrLong("count")));
+                        break;
+                    case "linear_combine_f32":
+                        emitStage(CompiledStage.FromLinearCombineF32(
+                            Arg("dst"), Arg("a"), AttrFloat("wa", 1f), OptArg("b"), AttrFloat("wb", 0f), OptArg("c"), AttrFloat("wc", 0f), AttrLong("count")));
+                        break;
+                    case "copy_d2d":
+                    {
+                        ulong bytes = op.Attrs is not null && op.Attrs.ContainsKey("bytes")
+                            ? checked((ulong)AttrLong("bytes"))
+                            : checked((ulong)AttrLong("count") * DTypeBytes(AttrDType("dtype", GpuDType.Bf16)));
+                        emitStage(CompiledStage.FromCopyD2D(Arg("dst"), Arg("src"), bytes));
+                        break;
+                    }
+                    case "zero_buffer":
+                    {
+                        IGpuBuffer dst = Arg("dst");
+                        ulong bytes = op.Attrs is not null && op.Attrs.ContainsKey("bytes")
+                            ? checked((ulong)AttrLong("bytes"))
+                            : dst.SizeBytes;
+                        emitStage(CompiledStage.FromZeroBuffer(dst, bytes));
+                        break;
+                    }
+                }
+                continue;
+            }
+
+            IGpuPlanBuilder pb = getBuilder();
+            switch (opLower)
+            {
+                // --- Explicit 2D Layout Transform (Audit P0-2: NEVER silently drop non-contiguous transposes!) ---
+                case "transpose_2d":
+                {
+                    int rows = AttrInt("rows");
+                    int cols = AttrInt("cols");
+                    GpuDType dt = AttrDType("dtype", GpuDType.Bf16);
+                    GpuDType outDt = AttrDType("out_dtype", dt);
+                    IGpuBuffer x = Arg("x");
+                    IGpuBuffer y = Arg("y");
+                    // Compute Y[cols, rows] = X[rows, cols]^T on GPU via identity GEMM:
+                    //   If cols <= rows: Y[cols, rows] = I[cols, cols] @ X^T  (m=cols, n=rows, k=cols, transA=false, transB=true)
+                    //   If rows <  cols: Y[cols, rows] = X^T @ I[rows, rows]  (m=cols, n=rows, k=rows, transA=true,  transB=false)
+                    if (cols <= rows)
+                    {
+                        IGpuBuffer eye = OptArg("eye") ?? helperCache?.GetEye(cols, dt)
+                            ?? throw new InvalidOperationException("transpose_2d requires Compile(...) or explicit 'eye' buffer.");
+                        pb.AddGemm(eye, x, y, cols, rows, cols, dt, dt, outDt, transA: false, transB: true, alpha: 1.0f, beta: 0.0f, segmentId: seg);
+                    }
+                    else
+                    {
+                        IGpuBuffer eye = OptArg("eye") ?? helperCache?.GetEye(rows, dt)
+                            ?? throw new InvalidOperationException("transpose_2d requires Compile(...) or explicit 'eye' buffer.");
+                        pb.AddGemm(x, eye, y, cols, rows, rows, dt, dt, outDt, transA: true, transB: false, alpha: 1.0f, beta: 0.0f, segmentId: seg);
+                    }
+                    break;
+                }
+                case "copy":
+                {
+                    long count = AttrLong("count");
+                    GpuDType dt = AttrDType("dtype", GpuDType.Bf16);
+                    IGpuBuffer zero = OptArg("zero") ?? helperCache?.GetZero(checked((ulong)count * DTypeBytes(dt)))
+                        ?? throw new InvalidOperationException("copy op requires Compile(...) or explicit 'zero' buffer.");
+                    pb.AddResidual(Arg("x"), zero, Arg("y"), count, seg, dt);
+                    break;
+                }
+
                 // --- Dense Linear & Normalization ---
                 case "gemm":
                     pb.AddGemm(Arg("a"), Arg("b"), Arg("c"), AttrInt("m"), AttrInt("n"), AttrInt("k"),
@@ -186,7 +450,7 @@ public static class MxGraphPlanCompiler
 
                 // --- Activations, Elementwise & Tensor Transforms ---
                 case "silu":
-                    pb.AddSilu(Arg("x"), Arg("y"), AttrLong("count"), seg);
+                    pb.AddSilu(Arg("x"), Arg("y"), AttrLong("count"), seg, AttrDType("dtype", GpuDType.Bf16));
                     break;
                 case "gelu":
                     pb.AddGelu(Arg("x"), Arg("y"), AttrLong("count"), seg);
@@ -201,7 +465,7 @@ public static class MxGraphPlanCompiler
                     pb.AddGegluPair(Arg("a"), Arg("b"), Arg("y"), AttrLong("count"), seg);
                     break;
                 case "add_bias":
-                    pb.AddAddBias(Arg("x"), Arg("bias"), Arg("y"), AttrInt("rows"), AttrInt("cols"), seg);
+                    pb.AddAddBias(Arg("x"), Arg("bias"), Arg("y"), AttrInt("rows"), AttrInt("cols"), seg, AttrDType("dtype", GpuDType.Bf16));
                     break;
                 case "residual":
                     pb.AddResidual(Arg("a"), Arg("b"), Arg("y"), AttrLong("count"), seg, AttrDType("dtype", GpuDType.Bf16));
@@ -265,7 +529,7 @@ public static class MxGraphPlanCompiler
                     pb.AddConv2d(Arg("x"), Arg("weight"), OptArg("bias"), Arg("y"), AttrInt("c_in"), AttrInt("c_out"), AttrInt("h"), AttrInt("w"), AttrInt("k_size", 3), AttrInt("pad", 1), seg);
                     break;
                 case "conv2d_s2":
-                    pb.AddConv2dStride2(Arg("x"), Arg("weight"), OptArg("bias"), Arg("y"), AttrInt("c_in"), AttrInt("c_out"), AttrInt("h"), AttrInt("w"), seg);
+                    pb.AddConv2dStride2(Arg("x"), Arg("weight"), OptArg("bias"), Arg("y"), AttrInt("c_in"), AttrInt("c_out"), AttrInt("h"), AttrInt("w"), seg, AttrInt("pad", 0));
                     break;
                 case "upsample2x":
                     pb.AddUpsample2x(Arg("x"), Arg("y"), AttrInt("c"), AttrInt("h"), AttrInt("w"), seg);
@@ -292,7 +556,7 @@ public static class MxGraphPlanCompiler
                     pb.AddSnake(Arg("x"), Arg("alpha"), Arg("y"), AttrInt("channels"), AttrInt("length"), seg);
                     break;
 
-                // --- Quantization & LoRA (Audit J01: full 1:1 parity!) ---
+                // --- Quantization & LoRA ---
                 case "convrot_linear":
                 {
                     if (weights is null) throw new InvalidOperationException("MxGraph op 'convrot_linear' requires an IGpuWeightStore.");
@@ -523,25 +787,95 @@ public static class MxGraphPlanCompiler
         _ => throw new NotSupportedException($"Unsupported MxGraph buffer dtype '{dt}'."),
     };
 
+    private sealed class HelperBufferCache(IGpuComputeService gpu, List<IGpuBuffer> owned)
+    {
+        private readonly Dictionary<(int Dim, GpuDType Dt), IGpuBuffer> _eyes = new();
+        private IGpuBuffer? _zeroBuf;
+
+        public IGpuBuffer GetEye(int dim, GpuDType dt)
+        {
+            if (_eyes.TryGetValue((dim, dt), out IGpuBuffer? existing)) return existing;
+            ulong bytes = checked((ulong)dim * (ulong)dim * DTypeBytes(dt));
+            IGpuBuffer buf = gpu.Alloc(GpuMemoryPool.Activation, bytes);
+            owned.Add(buf);
+            InitializeBuffer(gpu, buf, dt, (long)dim * dim, dim, "eye");
+            _eyes[(dim, dt)] = buf;
+            return buf;
+        }
+
+        public IGpuBuffer GetZero(ulong bytes)
+        {
+            if (_zeroBuf is not null && _zeroBuf.SizeBytes >= bytes) return _zeroBuf;
+            IGpuBuffer buf = gpu.Alloc(GpuMemoryPool.Activation, bytes);
+            owned.Add(buf);
+            gpu.ZeroBuffer(buf, bytes);
+            _zeroBuf = buf;
+            return buf;
+        }
+    }
+
+    private enum StageKind { Plan, CastF32ToBf16, ScaleBf16, LinearCombineF32, CopyD2D, ZeroBuffer }
+
+    private readonly struct CompiledStage
+    {
+        public StageKind Kind { get; init; }
+        public IGpuPlan? Plan { get; init; }
+        public IGpuBuffer? A { get; init; }
+        public IGpuBuffer? B { get; init; }
+        public IGpuBuffer? C { get; init; }
+        public IGpuBuffer? Dst { get; init; }
+        public float Wa { get; init; }
+        public float Wb { get; init; }
+        public float Wc { get; init; }
+        public long Count { get; init; }
+        public ulong Bytes { get; init; }
+
+        public static CompiledStage FromPlan(IGpuPlan plan) => new() { Kind = StageKind.Plan, Plan = plan };
+        public static CompiledStage FromCastF32ToBf16(IGpuBuffer src, IGpuBuffer dst, long count) => new() { Kind = StageKind.CastF32ToBf16, A = src, Dst = dst, Count = count };
+        public static CompiledStage FromScaleBf16(IGpuBuffer src, IGpuBuffer dst, float scale, long count) => new() { Kind = StageKind.ScaleBf16, A = src, Dst = dst, Wa = scale, Count = count };
+        public static CompiledStage FromLinearCombineF32(IGpuBuffer dst, IGpuBuffer a, float wa, IGpuBuffer? b, float wb, IGpuBuffer? c, float wc, long count) =>
+            new() { Kind = StageKind.LinearCombineF32, Dst = dst, A = a, Wa = wa, B = b, Wb = wb, C = c, Wc = wc, Count = count };
+        public static CompiledStage FromCopyD2D(IGpuBuffer dst, IGpuBuffer src, ulong bytes) => new() { Kind = StageKind.CopyD2D, Dst = dst, A = src, Bytes = bytes };
+        public static CompiledStage FromZeroBuffer(IGpuBuffer dst, ulong bytes) => new() { Kind = StageKind.ZeroBuffer, Dst = dst, Bytes = bytes };
+    }
+
     private sealed class CompiledMxGraph(
         string name,
-        IGpuPlan plan,
+        IGpuComputeService gpu,
+        List<CompiledStage> stages,
         Dictionary<string, int> resolvedDims,
         Dictionary<string, IGpuBuffer> buffers,
         List<IGpuBuffer> ownedBuffers) : IGpuCompiledMxGraph
     {
         private bool _disposed;
         public string Name => name;
-        public IGpuPlan Plan => plan;
-        public bool UsingCudaGraph => plan.UsingCudaGraph;
+        public IGpuPlan Plan => stages.First(static s => s.Plan is not null).Plan!;
+        public bool UsingCudaGraph => stages.Any(static s => s.Plan is { UsingCudaGraph: true });
         public IReadOnlyDictionary<string, int> ResolvedDims => resolvedDims;
         public IGpuBuffer GetBuffer(string bufName) => buffers[bufName];
-        public void Run() { ObjectDisposedException.ThrowIf(_disposed, this); plan.Run(); }
+
+        public void Run()
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            foreach (CompiledStage st in stages)
+            {
+                switch (st.Kind)
+                {
+                    case StageKind.Plan: st.Plan!.Run(); break;
+                    case StageKind.CastF32ToBf16: gpu.SamplerF32ToBf16(st.A!, st.Dst!, st.Count); break;
+                    case StageKind.ScaleBf16: gpu.SamplerScaleBf16(st.A!, st.Dst!, st.Wa, st.Count); break;
+                    case StageKind.LinearCombineF32: gpu.SamplerLinearCombineF32(st.Dst!, st.A!, st.Wa, st.B, st.Wb, st.C, st.Wc, st.Count); break;
+                    case StageKind.CopyD2D: gpu.CopyD2D(st.Dst!, st.A!, st.Bytes); break;
+                    case StageKind.ZeroBuffer: gpu.ZeroBuffer(st.Dst!, st.Bytes); break;
+                }
+            }
+        }
+
         public void Dispose()
         {
             if (_disposed) return;
             _disposed = true;
-            plan.Dispose();
+            foreach (CompiledStage st in stages) st.Plan?.Dispose();
             foreach (IGpuBuffer b in ownedBuffers) b.Dispose();
         }
     }

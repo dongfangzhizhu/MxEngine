@@ -373,7 +373,43 @@ public sealed class IsolatedPluginProcess : IDisposable
                 string tid = mo["type_id"]?.GetValue<string>() ?? string.Empty;
                 if (string.IsNullOrWhiteSpace(tid)) continue;
                 string? classType = mo["class_type"]?.GetValue<string>();
-                comfy[kv.Key] = new ComfyNodeMapping(tid, ClassType: classType);
+                Dictionary<string, string>? widgetMap = null;
+                if (mo["widget_map"] is JsonObject wmObj)
+                {
+                    widgetMap = new Dictionary<string, string>(StringComparer.Ordinal);
+                    foreach ((string wk, JsonNode? wv) in wmObj)
+                        if (wv?.GetValue<string>() is string ws) widgetMap[wk] = ws;
+                }
+                Dictionary<string, string>? portMap = null;
+                if (mo["port_map"] is JsonObject pmObj)
+                {
+                    portMap = new Dictionary<string, string>(StringComparer.Ordinal);
+                    foreach ((string pk, JsonNode? pv) in pmObj)
+                        if (pv?.GetValue<string>() is string ps) portMap[pk] = ps;
+                }
+                List<string>? outputs = null;
+                if (mo["outputs"] is JsonArray outArr)
+                {
+                    outputs = new List<string>(outArr.Count);
+                    foreach (JsonNode? ov in outArr)
+                        if (ov?.GetValue<string>() is string os) outputs.Add(os);
+                }
+                Dictionary<string, IReadOnlyList<string>>? when = null;
+                if (mo["when"] is JsonObject whObj)
+                {
+                    when = new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
+                    foreach ((string wk, JsonNode? wv) in whObj)
+                    {
+                        if (wv is JsonArray wa)
+                        {
+                            var vals = new List<string>(wa.Count);
+                            foreach (JsonNode? item in wa)
+                                if (item?.GetValue<string>() is string s) vals.Add(s);
+                            when[wk] = vals;
+                        }
+                    }
+                }
+                comfy[kv.Key] = new ComfyNodeMapping(tid, widgetMap, portMap, outputs, when, classType);
             }
         }
 
@@ -612,8 +648,13 @@ public sealed class IsolatedPluginProcess : IDisposable
     {
         if (resp["ok"]?.GetValue<bool>() != true)
         {
-            throw new InvalidOperationException(
-                $"Isolated plugin sandbox '{op}' failed: {resp["error"]?.GetValue<string>() ?? "unknown error"}");
+            string err = resp["error"]?.GetValue<string>() ?? "unknown error";
+            string? errType = resp["error_type"]?.GetValue<string>();
+            if (string.Equals(errType, nameof(UnauthorizedAccessException), StringComparison.Ordinal))
+            {
+                throw new UnauthorizedAccessException($"Isolated plugin sandbox '{op}' denied: {err}");
+            }
+            throw new InvalidOperationException($"Isolated plugin sandbox '{op}' failed: {err}");
         }
     }
 

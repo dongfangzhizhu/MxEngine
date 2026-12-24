@@ -584,7 +584,7 @@ mx_status execute_ops_eager(mx_plan_t* plan) noexcept {
                 nvtxRangePushA("vae.conv2d_k3s2_tf32");
                 for (int32_t h_start = 0; h_start < h_out; h_start += strip_h) {
                     st = mx::kernels::launch_im2col_nchw_k3s2_asym(
-                        stream, x_ptr, col_ptr, op.conv2d.c_in, h_in, w_in, h_start, strip_h);
+                        stream, x_ptr, col_ptr, op.conv2d.c_in, h_in, w_in, h_start, strip_h, op.conv2d.pad);
                     if (st != MX_STATUS_OK) break;
                     float* y_strip = y_ptr + static_cast<size_t>(h_start) * w_out;
                     cublasStatus_t cst = cublasLtMatmul(

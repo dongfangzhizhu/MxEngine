@@ -23,6 +23,19 @@ public static class CheckpointProbeFactory
 
         try
         {
+            if (EncryptedWeightContainer.IsEncryptedContainer(filePath))
+            {
+                EncryptedWeightHeader encHeader = EncryptedWeightContainer.ReadHeader(filePath);
+                return new CheckpointProbe(
+                    filePath,
+                    fileName,
+                    encHeader.Tensors.Select(static t => t.Name).ToList(),
+                    new Dictionary<string, string>(StringComparer.Ordinal)
+                    {
+                        ["mxenc.algorithm"] = encHeader.Algorithm,
+                        ["mxenc.fingerprint"] = encHeader.Fingerprint,
+                    });
+            }
             SafeTensorsHeader header = SafeTensorsReader.ReadHeader(filePath);
             return new CheckpointProbe(
                 filePath,
@@ -97,24 +110,6 @@ internal sealed class BuiltInTextEncoderProvider(
     public ITextEncoderHandle CreateHandle(ModelFamilyLoadContext context) => create(context);
 }
 
-/// <summary>Delegate-backed built-in audio encoder provider (E-06).</summary>
-internal sealed class BuiltInAudioEncoderProvider(
-    string familyId,
-    string architectureId,
-    Func<CheckpointProbe, bool> detect,
-    Func<ModelFamilyLoadContext, IAudioEncoderHandle> create)
-    : IAudioEncoderFamilyProvider
-{
-    /// <inheritdoc />
-    public string FamilyId => familyId;
-    /// <inheritdoc />
-    public string ArchitectureId => architectureId;
-    /// <inheritdoc />
-    public bool TryDetect(CheckpointProbe probe) => detect(probe);
-    /// <inheritdoc />
-    public IAudioEncoderHandle CreateHandle(ModelFamilyLoadContext context) => create(context);
-}
-
 /// <summary>
 /// Registers the built-in model families as default <see cref="ModelFamilyRegistry"/> providers (E-06).
 /// Detection reuses <see cref="ModelFamilyDetector"/> predicates over the probe's tensor names, while handle
@@ -146,26 +141,13 @@ public static class BuiltInModelFamilies
 
         RegisterVae(registry, host, "flux2", "flux2_vae", VaeKind.Flux2,
             static (k, f) => ModelFamilyDetector.DetectVaeFromTensorNames(k, f) == VaeKind.Flux2);
-        RegisterVae(registry, host, "wan21", "wan21_vae", VaeKind.Wan21,
-            static (k, f) => ModelFamilyDetector.DetectVaeFromTensorNames(k, f) == VaeKind.Wan21);
-        RegisterVae(registry, host, "minimax_sol_vae", "minimax_sol_vae", VaeKind.MiniMaxSolVae,
-            static (k, f) => ModelFamilyDetector.DetectVaeFromTensorNames(k, f) == VaeKind.MiniMaxSolVae);
-        RegisterVae(registry, host, "minimax_audio_vae", "minimax_audio_vae", VaeKind.MiniMaxAudioVae,
-            static (k, f) => ModelFamilyDetector.DetectVaeFromTensorNames(k, f) == VaeKind.MiniMaxAudioVae);
         RegisterVae(registry, host, "flux_style_image_vae", "flux_style_image_vae", VaeKind.FluxStyleImageVae,
             static (k, f) => ModelFamilyDetector.DetectVaeFromTensorNames(k, f) == VaeKind.FluxStyleImageVae);
 
         RegisterTextEncoder(registry, host, "qwen35", "qwen35_9b", TextEncoderKind.Qwen35,
             static (k, f) => ModelFamilyDetector.DetectTextEncoderFromTensorNames(k, f) == TextEncoderKind.Qwen35);
-        RegisterTextEncoder(registry, host, "umt5", "umt5_xxl", TextEncoderKind.Umt5,
-            static (k, f) => ModelFamilyDetector.DetectTextEncoderFromTensorNames(k, f) == TextEncoderKind.Umt5);
         RegisterTextEncoder(registry, host, "qwen3_vl", "qwen3_vl_8b", TextEncoderKind.Qwen3Vl,
             static (k, f) => ModelFamilyDetector.DetectTextEncoderFromTensorNames(k, f) == TextEncoderKind.Qwen3Vl);
-
-        RegisterAudioEncoder(registry, host, "whisper", "whisper_large_v3", AudioEncoderKind.Whisper,
-            static (k, f) => ModelFamilyDetector.DetectAudioEncoderFromTensorNames(k, f) == AudioEncoderKind.Whisper);
-        RegisterAudioEncoder(registry, host, "sheetsage2", "sheetsage2", AudioEncoderKind.SheetSage2,
-            static (k, f) => ModelFamilyDetector.DetectAudioEncoderFromTensorNames(k, f) == AudioEncoderKind.SheetSage2);
 
         // ACE-Music-V1-Flash combined checkpoint (single file: DiT + FlashLM/prompt/lyrics encoders + audio VAE).
         registry.Register(new BuiltInDiffusionProvider(
@@ -185,14 +167,6 @@ public static class BuiltInModelFamilies
             "ace_music_v1_flash",
             detect: static probe => AceMusicHostService.IsAceMusicCheckpoint(probe),
             create: context => RequireHost(host).CreateAceVaeHandle(context)));
-
-        // YuE2 3B combined checkpoint: expose real 1920x Oobleck 1D Snake Audio VAE; unimplemented text/LM encoder
-        // remains honestly unsupported (Audit P0-03).
-        registry.Register(new BuiltInVaeProvider(
-            "yue2_audio_vae",
-            "yue2_3b_music",
-            detect: static probe => YuE2HostService.IsYuE2Checkpoint(probe),
-            create: context => RequireHost(host).CreateYuE2VaeHandle(context)));
 
         return registry;
     }
@@ -229,20 +203,5 @@ public static class BuiltInModelFamilies
             architectureId,
             probe => detect(probe.TensorNames, probe.FileName),
             context => RequireHost(host).CreateTextEncoderHandle(kind, context)));
-    }
-
-    private static void RegisterAudioEncoder(
-        ModelFamilyRegistry registry,
-        MossImageHostServices? host,
-        string familyId,
-        string architectureId,
-        AudioEncoderKind kind,
-        Func<IReadOnlyCollection<string>, string?, bool> detect)
-    {
-        registry.Register(new BuiltInAudioEncoderProvider(
-            familyId,
-            architectureId,
-            probe => detect(probe.TensorNames, probe.FileName),
-            context => RequireHost(host).CreateAudioEncoderHandle(kind, context)));
     }
 }

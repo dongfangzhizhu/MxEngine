@@ -18,6 +18,7 @@ namespace MxEngine.Tests.Unit;
 /// Full S1 (1024x1024) 8-step DMD real-weight generation and per-stage latency profiler.
 /// </summary>
 [Collection("GpuSerial")]
+[Trait("Category", "Gpu")]
 public sealed class S1Profile1024Tests
 {
     private readonly ITestOutputHelper _output;

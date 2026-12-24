@@ -141,27 +141,6 @@
           "MxEngine.Tokenizers": "[0.1.0-dev, )"
         }
       },
-      "mxengine.models.longcatavatar": {
-        "type": "Project",
-        "dependencies": {
-          "MxEngine.Formats": "[0.1.0-dev, )",
-          "MxEngine.Interop": "[0.1.0-dev, )",
-          "MxEngine.Models.Abstractions": "[0.1.0-dev, )",
-          "MxEngine.Runtime": "[0.1.0-dev, )",
-          "MxEngine.Sampling": "[0.1.0-dev, )",
-          "MxEngine.Tokenizers": "[0.1.0-dev, )"
-        }
-      },
-      "mxengine.models.minimaxh3": {
-        "type": "Project",
-        "dependencies": {
-          "MxEngine.Formats": "[0.1.0-dev, )",
-          "MxEngine.Interop": "[0.1.0-dev, )",
-          "MxEngine.Models.Abstractions": "[0.1.0-dev, )",
-          "MxEngine.Runtime": "[0.1.0-dev, )",
-          "MxEngine.Sampling": "[0.1.0-dev, )"
-        }
-      },
       "mxengine.models.mossimage": {
         "type": "Project",
         "dependencies": {
@@ -170,49 +149,7 @@
           "MxEngine.Tokenizers": "[0.1.0-dev, )"
         }
       },
-      "mxengine.models.qwenimage": {
-        "type": "Project",
-        "dependencies": {
-          "MxEngine.Formats": "[0.1.0-dev, )",
-          "MxEngine.Interop": "[0.1.0-dev, )",
-          "MxEngine.Models.Abstractions": "[0.1.0-dev, )",
-          "MxEngine.Runtime": "[0.1.0-dev, )",
-          "MxEngine.Sampling": "[0.1.0-dev, )"
-        }
-      },
-      "mxengine.models.yue2": {
-        "type": "Project",
-        "dependencies": {
-          "MxEngine.Formats": "[0.1.0-dev, )",
-          "MxEngine.Interop": "[0.1.0-dev, )",
-          "MxEngine.Models.Abstractions": "[0.1.0-dev, )",
-          "MxEngine.Runtime": "[0.1.0-dev, )",
-          "MxEngine.Sampling": "[0.1.0-dev, )"
-        }
-      },
-      "mxengine.models.zimage": {
-        "type": "Project",
-        "dependencies": {
-          "MxEngine.Formats": "[0.1.0-dev, )",
-          "MxEngine.Interop": "[0.1.0-dev, )",
-          "MxEngine.Models.Abstractions": "[0.1.0-dev, )",
-          "MxEngine.Runtime": "[0.1.0-dev, )",
-          "MxEngine.Sampling": "[0.1.0-dev, )"
-        }
-      },
       "mxengine.nodes.core": {
-        "type": "Project",
-        "dependencies": {
-          "MxEngine.Nodes.Sdk": "[0.1.0-dev, )"
-        }
-      },
-      "mxengine.nodes.longcatavatar": {
-        "type": "Project",
-        "dependencies": {
-          "MxEngine.Nodes.Sdk": "[0.1.0-dev, )"
-        }
-      },
-      "mxengine.nodes.minimaxh3": {
         "type": "Project",
         "dependencies": {
           "MxEngine.Nodes.Sdk": "[0.1.0-dev, )"
@@ -233,12 +170,6 @@
       "mxengine.nodes.sdk": {
         "type": "Project"
       },
-      "mxengine.nodes.yue2": {
-        "type": "Project",
-        "dependencies": {
-          "MxEngine.Nodes.Sdk": "[0.1.0-dev, )"
-        }
-      },
       "mxengine.nodes.zimage": {
         "type": "Project",
         "dependencies": {
@@ -251,7 +182,8 @@
       "mxengine.plugins": {
         "type": "Project",
         "dependencies": {
-          "MxEngine.Nodes.Sdk": "[0.1.0-dev, )"
+          "MxEngine.Nodes.Sdk": "[0.1.0-dev, )",
+          "MxEngine.Platform": "[0.1.0-dev, )"
         }
       },
       "mxengine.plugins.acemusic": {
@@ -261,6 +193,12 @@
         }
       },
       "mxengine.plugins.qwenimage": {
+        "type": "Project",
+        "dependencies": {
+          "MxEngine.Nodes.Sdk": "[0.1.0-dev, )"
+        }
+      },
+      "mxengine.plugins.sd15vae": {
         "type": "Project",
         "dependencies": {
           "MxEngine.Nodes.Sdk": "[0.1.0-dev, )"
@@ -325,17 +263,10 @@
         "dependencies": {
           "MxEngine.Engine": "[0.1.0-dev, )",
           "MxEngine.Models.AceMusic": "[0.1.0-dev, )",
-          "MxEngine.Models.LongCatAvatar": "[0.1.0-dev, )",
           "MxEngine.Models.MossImage": "[0.1.0-dev, )",
-          "MxEngine.Models.QwenImage": "[0.1.0-dev, )",
-          "MxEngine.Models.YuE2": "[0.1.0-dev, )",
-          "MxEngine.Models.ZImage": "[0.1.0-dev, )",
           "MxEngine.Nodes.Core": "[0.1.0-dev, )",
-          "MxEngine.Nodes.LongCatAvatar": "[0.1.0-dev, )",
-          "MxEngine.Nodes.MiniMaxH3": "[0.1.0-dev, )",
           "MxEngine.Nodes.MossImage": "[0.1.0-dev, )",
           "MxEngine.Nodes.QwenImage": "[0.1.0-dev, )",
-          "MxEngine.Nodes.YuE2": "[0.1.0-dev, )",
           "MxEngine.Nodes.ZImage": "[0.1.0-dev, )",
           "MxEngine.Plugins": "[0.1.0-dev, )",
           "MxEngine.Sampling": "[0.1.0-dev, )",

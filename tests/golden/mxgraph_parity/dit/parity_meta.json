@@ -1,0 +1,24 @@
+{
+  "inputs": [
+    {
+      "name": "x",
+      "file": "in_x.bin",
+      "dtype": "bf16",
+      "shape": [
+        1,
+        16,
+        64
+      ]
+    }
+  ],
+  "output": {
+    "name": "linear_14",
+    "file": "expected_out.bin",
+    "dtype": "bf16",
+    "shape": [
+      1,
+      16,
+      64
+    ]
+  }
+}

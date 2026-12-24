@@ -163,7 +163,7 @@ public sealed class PluginHostAndWorkerTests
             Assert.True(File.Exists(workerDll), $"Expected MxEngine.Worker.dll at {workerDll}");
 
             using var supervisor = new WorkerSupervisor(
-                "dotnet", $"\"{workerDll}\" --ipc --no-gpu --plugins-dir \"{dir}\"");
+                "dotnet", $"\"{workerDll}\" --ipc --no-gpu --dev-unsafe --plugins-dir \"{dir}\"");
 
             WorkerIpcResponse nodesResp = await supervisor.SendAsync(
                 new WorkerIpcRequest(WorkerIpcProtocol.CurrentVersion, "nodes-1", "nodes"));

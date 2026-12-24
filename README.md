@@ -4,8 +4,8 @@
 
 A **zero-Python**, native **.NET 8 LTS + C++/CUDA** inference engine and visual node workflow studio.
 
-- **5 Production End-to-End Model Families**: **MOSS-Image (V3)**, **ACE-Music-V1-Flash**, **Z-Image (V6 / ControlNet / Nunchaku)**, **Qwen-Image 2.1**, and **Stable Diffusion 1.5 *(100% Zero-Core-Code Plugin)*** — complete text/audio conditioning, diffusion sampling, and VAE decoding verified on real weights.
-- **3 Quarantined Experimental Scaffolding Families** *(in `plugins-experimental/` / explicitly badged `EXPERIMENTAL`; not E2E samplers yet)*: **LongCat-Video-Avatar** (includes full 4× temporal + 8× spatial tiled 720p Wan 2.1 3D Causal VAE), **YuE2** (`plugins-experimental/yue2/`), and **MiniMax-H3-V8**.
+- **5 Production End-to-End Model Families**: **MOSS-Image (V3)**, **ACE-Music-V1-Flash**, **Z-Image (V6 / ControlNet / Nunchaku)**, **Qwen-Image 2.1**, and **Stable Diffusion 1.5 *(Zero-Core-Code Plugin)*** — complete text/audio conditioning, diffusion sampling, and VAE decoding verified on real weights (with **Z-Image**, **Qwen-Image 2.1**, and **SD 1.5** 100% plugin-owned under `plugins/`).
+- **Experimental Scaffolding Quarantined Outside Production**: Incomplete `KernelVerifiedOnly` prototypes (**LongCat-Video-Avatar**, **MiniMax-H3-V8**, **YuE2**) are quarantined in `experimental/` and `plugins-experimental/` — excluded from `src/`, default Worker CLI, and the WebUI production palette.
 - **Cross-Platform Offline Deployment**: **Windows & Linux** (`sm_80;86;89;90` multi-arch builds verified; runtime tuned and verified on **NVIDIA RTX 4090 / `sm_89`**).
 
 ---
@@ -38,8 +38,8 @@ A **zero-Python**, native **.NET 8 LTS + C++/CUDA** inference engine and visual 
 │     Engine ─ Nodes.Sdk (NodeBase) ─ Built-in Nodes ─ Two-Tier Plugins│
 ├──────────────────────────────────────────────────────────────────────┤
 │ L1  Model & Runtime Layer (.NET 8)                                   │
-│     Models.{MossImage, AceMusic, ZImage, QwenImage, LongCatAvatar,   │
-│             MiniMaxH3, YuE2} ─ Formats ─ Tokenizers ─ Runtime        │
+│     Frozen Core Models.{MossImage, AceMusic} ─ Formats ─ Runtime     │
+│     (All new & migrated models live in plugins/ via MxGraph v1)      │
 ├──────────────────────────────────────────────────────────────────────┤
 │     MxEngine.Interop (only project allowing unsafe P/Invoke)         │
 ├──────────────────────────────────────────────────────────────────────┤
@@ -52,25 +52,19 @@ A **zero-Python**, native **.NET 8 LTS + C++/CUDA** inference engine and visual 
 
 ## Model Maturity Matrix
 
-> MxEngine strictly enforces a 3-tier maturity contract ([`docs/audit/golden-acceptance-criteria.md`](docs/audit/golden-acceptance-criteria.md), [`docs/audit/remediation-log-caaa0fe.md`](docs/audit/remediation-log-caaa0fe.md)). Only the **4 production families** below are end-to-end executable (**Yes**). The **3 experimental families** are explicitly separated as `KernelVerifiedOnly` scaffolding that raise `NotSupportedException` on diffusion sampling (zero synthetic/modulo placeholders) and are badged `EXPERIMENTAL` in the WebUI.
+> MxEngine strictly enforces an honest production maturity contract ([`docs/audit/golden-acceptance-criteria.md`](docs/audit/golden-acceptance-criteria.md)). Every model family included in the production build and WebUI below is **100% end-to-end executable** (zero `KernelVerifiedOnly` stubs in `src/`). Incomplete experimental prototypes (**LongCat-Video-Avatar**, **MiniMax-H3-V8**, **YuE2**) are quarantined under `experimental/` and `plugins-experimental/` outside the default build and CLI.
 
-### Production End-to-End Model Families (4)
+### Production End-to-End Model Families (5)
 
 | Model Family | Maturity Tier (`ModelMaturityLevel`) | E2E Executable | Host / Plugin Surface | Numerical & Functional Verification |
 |---|---|---|---|---|
 | **MOSS-Image (V3)** | **Tier 1: `ProductionGoldenAligned`** | **Yes** — T2I, layout-guided, img2img, edit/depth | Built-in (`MossImageHostServices` + `Nodes.MossImage`) | PyTorch golden-aligned (`FLUX.2 VAE cos=0.999608, PSNR=36.90 dB`); `1024×1024` 8-step DMD verified (`3.59 s` cold / `~2.5 s` warm) |
 | **ACE-Music-V1-Flash** | **Tier 1: `ProductionGoldenAligned`** | **Yes** — checkpoint → FlashLM → conditioning → `ab3`/`euler`/`heun`/`dpmpp_2m` (`simple`/`normal`/`sgm_uniform`/`beta`, `denoise`, `batch_size >= 1`) → 48 kHz Audio VAE | Standalone `AceMusicHostService` + `plugins/ace-music/` (11 nodes, GPU SDK Audio VAE) | Per-module PyTorch golden alignment (tokenizers, greedy LM logits, conditioning, 24L DiT, `ab3` trajectory, 48 kHz stereo WAV/mp3 via Worker IPC) |
-| **Z-Image (V6 / ControlNet / Nunchaku)** | **Tier 1: `ProductionGoldenAligned`** | **Yes** — Qwen3-4B → 34L DiT (Int8-ConvRot / SVDQ INT4, `denoise`, progress) + zero-copy ControlNet Union → FLUX.1 AE | **Full SDK-Only Plugins**: `plugins/z-image` (`Qwen3PluginTextEncoder`, `ZImagePluginDit`, `Flux1AePluginVaeHandle`), `plugins/z-image-controlnet` (zero-copy `ComputeHintsOnDevice`), `plugins/z-image-nunchaku` (GPU SDK SVDQ) | Golden-aligned Qwen3-4B (`cos > 0.999`) & FLUX.1 AE (`cos=0.999805, PSNR=39.37 dB`); full 10B+ multi-component SDK-only E2E pipeline verified on RTX 4090 (`RMSE=0.54439` ControlNet residual impact) |
-| **Qwen-Image 2.1** | **Tier 2: `RealWeightEndToEnd`** | **Yes** — Qwen3-VL-8B → 32L DiT (3D mRoPE, masked FA2, pure-GPU Euler) → 64ch 16× TF32 VAE (**Encode + Decode**) | Standalone `QwenImageHostService` + `plugins/qwen-image/` (5 nodes, GPU SDK VAE Encode+Decode for ComfyUI & Diffusers weights) | Full `256×256` real-weight E2E (`19.11 s` cold, `DiT 8.04 s`, `VAE 1.46 s`), bit-exact masked FA2 (`cos=1.00000000, maxAbsDiff=0.000`), verified `128×128 → [64, 8, 8] → 128×128` VAE Encode+Decode |
-| **Stable Diffusion 1.5 *(Zero-Core-Code Plugin)*** | **Tier 2: `RealWeightEndToEnd`** | **Yes** — full Text→CLIP→UNet2D CFG→AutoencoderKL PNG (`0` lines in `src/MxEngine.Models.*`) | **Pure Non-Built-In Plugin**: `plugins/sd15-vae/` (`Sd15ClipTextEncoderPlugin`, `Sd15UNet2DPlugin`, `Sd15AutoencoderKlPlugin`) | Full `512×512` 12-step CFG=7.5 T2I PNG verified on RTX 4090 (`7.91 s` cold, `735 KB` PNG; VAE `PSNR = 36.49 dB, cos = 0.999619`) |
+| **Z-Image (V6 / ControlNet / Nunchaku)** | **Tier 1: `ProductionGoldenAligned`** | **Yes** — Qwen3-4B → 34L declarative `MxGraph` DiT (Int8-ConvRot / SVDQ INT4, `denoise`, progress) + zero-copy ControlNet Union → FLUX.1 AE | **100% Plugin-Owned (`src/MxEngine.Models.ZImage` deleted)**: `plugins/z-image` (`<= 200 LOC` C# + `z_image_dit.mxgraph.json`), `plugins/z-image-controlnet`, `plugins/z-image-nunchaku` | Golden-aligned Qwen3-4B (`cos > 0.999`) & FLUX.1 AE (`cos=0.999805, PSNR=39.37 dB`); full 10B+ multi-component SDK-only E2E pipeline verified on RTX 4090 (`RMSE=0.54439` ControlNet residual impact) |
+| **Qwen-Image 2.1** | **Tier 2: `RealWeightEndToEnd`** | **Yes** — Qwen3-VL-8B → 32L declarative `MxGraph` DiT (3D mRoPE, masked FA2, pure-GPU Euler) → 64ch 16× TF32 VAE (**Encode + Decode**) | **100% Plugin-Owned (`src/MxEngine.Models.QwenImage` deleted)**: `plugins/qwen-image/` (`<= 200 LOC` C# + `qwen_image_21_dit.mxgraph.json` + GPU SDK VAE) | Full `256×256` real-weight E2E (`19.11 s` cold, `DiT 8.04 s`, `VAE 1.46 s`), bit-exact masked FA2 (`cos=1.00000000, maxAbsDiff=0.000`), verified `128×128 → [64, 8, 8] → 128×128` VAE Encode+Decode |
+| **Stable Diffusion 1.5 *(Zero-Core-Code Plugin)*** | **Tier 2: `RealWeightEndToEnd`** | **Yes** — full Text→CLIP→declarative `MxGraph` UNet2D CFG→AutoencoderKL PNG (`0` lines in `src/MxEngine.Models.*`) | **Pure External Plugin**: `plugins/sd15-vae/` (`<= 200 LOC` UNet C# + `sd15_unet2d.mxgraph.json`, `sd15_clip_vit_l14.mxgraph.json`, `AutoencoderKL`, `.mxenc` encrypted weights) | Full `512×512` 12-step CFG=7.5 T2I PNG verified on RTX 4090 (`7.91 s` cold, `735 KB` PNG; VAE `PSNR = 36.49 dB, cos = 0.999619`) |
 
-### Experimental Kernel-Verified Scaffolding Families (3 — Not E2E Samplers)
-
-| Model Family | Maturity Tier (`ModelMaturityLevel`) | E2E Executable | Current Real-Weight Verified Scope | Pending for E2E Promotion |
-|---|---|---|---|---|
-| **LongCat-Video-Avatar** | **Tier 3: `KernelVerifiedOnly`** | **No** (`NotSupportedException` on E2E sampling) | Whisper-Large-V3 (32L), UMT5-XXL (24L), 48L DiT slice, and **full 4× causal temporal (`time_conv` + 2× unshuffle) + 8× spatial + automatic 720p spatial-tiled Wan 2.1 3D Causal VAE (`13×128×128` in `334.1 ms`; tiled `5×720×1280` in `9.07 s` with ~1.15 GiB peak activations, 0 OOM)** | Full 48L 3D RoPE/AdaLN audiovisual diffusion sampling loop |
-| **YuE2** | **Tier 3: `KernelVerifiedOnly`** | **No** (`NotSupportedException` on E2E sampling) | Real GPU 28L Music DiT forward, 1920× Oobleck 1D Snake Audio VAE (48 kHz stereo WAV), and SheetSage2 BF16 | Autoregressive ABC/lyrics LM & flow-matching scheduler |
-| **MiniMax-H3-V8** | **Tier 3: `KernelVerifiedOnly`** | **No** (`NotSupportedException` on E2E sampling) | Real GPU Qwen3VL-32B GGUF `Q4_K_M`, FL2VA DiT (FlashSDPA), SolVAE 24L, BigVGAN AudioVAE kernels | Audiovisual diffusion sampling pipeline |
+> **Quarantined Experimental Prototypes (`experimental/` & `plugins-experimental/`)**: Early kernel experiments for LongCat-Video-Avatar, MiniMax-H3-V8, and YuE2 are archived outside `src/` and excluded from the production solution and CLI until full end-to-end sampling parity is implemented.
 
 ---
 

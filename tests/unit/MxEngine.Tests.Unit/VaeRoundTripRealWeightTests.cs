@@ -52,6 +52,7 @@ public sealed class VaeRoundTripRealWeightTests
 
     [GpuWeightsFact(Required =
         "ComfyUI_MOSS-Image-V3/ComfyUI/models|vae/flux2-vae_small.safetensors")]
+    [Trait("Category", "Gpu")]
     public void RealFlux2SmallVae_EncodeThenDecodeRoundTrip_PreservesImageWithHighPsnr()
     {
         string modelsRoot = GpuTestSupport.ResolveModelsDir(

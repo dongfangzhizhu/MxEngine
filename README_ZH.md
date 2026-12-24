@@ -4,8 +4,8 @@
 
 一个**完全零 Python**、基于 **.NET 8 LTS + 自研 C++/CUDA 原生运行时**的高性能多模态推理引擎与类 ComfyUI 可视化节点工作流工作室。
 
-- **5 个生产级端到端模型家族**：**MOSS-Image (V3)**、**ACE-Music-V1-Flash**、**Z-Image（V6 / ControlNet / Nunchaku）**、**Qwen-Image 2.1** 与 **Stable Diffusion 1.5 *（100% 零核心代码纯插件）*** — 完整文本/音频条件编码、扩散采样与 VAE 解码均已在真实权重上端到端验证通过。
-- **3 个隔离实验性支撑框架** *（位于 `plugins-experimental/` 或明确标注 `EXPERIMENTAL`，尚未开放端到端采样）*：**LongCat-Video-Avatar**（含完整 4× 因果时间 + 8× 空间自动分块 720p Wan 2.1 3D 因果 VAE）、**YuE2**（已隔离至 `plugins-experimental/yue2/`）与 **MiniMax-H3-V8**。
+- **5 个生产级端到端模型家族**：**MOSS-Image (V3)**、**ACE-Music-V1-Flash**、**Z-Image（V6 / ControlNet / Nunchaku）**、**Qwen-Image 2.1** 与 **Stable Diffusion 1.5 *（零核心代码纯插件）*** — 完整文本/音频条件编码、扩散采样与 VAE 解码均已在真实权重上端到端验证通过（其中 **Z-Image**、**Qwen-Image 2.1** 与 **SD 1.5** 100% 归属 `plugins/` 插件）。
+- **实验性原型已与生产主线隔离**：未完工的 `KernelVerifiedOnly` 早期原型（**LongCat-Video-Avatar**、**MiniMax-H3-V8**、**YuE2**）已全部移出 `src/` 隔离至 `experimental/` 与 `plugins-experimental/`，不参与默认 CLI 与 WebUI 生产列表。
 - **跨平台离线部署**：完整支持 **Windows 与 Linux**（CMake 原生编译验证多架构 `sm_80;86;89;90`，在 **NVIDIA RTX 4090 / `sm_89`** 上深度调优并完成双系统实测）。
 
 ---
@@ -38,8 +38,8 @@
 │     Engine ─ Nodes.Sdk (NodeBase) ─ 内置节点 ─ 双层安全沙箱插件      │
 ├──────────────────────────────────────────────────────────────────────┤
 │ L1  模型与运行时层 (.NET 8)                                          │
-│     Models.{MossImage, AceMusic, ZImage, QwenImage, LongCatAvatar,   │
-│             MiniMaxH3, YuE2} ─ Formats ─ Tokenizers ─ Runtime        │
+│     冻结核心 Models.{MossImage, AceMusic} ─ Formats ─ Runtime        │
+│     （所有新增及已迁移模型 100% 位于 plugins/，经 MxGraph v1 驱动）  │
 ├──────────────────────────────────────────────────────────────────────┤
 │     MxEngine.Interop（唯一允许 unsafe P/Invoke 的程序集）            │
 ├──────────────────────────────────────────────────────────────────────┤
@@ -52,25 +52,19 @@
 
 ## 模型成熟度矩阵
 
-> MxEngine 严格执行三级成熟度分级（详见 [`docs/audit/golden-acceptance-criteria.md`](docs/audit/golden-acceptance-criteria.md) 与 [`docs/audit/remediation-log-caaa0fe.md`](docs/audit/remediation-log-caaa0fe.md)）。仅下方 **4 个生产级家族**具备完整端到端可执行能力（**是**）；另外 **3 个实验性家族**明确归类为 `KernelVerifiedOnly` 支撑框架（请求扩散采样时诚实抛出 `NotSupportedException`，绝无伪造/取模占位），在 WebUI 中标注为 `EXPERIMENTAL`。
+> MxEngine 严格执行诚实成熟度规范（详见 [`docs/audit/golden-acceptance-criteria.md`](docs/audit/golden-acceptance-criteria.md)）。生产构建与默认 WebUI 中列出的全部 **5 个生产级家族**均具备完整端到端可执行能力（`src/` 内零 `KernelVerifiedOnly` 占位）。未完工的实验性原型（**LongCat-Video-Avatar**、**MiniMax-H3-V8**、**YuE2**）已隔离至 `experimental/` 与 `plugins-experimental/` 目录，脱离默认构建与 CLI。
 
-### 生产级端到端模型家族（4 个）
+### 生产级端到端模型家族（5 个）
 
 | 模型家族 | 成熟度等级（`ModelMaturityLevel`） | 端到端可执行 | 宿主与插件形态 | 数值与功能验证范围 |
 |---|---|---|---|---|
 | **MOSS-Image (V3)** | **Tier 1：`ProductionGoldenAligned`** | **是** — 文生图、布局引导、图生图、编辑/深度 | 内置（`MossImageHostServices` + `Nodes.MossImage`） | PyTorch Golden 对齐（`FLUX.2 VAE cos=0.999608, PSNR=36.90 dB`）；`1024×1024` 8 步 DMD 实图生成验证通过（冷态 `3.59 s` / 热态 `~2.5 s`） |
 | **ACE-Music-V1-Flash** | **Tier 1：`ProductionGoldenAligned`** | **是** — 检查点 → FlashLM → 条件编码 → `ab3`/`euler`/`heun`/`dpmpp_2m`（`simple`/`normal`/`sgm_uniform`/`beta`、`denoise`、`batch_size >= 1`）→ 48 kHz 音频 VAE | 独立 `AceMusicHostService` + `plugins/ace-music/`（11 节点，GPU SDK 音频 VAE） | 分层 PyTorch Golden 对齐（分词器、贪心 LM logits、条件编码、24L DiT、`ab3` 轨迹、Worker IPC 产出 48 kHz 立体声 WAV/mp3） |
-| **Z-Image（V6 / ControlNet / Nunchaku）** | **Tier 1：`ProductionGoldenAligned`** | **是** — Qwen3-4B → 34L DiT（Int8-ConvRot / SVDQ INT4，含 `denoise` 与进度）+ 零拷贝 ControlNet Union → FLUX.1 AE | **全链路纯 SDK 插件**：`plugins/z-image`（`Qwen3PluginTextEncoder`、`ZImagePluginDit`、`Flux1AePluginVaeHandle`）、`plugins/z-image-controlnet`（零拷贝 `ComputeHintsOnDevice`）、`plugins/z-image-nunchaku`（GPU SDK SVDQ） | Qwen3-4B（`cos > 0.999`）与 FLUX.1 AE（`cos=0.999805, PSNR=39.37 dB`）Golden 对齐；10B+ 多组件纯 SDK 端到端流水线已在 RTX 4090 验证通过（ControlNet 残差注入 `RMSE=0.54439`） |
-| **Qwen-Image 2.1** | **Tier 2：`RealWeightEndToEnd`** | **是** — Qwen3-VL-8B → 32L DiT（3D mRoPE、Masked FA2、纯 GPU Euler）→ 64ch 16× TF32 VAE（**编码 + 解码**） | 独立 `QwenImageHostService` + `plugins/qwen-image/`（5 节点，GPU SDK VAE 编码+解码，兼容 ComfyUI 与 Diffusers 权重） | 真实权重 `256×256` 完整端到端通过（冷态 `19.11 s`，DiT `8.04 s`，VAE `1.46 s`），位精确 Masked FA2（`cos=1.00000000, maxAbsDiff=0.000`），实测 `128×128 → [64, 8, 8] → 128×128` VAE 编码+解码通过 |
-| **Stable Diffusion 1.5 *（零核心代码纯插件）*** | **Tier 2：`RealWeightEndToEnd`** | **是** — 完整文本→CLIP→UNet2D CFG→AutoencoderKL 出图（`src/MxEngine.Models.*` 零代码） | **纯非内置独立插件**：`plugins/sd15-vae/`（`Sd15ClipTextEncoderPlugin`、`Sd15UNet2DPlugin`、`Sd15AutoencoderKlPlugin`） | RTX 4090 真实权重 `512×512` 12 步 CFG=7.5 端到端出图通过（冷态 `7.91 s`，`735 KB` PNG；VAE `PSNR = 36.49 dB, cos = 0.999619`） |
+| **Z-Image（V6 / ControlNet / Nunchaku）** | **Tier 1：`ProductionGoldenAligned`** | **是** — Qwen3-4B → 34L 声明式 `MxGraph` DiT（Int8-ConvRot / SVDQ INT4，含 `denoise` 与进度）+ 零拷贝 ControlNet Union → FLUX.1 AE | **100% 插件承载（已删除 `src/MxEngine.Models.ZImage`）**：`plugins/z-image`（`<= 200 LOC` C# + `z_image_dit.mxgraph.json`）、`plugins/z-image-controlnet`、`plugins/z-image-nunchaku` | Qwen3-4B（`cos > 0.999`）与 FLUX.1 AE（`cos=0.999805, PSNR=39.37 dB`）Golden 对齐；10B+ 多组件纯 SDK 端到端流水线已在 RTX 4090 验证通过（ControlNet 残差注入 `RMSE=0.54439`） |
+| **Qwen-Image 2.1** | **Tier 2：`RealWeightEndToEnd`** | **是** — Qwen3-VL-8B → 32L 声明式 `MxGraph` DiT（3D mRoPE、Masked FA2、纯 GPU Euler）→ 64ch 16× TF32 VAE（**编码 + 解码**） | **100% 插件承载（已删除 `src/MxEngine.Models.QwenImage`）**：`plugins/qwen-image/`（`<= 200 LOC` C# + `qwen_image_21_dit.mxgraph.json` + GPU SDK VAE） | 真实权重 `256×256` 完整端到端通过（冷态 `19.11 s`，DiT `8.04 s`，VAE `1.46 s`），位精确 Masked FA2（`cos=1.00000000, maxAbsDiff=0.000`），实测 `128×128 → [64, 8, 8] → 128×128` VAE 编码+解码通过 |
+| **Stable Diffusion 1.5 *（零核心代码纯插件）*** | **Tier 2：`RealWeightEndToEnd`** | **是** — 完整文本→CLIP→声明式 `MxGraph` UNet2D CFG→AutoencoderKL 出图（`src/MxEngine.Models.*` 零代码） | **纯外部插件**：`plugins/sd15-vae/`（`<= 200 LOC` UNet C# + `sd15_unet2d.mxgraph.json`、`sd15_clip_vit_l14.mxgraph.json`、`AutoencoderKL`、`.mxenc` 加密权重） | RTX 4090 真实权重 `512×512` 12 步 CFG=7.5 端到端出图通过（冷态 `7.91 s`，`735 KB` PNG；VAE `PSNR = 36.49 dB, cos = 0.999619`） |
 
-### 实验性 Kernel 验证级支撑框架（3 个 — 非端到端采样器）
-
-| 模型家族 | 成熟度等级（`ModelMaturityLevel`） | 端到端可执行 | 当前真实权重已验证范围 | 晋升端到端待补齐项 |
-|---|---|---|---|---|
-| **LongCat-Video-Avatar** | **Tier 3：`KernelVerifiedOnly`** | **否**（采样抛出 `NotSupportedException`） | Whisper-Large-V3（32L）、UMT5-XXL（24L）、48L DiT 分块，以及 **完整 4× 因果时间（`time_conv` + 2× 反洗牌）+ 8× 空间 + 自动 720p 空间分块 Wan 2.1 3D 因果 VAE（`13×128×128` 耗时 `334.1 ms`；分块 720p `5×720×1280` 耗时 `9.07 s`，峰值激活约 1.15 GiB，零 OOM）** | 完整 48L 3D RoPE/AdaLN 音视频扩散采样循环 |
-| **YuE2** | **Tier 3：`KernelVerifiedOnly`** | **否**（采样抛出 `NotSupportedException`） | 真实 GPU 28L 音乐 DiT 前向、1920× Oobleck 1D Snake 音频 VAE（48 kHz 立体声 WAV）与 SheetSage2 BF16 | 自回归 ABC/歌词 LM 与完整流匹配调度器 |
-| **MiniMax-H3-V8** | **Tier 3：`KernelVerifiedOnly`** | **否**（采样抛出 `NotSupportedException`） | Qwen3VL-32B GGUF `Q4_K_M`、FL2VA DiT（FlashSDPA）、SolVAE 24L、BigVGAN AudioVAE 真实权重核函数 | 音视频扩散采样流水线 |
+> **隔离实验性原型（`experimental/` 与 `plugins-experimental/`）**：LongCat-Video-Avatar、MiniMax-H3-V8 与 YuE2 的早期核函数验证代码已归档至生产主线之外，不纳入默认解决方案与 CLI，待补齐完整端到端采样后再独立以插件形态发布。
 
 ---
 

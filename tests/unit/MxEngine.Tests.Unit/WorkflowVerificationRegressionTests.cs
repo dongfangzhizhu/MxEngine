@@ -44,9 +44,10 @@ public sealed class WorkflowVerificationRegressionTests
     }
 
     [Fact]
-    public void ModelFamilyCapabilities_ClassifyHonestThreeTierMaturity()
+    public void ModelFamilyCapabilities_OnlyAdvertiseProductionExecutableFamilies()
     {
-        // Audit P0-01..P0-03 & P3-03: only genuine end-to-end families may advertise EndToEndWorkflowExecutable=true.
+        // Audit C-2: Unfinished KernelVerifiedOnly families (LongCatAvatar, MiniMaxH3, YuE2) are quarantined in
+        // experimental/. Every family remaining in production ModelFamilyCapabilities.All must be end-to-end executable.
         Assert.True(ModelFamilyCapabilities.All[ModelFamilyKind.MossImage].EndToEndWorkflowExecutable);
         Assert.Equal(ModelMaturityLevel.ProductionGoldenAligned, ModelFamilyCapabilities.All[ModelFamilyKind.MossImage].Maturity);
 
@@ -56,23 +57,20 @@ public sealed class WorkflowVerificationRegressionTests
         Assert.True(ModelFamilyCapabilities.All[ModelFamilyKind.QwenImage21].EndToEndWorkflowExecutable);
         Assert.Equal(ModelMaturityLevel.RealWeightEndToEnd, ModelFamilyCapabilities.All[ModelFamilyKind.QwenImage21].Maturity);
 
-        foreach (ModelFamilyKind kind in new[] { ModelFamilyKind.LongCatAvatar, ModelFamilyKind.MiniMaxH3, ModelFamilyKind.YuE2 })
+        Assert.All(ModelFamilyCapabilities.All.Values, cap =>
         {
-            Assert.True(ModelFamilyCapabilities.All.ContainsKey(kind), $"Missing capability entry for {kind}");
-            Assert.False(ModelFamilyCapabilities.All[kind].EndToEndWorkflowExecutable, $"{kind} must not claim E2E executability");
-            Assert.Equal(ModelMaturityLevel.KernelVerifiedOnly, ModelFamilyCapabilities.All[kind].Maturity);
-            Assert.False(string.IsNullOrWhiteSpace(ModelFamilyCapabilities.GetArchitectureId(kind)));
-            Assert.False(string.IsNullOrWhiteSpace(ModelFamilyCapabilities.GetFamilyId(kind)));
-        }
+            Assert.True(cap.EndToEndWorkflowExecutable, $"{cap.FamilyId} must be end-to-end executable in production.");
+            Assert.NotEqual(ModelMaturityLevel.KernelVerifiedOnly, cap.Maturity);
+        });
     }
 
     [Theory]
     [InlineData("1111_hina_MOSSImage_R4_int8-convrot.safetensors", ModelFamilyKind.MossImage)]
     [InlineData("nitrofusion2_int8_convrot_gptq.safetensors", ModelFamilyKind.ZImage)]
     [InlineData("qwen_image_2.1_int8_convrot.safetensors", ModelFamilyKind.QwenImage21)]
-    [InlineData("longcat-avatar-1.6_int8_convrot.safetensors", ModelFamilyKind.LongCatAvatar)]
-    [InlineData("minimax_h3_fl2va_hyperflow_flash_int8_convrot.safetensors", ModelFamilyKind.MiniMaxH3)]
-    [InlineData("yue2_3b_int8_convrot.safetensors", ModelFamilyKind.YuE2)]
+    [InlineData("longcat-avatar-1.6_int8_convrot.safetensors", ModelFamilyKind.Unknown)]
+    [InlineData("minimax_h3_fl2va_hyperflow_flash_int8_convrot.safetensors", ModelFamilyKind.Unknown)]
+    [InlineData("yue2_3b_int8_convrot.safetensors", ModelFamilyKind.Unknown)]
     public void ModelFamilyDetector_ClassifiesByFileName(string fileName, ModelFamilyKind expected)
     {
         Assert.Equal(expected, ModelFamilyDetector.DetectFromFileName(fileName));
@@ -87,54 +85,51 @@ public sealed class WorkflowVerificationRegressionTests
             ModelFamilyDetector.DetectFromTensorNames(["x_embedder.weight"]));
         Assert.Equal(ModelFamilyKind.QwenImage21,
             ModelFamilyDetector.DetectFromTensorNames(["transformer_blocks.0.attn.qkv.weight"]));
-        Assert.Equal(ModelFamilyKind.LongCatAvatar,
+        Assert.Equal(ModelFamilyKind.Unknown,
             ModelFamilyDetector.DetectFromTensorNames(["patch_embedding.weight"]));
-        Assert.Equal(ModelFamilyKind.MiniMaxH3,
+        Assert.Equal(ModelFamilyKind.Unknown,
             ModelFamilyDetector.DetectFromTensorNames(["video_patch_proj.weight"]));
-        Assert.Equal(ModelFamilyKind.YuE2,
+        Assert.Equal(ModelFamilyKind.Unknown,
             ModelFamilyDetector.DetectFromTensorNames(["model.diffusion_model.llm2vae.weight"]));
         Assert.Equal(ModelFamilyKind.Unknown,
             ModelFamilyDetector.DetectFromTensorNames(["some.random.tensor"], "unknown.safetensors"));
     }
 
     [Fact]
-    public void HostDispatch_ReturnsHonestKernelVerifiedHandlesForNonMossFamilies()
+    public void HostDispatch_RejectsExperimentalAndPluginOnlyCheckpointsWithoutPluginsLoaded()
     {
         string temp = Path.Combine(Path.GetTempPath(), $"mxengine_dispatch_{Guid.NewGuid():N}");
         Directory.CreateDirectory(temp);
         try
         {
             string miniMaxPath = WriteSyntheticSafetensors(temp, "minimax_synthetic.safetensors", "video_patch_proj.weight");
-            string qwenVaePath = WriteSyntheticSafetensors(temp, "qwen_image_2.1_vae.safetensors", "decoder.mid.attn_1.weight", "decoder.conv_in.weight");
-            string qwen3VlPath = WriteSyntheticSafetensors(temp, "qwen3vl_8b.safetensors", "model.layers.0.mlp.gate_proj.weight");
-            string unknownAudioPath = WriteSyntheticSafetensors(temp, "minimax_audio_vae.safetensors", "dec_in_proj.weight");
+            string qwenDitPath = WriteSyntheticSafetensors(temp, "qwen_image_2.1.safetensors", "transformer_blocks.0.attn.to_q.weight");
+            string zImgDitPath = WriteSyntheticSafetensors(temp, "nitrofusion2.safetensors", "x_embedder.weight");
             string unknownPath = WriteSyntheticSafetensors(temp, "mystery.safetensors", "foo.bar");
 
             using var host = new MossImageHostServices(new MxContextHandle());
 
-            IModelHandle mmHandle = host.LoadDiffusionModel(miniMaxPath);
-            Assert.Equal("minimax_h3_hyperflow_v8", mmHandle.ArchitectureId);
-            Assert.NotEmpty(mmHandle.Fingerprint);
-
-            var latent = new LatentPayload(new LatentFormatInfo("minimax", 16, 8, true), 1, 8, 8, new float[8 * 8 * 16]);
-            var cond = new ConditioningPayload(8, 16, new ushort[8 * 16], new byte[8]);
-            var ex = Assert.Throws<NotSupportedException>(() =>
-                host.Sample(mmHandle, cond, cond, latent, seed: 1, steps: 4, cfgScale: 1.0f, shift: 3.0f, CancellationToken.None));
-            Assert.Contains("minimax_h3", ex.Message, StringComparison.Ordinal);
-
-            Assert.Throws<NotSupportedException>(() => host.ApplyLora(mmHandle, qwenVaePath, 1.0f));
-
-            IVaeHandle vae = host.LoadVae(qwenVaePath);
-            Assert.Throws<NotSupportedException>(() => vae.Decode(latent));
-            Assert.Throws<NotSupportedException>(() => vae.Encode(new ImagePayload(1, 8, 8, new float[8 * 8 * 3])));
-
-            ITextEncoderHandle te = host.LoadTextEncoder(qwen3VlPath);
-            Assert.Throws<NotSupportedException>(() => te.Encode("hello"));
-
-            IVaeHandle mmAudioVae = host.LoadVae(unknownAudioPath);
-            Assert.Throws<NotSupportedException>(() => mmAudioVae.Decode(latent));
-
+            // Audit C-2: experimental families are not recognized in production Worker
+            Assert.Throws<InvalidDataException>(() => host.LoadDiffusionModel(miniMaxPath));
             Assert.Throws<InvalidDataException>(() => host.LoadDiffusionModel(unknownPath));
+
+            // Audit C-1 & H05: Z-Image & Qwen-Image 2.1 DiTs are owned 100% by official plugins (auto-discovered by host)
+            // while built-in registry without plugins refuses core fallback.
+            IModelHandle qHandle = host.LoadDiffusionModel(qwenDitPath);
+            Assert.Equal("qwen_image_2_1", qHandle.ArchitectureId);
+            Assert.IsAssignableFrom<ISampleableModelHandle>(qHandle);
+            Assert.IsAssignableFrom<ILoraCapableModelHandle>(qHandle);
+
+            ModelFamilyRegistry builtInOnly = BuiltInModelFamilies.CreateRegistry(host);
+            CheckpointProbe zProbe = CheckpointProbeFactory.Create(zImgDitPath);
+            var zEx = Assert.Throws<InvalidOperationException>(() =>
+                builtInOnly.DetectDiffusionModel(zProbe)!.CreateHandle(new ModelFamilyLoadContext(zImgDitPath, zProbe)));
+            Assert.Contains("plugins/z-image", zEx.Message, StringComparison.Ordinal);
+
+            CheckpointProbe qProbe = CheckpointProbeFactory.Create(qwenDitPath);
+            var qEx = Assert.Throws<InvalidOperationException>(() =>
+                builtInOnly.DetectDiffusionModel(qProbe)!.CreateHandle(new ModelFamilyLoadContext(qwenDitPath, qProbe)));
+            Assert.Contains("plugins/qwen-image", qEx.Message, StringComparison.Ordinal);
         }
         finally
         {

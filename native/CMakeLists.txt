@@ -1,35 +1,86 @@
 cmake_minimum_required(VERSION 3.25)
 
-project(mxengine_native
-  VERSION 0.1.0
-  LANGUAGES C CXX CUDA
+option(MX_BUILD_LIBSODIUM_ONLY "Build only static mx_libsodium (for cross-architecture CI verification without CUDA)" OFF)
+
+if(MX_BUILD_LIBSODIUM_ONLY)
+  project(mxengine_native
+    VERSION 0.1.0
+    LANGUAGES C
+  )
+else()
+  project(mxengine_native
+    VERSION 0.1.0
+    LANGUAGES C CXX CUDA
+  )
+
+  set(CMAKE_CXX_STANDARD 20)
+  set(CMAKE_CXX_STANDARD_REQUIRED ON)
+  set(CMAKE_CXX_EXTENSIONS OFF)
+
+  set(CMAKE_CUDA_STANDARD 17)
+  set(CMAKE_CUDA_STANDARD_REQUIRED ON)
+  set(CMAKE_CUDA_EXTENSIONS OFF)
+
+  # Configurable target GPU architectures (AGENTS.md §1.2, §12.1, Audit P1-06):
+  # Defaults to multi-arch fatbin covering Ampere (80/86), Ada (89), and Hopper (90).
+  set(MX_CUDA_ARCHITECTURES "80;86;89;90" CACHE STRING "Target CUDA SM architectures (semicolon-separated)")
+  set(CMAKE_CUDA_ARCHITECTURES "${MX_CUDA_ARCHITECTURES}")
+
+  find_package(CUDAToolkit REQUIRED)
+endif()
+
+include(FetchContent)
+
+# Audit P1-1: Fetch third-party dependencies via SHA256-pinned FetchContent (ZERO vendored 605K-line source trees in Git).
+# Offline / CI cache builds may pass -DFETCHCONTENT_SOURCE_DIR_LIBSODIUM=<dir> and -DFETCHCONTENT_SOURCE_DIR_CUTLASS=<dir>.
+set(MX_LIBSODIUM_URL "https://github.com/jedisct1/libsodium/releases/download/1.0.20-RELEASE/libsodium-1.0.20.tar.gz" CACHE STRING "libsodium 1.0.20 source archive URL")
+set(MX_LIBSODIUM_SHA256 "ebb65ef6ca439333c2bb41a0c1990587288da07f6c7fd07cb3a18cc18d30ce19")
+
+FetchContent_Declare(
+  libsodium
+  URL "${MX_LIBSODIUM_URL}"
+  URL_HASH "SHA256=${MX_LIBSODIUM_SHA256}"
+  DOWNLOAD_EXTRACT_TIMESTAMP TRUE
 )
+FetchContent_MakeAvailable(libsodium)
 
-set(CMAKE_CXX_STANDARD 20)
-set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_CXX_EXTENSIONS OFF)
+set(MX_LIBSODIUM_SRC_ROOT "${libsodium_SOURCE_DIR}/src/libsodium")
+if(NOT EXISTS "${MX_LIBSODIUM_SRC_ROOT}/include/sodium.h")
+  set(MX_LIBSODIUM_SRC_ROOT "${libsodium_SOURCE_DIR}/src")
+endif()
 
-set(CMAKE_CUDA_STANDARD 17)
-set(CMAKE_CUDA_STANDARD_REQUIRED ON)
-set(CMAKE_CUDA_EXTENSIONS OFF)
+set(VERSION "1.0.20")
+set(SODIUM_LIBRARY_VERSION_MAJOR 26)
+set(SODIUM_LIBRARY_VERSION_MINOR 2)
+set(SODIUM_LIBRARY_MINIMAL_DEF "")
+if(EXISTS "${MX_LIBSODIUM_SRC_ROOT}/include/sodium/version.h.in")
+  configure_file(
+    "${MX_LIBSODIUM_SRC_ROOT}/include/sodium/version.h.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/generated_sodium/sodium/version.h"
+    @ONLY
+  )
+endif()
 
-# Configurable target GPU architectures (AGENTS.md §1.2, §12.1, Audit P1-06):
-# Defaults to multi-arch fatbin covering Ampere (80/86), Ada (89), and Hopper (90).
-set(MX_CUDA_ARCHITECTURES "80;86;89;90" CACHE STRING "Target CUDA SM architectures (semicolon-separated)")
-set(CMAKE_CUDA_ARCHITECTURES "${MX_CUDA_ARCHITECTURES}")
+# Audit P1-1: Architecture-aware SIMD flags (x86_64/AMD64 vs ARM64/aarch64) so Linux ARM64 (Jetson/GH200) compiles with zero errors!
+string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" MX_SYSTEM_PROCESSOR_LOWER)
+if(MX_SYSTEM_PROCESSOR_LOWER MATCHES "^(x86_64|amd64|i[3-6]86|x86)$")
+  set(MX_TARGET_IS_X86 TRUE)
+else()
+  set(MX_TARGET_IS_X86 FALSE)
+endif()
 
-find_package(CUDAToolkit REQUIRED)
-
-# Audit J04: Static libsodium 1.0.20 (ISC license, registered in docs/licenses/ledger.md)
-# Zero runtime DLL loading, zero DLL hijacking, 100% identical Ed25519 + ChaCha20-Poly1305 + AES-256-GCM on Windows & Linux!
+# Audit J04 & P1-1: Static libsodium 1.0.20 (ISC license, registered in docs/licenses/ledger.md)
+# Zero runtime DLL loading, zero DLL hijacking, identical Ed25519 + ChaCha20-Poly1305 + AES-256-GCM on Windows x64, Linux x86_64, and Linux ARM64!
 file(GLOB_RECURSE MX_LIBSODIUM_SOURCES CONFIGURE_DEPENDS
-  "${CMAKE_CURRENT_SOURCE_DIR}/third_party/libsodium/src/*.c"
+  "${MX_LIBSODIUM_SRC_ROOT}/*.c"
 )
 add_library(mx_libsodium STATIC ${MX_LIBSODIUM_SOURCES})
 target_include_directories(mx_libsodium
   PUBLIC
-    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/libsodium/src/include"
-    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/libsodium/src/include/sodium"
+    "${CMAKE_CURRENT_BINARY_DIR}/generated_sodium"
+    "${CMAKE_CURRENT_BINARY_DIR}/generated_sodium/sodium"
+    "${MX_LIBSODIUM_SRC_ROOT}/include"
+    "${MX_LIBSODIUM_SRC_ROOT}/include/sodium"
 )
 target_compile_definitions(mx_libsodium
   PUBLIC
@@ -37,29 +88,56 @@ target_compile_definitions(mx_libsodium
   PRIVATE
     CONFIGURED=1
     NATIVE_LITTLE_ENDIAN=1
+    $<$<NOT:$<BOOL:${WIN32}>>:HAVE_PTHREAD=1>
+)
+if(MX_TARGET_IS_X86)
+  target_compile_definitions(mx_libsodium PRIVATE
     HAVE_WMMINTRIN_H=1
     HAVE_EMMINTRIN_H=1
     HAVE_PMMINTRIN_H=1
     HAVE_TMMINTRIN_H=1
     HAVE_SMMINTRIN_H=1
     HAVE_AVXINTRIN_H=1
-    $<$<NOT:$<BOOL:${WIN32}>>:HAVE_PTHREAD=1>
     $<$<NOT:$<BOOL:${WIN32}>>:HAVE_CPUID=1>
-)
-if(NOT WIN32)
-  set_source_files_properties(
-    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/libsodium/src/sodium/runtime.c"
-    PROPERTIES COMPILE_DEFINITIONS "HAVE_AVX_ASM=1"
+  )
+  if(NOT WIN32)
+    set_source_files_properties(
+      "${MX_LIBSODIUM_SRC_ROOT}/sodium/runtime.c"
+      PROPERTIES COMPILE_DEFINITIONS "HAVE_AVX_ASM=1"
+    )
+  endif()
+  target_compile_options(mx_libsodium PRIVATE
+    $<$<C_COMPILER_ID:MSVC>:/w>
+    $<$<NOT:$<C_COMPILER_ID:MSVC>>:-w -maes -mpclmul -msse4.1 -mssse3 -mavx>
+  )
+else()
+  # ARM64 / non-x86: portable constant-time C implementation, zero x86-only flags/intrinsics
+  target_compile_options(mx_libsodium PRIVATE
+    $<$<C_COMPILER_ID:MSVC>:/w>
+    $<$<NOT:$<C_COMPILER_ID:MSVC>>:-w>
   )
 endif()
-target_compile_options(mx_libsodium PRIVATE
-  $<$<C_COMPILER_ID:MSVC>:/w>
-  $<$<NOT:$<C_COMPILER_ID:MSVC>>:-w -maes -mpclmul -msse4.1 -mssse3 -mavx>
-)
 set_target_properties(mx_libsodium PROPERTIES
   POSITION_INDEPENDENT_CODE ON
   C_VISIBILITY_PRESET hidden
 )
+
+if(MX_BUILD_LIBSODIUM_ONLY)
+  return()
+endif()
+
+# Audit P1-1: Header-only NVIDIA CUTLASS 3.6.0 (BSD-3-Clause) fetched via SHA256-pinned FetchContent (zero vendored source in Git)
+set(MX_CUTLASS_URL "https://github.com/NVIDIA/cutlass/archive/refs/tags/v3.6.0.tar.gz" CACHE STRING "NVIDIA CUTLASS v3.6.0 source archive URL")
+set(MX_CUTLASS_SHA256 "7576f3437b90d0de5923560ccecebaa1357e5d72f36c0a59ad77c959c9790010")
+
+FetchContent_Declare(
+  cutlass
+  URL "${MX_CUTLASS_URL}"
+  URL_HASH "SHA256=${MX_CUTLASS_SHA256}"
+  SOURCE_SUBDIR include
+  DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+)
+FetchContent_MakeAvailable(cutlass)
 
 add_library(mxengine_native SHARED
   src/core/mx_ctx.cpp
@@ -95,7 +173,7 @@ target_include_directories(mxengine_native
     ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 target_include_directories(mxengine_native SYSTEM PRIVATE
-  ${CMAKE_CURRENT_SOURCE_DIR}/third_party/cutlass/include
+  ${cutlass_SOURCE_DIR}/include
 )
 
 target_compile_definitions(mxengine_native
@@ -145,3 +223,9 @@ add_executable(mxengine_dit_block_test
 )
 target_link_libraries(mxengine_dit_block_test PRIVATE mxengine_native)
 add_test(NAME mxengine_dit_block_test COMMAND mxengine_dit_block_test)
+
+# Audit P1-1: Reproducible FP8/W8A16 GEMM throughput & M=1 decode bandwidth benchmark
+add_executable(mxengine_gemm_bench
+  tests/gemm_bench.cpp
+)
+target_link_libraries(mxengine_gemm_bench PRIVATE mxengine_native)

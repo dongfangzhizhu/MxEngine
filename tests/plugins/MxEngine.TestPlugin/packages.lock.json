@@ -5,10 +5,14 @@
       "mxengine.nodes.sdk": {
         "type": "Project"
       },
+      "mxengine.platform": {
+        "type": "Project"
+      },
       "mxengine.plugins": {
         "type": "Project",
         "dependencies": {
-          "MxEngine.Nodes.Sdk": "[0.1.0-dev, )"
+          "MxEngine.Nodes.Sdk": "[0.1.0-dev, )",
+          "MxEngine.Platform": "[0.1.0-dev, )"
         }
       }
     }

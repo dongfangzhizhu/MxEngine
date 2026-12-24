@@ -16,6 +16,7 @@ namespace MxEngine.Tests.Unit;
 /// the full greedy token sequence for the plan / abc / music stages.
 /// </summary>
 [Collection("GpuSerial")]
+[Trait("Category", "Gpu")]
 public sealed class AceFlashLmGoldenTests
 {
     private readonly ITestOutputHelper _output;

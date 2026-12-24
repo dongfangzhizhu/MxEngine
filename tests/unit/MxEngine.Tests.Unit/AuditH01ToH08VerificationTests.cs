@@ -50,6 +50,7 @@ public sealed class AuditH01ToH08VerificationTests
     }
 
     [Fact]
+    [Trait("Category", "Gpu")]
     public void H01_ZeroCoreCode_Sd15FullTextToImagePlugin_GeneratesReal512x512PngOnGpu()
     {
         string clipPath = @"C:\AI_Models\sd15\text_encoder\model.fp16.safetensors";
@@ -176,6 +177,7 @@ public sealed class AuditH01ToH08VerificationTests
     }
 
     [Fact]
+    [Trait("Category", "Gpu")]
     public void H03_H04_MultiGpuCommAllReduce_MmapAsyncOffload_AndFusedW8A16_W4A16_WorkOnGpu()
     {
         using MxContextHandle ctx = CreateGpuContext();
@@ -338,6 +340,7 @@ public sealed class AuditH01ToH08VerificationTests
     }
 
     [Fact]
+    [Trait("Category", "Gpu")]
     public void H08_OsBackedSigning_DefaultProductionPreset_AndNativeAeadEncryptedWeightContainer()
     {
         // 1. Audited OS-backed ECDSA P-256 SPKI PEM (Windows CNG / OpenSSL 3; Audit I03 — ZERO hand-rolled crypto!)
@@ -350,7 +353,10 @@ public sealed class AuditH01ToH08VerificationTests
         Assert.True(PluginLoader.VerifyPluginSignature(payload, sigB64, pem));
         Assert.False(PluginLoader.VerifyPluginSignature(payload + "!", sigB64, pem));
 
-        PluginLoadOptions prod = PluginLoadOptions.DefaultProduction(new Dictionary<string, string> { ["vendor-key"] = pem });
+        var hardenedQuota = new SandboxResourceQuota(AllowedAssetRoots: [Path.GetTempPath()], EnforceAssetRootWhitelist: true);
+        PluginLoadOptions prod = PluginLoadOptions.DefaultProduction(
+            new Dictionary<string, string> { ["vendor-key"] = pem },
+            sandboxQuota: hardenedQuota);
         Assert.True(prod.IsolatePluginsOutOfProcess);
         Assert.True(prod.RequireIntegrityHash);
         Assert.True(prod.RequireSignedPlugins);

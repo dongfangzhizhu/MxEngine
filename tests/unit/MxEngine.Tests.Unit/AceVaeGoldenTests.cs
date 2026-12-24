@@ -13,6 +13,7 @@ namespace MxEngine.Tests.Unit;
 /// implementation (ADR-0005, <c>tools/golden/ace/vae.npz</c>).
 /// </summary>
 [Collection("GpuSerial")]
+[Trait("Category", "Gpu")]
 public sealed class AceVaeGoldenTests
 {
     private readonly ITestOutputHelper _output;

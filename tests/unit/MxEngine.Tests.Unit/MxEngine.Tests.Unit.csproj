@@ -9,18 +9,10 @@
     <ProjectReference Include="..\..\..\src\MxEngine.Formats\MxEngine.Formats.csproj" />
     <ProjectReference Include="..\..\..\src\MxEngine.Interop\MxEngine.Interop.csproj" />
     <ProjectReference Include="..\..\..\src\MxEngine.Models.AceMusic\MxEngine.Models.AceMusic.csproj" />
-    <ProjectReference Include="..\..\..\src\MxEngine.Models.LongCatAvatar\MxEngine.Models.LongCatAvatar.csproj" />
-    <ProjectReference Include="..\..\..\src\MxEngine.Models.MiniMaxH3\MxEngine.Models.MiniMaxH3.csproj" />
     <ProjectReference Include="..\..\..\src\MxEngine.Models.MossImage\MxEngine.Models.MossImage.csproj" />
-    <ProjectReference Include="..\..\..\src\MxEngine.Models.QwenImage\MxEngine.Models.QwenImage.csproj" />
-    <ProjectReference Include="..\..\..\src\MxEngine.Models.YuE2\MxEngine.Models.YuE2.csproj" />
-    <ProjectReference Include="..\..\..\src\MxEngine.Models.ZImage\MxEngine.Models.ZImage.csproj" />
     <ProjectReference Include="..\..\..\src\MxEngine.Nodes.Core\MxEngine.Nodes.Core.csproj" />
-    <ProjectReference Include="..\..\..\src\MxEngine.Nodes.LongCatAvatar\MxEngine.Nodes.LongCatAvatar.csproj" />
-    <ProjectReference Include="..\..\..\src\MxEngine.Nodes.MiniMaxH3\MxEngine.Nodes.MiniMaxH3.csproj" />
     <ProjectReference Include="..\..\..\src\MxEngine.Nodes.MossImage\MxEngine.Nodes.MossImage.csproj" />
     <ProjectReference Include="..\..\..\src\MxEngine.Nodes.QwenImage\MxEngine.Nodes.QwenImage.csproj" />
-    <ProjectReference Include="..\..\..\src\MxEngine.Nodes.YuE2\MxEngine.Nodes.YuE2.csproj" />
     <ProjectReference Include="..\..\..\src\MxEngine.Nodes.ZImage\MxEngine.Nodes.ZImage.csproj" />
     <ProjectReference Include="..\..\..\src\MxEngine.Nodes.Sdk\MxEngine.Nodes.Sdk.csproj" />
     <ProjectReference Include="..\..\..\src\MxEngine.Platform\MxEngine.Platform.csproj" />
@@ -37,5 +29,6 @@
     <ProjectReference Include="..\..\..\plugins-experimental\yue2\MxEngine.Plugins.YuE2.csproj" />
     <ProjectReference Include="..\..\..\plugins\z-image-controlnet\MxEngine.Plugins.ZImageControlNet.csproj" />
     <ProjectReference Include="..\..\..\plugins\z-image-nunchaku\MxEngine.Plugins.ZImageNunchaku.csproj" />
+    <ProjectReference Include="..\..\..\plugins\sd15-vae\MxEngine.Plugins.Sd15Vae.csproj" />
   </ItemGroup>
 </Project>

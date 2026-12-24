@@ -119,7 +119,7 @@ public sealed class ArchitectureRulesTests
             .OrderBy(static k => k, StringComparer.Ordinal)
             .ToList();
 
-        Assert.True(builtInNodeProjects.Count >= 7, $"Expected at least 7 built-in node projects, found {builtInNodeProjects.Count}.");
+        Assert.True(builtInNodeProjects.Count >= 4, $"Expected at least 4 built-in node projects, found {builtInNodeProjects.Count}.");
         foreach (string proj in builtInNodeProjects)
         {
             Assert.True(refs.TryGetValue(proj, out IReadOnlyList<string>? deps), $"Missing project {proj}");
@@ -136,7 +136,7 @@ public sealed class ArchitectureRulesTests
             .Where(d => !Path.GetFileName(d).Equals("MxEngine.Models.Abstractions", StringComparison.Ordinal))
             .ToList();
 
-        Assert.True(modelDirs.Count >= 6, $"Expected at least 6 model family projects, found {modelDirs.Count}.");
+        Assert.True(modelDirs.Count >= 2, $"Expected at least 2 core model family projects, found {modelDirs.Count}.");
         foreach (string dir in modelDirs)
         {
             bool implementsFamily = Directory.EnumerateFiles(dir, "*.cs", SearchOption.AllDirectories)
@@ -203,7 +203,7 @@ public sealed class ArchitectureRulesTests
                         !Path.GetFileName(d).EndsWith(".Generators", StringComparison.Ordinal))
             .ToList();
 
-        Assert.True(nodeDirs.Count >= 7, $"Expected at least 7 built-in node directories, found {nodeDirs.Count}.");
+        Assert.True(nodeDirs.Count >= 4, $"Expected at least 4 built-in node directories, found {nodeDirs.Count}.");
 
         int checkedClasses = 0;
         foreach (string dir in nodeDirs)
@@ -392,28 +392,134 @@ public sealed class ArchitectureRulesTests
         Assert.Contains("import torch", exportPy, StringComparison.Ordinal);
         Assert.Contains("torch.export.export(", exportPy, StringComparison.Ordinal);
         Assert.True(File.Exists(Path.Combine(repoRoot, "plugins", "sd15-vae", "graphs", "sd15_clip_vit_l14.mxgraph.json")));
+        Assert.True(File.Exists(Path.Combine(repoRoot, "plugins", "sd15-vae", "graphs", "sd15_unet2d.mxgraph.json")));
         Assert.True(File.Exists(Path.Combine(repoRoot, "plugins", "sd15-vae", "graphs", "sd15_resblock.mxgraph.json")));
         Assert.True(File.Exists(Path.Combine(repoRoot, "plugins", "sd15-vae", "graphs", "sd15_spatial_transformer.mxgraph.json")));
+        Assert.True(File.Exists(Path.Combine(repoRoot, "plugins", "z-image", "graphs", "z_image_dit.mxgraph.json")));
         Assert.True(File.Exists(Path.Combine(repoRoot, "plugins", "z-image", "graphs", "z_image_dit_block.mxgraph.json")));
         string sd15Clip = File.ReadAllText(Path.Combine(repoRoot, "plugins", "sd15-vae", "Sd15ClipTextEncoderPlugin.cs"));
         Assert.Contains("MxGraphPlanCompiler.Compile", sd15Clip, StringComparison.Ordinal);
         Assert.Contains("throw new FileNotFoundException", sd15Clip, StringComparison.Ordinal);
 
-        // I05 & J03: Real production Multi-GPU CFG Parallel with explicit CUDA Event cross-stream sync & LoRA symmetry
-        string zImgDit = File.ReadAllText(Path.Combine(repoRoot, "plugins", "z-image", "ZImagePluginDit.cs"));
-        string sd15Unet = File.ReadAllText(Path.Combine(repoRoot, "plugins", "sd15-vae", "Sd15UNet2DPlugin.cs"));
-        Assert.Contains("CreateCommGroup", zImgDit, StringComparison.Ordinal);
-        Assert.Contains("CopyPeerAsync", zImgDit, StringComparison.Ordinal);
-        Assert.Contains("RecordEvent", zImgDit, StringComparison.Ordinal);
-        Assert.Contains("WaitEvent", zImgDit, StringComparison.Ordinal);
-        Assert.Contains("peerBase.ApplyLora(_loraPath, _loraStrength)", zImgDit, StringComparison.Ordinal);
-        Assert.Contains("MxGraphPlanCompiler.EmitIntoBuilder", zImgDit, StringComparison.Ordinal);
-        Assert.Contains("CreateCommGroup", sd15Unet, StringComparison.Ordinal);
-        Assert.Contains("CopyPeerAsync", sd15Unet, StringComparison.Ordinal);
-        Assert.Contains("RecordEvent", sd15Unet, StringComparison.Ordinal);
-        Assert.Contains("WaitEvent", sd15Unet, StringComparison.Ordinal);
-        Assert.Contains("peerBase.ApplyLora(_loraPath, _loraStrength)", sd15Unet, StringComparison.Ordinal);
-        Assert.Contains("MxGraphPlanCompiler.EmitIntoBuilder", sd15Unet, StringComparison.Ordinal);
+        // I05, J03 & f6f11c9 P0-2 / P0-3:
+        // Real production Multi-GPU CFG Parallel with explicit pooled CUDA Event cross-stream sync & LoRA symmetry
+        // executed through the declarative MxDeclarativeDiffusionHandle, while plugin orchestration stays <= 200 LOC!
+        string pipelineCs = File.ReadAllText(Path.Combine(repoRoot, "src", "MxEngine.Nodes.Sdk", "MxGraphDiffusionPipeline.cs"));
+        Assert.Contains("CreateCommGroup", pipelineCs, StringComparison.Ordinal);
+        Assert.Contains("CopyPeerAsync", pipelineCs, StringComparison.Ordinal);
+        Assert.Contains("CreateEvent", pipelineCs, StringComparison.Ordinal);
+        Assert.Contains("RecordEvent", pipelineCs, StringComparison.Ordinal);
+        Assert.Contains("WaitEvent", pipelineCs, StringComparison.Ordinal);
+        Assert.Contains("peerBase.ApplyLora(_loraPath, _loraStrength)", pipelineCs, StringComparison.Ordinal);
+        Assert.Contains("MxGraphPlanCompiler.Compile", pipelineCs, StringComparison.Ordinal);
+
+        string zImgDitPath = Path.Combine(repoRoot, "plugins", "z-image", "ZImagePluginDit.cs");
+        string sd15UnetPath = Path.Combine(repoRoot, "plugins", "sd15-vae", "Sd15UNet2DPlugin.cs");
+        string qwenDitPath = Path.Combine(repoRoot, "plugins", "qwen-image", "QwenImage21PluginDit.cs");
+        string zImgDit = File.ReadAllText(zImgDitPath);
+        string sd15Unet = File.ReadAllText(sd15UnetPath);
+        string qwenDit = File.ReadAllText(qwenDitPath);
+        Assert.Contains("MxDeclarativeDiffusionHandle", zImgDit, StringComparison.Ordinal);
+        Assert.Contains("MxDeclarativeDiffusionHandle", sd15Unet, StringComparison.Ordinal);
+        Assert.Contains("MxDeclarativeDiffusionHandle", qwenDit, StringComparison.Ordinal);
+
+        // Hard Gate P0-2: Plugin C# forward orchestration must stay <= 200 LOC (zero imperative layer loops)
+        int zImgLines = File.ReadAllLines(zImgDitPath).Length;
+        int sd15Lines = File.ReadAllLines(sd15UnetPath).Length;
+        int qwenLines = File.ReadAllLines(qwenDitPath).Length;
+        Assert.True(zImgLines <= 200, $"P0-2 Gate violation: ZImagePluginDit.cs has {zImgLines} LOC (must be <= 200).");
+        Assert.True(sd15Lines <= 200, $"P0-2 Gate violation: Sd15UNet2DPlugin.cs has {sd15Lines} LOC (must be <= 200).");
+        Assert.True(qwenLines <= 200, $"P0-2 Gate violation: QwenImage21PluginDit.cs has {qwenLines} LOC (must be <= 200).");
+    }
+
+    [Fact]
+    public void Rule_C1_C2_CoreModelsFrozen_NoLegacyZImageQwenImageOrExperimentalFamiliesInSrc()
+    {
+        string repoRoot = FindRepoRoot();
+        string srcDir = Path.Combine(repoRoot, "src");
+
+        // C-1 Hard Gate: ZImage and QwenImage MUST be completely deleted from src/MxEngine.Models.*
+        Assert.False(Directory.Exists(Path.Combine(srcDir, "MxEngine.Models.ZImage")),
+            "Audit C-1 violation: src/MxEngine.Models.ZImage must be deleted (100% migrated to plugins/z-image).");
+        Assert.False(Directory.Exists(Path.Combine(srcDir, "MxEngine.Models.QwenImage")),
+            "Audit C-1 violation: src/MxEngine.Models.QwenImage must be deleted (100% migrated to plugins/qwen-image).");
+
+        // C-2 Hard Gate: KernelVerifiedOnly unfinished families MUST be quarantined outside src/ in experimental/
+        foreach (string exp in new[] { "LongCatAvatar", "MiniMaxH3", "YuE2" })
+        {
+            Assert.False(Directory.Exists(Path.Combine(srcDir, $"MxEngine.Models.{exp}")),
+                $"Audit C-2 violation: src/MxEngine.Models.{exp} must be quarantined in experimental/.");
+            Assert.False(Directory.Exists(Path.Combine(srcDir, $"MxEngine.Nodes.{exp}")),
+                $"Audit C-2 violation: src/MxEngine.Nodes.{exp} must be quarantined in experimental/.");
+        }
+
+        // C-1 Hard Gate: MxEngine.Worker MUST NOT reference any migrated/quarantined model projects
+        Dictionary<string, IReadOnlyList<string>> refs = LoadProjectReferences(repoRoot);
+        IReadOnlyList<string> workerDeps = refs["MxEngine.Worker"];
+        foreach (string forbidden in new[]
+        {
+            "MxEngine.Models.ZImage",
+            "MxEngine.Models.QwenImage",
+            "MxEngine.Models.LongCatAvatar",
+            "MxEngine.Models.MiniMaxH3",
+            "MxEngine.Models.YuE2",
+        })
+        {
+            Assert.DoesNotContain(forbidden, workerDeps);
+        }
+
+        // C-1 Hard Gate: STRICT FREEZE on src/MxEngine.Models.* directories and source files!
+        // Adding ANY new model family or file under src/MxEngine.Models.* is FORBIDDEN (must be an external plugin).
+        string[] actualModelDirs = Directory.EnumerateDirectories(srcDir, "MxEngine.Models.*")
+            .Select(Path.GetFileName)
+            .OrderBy(static n => n, StringComparer.Ordinal)
+            .ToArray()!;
+        Assert.Equal(
+            ["MxEngine.Models.Abstractions", "MxEngine.Models.AceMusic", "MxEngine.Models.MossImage"],
+            actualModelDirs);
+
+        var frozenFiles = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "MxEngine.Models.Abstractions/ModelContracts.cs",
+            "MxEngine.Models.MossImage/Flux2VaeDecoderPlan.cs",
+            "MxEngine.Models.MossImage/Flux2VaeEncoderPlan.cs",
+            "MxEngine.Models.MossImage/MossImageDitEngine.cs",
+            "MxEngine.Models.MossImage/MossImageEmbeddings.cs",
+            "MxEngine.Models.MossImage/MossImageModelFamily.cs",
+            "MxEngine.Models.MossImage/QuantMetadataParser.cs",
+            "MxEngine.Models.MossImage/Qwen35TextEncoderPlan.cs",
+            "MxEngine.Models.AceMusic/AceAb3Sampler.cs",
+            "MxEngine.Models.AceMusic/AceChatTemplate.cs",
+            "MxEngine.Models.AceMusic/AceDiTPlan.cs",
+            "MxEngine.Models.AceMusic/AceIstft.cs",
+            "MxEngine.Models.AceMusic/AceMusicConstants.cs",
+            "MxEngine.Models.AceMusic/AceMusicFlashLm.cs",
+            "MxEngine.Models.AceMusic/AceMusicModelFamily.cs",
+            "MxEngine.Models.AceMusic/AceMusicTextEncoder.cs",
+            "MxEngine.Models.AceMusic/AceMusicVaeDecoder.cs",
+            "MxEngine.Models.AceMusic/AceQwen35Encoder.cs",
+            "MxEngine.Models.AceMusic/AceStageSampler.cs",
+            "MxEngine.Models.AceMusic/AceStageSampling.cs",
+            "MxEngine.Models.AceMusic/AceTorchRng.cs",
+            "MxEngine.Models.AceMusic/AceYaml.cs",
+            "MxEngine.Models.AceMusic/FlashLmPlan.cs",
+            "MxEngine.Models.AceMusic/FlashLmSession.cs",
+        };
+        foreach (string dir in Directory.EnumerateDirectories(srcDir, "MxEngine.Models.*"))
+        {
+            string projName = Path.GetFileName(dir);
+            foreach (string cs in Directory.EnumerateFiles(dir, "*.cs", SearchOption.AllDirectories))
+            {
+                if (cs.Contains($"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}", StringComparison.Ordinal) ||
+                    cs.Contains($"{Path.DirectorySeparatorChar}bin{Path.DirectorySeparatorChar}", StringComparison.Ordinal))
+                {
+                    continue;
+                }
+                string rel = $"{projName}/{Path.GetRelativePath(dir, cs).Replace('\\', '/')}";
+                Assert.True(frozenFiles.Contains(rel),
+                    $"Audit C-1 freeze violation: unauthorized file '{rel}' added under src/MxEngine.Models.*. New models MUST be external plugins!");
+            }
+        }
     }
 
     [Fact]

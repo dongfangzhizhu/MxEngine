@@ -16,6 +16,7 @@ namespace MxEngine.Tests.Unit;
 /// implementation (ADR-0005, <c>tools/golden/ace/conditioning.npz</c> + <c>dit.npz</c>).
 /// </summary>
 [Collection("GpuSerial")]
+[Trait("Category", "Gpu")]
 public sealed class AceConditioningGoldenTests
 {
     private readonly ITestOutputHelper _output;

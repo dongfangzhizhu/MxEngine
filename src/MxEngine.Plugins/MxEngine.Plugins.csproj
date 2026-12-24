@@ -1,5 +1,6 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <ItemGroup>
     <ProjectReference Include="..\MxEngine.Nodes.Sdk\MxEngine.Nodes.Sdk.csproj" />
+    <ProjectReference Include="..\MxEngine.Platform\MxEngine.Platform.csproj" />
   </ItemGroup>
 </Project>

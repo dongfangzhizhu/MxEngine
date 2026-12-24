@@ -1,7 +1,6 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using MxEngine.Interop;
-using MxEngine.Models.ZImage;
 using MxEngine.Plugins;
 using MxEngine.Nodes.Sdk;
 using MxEngine.Plugins.ZImage;
@@ -73,6 +72,7 @@ public sealed class ZImageNunchakuEndToEndTests
     }
 
     [Fact]
+    [Trait("Category", "Gpu")]
     public void ZImageNunchakuSvdqInt4_RealWeights_512x512ForwardOnGpu()
     {
         string? svdqPath = ResolveNunchakuPath();

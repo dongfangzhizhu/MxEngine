@@ -1,5 +1,6 @@
 using System.Text.Json.Nodes;
 using MxEngine.Nodes.Sdk;
+using MxEngine.Platform;
 
 namespace MxEngine.Plugins;
 
@@ -11,8 +12,7 @@ namespace MxEngine.Plugins;
 /// </summary>
 internal sealed class HostGpuRpcDispatcher : IDisposable
 {
-    private static readonly StringComparison PathComparison =
-        OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+    private static readonly StringComparison PathComparison = PlatformServices.PathComparison;
 
     private readonly IGpuComputeService _hostGpu;
     private readonly string _pluginId;
@@ -23,6 +23,7 @@ internal sealed class HostGpuRpcDispatcher : IDisposable
     private readonly Dictionary<string, IGpuWeightStore> _stores = new(StringComparer.Ordinal);
     private readonly Dictionary<string, ulong> _storeSizes = new(StringComparer.Ordinal);
     private readonly Dictionary<string, IGpuWeightPatch> _patches = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, ulong> _patchSizes = new(StringComparer.Ordinal);
     private readonly Dictionary<string, IGpuPlan> _plans = new(StringComparer.Ordinal);
     private readonly Dictionary<string, ITokenizerService> _tokenizers = new(StringComparer.Ordinal);
     private readonly Dictionary<string, IGpuEvent> _events = new(StringComparer.Ordinal);
@@ -49,7 +50,7 @@ internal sealed class HostGpuRpcDispatcher : IDisposable
         foreach (string raw in rawRoots)
         {
             if (string.IsNullOrWhiteSpace(raw)) continue;
-            string full = Path.GetFullPath(raw.Trim());
+            string full = PlatformServices.ResolveRealPath(raw.Trim());
             if (!full.EndsWith(Path.DirectorySeparatorChar)) full += Path.DirectorySeparatorChar;
             list.Add(full);
         }
@@ -57,8 +58,9 @@ internal sealed class HostGpuRpcDispatcher : IDisposable
     }
 
     /// <summary>
-    /// Zero-trust filesystem boundary check (Audit J02): rejects NUL bytes, resolves symlinks, and enforces
-    /// strict containment inside <see cref="SandboxResourceQuota.AllowedAssetRoots"/> whenever configured.
+    /// Zero-trust filesystem boundary check (Audit P0-1, J02): rejects NUL bytes, resolves ALL parent-directory
+    /// symlinks and NTFS junction points via <see cref="PlatformServices.ResolveRealPath"/>, and enforces strict
+    /// containment inside <see cref="SandboxResourceQuota.AllowedAssetRoots"/> whenever enabled (default: enabled).
     /// </summary>
     private string ValidateAssetPath(string rawPath, string op)
     {
@@ -67,7 +69,7 @@ internal sealed class HostGpuRpcDispatcher : IDisposable
             throw new UnauthorizedAccessException($"[{_pluginId}] Rejected invalid asset path in '{op}'.");
         }
         string full = Path.GetFullPath(rawPath);
-        string resolved = ResolveRealPath(full);
+        string resolved = PlatformServices.ResolveRealPath(full);
 
         bool enforce = _quota.EnforceAssetRootWhitelist || _normalizedAllowedRoots.Length > 0;
         if (!enforce) return resolved;
@@ -89,26 +91,6 @@ internal sealed class HostGpuRpcDispatcher : IDisposable
         }
         throw new UnauthorizedAccessException(
             $"[{_pluginId}] Path traversal blocked in '{op}': '{rawPath}' (resolved '{resolved}') is outside AllowedAssetRoots.");
-    }
-
-    private static string ResolveRealPath(string fullPath)
-    {
-        try
-        {
-            if (File.Exists(fullPath))
-            {
-                FileSystemInfo? target = File.ResolveLinkTarget(fullPath, returnFinalTarget: true);
-                if (target is not null) return Path.GetFullPath(target.FullName);
-            }
-            else if (Directory.Exists(fullPath))
-            {
-                FileSystemInfo? target = Directory.ResolveLinkTarget(fullPath, returnFinalTarget: true);
-                if (target is not null) return Path.GetFullPath(target.FullName);
-            }
-        }
-        catch (IOException) { }
-        catch (UnauthorizedAccessException) { }
-        return fullPath;
     }
 
     private void ReserveVramQuota(ulong addBytes, string op)
@@ -266,6 +248,20 @@ internal sealed class HostGpuRpcDispatcher : IDisposable
                 case "sync":
                     gpu.Sync();
                     break;
+                case "create_event":
+                {
+                    IGpuEvent ev = gpu.CreateEvent();
+                    string id = NextId("ev");
+                    _events[id] = ev;
+                    resp["id"] = id;
+                    break;
+                }
+                case "record_event_into":
+                {
+                    string id = req["id"]?.GetValue<string>() ?? string.Empty;
+                    gpu.RecordEvent(_events[id]);
+                    break;
+                }
                 case "record_event":
                 {
                     IGpuEvent ev = gpu.RecordEvent();
@@ -331,14 +327,17 @@ internal sealed class HostGpuRpcDispatcher : IDisposable
                 case "load_lora":
                 {
                     string path = ValidateAssetPath(req["path"]?.GetValue<string>() ?? string.Empty, "load_lora");
-                    if (File.Exists(path))
+                    ulong fileBytes = File.Exists(path) ? (ulong)new FileInfo(path).Length : 0UL;
+                    if (fileBytes > 0)
                     {
-                        ReserveVramQuota((ulong)new FileInfo(path).Length, "load_lora");
+                        ReserveVramQuota(fileBytes, "load_lora");
                     }
                     float strength = req["strength"]?.GetValue<float>() ?? 1.0f;
                     IGpuWeightPatch patch = gpu.LoadLoraPatch(path, strength);
                     string id = NextId("lp");
                     _patches[id] = patch;
+                    _patchSizes[id] = fileBytes;
+                    _trackedVramBytes += fileBytes;
                     // Audit J02: return ALL real adapted layer keys so sandboxed plugins' patch.HasLayer(...) works 100%!
                     var layersArr = new JsonArray();
                     foreach (string layerKey in patch.LayerKeys)
@@ -468,6 +467,7 @@ internal sealed class HostGpuRpcDispatcher : IDisposable
         {
             resp["ok"] = false;
             resp["error"] = ex.Message;
+            resp["error_type"] = ex.GetType().Name;
         }
         return resp;
     }
@@ -487,12 +487,12 @@ internal sealed class HostGpuRpcDispatcher : IDisposable
             case "layernorm":
                 pb.AddLayerNorm(GetBuf(o, "x"), GetBuf(o, "y"), o["rows"]!.GetValue<int>(), o["dim"]!.GetValue<int>(), o["eps"]!.GetValue<float>(), GetOptBuf(o, "w"), GetOptBuf(o, "b"), GetOptBuf(o, "shift"), GetOptBuf(o, "scale"), seg);
                 break;
-            case "silu": pb.AddSilu(GetBuf(o, "x"), GetBuf(o, "y"), o["n"]!.GetValue<long>(), seg); break;
+            case "silu": pb.AddSilu(GetBuf(o, "x"), GetBuf(o, "y"), o["n"]!.GetValue<long>(), seg, o["dt"] is not null ? (GpuDType)o["dt"]!.GetValue<int>() : GpuDType.Bf16); break;
             case "gelu": pb.AddGelu(GetBuf(o, "x"), GetBuf(o, "y"), o["n"]!.GetValue<long>(), seg); break;
             case "tanh": pb.AddTanh(GetBuf(o, "x"), GetBuf(o, "y"), o["n"]!.GetValue<long>(), seg); break;
             case "swiglu": pb.AddSwigluPair(GetBuf(o, "g"), GetBuf(o, "u"), GetBuf(o, "y"), o["n"]!.GetValue<long>(), seg); break;
             case "geglu": pb.AddGegluPair(GetBuf(o, "a"), GetBuf(o, "b"), GetBuf(o, "y"), o["n"]!.GetValue<long>(), seg); break;
-            case "add_bias": pb.AddAddBias(GetBuf(o, "x"), GetBuf(o, "b"), GetBuf(o, "y"), o["rows"]!.GetValue<int>(), o["cols"]!.GetValue<int>(), seg); break;
+            case "add_bias": pb.AddAddBias(GetBuf(o, "x"), GetBuf(o, "b"), GetBuf(o, "y"), o["rows"]!.GetValue<int>(), o["cols"]!.GetValue<int>(), seg, o["dt"] is not null ? (GpuDType)o["dt"]!.GetValue<int>() : GpuDType.Bf16); break;
             case "residual": pb.AddResidual(GetBuf(o, "a"), GetBuf(o, "b"), GetBuf(o, "y"), o["n"]!.GetValue<long>(), seg, (GpuDType)o["dt"]!.GetValue<int>()); break;
             case "residual_gate": pb.AddResidualGate(GetBuf(o, "x"), GetBuf(o, "r"), GetBuf(o, "g"), GetBuf(o, "y"), o["rows"]!.GetValue<int>(), o["dim"]!.GetValue<int>(), seg); break;
             case "concat_seq": pb.AddConcatSeq(GetBuf(o, "a"), GetBuf(o, "b"), GetBuf(o, "y"), o["na"]!.GetValue<long>(), o["nb"]!.GetValue<long>(), seg); break;
@@ -510,7 +510,7 @@ internal sealed class HostGpuRpcDispatcher : IDisposable
             case "cross_attn": pb.AddCrossAttn(GetBuf(o, "q"), GetBuf(o, "k"), GetBuf(o, "v"), GetBuf(o, "y"), o["sq"]!.GetValue<int>(), o["skv"]!.GetValue<int>(), o["nh"]!.GetValue<int>(), o["hd"]!.GetValue<int>(), o["scale"]!.GetValue<float>(), GetOptBuf(o, "bias"), seg); break;
             case "groupnorm": pb.AddGroupNorm(GetBuf(o, "x"), GetBuf(o, "w"), GetBuf(o, "b"), GetBuf(o, "y"), o["c"]!.GetValue<int>(), o["h"]!.GetValue<int>(), o["w_dim"]!.GetValue<int>(), o["g"]!.GetValue<int>(), o["silu"]!.GetValue<bool>(), o["eps"]!.GetValue<float>(), seg); break;
             case "conv2d": pb.AddConv2d(GetBuf(o, "x"), GetBuf(o, "w"), GetOptBuf(o, "b"), GetBuf(o, "y"), o["ci"]!.GetValue<int>(), o["co"]!.GetValue<int>(), o["h"]!.GetValue<int>(), o["w_dim"]!.GetValue<int>(), o["ks"]!.GetValue<int>(), o["pad"]!.GetValue<int>(), seg); break;
-            case "conv2d_s2": pb.AddConv2dStride2(GetBuf(o, "x"), GetBuf(o, "w"), GetOptBuf(o, "b"), GetBuf(o, "y"), o["ci"]!.GetValue<int>(), o["co"]!.GetValue<int>(), o["h"]!.GetValue<int>(), o["w_dim"]!.GetValue<int>(), seg); break;
+            case "conv2d_s2": pb.AddConv2dStride2(GetBuf(o, "x"), GetBuf(o, "w"), GetOptBuf(o, "b"), GetBuf(o, "y"), o["ci"]!.GetValue<int>(), o["co"]!.GetValue<int>(), o["h"]!.GetValue<int>(), o["w_dim"]!.GetValue<int>(), seg, o["pad"] is not null ? o["pad"]!.GetValue<int>() : 0); break;
             case "upsample2x": pb.AddUpsample2x(GetBuf(o, "x"), GetBuf(o, "y"), o["c"]!.GetValue<int>(), o["h"]!.GetValue<int>(), o["w_dim"]!.GetValue<int>(), seg); break;
             case "vae_attn": pb.AddVaeAttn(GetBuf(o, "q"), GetBuf(o, "k"), GetBuf(o, "v"), GetBuf(o, "y"), o["c"]!.GetValue<int>(), o["sl"]!.GetValue<int>(), seg); break;
             case "vae_res_shortcut": pb.AddVaeResShortcut(GetBuf(o, "x"), GetBuf(o, "y"), o["mode"]!.GetValue<int>(), o["ci"]!.GetValue<int>(), o["co"]!.GetValue<int>(), o["h"]!.GetValue<int>(), o["w_dim"]!.GetValue<int>(), o["fs"]!.GetValue<int>(), o["ft"]!.GetValue<int>(), seg); break;
@@ -577,7 +577,14 @@ internal sealed class HostGpuRpcDispatcher : IDisposable
                 }
                 break;
             case "patch":
-                if (_patches.Remove(id, out IGpuWeightPatch? lp)) lp.Dispose();
+                if (_patches.Remove(id, out IGpuWeightPatch? lp))
+                {
+                    if (_patchSizes.Remove(id, out ulong psz))
+                    {
+                        _trackedVramBytes = _trackedVramBytes >= psz ? _trackedVramBytes - psz : 0UL;
+                    }
+                    lp.Dispose();
+                }
                 break;
             case "tok":
                 if (_tokenizers.Remove(id, out ITokenizerService? tk) && tk is IDisposable td) td.Dispose();
@@ -604,6 +611,7 @@ internal sealed class HostGpuRpcDispatcher : IDisposable
         _buffers.Clear();
         foreach (IGpuWeightPatch lp in _patches.Values) { try { lp.Dispose(); } catch { } }
         _patches.Clear();
+        _patchSizes.Clear();
         foreach (IGpuWeightStore st in _stores.Values) { try { st.Dispose(); } catch { } }
         _stores.Clear();
         _storeSizes.Clear();

@@ -3,12 +3,16 @@ name: MxEngine CI
 on:
   push:
     branches: [ main ]
+    tags: [ 'v*' ]
   pull_request:
     branches: [ main ]
+  schedule:
+    # Audit C-6: automated nightly physical GPU regression on main (03:00 UTC daily)
+    - cron: '0 3 * * *'
   workflow_dispatch:
     inputs:
       run_self_hosted_gpu_regression:
-        description: "Run self-hosted multi-architecture GPU runtime regression suite (Audit E11)"
+        description: "Run self-hosted multi-architecture GPU runtime regression suite (Audit E11, C-6)"
         required: false
         default: false
         type: boolean
@@ -31,13 +35,13 @@ jobs:
       - name: Restore & Build Solution (TreatWarningsAsErrors=true)
         run: dotnet build MxEngine.sln -c Release
 
-      - name: Run Architecture Rules Guard (AGENTS.md A-01..A-05, A-38, C-10, C-23)
+      - name: Run Architecture Rules Guard (AGENTS.md A-01..A-05, A-38, C-10, C-23, Audit C-1)
         run: dotnet test tests/arch/MxEngine.Tests.Arch/MxEngine.Tests.Arch.csproj -c Release --no-build -v normal
 
-      - name: Run All CPU Unit, Security, Licensing, Plugin, IPC, HTTP/WS/SSE, Golden-CPU & Workflow Regression Suites (Audit P2-04, D06, D08, D14, D15, E02, E07, E09)
+      - name: Run ALL Non-GPU Unit, Security, Sandbox, Multi-GPU Mock, Audit & Workflow Tests (Blacklist Category!=Gpu; Audit P1-2)
         run: >
           dotnet test tests/unit/MxEngine.Tests.Unit/MxEngine.Tests.Unit.csproj -c Release --no-build -v normal
-          --filter "FullyQualifiedName~AceSamplerGoldenTests|FullyQualifiedName~AceTokenizerGoldenTests|FullyQualifiedName~GoldenAlignmentTests|FullyQualifiedName~GraphExecutorTests|FullyQualifiedName~M1CoreTests|FullyQualifiedName~MediaAndStageTests|FullyQualifiedName~ModelExtensionContractTests|FullyQualifiedName~MossImageModelTests|FullyQualifiedName~P1RuntimeAndPluginTests|FullyQualifiedName~PluginHostAndWorkerTests|FullyQualifiedName~SafeTensorsReaderTests|FullyQualifiedName~SecurityHardeningTests|FullyQualifiedName~ServerApiAndIpcTests|FullyQualifiedName~StabilityAndLruTests|FullyQualifiedName~TokenizerAndNodesTests|FullyQualifiedName~WorkerParityAndNodeSemanticsTests|FullyQualifiedName~WorkerServerIpcTests|FullyQualifiedName~WorkflowVerificationRegressionTests|FullyQualifiedName~AllSixPlugins|FullyQualifiedName~AllWebUiPresets|FullyQualifiedName~HonestMaturity|FullyQualifiedName~Build3DMRopeTable|FullyQualifiedName~Plugin_Loads|FullyQualifiedName~PluginSecurity_WholeDirectorySigning|FullyQualifiedName~PluginSecurity_CommercialOfflineLicense|FullyQualifiedName~PluginSecurity_OutOfProcessIsolatedSandbox|FullyQualifiedName~HostServices_ApplyLora_SupportsZImageAndQwenImage21"
+          --filter "Category!=Gpu"
 
   native-cuda-multiarch-linux:
     runs-on: ubuntu-22.04
@@ -49,22 +53,33 @@ jobs:
           wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb
           sudo dpkg -i cuda-keyring_1.1-1_all.deb
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends ninja-build cuda-nvcc-12-4 cuda-cudart-dev-12-4 libcublas-dev-12-4 cuda-nvtx-12-4 cuda-driver-dev-12-4
+          sudo apt-get install -y --no-install-recommends ninja-build cuda-nvcc-12-4 cuda-cudart-dev-12-4 libcublas-dev-12-4 cuda-nvtx-12-4 cuda-driver-dev-12-4 gcc-aarch64-linux-gnu
           echo "/usr/local/cuda-12.4/bin" >> "$GITHUB_PATH"
 
-      - name: Verify C11 & C++20 Strict Header Compilation for mx_abi.h
+      - name: Verify C11 & C++20 Strict Header Compilation for mx_abi.h (x86_64 & ARM64 cross-check; Audit P1-1)
         run: |
           echo '#include "mxengine/mx_abi.h"' > /tmp/abi_check.c
           echo '#include "mxengine/mx_abi.h"' > /tmp/abi_check.cpp
           gcc -std=c11 -Wall -Wextra -Werror -fsyntax-only -Inative/include /tmp/abi_check.c
           g++ -std=c++20 -Wall -Wextra -Werror -fsyntax-only -Inative/include /tmp/abi_check.cpp
+          aarch64-linux-gnu-gcc -std=c11 -Wall -Wextra -Werror -fsyntax-only -Inative/include /tmp/abi_check.c
 
-      - name: Compile ALL Native C++ & CUDA Kernels for Multi-Arch sm_80;86;89;90 (Audit D09, D16, E10)
+      - name: Compile ALL Native C++ & CUDA Kernels for Multi-Arch sm_80;86;89;90 (Audit D09, D16, E10, P1-1)
         working-directory: native
         run: |
           cmake --preset linux-release-multiarch
           cmake --build --preset linux-release-multiarch --parallel
           ls -lh build/linux-release-multiarch/libmxengine_native.so build/linux-release-multiarch/mxengine_native_smoke build/linux-release-multiarch/mxengine_dit_block_test
+
+      - name: Cross-Compile mx_libsodium for Linux ARM64 (aarch64) Zero-Error Gate (Audit P1-1)
+        working-directory: native
+        run: |
+          cmake -S . -B build/linux-arm64-sodium -G Ninja \
+            -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=aarch64 \
+            -DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc \
+            -DMX_BUILD_LIBSODIUM_ONLY=ON \
+            -DFETCHCONTENT_SOURCE_DIR_LIBSODIUM="$(pwd)/build/linux-release-multiarch/_deps/libsodium-src"
+          cmake --build build/linux-arm64-sodium --target mx_libsodium --parallel
 
   native-cuda-multiarch-windows:
     runs-on: windows-2022
@@ -82,7 +97,7 @@ jobs:
           method: 'network'
           sub-packages: '["nvcc", "cudart", "cublas_dev", "nvtx"]'
 
-      - name: Compile ALL Native C++ & CUDA Kernels on Windows MSVC+NVCC for Multi-Arch sm_80;86;89;90 (Audit E08, E10)
+      - name: Compile ALL Native C++ & CUDA Kernels on Windows MSVC+NVCC for Multi-Arch sm_80;86;89;90 (Audit E08, E10, P1-1)
         shell: cmd
         run: |
           call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
@@ -94,20 +109,26 @@ jobs:
           dir build\win-release-multiarch\mxengine_native.dll build\win-release-multiarch\mxengine_native_smoke.exe build\win-release-multiarch\mxengine_dit_block_test.exe
 
   gpu-multiarch-runtime-regression:
-    if: github.event_name == 'workflow_dispatch' && github.event.inputs.run_self_hosted_gpu_regression == 'true'
+    if: >
+      github.event_name == 'schedule' ||
+      startsWith(github.ref, 'refs/tags/v') ||
+      (github.event_name == 'workflow_dispatch' && github.event.inputs.run_self_hosted_gpu_regression == 'true')
     runs-on: [ self-hosted, gpu ]
     steps:
       - uses: actions/checkout@v4
 
-      - name: Build Native CUDA Library & Run Native GPU Smoke + DiT Block Tests (Audit E11)
+      - name: Build Native CUDA Library & Run Native GPU Smoke + DiT Block + compute-sanitizer racecheck (Audit E11, P0-3, C-6)
         working-directory: native
         run: |
           cmake --preset linux-release-multiarch
           cmake --build --preset linux-release-multiarch --parallel
           ./build/linux-release-multiarch/mxengine_native_smoke
           ./build/linux-release-multiarch/mxengine_dit_block_test
+          if command -v compute-sanitizer >/dev/null 2>&1; then
+            compute-sanitizer --tool racecheck --error-exitcode 1 ./build/linux-release-multiarch/mxengine_native_smoke
+          fi
 
-      - name: Build & Run GPU Plugin, Security, VRAM Eviction & SDK Tests on Physical GPU (Audit E01..E05, E11)
+      - name: Build & Run Physical GPU Regression Suite (Golden Parity, Multi-GPU CFG, VRAM Eviction, Sandbox Crash Zero-Leak; Audit C-6)
         run: |
           dotnet build MxEngine.sln -c Release
-          dotnet test tests/unit/MxEngine.Tests.Unit/MxEngine.Tests.Unit.csproj -c Release --no-build -v normal --filter "FullyQualifiedName~ThirdPartyGpuPluginTests"
+          dotnet test tests/unit/MxEngine.Tests.Unit/MxEngine.Tests.Unit.csproj -c Release --no-build -v normal --filter "Category=Gpu&(FullyQualifiedName~AuditH01ToH08VerificationTests|FullyQualifiedName~AuditI01ToI06GatesTests|FullyQualifiedName~AuditJ01ToJ05VerificationTests|FullyQualifiedName~AuditF6f11c9GatesTests|FullyQualifiedName~ThirdPartyGpuPluginTests|FullyQualifiedName~StrictPerformanceFunctionalityPluginTests)"

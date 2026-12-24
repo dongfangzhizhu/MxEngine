@@ -34,8 +34,13 @@ public sealed class RemoteHostGpuComputeService : IGpuComputeService
         JsonObject resp = _rpc(req);
         if (resp["ok"]?.GetValue<bool>() != true)
         {
-            throw new InvalidOperationException(
-                $"Host GPU RPC '{op}' failed: {resp["error"]?.GetValue<string>() ?? "unknown error"}");
+            string err = resp["error"]?.GetValue<string>() ?? "unknown error";
+            string? errType = resp["error_type"]?.GetValue<string>();
+            if (string.Equals(errType, nameof(UnauthorizedAccessException), StringComparison.Ordinal))
+            {
+                throw new UnauthorizedAccessException($"Host GPU RPC '{op}' denied: {err}");
+            }
+            throw new InvalidOperationException($"Host GPU RPC '{op}' failed: {err}");
         }
         return resp;
     }
@@ -132,6 +137,21 @@ public sealed class RemoteHostGpuComputeService : IGpuComputeService
 
     /// <inheritdoc />
     public void Sync() => _ = Call("sync");
+
+    /// <inheritdoc />
+    public IGpuEvent CreateEvent()
+    {
+        JsonObject r = Call("create_event");
+        string id = r["id"]?.GetValue<string>() ?? throw new InvalidDataException("Missing event id.");
+        return new RemoteGpuEvent(this, id, _deviceIndex);
+    }
+
+    /// <inheritdoc />
+    public void RecordEvent(IGpuEvent gpuEvent)
+    {
+        if (gpuEvent is not RemoteGpuEvent re) throw new ArgumentException("Event does not belong to RemoteHostGpuComputeService.", nameof(gpuEvent));
+        _ = Call("record_event_into", new JsonObject { ["id"] = re.RemoteId });
+    }
 
     /// <inheritdoc />
     public IGpuEvent RecordEvent()
@@ -486,8 +506,8 @@ public sealed class RemoteHostGpuComputeService : IGpuComputeService
         public void AddLayerNorm(IGpuBuffer x, IGpuBuffer y, int rows, int hiddenDim, float eps = 1e-6f, IGpuBuffer? weight = null, IGpuBuffer? bias = null, IGpuBuffer? shift = null, IGpuBuffer? scale = null, int segmentId = 0) =>
             Add("layernorm", new JsonObject { ["x"] = RequireBufId(x), ["y"] = RequireBufId(y), ["rows"] = rows, ["dim"] = hiddenDim, ["eps"] = eps, ["w"] = OptionalBufId(weight), ["b"] = OptionalBufId(bias), ["shift"] = OptionalBufId(shift), ["scale"] = OptionalBufId(scale), ["seg"] = segmentId });
 
-        public void AddSilu(IGpuBuffer x, IGpuBuffer y, long count, int segmentId = 0) =>
-            Add("silu", new JsonObject { ["x"] = RequireBufId(x), ["y"] = RequireBufId(y), ["n"] = count, ["seg"] = segmentId });
+        public void AddSilu(IGpuBuffer x, IGpuBuffer y, long count, int segmentId = 0, GpuDType dtype = GpuDType.Bf16) =>
+            Add("silu", new JsonObject { ["x"] = RequireBufId(x), ["y"] = RequireBufId(y), ["n"] = count, ["dt"] = (int)dtype, ["seg"] = segmentId });
 
         public void AddGelu(IGpuBuffer x, IGpuBuffer y, long count, int segmentId = 0) =>
             Add("gelu", new JsonObject { ["x"] = RequireBufId(x), ["y"] = RequireBufId(y), ["n"] = count, ["seg"] = segmentId });
@@ -501,8 +521,8 @@ public sealed class RemoteHostGpuComputeService : IGpuComputeService
         public void AddGegluPair(IGpuBuffer a, IGpuBuffer b, IGpuBuffer y, long count, int segmentId = 0) =>
             Add("geglu", new JsonObject { ["a"] = RequireBufId(a), ["b"] = RequireBufId(b), ["y"] = RequireBufId(y), ["n"] = count, ["seg"] = segmentId });
 
-        public void AddAddBias(IGpuBuffer x, IGpuBuffer bias, IGpuBuffer y, int rows, int cols, int segmentId = 0) =>
-            Add("add_bias", new JsonObject { ["x"] = RequireBufId(x), ["b"] = RequireBufId(bias), ["y"] = RequireBufId(y), ["rows"] = rows, ["cols"] = cols, ["seg"] = segmentId });
+        public void AddAddBias(IGpuBuffer x, IGpuBuffer bias, IGpuBuffer y, int rows, int cols, int segmentId = 0, GpuDType dtype = GpuDType.Bf16) =>
+            Add("add_bias", new JsonObject { ["x"] = RequireBufId(x), ["b"] = RequireBufId(bias), ["y"] = RequireBufId(y), ["rows"] = rows, ["cols"] = cols, ["dt"] = (int)dtype, ["seg"] = segmentId });
 
         public void AddResidual(IGpuBuffer a, IGpuBuffer b, IGpuBuffer y, long count, int segmentId = 0, GpuDType dtype = GpuDType.Bf16) =>
             Add("residual", new JsonObject { ["a"] = RequireBufId(a), ["b"] = RequireBufId(b), ["y"] = RequireBufId(y), ["n"] = count, ["dt"] = (int)dtype, ["seg"] = segmentId });
@@ -555,8 +575,8 @@ public sealed class RemoteHostGpuComputeService : IGpuComputeService
         public void AddConv2d(IGpuBuffer x, IGpuBuffer weight, IGpuBuffer? bias, IGpuBuffer y, int cIn, int cOut, int h, int w, int kSize, int pad, int segmentId = 0) =>
             Add("conv2d", new JsonObject { ["x"] = RequireBufId(x), ["w"] = RequireBufId(weight), ["b"] = OptionalBufId(bias), ["y"] = RequireBufId(y), ["ci"] = cIn, ["co"] = cOut, ["h"] = h, ["w_dim"] = w, ["ks"] = kSize, ["pad"] = pad, ["seg"] = segmentId });
 
-        public void AddConv2dStride2(IGpuBuffer x, IGpuBuffer weight, IGpuBuffer? bias, IGpuBuffer y, int cIn, int cOut, int h, int w, int segmentId = 0) =>
-            Add("conv2d_s2", new JsonObject { ["x"] = RequireBufId(x), ["w"] = RequireBufId(weight), ["b"] = OptionalBufId(bias), ["y"] = RequireBufId(y), ["ci"] = cIn, ["co"] = cOut, ["h"] = h, ["w_dim"] = w, ["seg"] = segmentId });
+        public void AddConv2dStride2(IGpuBuffer x, IGpuBuffer weight, IGpuBuffer? bias, IGpuBuffer y, int cIn, int cOut, int h, int w, int segmentId = 0, int pad = 0) =>
+            Add("conv2d_s2", new JsonObject { ["x"] = RequireBufId(x), ["w"] = RequireBufId(weight), ["b"] = OptionalBufId(bias), ["y"] = RequireBufId(y), ["ci"] = cIn, ["co"] = cOut, ["h"] = h, ["w_dim"] = w, ["pad"] = pad, ["seg"] = segmentId });
 
         public void AddUpsample2x(IGpuBuffer x, IGpuBuffer y, int c, int h, int w, int segmentId = 0) =>
             Add("upsample2x", new JsonObject { ["x"] = RequireBufId(x), ["y"] = RequireBufId(y), ["c"] = c, ["h"] = h, ["w_dim"] = w, ["seg"] = segmentId });

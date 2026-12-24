@@ -101,6 +101,7 @@ public sealed class ThirdPartyGpuPluginTests
     }
 
     [Fact]
+    [Trait("Category", "Gpu")]
     public void ExternalGpuPlugin_OnlyReferencesNodesSdk_ExecutesGemmPtxAndLoraOnRealGpu()
     {
         // Audit D01..D05 end-to-end GPU proof:
@@ -489,11 +490,13 @@ public sealed class ThirdPartyGpuPluginTests
             using var host = new MossImageHostServices(new MxContextHandle());
             IModelHandle zHandle = host.LoadDiffusionModel(zCkpt);
             IModelHandle qHandle = host.LoadDiffusionModel(qCkpt);
-            IModelHandle lcHandle = host.LoadDiffusionModel(lcCkpt);
 
             Assert.IsAssignableFrom<ILoraCapableModelHandle>(zHandle);
             Assert.IsAssignableFrom<ILoraCapableModelHandle>(qHandle);
-            Assert.Throws<NotSupportedException>(() => host.ApplyLora(lcHandle, dummyLora, 1.0f));
+            // Audit C-2: quarantined experimental LongCat-Avatar checkpoint is rejected by production Worker
+            Assert.Throws<InvalidDataException>(() => host.LoadDiffusionModel(lcCkpt));
+            // Any non-LoRA-capable handle MUST throw NotSupportedException rather than silently dropping LoRA (Audit D05/D08)
+            Assert.Throws<NotSupportedException>(() => host.ApplyLora(new PlainNonLoraHandle(), dummyLora, 1.0f));
         }
         finally
         {
@@ -501,7 +504,14 @@ public sealed class ThirdPartyGpuPluginTests
         }
     }
 
+    private sealed class PlainNonLoraHandle : IModelHandle
+    {
+        public string ArchitectureId => "plain_non_lora";
+        public string Fingerprint => "plain_non_lora_fp";
+    }
+
     [Fact]
+    [Trait("Category", "Gpu")]
     public void GpuComputeSecurity_BlocksRuntimeDlopenAndPtxInjection_EnforcesPerPluginPermissions()
     {
         // Audit E01 regression test:
@@ -620,6 +630,7 @@ public sealed class ThirdPartyGpuPluginTests
     }
 
     [Fact]
+    [Trait("Category", "Gpu")]
     public void GpuComputeService_VramHeadroomAndHostLruEviction_CoordinatesBudgetCleanly()
     {
         // Audit E05: verify GetVramStatus() reports real pool accounting and RequestVramHeadroom()
@@ -678,6 +689,7 @@ public sealed class ThirdPartyGpuPluginTests
     }
 
     [Fact]
+    [Trait("Category", "Gpu")]
     public void GpuComputeService_RealModelSdkOps_LoraBypass_GgufV3_AndTokenizer_WorkOnRealGpu()
     {
         // Audit E04 & E12: verify first-class LoadLoraPatch + AddLoraLinearBypass, LoadGguf (GGUF v3),
@@ -802,6 +814,7 @@ public sealed class ThirdPartyGpuPluginTests
     }
 
     [Fact]
+    [Trait("Category", "Gpu")]
     public void OfficialPlugin_Flux1AeVae_ExecutesEncodeDecodeOnRealGpuViaSdkOnly()
     {
         // Audit E03, E04, E05: load the REAL official plugins/z-image plugin, verify host.LoadVae(ae.safetensors)
@@ -878,6 +891,7 @@ public sealed class ThirdPartyGpuPluginTests
     }
 
     [Fact]
+    [Trait("Category", "Gpu")]
     public void OfficialPlugin_ZImageControlNetUnion_2_88GB_ExecutesRealDitBlocksViaSdkOnly()
     {
         // Audit E03, E04, E05: load the REAL official plugins/z-image-controlnet assembly and execute
@@ -940,6 +954,7 @@ public sealed class ThirdPartyGpuPluginTests
     }
 
     [Fact]
+    [Trait("Category", "Gpu")]
     public void BuiltInModels_ZImageAndQwenImage21_RealGpuLoraBypass_ChangesOutputMeasurably()
     {
         // Audit E07: prove real GPU LoRA low-rank bypass works end-to-end on real Z-Image DiT
@@ -1046,6 +1061,7 @@ public sealed class ThirdPartyGpuPluginTests
     }
 
     [Fact]
+    [Trait("Category", "Gpu")]
     public void GpuComputeService_Fp8E4M3_E5M2_AndCommunityGgufQ8_Q4_Q5K_Q6K_AndMultiChunkH2D_WorkOnRealGpu()
     {
         // Audit F02 & F05:
@@ -1162,6 +1178,7 @@ public sealed class ThirdPartyGpuPluginTests
     }
 
     [Fact]
+    [Trait("Category", "Gpu")]
     public void PluginNodeDiScoping_GrantsOwnPtxPermissionToPluginNode_AndRemovesDirectInnerField()
     {
         // Audit F03 & F04:
@@ -1257,6 +1274,7 @@ public sealed class ThirdPartyGpuPluginTests
     }
 
     [Fact]
+    [Trait("Category", "Gpu")]
     public void OfficialPlugin_FullZImagePipeline_Qwen34B_34BlockDit_ControlNetWiredInProduction_AndFlux1Ae_AllViaSdkOnly()
     {
         // Audit F01 & F10: prove that loading official plugins/z-image + plugins/z-image-controlnet runs
@@ -1433,6 +1451,7 @@ public sealed class ThirdPartyGpuPluginTests
     }
 
     [Fact]
+    [Trait("Category", "Gpu")]
     public void GpuComputeService_NativeFp8TensorCore_BlockwiseFp8_Offload_AndMultiGpuEnumeration_WorkOnRealGpu()
     {
         // Audit G02 & G05: verify native Ada/Hopper CUDA_R_8F_E4M3 Tensor Core GEMM (AddQuantFp8 + AddFp8Gemm),
@@ -1535,6 +1554,7 @@ public sealed class ThirdPartyGpuPluginTests
     }
 
     [Fact]
+    [Trait("Category", "Gpu")]
     public void BrandNewNonBuiltInPlugin_Sd15AutoencoderKl_AndQwen21PluginVae_RunEncodeDecodeOnRealGpu()
     {
         // Audit G03 & G07:

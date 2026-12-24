@@ -44,6 +44,26 @@ public sealed class AuditJ01ToJ05VerificationTests
     }
 
     [Fact]
+    public void J01_J02_ProductionMxGraphDocuments_AndZeroTrustSandboxContract_Cpu()
+    {
+        string repoRoot = GpuTestSupport.FindRepoRoot()!;
+        foreach (string rel in new[]
+        {
+            Path.Combine("plugins", "sd15-vae", "graphs", "sd15_clip_vit_l14.mxgraph.json"),
+            Path.Combine("plugins", "sd15-vae", "graphs", "sd15_resblock.mxgraph.json"),
+            Path.Combine("plugins", "sd15-vae", "graphs", "sd15_spatial_transformer.mxgraph.json"),
+            Path.Combine("plugins", "z-image", "graphs", "z_image_dit_block.mxgraph.json"),
+        })
+        {
+            MxGraphDocument embedded = MxGraphDocument.LoadFromFile(Path.Combine(repoRoot, rel));
+            Assert.Equal(1, embedded.SchemaVersion);
+            Assert.NotEmpty(embedded.Ops);
+        }
+        Assert.True(SandboxResourceQuota.Default.EnforceAssetRootWhitelist);
+    }
+
+    [Fact]
+    [Trait("Category", "Gpu")]
     public void J01_MxGraphFullOperatorParity_CompilesAndExecutesQuantAndLoraGraphOnGpu()
     {
         using MxContextHandle ctx = CreateGpuContext();
@@ -124,6 +144,7 @@ public sealed class AuditJ01ToJ05VerificationTests
     }
 
     [Fact]
+    [Trait("Category", "Gpu")]
     public void J02_ZeroTrustSandboxRpc_BlocksPathTraversalAndVramQuotaDoS_AndSyncsLoraLayerKeys()
     {
         using MxContextHandle hostCtx = CreateGpuContext(budgetBytes: 4UL * 1024 * 1024 * 1024);
@@ -154,13 +175,13 @@ public sealed class AuditJ01ToJ05VerificationTests
             var dispatchMethod = dispatcherType.GetMethod("Dispatch")!;
             var remoteGpu = new RemoteHostGpuComputeService(req => (System.Text.Json.Nodes.JsonObject)dispatchMethod.Invoke(dispatcher, [req])!);
 
-            // 1a. Path traversal attack -> MUST BE BLOCKED!
-            var traversalEx = Assert.Throws<InvalidOperationException>(() => remoteGpu.LoadLoraPatch(secretFile, 1.0f));
+            // 1a. Path traversal attack -> MUST BE BLOCKED with UnauthorizedAccessException (Audit P0-1)!
+            var traversalEx = Assert.Throws<UnauthorizedAccessException>(() => remoteGpu.LoadLoraPatch(secretFile, 1.0f));
             Assert.Contains("Path traversal blocked", traversalEx.Message, StringComparison.Ordinal);
 
-            // 1b. Relative .. traversal escaping allowedDir -> MUST BE BLOCKED!
+            // 1b. Relative .. traversal escaping allowedDir -> MUST BE BLOCKED with UnauthorizedAccessException!
             string dotDotAttack = Path.Combine(allowedDir, "..", Path.GetFileName(secretDir), "host_secret.safetensors");
-            var dotDotEx = Assert.Throws<InvalidOperationException>(() => remoteGpu.LoadLoraPatch(dotDotAttack, 1.0f));
+            var dotDotEx = Assert.Throws<UnauthorizedAccessException>(() => remoteGpu.LoadLoraPatch(dotDotAttack, 1.0f));
             Assert.Contains("Path traversal blocked", dotDotEx.Message, StringComparison.Ordinal);
 
             // 1c. VRAM DoS bomb (requesting 2 MiB against 1 MiB quota) -> MUST BE BLOCKED!
@@ -197,6 +218,7 @@ public sealed class AuditJ01ToJ05VerificationTests
     }
 
     [Fact]
+    [Trait("Category", "Gpu")]
     public void J03_CudaCrossStreamEvents_ZeroDataRaceOrderingAcrossComputeAndCommStreams()
     {
         using MxContextHandle ctx = CreateGpuContext();
@@ -236,6 +258,7 @@ public sealed class AuditJ01ToJ05VerificationTests
     }
 
     [Fact]
+    [Trait("Category", "Gpu")]
     public void J04_StaticLibsodium_Ed25519Rfc8032_ChaCha20Poly1305_AndAes256Gcm_WorkOutOfTheBox()
     {
         // 1. Official RFC-8032 Section 7.1 Test Vector 1 (empty message) & Test Vector 2 (1-byte 0x72)
@@ -290,6 +313,7 @@ public sealed class AuditJ01ToJ05VerificationTests
     }
 
     [Fact]
+    [Trait("Category", "Gpu")]
     public void J05_CutlassCuteSmallMSplitK_AccuracyAndDecodeLatency()
     {
         using MxContextHandle ctx = CreateGpuContext();

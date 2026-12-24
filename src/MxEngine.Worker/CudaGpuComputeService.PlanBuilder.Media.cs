@@ -235,7 +235,7 @@ public sealed partial class CudaGpuComputeService
 
         public void AddConv2dStride2(
             IGpuBuffer x, IGpuBuffer weight, IGpuBuffer? bias, IGpuBuffer y,
-            int cIn, int cOut, int h, int w, int segmentId = 0)
+            int cIn, int cOut, int h, int w, int segmentId = 0, int pad = 0)
         {
             var desc = new MxConv2dDesc
             {
@@ -246,7 +246,7 @@ public sealed partial class CudaGpuComputeService
                 H = h,
                 W = w,
                 KSize = 3,
-                Pad = 0,
+                Pad = pad,
                 SegmentId = segmentId,
                 X = Unwrap(x).NativeHandle,
                 Weight = Unwrap(weight).NativeHandle,

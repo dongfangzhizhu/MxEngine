@@ -5,7 +5,6 @@ using MxEngine.Engine;
 using MxEngine.Interop;
 using MxEngine.Nodes.Core;
 using MxEngine.Nodes.Sdk;
-using MxEngine.Nodes.YuE2;
 using MxEngine.Platform;
 using MxEngine.Plugins;
 using MxEngine.Plugins.YuE2;
@@ -74,7 +73,7 @@ public sealed class AllWorkflowsIntegrationTests
         Assert.True(File.Exists(workerDll), $"Expected MxEngine.Worker.dll at {workerDll}");
         using var supervisor = new WorkerSupervisor(
             "dotnet",
-            $"\"{workerDll}\" --ipc --no-gpu --plugins-dir \"{pluginsRoot}\"");
+            $"\"{workerDll}\" --ipc --no-gpu --dev-unsafe-allow-unhashed --plugins-dir \"{pluginsRoot}\"");
 
         WorkerIpcResponse resp = await supervisor.SendAsync(
             new WorkerIpcRequest(WorkerIpcProtocol.CurrentVersion, "req_all_plugins", "nodes"),
@@ -116,6 +115,7 @@ public sealed class AllWorkflowsIntegrationTests
     }
 
     [Fact]
+    [Trait("Category", "Gpu")]
     public void EndToEndWorkerGraph_ZImageNunchakuSvdqInt4_GeneratesRealPngOnGpu()
     {
         string? svdqPath = GpuTestSupport.ResolveModelFile("ComfyUI_Z-Image-Nunchaku/ComfyUI/models/diffusion_models", "svdq-int4_r32-z-image-turbo.safetensors");
@@ -183,30 +183,20 @@ public sealed class AllWorkflowsIntegrationTests
     }
 
     [Fact]
-    public void YuE2_HonestMaturity_RejectsFakeSamplingWhileExposingRealAudioVae()
+    public void ExperimentalQuarantinedFamilies_AreNotInProductionRegistryAndRejectedCleanly()
     {
-        // Audit P0-03: YuE2's 3B LM + flow-matching scheduler is not yet implemented end-to-end;
-        // Worker must honestly reject YuE2 diffusion sampling rather than returning fake 2-bar ABC / modulo audio.
-        Assert.False(ModelFamilyCapabilities.All[ModelFamilyKind.YuE2].EndToEndWorkflowExecutable);
-        Assert.Equal(ModelMaturityLevel.KernelVerifiedOnly, ModelFamilyCapabilities.All[ModelFamilyKind.YuE2].Maturity);
+        // Audit C-2: Unfinished KernelVerifiedOnly families (LongCatAvatar, MiniMaxH3, YuE2) are quarantined in
+        // experimental/ and must NEVER appear in production ModelFamilyCapabilities.All.
+        Assert.All(ModelFamilyCapabilities.All.Values, cap => Assert.True(cap.EndToEndWorkflowExecutable));
 
-        string tempDir = Path.Combine(Path.GetTempPath(), $"mx_yue2_honest_{Guid.NewGuid():N}");
+        string tempDir = Path.Combine(Path.GetTempPath(), $"mx_exp_quarantine_{Guid.NewGuid():N}");
         Directory.CreateDirectory(tempDir);
         try
         {
             string synthPath = Path.Combine(tempDir, "yue2_3b_int8_convrot.safetensors");
             File.WriteAllBytes(synthPath, [0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, (byte)'{', (byte)'}']);
-
             using var host = new MossImageHostServices(new MxContextHandle());
-            IModelHandle handle = host.LoadDiffusionModel(synthPath);
-            Assert.Equal("yue2_3b_music", handle.ArchitectureId);
-            Assert.IsNotAssignableFrom<IMusicNotationEncoder>(handle);
-
-            var lat = new LatentPayload(new LatentFormatInfo("yue2_audio", 64, 1920, true), 1, 1, 25, new float[64 * 25]);
-            var cond = new ConditioningPayload(8, 256, new ushort[8 * 256], new byte[8]);
-            var ex = Assert.Throws<NotSupportedException>(() =>
-                host.Sample(handle, cond, cond, lat, seed: 7, steps: 2, cfgScale: 1.0f, shift: 3.0f, CancellationToken.None));
-            Assert.Contains("yue2", ex.Message, StringComparison.OrdinalIgnoreCase);
+            Assert.Throws<InvalidDataException>(() => host.LoadDiffusionModel(synthPath));
         }
         finally
         {

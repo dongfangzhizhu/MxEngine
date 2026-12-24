@@ -49,6 +49,17 @@ public sealed class AuditI01ToI06GatesTests
     }
 
     [Fact]
+    public void Gate0_I02_I06_DeclarativeMxGraphSchema_AndSingleFileMapper_CpuContract()
+    {
+        string repoRoot = GpuTestSupport.FindRepoRoot()!;
+        MxGraphDocument clipDoc = MxGraphDocument.LoadFromFile(Path.Combine(repoRoot, "plugins", "sd15-vae", "graphs", "sd15_clip_vit_l14.mxgraph.json"));
+        Assert.Equal(1, clipDoc.SchemaVersion);
+        Assert.NotEmpty(clipDoc.Ops);
+        Assert.Equal("conv_in.weight", MxEngine.Plugins.Sd15Vae.Sd15CheckpointKeyMapper.MapUnetKey("model.diffusion_model.input_blocks.0.0.weight"));
+    }
+
+    [Fact]
+    [Trait("Category", "Gpu")]
     public void Gate1_I02_I05_DeclarativeMxGraph_StrictClipVocab_SingleFileMapper_Lora_Batch2_AndMultiGpuCfg()
     {
         string repoRoot = GpuTestSupport.FindRepoRoot()!;
@@ -181,6 +192,7 @@ public sealed class AuditI01ToI06GatesTests
     }
 
     [Fact]
+    [Trait("Category", "Gpu")]
     public void Gate2_I01_TensorCoreMmaThroughputRedline_4096Cubed_MustExceed85Tflops()
     {
         using MxContextHandle ctx = CreateGpuContext();
@@ -248,6 +260,7 @@ public sealed class AuditI01ToI06GatesTests
     }
 
     [Fact]
+    [Trait("Category", "Gpu")]
     public void Gate3_I04_SingleHostCudaContext_MultiPluginOutOfProcessSandbox_RealGpuVaeAndZeroLeakCleanup()
     {
         string repoRoot = GpuTestSupport.FindRepoRoot()!;

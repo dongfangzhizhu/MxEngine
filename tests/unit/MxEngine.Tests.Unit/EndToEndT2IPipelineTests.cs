@@ -63,6 +63,7 @@ public sealed class EndToEndT2IPipelineTests
     [GpuWeightsFact(Required =
         "ComfyUI_MOSS-Image-V3/ComfyUI/models|text_encoders/qwen3.5_9b_w4a8_gptq.safetensors;" +
         "diffusion_models/1111_hina_MOSSImage_R4_int8-convrot.safetensors;vae/flux2-vae_small.safetensors")]
+    [Trait("Category", "Gpu")]
     public void FullZeroPythonT2IDag_AllThreeRealModelsResidentSimultaneously_ProducesValidPng()
     {
         string modelsRoot = GpuTestSupport.ResolveModelsDir(

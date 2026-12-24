@@ -1,0 +1,795 @@
+{
+  "schema_version": 1,
+  "name": "golden_dit",
+  "symbolic_dims": {},
+  "compiler_meta": {
+    "passes": [
+      "pattern_fusion_and_strict_layout",
+      "symbolic_shape_and_liveness_aliasing"
+    ],
+    "op_count": 29,
+    "buffer_count": 31,
+    "aliased_buffers": 19,
+    "bytes_saved": 45056
+  },
+  "buffers": [
+    {
+      "name": "x",
+      "dtype": "bf16",
+      "shape": [
+        "1",
+        "16",
+        "64"
+      ]
+    },
+    {
+      "name": "rms_norm",
+      "dtype": "bf16",
+      "shape": [
+        "16",
+        "64"
+      ]
+    },
+    {
+      "name": "linear",
+      "dtype": "bf16",
+      "shape": [
+        "16",
+        "64"
+      ]
+    },
+    {
+      "name": "linear_1",
+      "dtype": "bf16",
+      "shape": [
+        "16",
+        "64"
+      ]
+    },
+    {
+      "name": "linear_2",
+      "dtype": "bf16",
+      "shape": [
+        "16",
+        "64"
+      ]
+    },
+    {
+      "name": "scaled_dot_product_attention",
+      "dtype": "bf16",
+      "shape": [
+        "16",
+        "64"
+      ],
+      "alias_of": "rms_norm",
+      "offset_elems": "0"
+    },
+    {
+      "name": "linear_3",
+      "dtype": "bf16",
+      "shape": [
+        "16",
+        "64"
+      ],
+      "alias_of": "linear",
+      "offset_elems": "0"
+    },
+    {
+      "name": "add",
+      "dtype": "bf16",
+      "shape": [
+        "1",
+        "16",
+        "64"
+      ],
+      "alias_of": "rms_norm",
+      "offset_elems": "0"
+    },
+    {
+      "name": "rms_norm_1",
+      "dtype": "bf16",
+      "shape": [
+        "16",
+        "64"
+      ],
+      "alias_of": "linear",
+      "offset_elems": "0"
+    },
+    {
+      "name": "linear_4",
+      "dtype": "bf16",
+      "shape": [
+        "16",
+        "128"
+      ]
+    },
+    {
+      "name": "silu",
+      "dtype": "bf16",
+      "shape": [
+        "1",
+        "16",
+        "128"
+      ]
+    },
+    {
+      "name": "linear_5",
+      "dtype": "bf16",
+      "shape": [
+        "16",
+        "128"
+      ]
+    },
+    {
+      "name": "mul",
+      "dtype": "bf16",
+      "shape": [
+        "1",
+        "16",
+        "128"
+      ]
+    },
+    {
+      "name": "linear_6",
+      "dtype": "bf16",
+      "shape": [
+        "16",
+        "64"
+      ],
+      "alias_of": "linear",
+      "offset_elems": "0"
+    },
+    {
+      "name": "add_1",
+      "dtype": "bf16",
+      "shape": [
+        "1",
+        "16",
+        "64"
+      ],
+      "alias_of": "linear_1",
+      "offset_elems": "0"
+    },
+    {
+      "name": "rms_norm_2",
+      "dtype": "bf16",
+      "shape": [
+        "16",
+        "64"
+      ],
+      "alias_of": "rms_norm",
+      "offset_elems": "0"
+    },
+    {
+      "name": "linear_7",
+      "dtype": "bf16",
+      "shape": [
+        "16",
+        "64"
+      ],
+      "alias_of": "linear",
+      "offset_elems": "0"
+    },
+    {
+      "name": "linear_8",
+      "dtype": "bf16",
+      "shape": [
+        "16",
+        "64"
+      ],
+      "alias_of": "linear_2",
+      "offset_elems": "0"
+    },
+    {
+      "name": "linear_9",
+      "dtype": "bf16",
+      "shape": [
+        "16",
+        "64"
+      ]
+    },
+    {
+      "name": "scaled_dot_product_attention_1",
+      "dtype": "bf16",
+      "shape": [
+        "16",
+        "64"
+      ],
+      "alias_of": "rms_norm",
+      "offset_elems": "0"
+    },
+    {
+      "name": "linear_10",
+      "dtype": "bf16",
+      "shape": [
+        "16",
+        "64"
+      ],
+      "alias_of": "linear",
+      "offset_elems": "0"
+    },
+    {
+      "name": "add_2",
+      "dtype": "bf16",
+      "shape": [
+        "1",
+        "16",
+        "64"
+      ],
+      "alias_of": "rms_norm",
+      "offset_elems": "0"
+    },
+    {
+      "name": "rms_norm_3",
+      "dtype": "bf16",
+      "shape": [
+        "16",
+        "64"
+      ],
+      "alias_of": "linear",
+      "offset_elems": "0"
+    },
+    {
+      "name": "linear_11",
+      "dtype": "bf16",
+      "shape": [
+        "16",
+        "128"
+      ],
+      "alias_of": "linear_4",
+      "offset_elems": "0"
+    },
+    {
+      "name": "silu_1",
+      "dtype": "bf16",
+      "shape": [
+        "1",
+        "16",
+        "128"
+      ]
+    },
+    {
+      "name": "linear_12",
+      "dtype": "bf16",
+      "shape": [
+        "16",
+        "128"
+      ],
+      "alias_of": "linear_5",
+      "offset_elems": "0"
+    },
+    {
+      "name": "mul_1",
+      "dtype": "bf16",
+      "shape": [
+        "1",
+        "16",
+        "128"
+      ],
+      "alias_of": "mul",
+      "offset_elems": "0"
+    },
+    {
+      "name": "linear_13",
+      "dtype": "bf16",
+      "shape": [
+        "16",
+        "64"
+      ],
+      "alias_of": "linear",
+      "offset_elems": "0"
+    },
+    {
+      "name": "add_3",
+      "dtype": "bf16",
+      "shape": [
+        "1",
+        "16",
+        "64"
+      ],
+      "alias_of": "linear_1",
+      "offset_elems": "0"
+    },
+    {
+      "name": "rms_norm_4",
+      "dtype": "bf16",
+      "shape": [
+        "16",
+        "64"
+      ],
+      "alias_of": "rms_norm",
+      "offset_elems": "0"
+    },
+    {
+      "name": "linear_14",
+      "dtype": "bf16",
+      "shape": [
+        "16",
+        "64"
+      ]
+    }
+  ],
+  "inputs": [
+    "x"
+  ],
+  "outputs": [
+    "linear_14"
+  ],
+  "ops": [
+    {
+      "op": "rmsnorm",
+      "segment": "0",
+      "args": {
+        "x": "x",
+        "weight": "w:blocks.0.norm1.weight",
+        "y": "rms_norm"
+      },
+      "attrs": {
+        "rows": 16,
+        "dim": 64,
+        "eps": 1e-06
+      }
+    },
+    {
+      "op": "gemm",
+      "segment": "0",
+      "args": {
+        "a": "rms_norm",
+        "b": "w:blocks.0.q_proj.weight",
+        "c": "linear"
+      },
+      "attrs": {
+        "m": 16,
+        "n": 64,
+        "k": 64,
+        "dt_a": "bf16",
+        "dt_b": "bf16",
+        "dt_c": "bf16",
+        "trans_a": false,
+        "trans_b": true
+      }
+    },
+    {
+      "op": "gemm",
+      "segment": "1",
+      "args": {
+        "a": "rms_norm",
+        "b": "w:blocks.0.k_proj.weight",
+        "c": "linear_1"
+      },
+      "attrs": {
+        "m": 16,
+        "n": 64,
+        "k": 64,
+        "dt_a": "bf16",
+        "dt_b": "bf16",
+        "dt_c": "bf16",
+        "trans_a": false,
+        "trans_b": true
+      }
+    },
+    {
+      "op": "gemm",
+      "segment": "2",
+      "args": {
+        "a": "rms_norm",
+        "b": "w:blocks.0.v_proj.weight",
+        "c": "linear_2"
+      },
+      "attrs": {
+        "m": 16,
+        "n": 64,
+        "k": 64,
+        "dt_a": "bf16",
+        "dt_b": "bf16",
+        "dt_c": "bf16",
+        "trans_a": false,
+        "trans_b": true
+      }
+    },
+    {
+      "op": "sdpa",
+      "segment": "3",
+      "args": {
+        "q": "linear",
+        "k": "linear_1",
+        "v": "linear_2",
+        "y": "scaled_dot_product_attention"
+      },
+      "attrs": {
+        "seq": 16,
+        "num_heads": 4,
+        "head_dim": 16
+      }
+    },
+    {
+      "op": "gemm",
+      "segment": "4",
+      "args": {
+        "a": "scaled_dot_product_attention",
+        "b": "w:blocks.0.o_proj.weight",
+        "c": "linear_3"
+      },
+      "attrs": {
+        "m": 16,
+        "n": 64,
+        "k": 64,
+        "dt_a": "bf16",
+        "dt_b": "bf16",
+        "dt_c": "bf16",
+        "trans_a": false,
+        "trans_b": true
+      }
+    },
+    {
+      "op": "residual",
+      "segment": "5",
+      "args": {
+        "a": "x",
+        "b": "linear_3",
+        "y": "add"
+      },
+      "attrs": {
+        "count": 1024,
+        "dtype": "bf16"
+      }
+    },
+    {
+      "op": "rmsnorm",
+      "segment": "5",
+      "args": {
+        "x": "add",
+        "weight": "w:blocks.0.norm2.weight",
+        "y": "rms_norm_1"
+      },
+      "attrs": {
+        "rows": 16,
+        "dim": 64,
+        "eps": 1e-06
+      }
+    },
+    {
+      "op": "gemm",
+      "segment": "5",
+      "args": {
+        "a": "rms_norm_1",
+        "b": "w:blocks.0.w_gate.weight",
+        "c": "linear_4"
+      },
+      "attrs": {
+        "m": 16,
+        "n": 128,
+        "k": 64,
+        "dt_a": "bf16",
+        "dt_b": "bf16",
+        "dt_c": "bf16",
+        "trans_a": false,
+        "trans_b": true
+      }
+    },
+    {
+      "op": "gemm",
+      "segment": "6",
+      "args": {
+        "a": "rms_norm_1",
+        "b": "w:blocks.0.w_up.weight",
+        "c": "linear_5"
+      },
+      "attrs": {
+        "m": 16,
+        "n": 128,
+        "k": 64,
+        "dt_a": "bf16",
+        "dt_b": "bf16",
+        "dt_c": "bf16",
+        "trans_a": false,
+        "trans_b": true
+      }
+    },
+    {
+      "op": "swiglu",
+      "segment": "7",
+      "args": {
+        "gate": "linear_4",
+        "up": "linear_5",
+        "y": "mul"
+      },
+      "attrs": {
+        "count": 2048
+      }
+    },
+    {
+      "op": "gemm",
+      "segment": "7",
+      "args": {
+        "a": "mul",
+        "b": "w:blocks.0.w_down.weight",
+        "c": "linear_6"
+      },
+      "attrs": {
+        "m": 16,
+        "n": 64,
+        "k": 128,
+        "dt_a": "bf16",
+        "dt_b": "bf16",
+        "dt_c": "bf16",
+        "trans_a": false,
+        "trans_b": true
+      }
+    },
+    {
+      "op": "residual",
+      "segment": "8",
+      "args": {
+        "a": "add",
+        "b": "linear_6",
+        "y": "add_1"
+      },
+      "attrs": {
+        "count": 1024,
+        "dtype": "bf16"
+      }
+    },
+    {
+      "op": "rmsnorm",
+      "segment": "8",
+      "args": {
+        "x": "add_1",
+        "weight": "w:blocks.1.norm1.weight",
+        "y": "rms_norm_2"
+      },
+      "attrs": {
+        "rows": 16,
+        "dim": 64,
+        "eps": 1e-06
+      }
+    },
+    {
+      "op": "gemm",
+      "segment": "8",
+      "args": {
+        "a": "rms_norm_2",
+        "b": "w:blocks.1.q_proj.weight",
+        "c": "linear_7"
+      },
+      "attrs": {
+        "m": 16,
+        "n": 64,
+        "k": 64,
+        "dt_a": "bf16",
+        "dt_b": "bf16",
+        "dt_c": "bf16",
+        "trans_a": false,
+        "trans_b": true
+      }
+    },
+    {
+      "op": "gemm",
+      "segment": "9",
+      "args": {
+        "a": "rms_norm_2",
+        "b": "w:blocks.1.k_proj.weight",
+        "c": "linear_8"
+      },
+      "attrs": {
+        "m": 16,
+        "n": 64,
+        "k": 64,
+        "dt_a": "bf16",
+        "dt_b": "bf16",
+        "dt_c": "bf16",
+        "trans_a": false,
+        "trans_b": true
+      }
+    },
+    {
+      "op": "gemm",
+      "segment": "10",
+      "args": {
+        "a": "rms_norm_2",
+        "b": "w:blocks.1.v_proj.weight",
+        "c": "linear_9"
+      },
+      "attrs": {
+        "m": 16,
+        "n": 64,
+        "k": 64,
+        "dt_a": "bf16",
+        "dt_b": "bf16",
+        "dt_c": "bf16",
+        "trans_a": false,
+        "trans_b": true
+      }
+    },
+    {
+      "op": "sdpa",
+      "segment": "11",
+      "args": {
+        "q": "linear_7",
+        "k": "linear_8",
+        "v": "linear_9",
+        "y": "scaled_dot_product_attention_1"
+      },
+      "attrs": {
+        "seq": 16,
+        "num_heads": 4,
+        "head_dim": 16
+      }
+    },
+    {
+      "op": "gemm",
+      "segment": "12",
+      "args": {
+        "a": "scaled_dot_product_attention_1",
+        "b": "w:blocks.1.o_proj.weight",
+        "c": "linear_10"
+      },
+      "attrs": {
+        "m": 16,
+        "n": 64,
+        "k": 64,
+        "dt_a": "bf16",
+        "dt_b": "bf16",
+        "dt_c": "bf16",
+        "trans_a": false,
+        "trans_b": true
+      }
+    },
+    {
+      "op": "residual",
+      "segment": "13",
+      "args": {
+        "a": "add_1",
+        "b": "linear_10",
+        "y": "add_2"
+      },
+      "attrs": {
+        "count": 1024,
+        "dtype": "bf16"
+      }
+    },
+    {
+      "op": "rmsnorm",
+      "segment": "13",
+      "args": {
+        "x": "add_2",
+        "weight": "w:blocks.1.norm2.weight",
+        "y": "rms_norm_3"
+      },
+      "attrs": {
+        "rows": 16,
+        "dim": 64,
+        "eps": 1e-06
+      }
+    },
+    {
+      "op": "gemm",
+      "segment": "13",
+      "args": {
+        "a": "rms_norm_3",
+        "b": "w:blocks.1.w_gate.weight",
+        "c": "linear_11"
+      },
+      "attrs": {
+        "m": 16,
+        "n": 128,
+        "k": 64,
+        "dt_a": "bf16",
+        "dt_b": "bf16",
+        "dt_c": "bf16",
+        "trans_a": false,
+        "trans_b": true
+      }
+    },
+    {
+      "op": "gemm",
+      "segment": "14",
+      "args": {
+        "a": "rms_norm_3",
+        "b": "w:blocks.1.w_up.weight",
+        "c": "linear_12"
+      },
+      "attrs": {
+        "m": 16,
+        "n": 128,
+        "k": 64,
+        "dt_a": "bf16",
+        "dt_b": "bf16",
+        "dt_c": "bf16",
+        "trans_a": false,
+        "trans_b": true
+      }
+    },
+    {
+      "op": "swiglu",
+      "segment": "15",
+      "args": {
+        "gate": "linear_11",
+        "up": "linear_12",
+        "y": "mul_1"
+      },
+      "attrs": {
+        "count": 2048
+      }
+    },
+    {
+      "op": "gemm",
+      "segment": "15",
+      "args": {
+        "a": "mul_1",
+        "b": "w:blocks.1.w_down.weight",
+        "c": "linear_13"
+      },
+      "attrs": {
+        "m": 16,
+        "n": 64,
+        "k": 128,
+        "dt_a": "bf16",
+        "dt_b": "bf16",
+        "dt_c": "bf16",
+        "trans_a": false,
+        "trans_b": true
+      }
+    },
+    {
+      "op": "residual",
+      "segment": "16",
+      "args": {
+        "a": "add_2",
+        "b": "linear_13",
+        "y": "add_3"
+      },
+      "attrs": {
+        "count": 1024,
+        "dtype": "bf16"
+      }
+    },
+    {
+      "op": "rmsnorm",
+      "segment": "16",
+      "args": {
+        "x": "add_3",
+        "weight": "w:final_norm.weight",
+        "y": "rms_norm_4"
+      },
+      "attrs": {
+        "rows": 16,
+        "dim": 64,
+        "eps": 1e-06
+      }
+    },
+    {
+      "op": "gemm",
+      "segment": "16",
+      "args": {
+        "a": "rms_norm_4",
+        "b": "w:head.weight",
+        "c": "linear_14"
+      },
+      "attrs": {
+        "m": 16,
+        "n": 64,
+        "k": 64,
+        "dt_a": "bf16",
+        "dt_b": "bf16",
+        "dt_c": "bf16",
+        "trans_a": false,
+        "trans_b": true
+      }
+    },
+    {
+      "op": "add_bias",
+      "segment": "16",
+      "args": {
+        "x": "linear_14",
+        "bias": "w:head.bias",
+        "y": "linear_14"
+      },
+      "attrs": {
+        "rows": 16,
+        "cols": 64,
+        "dtype": "bf16"
+      }
+    }
+  ]
+}

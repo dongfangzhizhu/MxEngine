@@ -105,8 +105,8 @@ public sealed partial class CudaGpuComputeService
                 scale is not null ? Unwrap(scale).NativeHandle : IntPtr.Zero);
         }
 
-        public void AddSilu(IGpuBuffer x, IGpuBuffer y, long count, int segmentId = 0) =>
-            ConvRotPlanOps.AddSilu(Plan, Unwrap(x).NativeHandle, Unwrap(y).NativeHandle, count, segmentId);
+        public void AddSilu(IGpuBuffer x, IGpuBuffer y, long count, int segmentId = 0, GpuDType dtype = GpuDType.Bf16) =>
+            ConvRotPlanOps.AddSilu(Plan, Unwrap(x).NativeHandle, Unwrap(y).NativeHandle, count, segmentId, MapDType(dtype));
 
         public void AddGelu(IGpuBuffer x, IGpuBuffer y, long count, int segmentId = 0)
         {
@@ -145,13 +145,13 @@ public sealed partial class CudaGpuComputeService
             Check(MxNativeMethods.PlanAddGegluPair(Plan, in desc), "PlanAddGegluPair");
         }
 
-        public void AddAddBias(IGpuBuffer x, IGpuBuffer bias, IGpuBuffer y, int rows, int cols, int segmentId = 0)
+        public void AddAddBias(IGpuBuffer x, IGpuBuffer bias, IGpuBuffer y, int rows, int cols, int segmentId = 0, GpuDType dtype = GpuDType.Bf16)
         {
             var desc = new MxAddBiasDesc
             {
                 StructSize = (uint)Marshal.SizeOf<MxAddBiasDesc>(),
                 AbiVersion = MxNativeMethods.ExpectedAbiVersion,
-                DType = MxDType.BF16,
+                DType = MapDType(dtype),
                 Rows = rows,
                 Cols = cols,
                 SegmentId = segmentId,

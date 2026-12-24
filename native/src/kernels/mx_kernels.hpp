@@ -242,7 +242,8 @@ mx_status launch_im2col_nchw_k3s2_asym(
     int32_t h_in,
     int32_t w_in,
     int32_t h_out_start,
-    int32_t strip_h_out) noexcept;
+    int32_t strip_h_out,
+    int32_t pad = 0) noexcept;
 
 mx_status launch_vae_patchify_bn_norm(
     cudaStream_t stream,

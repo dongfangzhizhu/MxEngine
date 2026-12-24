@@ -122,11 +122,17 @@ public sealed partial class CudaGpuComputeService
 
         public void CopyD2D(IGpuBuffer dst, IGpuBuffer src, ulong sizeBytes) => _copyD2D(dst, src, sizeBytes);
         public void Sync() => _sync();
-        public IGpuEvent RecordEvent()
+        public IGpuEvent CreateEvent()
         {
             Check(MxNativeMethods.EventCreate(_ctx, out IntPtr h), "EventCreate");
-            var ev = new CudaGpuEvent(_ctx, h, _deviceIndex);
-            try { Check(MxNativeMethods.CtxRecordEvent(_ctx, h), "CtxRecordEvent"); return ev; }
+            return new CudaGpuEvent(_ctx, h, _deviceIndex);
+        }
+        public void RecordEvent(IGpuEvent gpuEvent) =>
+            Check(MxNativeMethods.CtxRecordEvent(_ctx, UnwrapEvent(gpuEvent).NativeHandle), "CtxRecordEvent");
+        public IGpuEvent RecordEvent()
+        {
+            IGpuEvent ev = CreateEvent();
+            try { RecordEvent(ev); return ev; }
             catch { ev.Dispose(); throw; }
         }
         public void WaitEvent(IGpuEvent gpuEvent) =>

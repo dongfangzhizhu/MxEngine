@@ -2,7 +2,6 @@ using System.Diagnostics;
 using System.Runtime.InteropServices;
 using MxEngine.Engine;
 using MxEngine.Interop;
-using MxEngine.Models.ZImage;
 using MxEngine.Nodes.Sdk;
 using MxEngine.Plugins;
 using MxEngine.Plugins.ZImageControlNet;
@@ -96,6 +95,7 @@ public sealed class ZImageControlNetEndToEndTests
     }
 
     [Fact]
+    [Trait("Category", "Gpu")]
     public void ZImageControlNetUnion_RealWeights_ComputesFiniteControlHintsOnGpu()
     {
         string? cnPath = ResolveControlNetPath();
@@ -131,6 +131,7 @@ public sealed class ZImageControlNetEndToEndTests
     }
 
     [Fact]
+    [Trait("Category", "Gpu")]
     public void Flux1AeEncoderAndDecoder_RealWeights_RoundTripReconstructsImageWithHighPsnr()
     {
         // Audit D07: verify the real FLUX.1 AE encoder (ae.safetensors encoder.*) reconstructs
@@ -187,6 +188,7 @@ public sealed class ZImageControlNetEndToEndTests
     }
 
     [Fact]
+    [Trait("Category", "Gpu")]
     public void ZImageControlNetUnion_RealWeights_InjectsVaeEncodedControlHintsOnPureGpu_ChangingLatentOutput()
     {
         // Audit D07 regression test: prove ControlNet encodes control images with REAL FLUX.1 AE VAE
