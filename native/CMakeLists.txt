@@ -285,3 +285,10 @@ add_executable(mxengine_gemm_bench
   tests/gemm_bench.cpp
 )
 target_link_libraries(mxengine_gemm_bench PRIVATE mxengine_native)
+
+# Audit P1-1: Reproducible 17-case randomized quantized GEMM numerical accuracy gate
+add_executable(mxengine_quant_gemm_accuracy_test
+  tests/quant_gemm_accuracy_test.cpp
+)
+target_link_libraries(mxengine_quant_gemm_accuracy_test PRIVATE mxengine_native)
+add_test(NAME mxengine_quant_gemm_accuracy_test COMMAND mxengine_quant_gemm_accuracy_test)

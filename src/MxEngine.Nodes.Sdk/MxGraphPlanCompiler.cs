@@ -1,4 +1,5 @@
-﻿using System.Globalization;
+﻿using System.Collections.Concurrent;
+using System.Globalization;
 using System.Text.Json;
 
 namespace MxEngine.Nodes.Sdk;
@@ -1075,39 +1076,177 @@ public static class MxGraphPlanCompiler
         return expanded.StartsWith("w:", StringComparison.Ordinal) ? string.Empty : Canonical(expanded, aliasRoots);
     }
 
+    /// <summary>Purity classification of an MxGraph op, declared once in <see cref="OpIoModels"/> (Audit P0-2).</summary>
+    private enum MxOpPurity
+    {
+        /// <summary>Complete read/write set is modelled by the op's <see cref="MxOpIoModel"/>; dead instances are removable.</summary>
+        Pure,
+        /// <summary>Implicit or unmodelled side effects; every argument buffer is conservatively read-modify-write.</summary>
+        Opaque,
+    }
+
+    /// <summary>Declared buffer role for one argument key of a pure op.</summary>
+    private enum MxBufferRole
+    {
+        Read,
+        Write,
+    }
+
     /// <summary>
-    /// Returns <see langword="true"/> only for built-in ops whose complete buffer read/write set is
-    /// explicitly extracted by <see cref="ExtractOpIo"/> (so a dead instance is provably removable).
+    /// Declarative single source of truth for an op's purity and buffer role classification (Audit P0-2).
+    /// Both <see cref="IsPureOp"/> and <see cref="ExtractOpIo"/> derive from these models: only an op
+    /// explicitly registered as <see cref="MxOpPurity.Pure"/> with a complete argument role map can be
+    /// eliminated by DCE; any unlisted/opaque op stays a conservative side-effect root.
+    /// </summary>
+    private sealed record MxOpIoModel(
+        string Name,
+        MxOpPurity Purity,
+        IReadOnlySet<string> WriteArgs,
+        IReadOnlySet<string> AccumulateArgs)
+    {
+        public bool IsPure => Purity == MxOpPurity.Pure;
+
+        public MxBufferRole Classify(string argKey) =>
+            WriteArgs.Contains(argKey) ? MxBufferRole.Write : MxBufferRole.Read;
+    }
+
+    // Common write destination keys; per-op special roles are declared explicitly in BuildOpIoModels().
+    private static readonly string[] CommonWriteArgs = ["y", "dst", "out", "q_out", "k_out", "v_out"];
+    private static readonly IReadOnlySet<string> AccumulateCArgs = new HashSet<string>(["c"], StringComparer.Ordinal);
+    private static readonly IReadOnlySet<string> EmptyArgs = new HashSet<string>(StringComparer.Ordinal);
+
+    /// <summary>
+    /// Declarative purity + buffer-role registry for every built-in <see cref="EmitOpsCore"/> op
+    /// (Audit P0-2). Any operator not registered here (including future implicit-side-effect ops)
+    /// defaults to opaque read-modify-write and is preserved as a DCE root.
+    /// </summary>
+    private static readonly ConcurrentDictionary<string, MxOpIoModel> OpIoModels = BuildOpIoModels();
+
+    private static ConcurrentDictionary<string, MxOpIoModel> BuildOpIoModels()
+    {
+        var models = new ConcurrentDictionary<string, MxOpIoModel>(StringComparer.Ordinal);
+
+        // Every pure op except linear_combine_f32 treats "c" as a write destination.
+        MxOpIoModel Pure(string name, bool accumulateIntoC = false, params string[] extraWriteArgs)
+        {
+            var writes = new HashSet<string>(CommonWriteArgs, StringComparer.Ordinal) { "c" };
+            foreach (string extra in extraWriteArgs) writes.Add(extra);
+            return new MxOpIoModel(name, MxOpPurity.Pure, writes,
+                accumulateIntoC ? AccumulateCArgs : EmptyArgs);
+        }
+        void AddPure(string name, bool accumulateIntoC = false, params string[] extraWriteArgs) =>
+            models[name] = Pure(name, accumulateIntoC, extraWriteArgs);
+        void AddPureWithReadC(string name) => models[name] = new MxOpIoModel(
+            name, MxOpPurity.Pure, new HashSet<string>(CommonWriteArgs, StringComparer.Ordinal), EmptyArgs);
+        void AddOpaque(string name) => models[name] = new MxOpIoModel(name, MxOpPurity.Opaque, EmptyArgs, EmptyArgs);
+
+        // Stage-boundary GPU ops.
+        AddPure("scale_bf16");
+        AddPureWithReadC("linear_combine_f32");
+        AddPure("copy_d2d");
+        AddPure("zero_buffer");
+
+        // General N-D primitives, copies and casts.
+        AddPure("transpose_2d");
+        AddPure("broadcast_add_ch");
+        AddPure("cast_f32_to_bf16");
+        AddPure("cast");
+        AddPure("elem_binary_bc");
+        AddPure("copy");
+        AddPure("softmax");
+        AddPure("permute");
+        AddPure("slice");
+        AddPure("elem_binary_nd");
+
+        // Dense linear and normalization.
+        AddPure("gemm", accumulateIntoC: true);
+        AddPure("rmsnorm");
+        AddPure("layernorm");
+
+        // Activations, elementwise and tensor transforms.
+        AddPure("silu");
+        AddPure("gelu");
+        AddPure("tanh");
+        AddPure("sincos_embedding");
+        AddPure("quick_gelu");
+        AddPure("swiglu");
+        AddPure("geglu");
+        AddPure("add_bias");
+        AddPure("residual");
+        AddPure("residual_gate");
+        AddPure("concat_seq");
+        AddPure("copy_submatrix");
+        AddPure("split_qkv", extraWriteArgs: ["q", "k", "v"]);
+
+        // Embeddings, RoPE, attention and KV-cache.
+        AddPure("embed_bf16");
+        AddPure("embed_i8");
+        AddPure("rope");
+        AddPure("rope_interleaved");
+        AddPure("sdpa");
+        AddPure("sdpa_masked");
+        AddPure("gqa_sdpa");
+        AddPure("gqa_cache", extraWriteArgs: ["k_cache", "v_cache"]);
+        AddPure("logits_gemv");
+        AddPure("cross_attn");
+
+        // Convolutions, VAE and audio ops.
+        AddPure("groupnorm");
+        AddPure("conv2d");
+        AddPure("conv2d_s2");
+        AddPure("upsample2x");
+        AddPure("vae_attn");
+        AddPure("vae_res_shortcut");
+        AddPure("nchw_to_nhwc");
+        AddPure("nhwc_to_nchw");
+        AddPure("conv1d");
+        AddPure("conv3d_causal");
+        AddPure("snake");
+
+        // Quantization and LoRA.
+        AddPure("convrot_linear", extraWriteArgs: ["act_i8", "act_scale", "gemm_i32"]);
+        AddPure("dequant_q4km");
+        AddPure("dequant_gguf");
+        AddPure("dequant_fp8");
+        AddPure("fp8_gemm", accumulateIntoC: true);
+        AddPure("quant_fp8", extraWriteArgs: ["scale"]);
+        AddPure("fused_w8a16_fp8", accumulateIntoC: true);
+        AddPure("w4a16_gemm", accumulateIntoC: true);
+        AddPure("svdq_int4");
+        AddPure("dequant_i8");
+        AddPure("dequant_w4a8");
+        AddPure("lora_bypass", extraWriteArgs: ["mid"]);
+
+        // Native/PTX extensions: explicitly declared opaque; unlisted names default to the same treatment.
+        AddOpaque("custom_op");
+        AddOpaque("ptx_kernel");
+        return models;
+    }
+
+    /// <summary>
+    /// Marks <paramref name="opName"/> as opaque so DCE always keeps it as a side-effecting root.
+    /// Extensibility point for future implicit-side-effect operators; undeclared ops already default to opaque.
+    /// </summary>
+    internal static void RegisterOpaqueOp(string opName)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(opName);
+        string key = opName.Trim().ToLowerInvariant();
+        OpIoModels[key] = new MxOpIoModel(key, MxOpPurity.Opaque, EmptyArgs, EmptyArgs);
+    }
+
+    /// <summary>
+    /// Returns <see langword="true"/> only for built-in ops explicitly declared
+    /// <see cref="MxOpPurity.Pure"/> in <see cref="OpIoModels"/> (complete buffer read/write set).
     /// Opaque extensions (<c>custom_op</c>, <c>ptx_kernel</c>) and any future/unknown op name return
     /// <see langword="false"/> and are conservatively treated as DCE roots (Audit P0-2).
     /// </summary>
-    private static bool IsPureOp(string opLower) => opLower is
-        // Stage-boundary GPU ops.
-        "scale_bf16" or "linear_combine_f32" or "copy_d2d" or "zero_buffer" or
-        // General N-D primitives, copies and casts.
-        "transpose_2d" or "broadcast_add_ch" or "cast_f32_to_bf16" or "cast" or
-        "elem_binary_bc" or "copy" or "softmax" or "permute" or "slice" or "elem_binary_nd" or
-        // Dense linear and normalization.
-        "gemm" or "rmsnorm" or "layernorm" or
-        // Activations, elementwise and tensor transforms.
-        "silu" or "gelu" or "tanh" or "sincos_embedding" or "quick_gelu" or "swiglu" or
-        "geglu" or "add_bias" or "residual" or "residual_gate" or "concat_seq" or
-        "copy_submatrix" or "split_qkv" or
-        // Embeddings, RoPE, attention and KV-cache.
-        "embed_bf16" or "embed_i8" or "rope" or "rope_interleaved" or "sdpa" or
-        "sdpa_masked" or "gqa_sdpa" or "gqa_cache" or "logits_gemv" or "cross_attn" or
-        // Convolutions, VAE and audio ops.
-        "groupnorm" or "conv2d" or "conv2d_s2" or "upsample2x" or "vae_attn" or
-        "vae_res_shortcut" or "nchw_to_nhwc" or "nhwc_to_nchw" or "conv1d" or
-        "conv3d_causal" or "snake" or
-        // Quantization and LoRA.
-        "convrot_linear" or "dequant_q4km" or "dequant_gguf" or "dequant_fp8" or
-        "fp8_gemm" or "quant_fp8" or "fused_w8a16_fp8" or "w4a16_gemm" or "svdq_int4" or
-        "dequant_i8" or "dequant_w4a8" or "lora_bypass";
+    private static bool IsPureOp(string opLower) =>
+        OpIoModels.TryGetValue(opLower.Trim().ToLowerInvariant(), out MxOpIoModel? model) && model.IsPure;
 
     /// <summary>
-    /// Exact instruction-level read/write set for a flattened op, including in-place mutations,
-    /// scratch outputs (<c>convrot_linear</c>), KV-cache updates, and opaque custom/PTX buffer lists.
+    /// Exact instruction-level read/write set for a flattened op, derived from the <see cref="OpIoModels"/>
+    /// role declarations, including in-place mutations, scratch outputs (<c>convrot_linear</c>),
+    /// KV-cache updates, and opaque custom/PTX buffer lists.
     /// </summary>
     private static void ExtractOpIo(
         FlatOp flat,
@@ -1118,13 +1257,15 @@ public static class MxGraphPlanCompiler
         MxGraphOpDef op = flat.Op;
         if (op.Args is null) return;
         string opLower = op.Op.Trim().ToLowerInvariant();
+        bool hasModel = OpIoModels.TryGetValue(opLower, out MxOpIoModel? model);
+        bool isPure = hasModel && model!.IsPure;
 
         foreach (KeyValuePair<string, string> kv in op.Args)
         {
             if (string.IsNullOrWhiteSpace(kv.Value)) continue;
             string name = ArgName(flat, kv.Key, aliasRoots);
             if (name.Length == 0) continue;
-            if (!IsPureOp(opLower))
+            if (!isPure)
             {
                 // Opaque extensions and unknown ops have unmodelled buffer roles: conservatively
                 // treat every buffer as read-modify-write.
@@ -1132,28 +1273,20 @@ public static class MxGraphPlanCompiler
                 writes.Add(name);
                 continue;
             }
-            bool isWrite = kv.Key switch
-            {
-                "y" or "dst" or "out" or "q_out" or "k_out" or "v_out" => true,
-                "c" => opLower != "linear_combine_f32",
-                "scale" => opLower == "quant_fp8",
-                "q" or "k" or "v" => opLower == "split_qkv",
-                "k_cache" or "v_cache" => opLower == "gqa_cache",
-                "mid" => opLower == "lora_bypass",
-                "act_i8" or "act_scale" or "gemm_i32" => opLower == "convrot_linear",
-                _ => false,
-            };
-            if (isWrite) writes.Add(name);
+            if (model!.Classify(kv.Key) == MxBufferRole.Write) writes.Add(name);
             else reads.Add(name);
         }
 
         // Accumulating GEMMs (beta != 0) read their destination before overwriting it.
-        if (opLower is "gemm" or "fp8_gemm" or "fused_w8a16_fp8" or "w4a16_gemm" &&
+        if (isPure && model!.AccumulateArgs.Count > 0 &&
             op.Attrs is not null && op.Attrs.TryGetValue("beta", out JsonElement betaEl) &&
             betaEl.ValueKind == JsonValueKind.Number && betaEl.GetSingle() != 0f)
         {
-            string cName = ArgName(flat, "c", aliasRoots);
-            if (cName.Length > 0) reads.Add(cName);
+            foreach (string argKey in model.AccumulateArgs)
+            {
+                string accumulateName = ArgName(flat, argKey, aliasRoots);
+                if (accumulateName.Length > 0) reads.Add(accumulateName);
+            }
         }
     }
 
@@ -1319,9 +1452,9 @@ public static class MxGraphPlanCompiler
             throw new InvalidDataException($"MxGraph '{document.Name}' contains a data dependency cycle.");
         }
 
-        // DCE roots: any op writing an external boundary buffer, OR any op that is not provably pure.
-        // Only ops whose complete read/write set is explicitly extracted by ExtractOpIo may be
-        // eliminated; opaque extensions (custom_op/ptx_kernel) and future/unknown ops stay live.
+        // DCE roots: any op writing an external boundary buffer, OR any op not declared Pure in
+        // OpIoModels. Only ops whose complete read/write set is derived from their metadata entry
+        // may be eliminated; opaque extensions and any future/unknown op stay live by default.
         var predecessors = new List<int>[n];
         for (int i = 0; i < n; i++) predecessors[i] = [];
         for (int u = 0; u < n; u++)

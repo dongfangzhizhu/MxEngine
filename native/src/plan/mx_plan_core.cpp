@@ -39,6 +39,10 @@ MX_API mx_status mx_plan_compile(mx_plan plan, int32_t enable_cuda_graph) {
 
     mx_status st = mx::detail::map_cuda_error(cudaSetDevice(plan->ctx->device_index), "cudaSetDevice");
     if (st != MX_STATUS_OK) return st;
+    // Batch 14 (C-11 error attribution): discard any pending legacy CUDA error left by unrelated
+    // prior operations in the process so the eager warm-up / capture validation below only reports
+    // failures produced by this plan (a stale status otherwise surfaces as e.g. op 0 status 5).
+    (void)cudaGetLastError();
 
     bool has_gemm = false;
     uint64_t max_im2col_bytes = 0;
@@ -555,6 +559,10 @@ MX_API mx_status mx_plan_run(mx_plan plan) {
         mx::detail::set_last_error("plan is null or not compiled");
         return MX_ERR_INVALID_ARGUMENT;
     }
+    // Batch 14 (C-11 error attribution): clear any pre-existing legacy CUDA error before running this
+    // plan so eager op launchers (which check cudaGetLastError after each launch) attribute only their
+    // own launch status. Explicit stream/event syncs still report their own errors.
+    (void)cudaGetLastError();
     cudaStream_t stream = plan->ctx->compute_stream;
     // Unified whole-plan CUDA Graph fast path (1 single cudaGraphLaunch per forward pass!)
     if (plan->using_cuda_graph && plan->graph_exec != nullptr) {

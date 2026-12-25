@@ -1062,7 +1062,12 @@ __global__ void fused_w8a16_fp8_small_m_splitk_kernel(
     const int g = lane >> 2;
     const int t = (lane & 3) << 1;
 
-    for (int k_base = ks_id * BK; k_base < K; k_base += SPLIT_K * BK) {
+    // Uniform iteration count across all 4 K-slices: __syncthreads() below is CTA-wide, so
+    // divergent k_base bounds (when K % (SPLIT_K*BK) != 0) would race/deadlock the barrier.
+    // Out-of-range k_base tiles load zeros via the existing bounds checks and contribute no MMA.
+    const int k_tiles = (K + SPLIT_K * BK - 1) / (SPLIT_K * BK);
+    for (int tile = 0; tile < k_tiles; ++tile) {
+        const int k_base = (tile * SPLIT_K + ks_id) * BK;
         // Each 2-warp K-slice (64 threads) cooperatively loads sA[ks_id][16][32] & sB[ks_id][32][32]
         const int local_tid = tid & 63;
         {
@@ -1085,7 +1090,9 @@ __global__ void fused_w8a16_fp8_small_m_splitk_kernel(
             float sc = scalar_scale;
             if (B_scale && gn < N) {
                 if (scale_mode == 2) sc = B_scale[gn];
-                else if (scale_mode == 3) sc = B_scale[(gn >> 7) * k_blocks + (gk >> 7)];
+                // Empty tail K-slices (k_base >= K when K % 128 != 0) must not index past the
+                // blockwise scale grid: their loads below all fall out of (gk+e < K) and stay zero.
+                else if (scale_mode == 3 && gk < K) sc = B_scale[(gn >> 7) * k_blocks + (gk >> 7)];
             }
 #pragma unroll
             for (int e = 0; e < 8; ++e) {

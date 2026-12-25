@@ -117,6 +117,11 @@ public sealed class YuE2EndToEndTests
                 }
                 float[] ditOut = dit.Forward(inputTokens);
                 Assert.Equal(latentFrames * 64, ditOut.Length);
+                // Batch 14 (YuE2 inf专项): the old combined kernel-smoke test was removed when YuE2
+                // was quarantined to experimental/ (e3f016a). Assert finiteness right at the DiT
+                // output so any recurrence is attributed to the DiT rather than surfacing as
+                // inf downstream in the audio VAE decode.
+                Assert.All(ditOut, v => Assert.True(float.IsFinite(v), "YuE2 Music DiT produced non-finite output."));
                 for (int t = 0; t < latentFrames; t++)
                 {
                     for (int c = 0; c < 64; c++)

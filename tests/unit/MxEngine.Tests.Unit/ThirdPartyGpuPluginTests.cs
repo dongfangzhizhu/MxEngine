@@ -991,6 +991,13 @@ public sealed class ThirdPartyGpuPluginTests
             Assert.Equal(MxStatus.Ok, MxNativeMethods.ContextCreate(in ctxOpts, out MxContextHandle ctx));
             using (ctx)
             {
+                // Audit H05 & C-1: Z-Image / Qwen-Image 2.1 DiT handles are owned exclusively by official
+                // plugins; the built-in host path rejects them, so load the plugins via PluginHost.
+                string repoRoot = GpuTestSupport.FindRepoRoot()!;
+                using PluginHost pluginHost = PluginHost.LoadFromDirectories([
+                    Path.Combine(repoRoot, "plugins", "z-image"),
+                    Path.Combine(repoRoot, "plugins", "qwen-image"),
+                ]);
                 if (zPath is not null)
                 {
                     const int d = 3840, rank = 4;
@@ -1005,7 +1012,7 @@ public sealed class ThirdPartyGpuPluginTests
                         ["layers.0.attention.out.alpha"] = ([1], [4.0f]),
                     });
 
-                    using var host = new MossImageHostServices(ctx);
+                    using var host = new MossImageHostServices(ctx, pluginHost: pluginHost);
                     IModelHandle baseModel = host.LoadDiffusionModel(zPath);
                     IModelHandle loraModel = host.ApplyLora(baseModel, zLoraPath, strength: 1.5f);
 
@@ -1040,7 +1047,7 @@ public sealed class ThirdPartyGpuPluginTests
                         ["transformer_blocks.0.attn.to_out.0.alpha"] = ([1], [4.0f]),
                     });
 
-                    using var host = new MossImageHostServices(ctx);
+                    using var host = new MossImageHostServices(ctx, pluginHost: pluginHost);
                     IModelHandle baseModel = host.LoadDiffusionModel(qPath);
                     IModelHandle loraModel = host.ApplyLora(baseModel, qLoraPath, strength: 1.5f);
 

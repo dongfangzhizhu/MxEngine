@@ -133,7 +133,13 @@ public sealed class AllWorkflowsIntegrationTests
         try
         {
             using MxContextHandle ctx = CreateContext();
-            using var host = new MossImageHostServices(ctx);
+            // Audit H05 & C-1: Z-Image / Nunchaku SVDQ DiT is owned exclusively by official plugins;
+            // the built-in host path rejects it, so load plugins/z-image-nunchaku via PluginHost.
+            string repoRoot = GpuTestSupport.FindRepoRoot()!;
+            using PluginHost pluginHost = PluginHost.LoadFromDirectories([
+                Path.Combine(repoRoot, "plugins", "z-image-nunchaku"),
+            ]);
+            using var host = new MossImageHostServices(ctx, pluginHost: pluginHost);
             var services = new Dictionary<Type, object>
             {
                 [typeof(IModelAssetLoader)] = host,
