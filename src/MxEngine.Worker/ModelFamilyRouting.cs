@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text;
 using MxEngine.Formats;
+using MxEngine.Models.Abstractions;
 
 namespace MxEngine.Worker;
 
@@ -97,6 +98,25 @@ public static class ModelFamilyCapabilities
     /// <summary>Gets the stable family identifier for a family.</summary>
     public static string GetFamilyId(ModelFamilyKind kind) =>
         All.TryGetValue(kind, out ModelFamilyCapability? cap) ? cap.FamilyId : "unknown";
+
+    /// <summary>Gets the routing kind declaring <paramref name="architectureId"/>, or <see cref="ModelFamilyKind.Unknown"/> when none does.</summary>
+    public static ModelFamilyKind FindByArchitectureId(string? architectureId)
+    {
+        if (string.IsNullOrWhiteSpace(architectureId))
+        {
+            return ModelFamilyKind.Unknown;
+        }
+
+        foreach ((ModelFamilyKind kind, ModelFamilyCapability capability) in All)
+        {
+            if (string.Equals(capability.ArchitectureId, architectureId, StringComparison.Ordinal))
+            {
+                return kind;
+            }
+        }
+
+        return ModelFamilyKind.Unknown;
+    }
 }
 
 /// <summary>
@@ -119,7 +139,7 @@ public static class ModelFamilyDetector
         try
         {
             SafeTensorsHeader header = SafeTensorsReader.ReadHeader(filePath);
-            return DetectFromTensorNames(header.Tensors.Keys, fileName);
+            return DetectFromTensorNames(header.Tensors.Keys, fileName, header.Metadata);
         }
         catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException)
         {
@@ -129,11 +149,25 @@ public static class ModelFamilyDetector
         }
     }
 
-    /// <summary>Classifies a diffusion checkpoint from its tensor names and optional filename.</summary>
-    public static ModelFamilyKind DetectFromTensorNames(IEnumerable<string> tensorNames, string? fileName = null)
+    /// <summary>Classifies a diffusion checkpoint from its tensor names, optional filename and optional header metadata.</summary>
+    public static ModelFamilyKind DetectFromTensorNames(
+        IEnumerable<string> tensorNames,
+        string? fileName = null,
+        IReadOnlyDictionary<string, string>? metadata = null)
     {
         ArgumentNullException.ThrowIfNull(tensorNames);
         HashSet<string> keys = tensorNames as HashSet<string> ?? new HashSet<string>(tensorNames, StringComparer.Ordinal);
+
+        // AGENTS.md A-38: the host IModelFamilyCatalog has first say (strict sentinel schema or explicit architecture_id metadata).
+        IModelFamily? inferredFamily = ModelFamilyHostCatalog.TryInferFamily(keys, metadata);
+        if (inferredFamily is not null)
+        {
+            ModelFamilyKind catalogKind = ModelFamilyHostCatalog.ToModelFamilyKind(inferredFamily.ArchitectureId);
+            if (catalogKind != ModelFamilyKind.Unknown)
+            {
+                return catalogKind;
+            }
+        }
 
         // MOSS-Image sentinel keys (see MossImageModelFamily.RequiredSentinelKeys)
         if (keys.Contains("video_embedder.bias") ||

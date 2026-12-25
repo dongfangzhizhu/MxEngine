@@ -1076,6 +1076,36 @@ public static class MxGraphPlanCompiler
     }
 
     /// <summary>
+    /// Returns <see langword="true"/> only for built-in ops whose complete buffer read/write set is
+    /// explicitly extracted by <see cref="ExtractOpIo"/> (so a dead instance is provably removable).
+    /// Opaque extensions (<c>custom_op</c>, <c>ptx_kernel</c>) and any future/unknown op name return
+    /// <see langword="false"/> and are conservatively treated as DCE roots (Audit P0-2).
+    /// </summary>
+    private static bool IsPureOp(string opLower) => opLower is
+        // Stage-boundary GPU ops.
+        "scale_bf16" or "linear_combine_f32" or "copy_d2d" or "zero_buffer" or
+        // General N-D primitives, copies and casts.
+        "transpose_2d" or "broadcast_add_ch" or "cast_f32_to_bf16" or "cast" or
+        "elem_binary_bc" or "copy" or "softmax" or "permute" or "slice" or "elem_binary_nd" or
+        // Dense linear and normalization.
+        "gemm" or "rmsnorm" or "layernorm" or
+        // Activations, elementwise and tensor transforms.
+        "silu" or "gelu" or "tanh" or "sincos_embedding" or "quick_gelu" or "swiglu" or
+        "geglu" or "add_bias" or "residual" or "residual_gate" or "concat_seq" or
+        "copy_submatrix" or "split_qkv" or
+        // Embeddings, RoPE, attention and KV-cache.
+        "embed_bf16" or "embed_i8" or "rope" or "rope_interleaved" or "sdpa" or
+        "sdpa_masked" or "gqa_sdpa" or "gqa_cache" or "logits_gemv" or "cross_attn" or
+        // Convolutions, VAE and audio ops.
+        "groupnorm" or "conv2d" or "conv2d_s2" or "upsample2x" or "vae_attn" or
+        "vae_res_shortcut" or "nchw_to_nhwc" or "nhwc_to_nchw" or "conv1d" or
+        "conv3d_causal" or "snake" or
+        // Quantization and LoRA.
+        "convrot_linear" or "dequant_q4km" or "dequant_gguf" or "dequant_fp8" or
+        "fp8_gemm" or "quant_fp8" or "fused_w8a16_fp8" or "w4a16_gemm" or "svdq_int4" or
+        "dequant_i8" or "dequant_w4a8" or "lora_bypass";
+
+    /// <summary>
     /// Exact instruction-level read/write set for a flattened op, including in-place mutations,
     /// scratch outputs (<c>convrot_linear</c>), KV-cache updates, and opaque custom/PTX buffer lists.
     /// </summary>
@@ -1094,9 +1124,10 @@ public static class MxGraphPlanCompiler
             if (string.IsNullOrWhiteSpace(kv.Value)) continue;
             string name = ArgName(flat, kv.Key, aliasRoots);
             if (name.Length == 0) continue;
-            if (opLower is "custom_op" or "ptx_kernel")
+            if (!IsPureOp(opLower))
             {
-                // Custom/PTX kernels have opaque buffer roles: conservatively treat every buffer as RMW.
+                // Opaque extensions and unknown ops have unmodelled buffer roles: conservatively
+                // treat every buffer as read-modify-write.
                 reads.Add(name);
                 writes.Add(name);
                 continue;
@@ -1288,7 +1319,9 @@ public static class MxGraphPlanCompiler
             throw new InvalidDataException($"MxGraph '{document.Name}' contains a data dependency cycle.");
         }
 
-        // DCE roots: any op writing an external boundary buffer or carrying opaque side effects.
+        // DCE roots: any op writing an external boundary buffer, OR any op that is not provably pure.
+        // Only ops whose complete read/write set is explicitly extracted by ExtractOpIo may be
+        // eliminated; opaque extensions (custom_op/ptx_kernel) and future/unknown ops stay live.
         var predecessors = new List<int>[n];
         for (int i = 0; i < n; i++) predecessors[i] = [];
         for (int u = 0; u < n; u++)
@@ -1300,10 +1333,9 @@ public static class MxGraphPlanCompiler
         var work = new Queue<int>();
         for (int i = 0; i < n; i++)
         {
-            bool sideEffect = flatOps[i].Op.Op.Trim().Equals("custom_op", StringComparison.OrdinalIgnoreCase) ||
-                              flatOps[i].Op.Op.Trim().Equals("ptx_kernel", StringComparison.OrdinalIgnoreCase);
+            string opLower = flatOps[i].Op.Op.Trim().ToLowerInvariant();
             bool writesExternal = opWrites[i].Any(w => external.Contains(w) || external.Contains(Canonical(w, aliasRoots)));
-            if (sideEffect || writesExternal)
+            if (!IsPureOp(opLower) || writesExternal)
             {
                 neededOps[i] = true;
                 work.Enqueue(i);

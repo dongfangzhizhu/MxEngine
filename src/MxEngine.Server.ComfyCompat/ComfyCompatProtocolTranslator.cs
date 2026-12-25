@@ -143,12 +143,14 @@ public static class ComfyCompatProtocolTranslator
             {
                 foreach (KeyValuePair<string, JsonNode?> inp in inpObj)
                 {
-                    if (inp.Value is JsonArray linkArr && linkArr.Count == 2 && linkArr[0] is not null && linkArr[1] is not null)
+                    if (inp.Value is JsonArray linkArr)
                     {
+                        string fromNode = ReadLinkNodeId(nodeId, inp.Key, linkArr);
+                        int fromPortIndex = ReadLinkPortIndex(nodeId, inp.Key, linkArr);
                         links.Add(new JsonObject
                         {
-                            ["from_node"] = linkArr[0]!.ToString(),
-                            ["from_port_index"] = linkArr[1]!.GetValue<int>(),
+                            ["from_node"] = fromNode,
+                            ["from_port_index"] = fromPortIndex,
                             ["to_node"] = nodeId,
                             ["to_port"] = inp.Key,
                         });
@@ -246,6 +248,41 @@ public static class ComfyCompatProtocolTranslator
             ["edges"] = edges,
             ["topological_order_validated"] = true,
         };
+    }
+
+    private static string ReadLinkNodeId(string nodeId, string inputName, JsonArray linkArr)
+    {
+        if (linkArr.Count != 2)
+        {
+            throw new InvalidDataException(
+                $"Comfy prompt node '{nodeId}' input '{inputName}' has malformed link array: expected 2 elements [nodeId, portIndex], got {linkArr.Count}.");
+        }
+        if (linkArr[0] is not JsonValue sourceValue || !sourceValue.TryGetValue<string>(out string? fromNode))
+        {
+            throw new InvalidDataException(
+                $"Comfy prompt node '{nodeId}' input '{inputName}' has malformed link source node id: expected non-empty string, got '{linkArr[0]?.ToJsonString() ?? "null"}'.");
+        }
+        if (string.IsNullOrWhiteSpace(fromNode))
+        {
+            throw new InvalidDataException(
+                $"Comfy prompt node '{nodeId}' input '{inputName}' has malformed link source node id: expected non-empty string, got '{linkArr[0]?.ToJsonString() ?? "null"}'.");
+        }
+        return fromNode;
+    }
+
+    private static int ReadLinkPortIndex(string nodeId, string inputName, JsonArray linkArr)
+    {
+        if (linkArr.Count != 2)
+        {
+            throw new InvalidDataException(
+                $"Comfy prompt node '{nodeId}' input '{inputName}' has malformed link array: expected 2 elements [nodeId, portIndex], got {linkArr.Count}.");
+        }
+        if (linkArr[1] is not JsonValue portValue || !portValue.TryGetValue<int>(out int fromPort))
+        {
+            throw new InvalidDataException(
+                $"Comfy prompt node '{nodeId}' input '{inputName}' has malformed link port index: expected integer, got '{linkArr[1]?.ToJsonString() ?? "null"}'.");
+        }
+        return fromPort;
     }
 
     private static void ValidatePortTypes(

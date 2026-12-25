@@ -76,6 +76,45 @@ public sealed class AuditP0GraphCompilerTests
     }
 
     [Fact]
+    public void Pass1Dce_KeepsOpaqueCustomOpRoot_EliminatesOnlyDeadPureOp()
+    {
+        using var gpu = new AuditF6f11c9GatesTests.StrictCountingMockGpuComputeService(deviceCount: 1);
+
+        const string json = """
+        {
+          "schema_version": 1,
+          "name": "dce_conservative_opaque_roots",
+          "buffers": [
+            { "name": "x",          "dtype": "f32", "shape": ["128"] },
+            { "name": "y",          "dtype": "f32", "shape": ["128"] },
+            { "name": "dead",       "dtype": "f32", "shape": ["128"] },
+            { "name": "opaque_in",  "dtype": "f32", "shape": ["128"] },
+            { "name": "opaque_out", "dtype": "f32", "shape": ["128"] }
+          ],
+          "inputs": ["x"],
+          "outputs": ["y"],
+          "ops": [
+            { "op": "copy", "args": { "src": "x", "dst": "y" }, "attrs": { "count": 128, "dtype": "f32" } },
+            { "op": "silu", "args": { "x": "x", "y": "dead" }, "attrs": { "count": 128, "dtype": "f32" } },
+            { "op": "custom_op", "args": { "buf0": "opaque_in", "buf1": "opaque_out" }, "attrs": { "op_name": "opaque_kernel" } }
+          ]
+        }
+        """;
+
+        using IGpuCompiledMxGraph compiled = MxGraphPlanCompiler.Compile(
+            gpu, MxGraphDocument.Parse(json), enableCudaGraph: false);
+
+        // The dead pure 'silu' into the private 'dead' buffer is eliminated; the opaque 'custom_op'
+        // touches only private buffers and has no reader, yet must be conservatively kept as a DCE root.
+        Assert.Equal(1, compiled.EliminatedDeadOpsCount);
+        // Plan dispatches exactly the live 'copy' and the 'custom_op' (2 ops).
+        Assert.Equal(2, compiled.Plan.OpCount);
+        Assert.NotNull(compiled.GetBuffer("y"));
+        Assert.Throws<InvalidOperationException>(() => compiled.GetBuffer("dead"));
+        Assert.Throws<InvalidOperationException>(() => compiled.GetBuffer("opaque_out"));
+    }
+
+    [Fact]
     public void RealGraph_ExplicitExternalVisibility_PinsBufferAndPreventsArenaReuse()
     {
         using var gpu = new AuditF6f11c9GatesTests.StrictCountingMockGpuComputeService(deviceCount: 1);

@@ -135,7 +135,7 @@ public static class BuiltInModelFamilies
                 cap.ArchitectureId,
                 cap.EndToEndWorkflowExecutable,
                 cap.StatusNote,
-                probe => ModelFamilyDetector.DetectFromTensorNames(probe.TensorNames, probe.FileName) == captured,
+                probe => ModelFamilyDetector.DetectFromTensorNames(probe.TensorNames, probe.FileName, probe.Metadata) == captured,
                 context => RequireHost(host).CreateDiffusionHandle(captured, context)));
         }
 

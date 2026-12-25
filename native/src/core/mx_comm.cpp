@@ -55,6 +55,15 @@ const NcclRuntime& get_nccl_runtime() noexcept {
     return rt;
 }
 
+// P0-3: Record a comm-owned auxiliary stream against the buffer's owning context storage so the async
+// memory pool waits for in-flight comm work before recycling the allocation at mx_buf_free time.
+// stream_device is the device that owns `stream` (comm streams live on a single rank's device; buffers
+// read/written across P2P may be owned by a context on a different device).
+void record_comm_stream_on_buf(mx_buf buf, cudaStream_t stream, int32_t stream_device) noexcept {
+    if (buf == nullptr || buf->owner == nullptr || buf->storage == nullptr) return;
+    (void)mx::detail::record_stream_on_storage(buf->owner, buf->storage, stream, stream_device);
+}
+
 } // namespace
 
 struct mx_comm_t {
@@ -188,6 +197,10 @@ MX_API mx_status mx_comm_copy_peer_async(
     if (bytes > dst_buf->size_bytes || bytes > src_buf->size_bytes) return MX_ERR_INVALID_ARGUMENT;
     const int32_t dst_dev = comm->device_indices[dst_rank];
     const int32_t src_dev = comm->device_indices[src_rank];
+    // P0-3: comm->streams[dst_rank] is a distinct stream from every ctx->compute_stream; record it on
+    // both buffers (dst is written, src is read by the peer copy) before enqueuing the async copy.
+    record_comm_stream_on_buf(dst_buf, comm->streams[dst_rank], dst_dev);
+    record_comm_stream_on_buf(src_buf, comm->streams[dst_rank], dst_dev);
     cudaError_t err = cudaMemcpyPeerAsync(
         dst_buf->ptr, dst_dev,
         src_buf->ptr, src_dev,
@@ -218,6 +231,7 @@ MX_API mx_status mx_comm_all_reduce_f32(
         if (nccl.group_start() != kNcclSuccess) return MX_ERR_CUDA_RECOVERABLE;
         for (int32_t r = 0; r < num_ranks; ++r) {
             cudaSetDevice(comm->device_indices[r]);
+            record_comm_stream_on_buf(rank_bufs[r], comm->streams[r], comm->device_indices[r]);
             if (nccl.all_reduce(
                     rank_bufs[r]->ptr, rank_bufs[r]->ptr,
                     static_cast<size_t>(count), kNcclFloat32, kNcclSum,
@@ -240,6 +254,12 @@ MX_API mx_status mx_comm_all_reduce_f32(
     const int32_t root_dev = comm->device_indices[0];
     mx_status st = mx::detail::map_cuda_error(cudaSetDevice(root_dev), "cudaSetDevice(root)");
     if (st != MX_STATUS_OK) return st;
+
+    // P0-3: all reduce/broadcast peer copies and the add kernel run on comm->streams[0] (root device),
+    // which is a distinct stream from the buffers' owner compute streams: record it on every rank buffer.
+    for (int32_t r = 0; r < num_ranks; ++r) {
+        record_comm_stream_on_buf(rank_bufs[r], comm->streams[0], root_dev);
+    }
 
     float* tmp_peer = nullptr;
     st = mx::detail::map_cuda_error(cudaMalloc(&tmp_peer, static_cast<size_t>(bytes)), "cudaMalloc(p2p_tmp)");

@@ -22,10 +22,20 @@ mx_status map_cuda_error(cudaError_t err, const char* context) noexcept;
 mx_status map_cublas_error(cublasStatus_t err, const char* context) noexcept;
 
 // P0-3: PyTorch-style record_stream() tracking for stream-ordered pooled allocations.
-mx_status record_stream_on_storage(mx_ctx_t* ctx, mx_storage_t* storage, cudaStream_t stream) noexcept;
+// stream_device_index is the CUDA device that owns `stream` (defaults to ctx->device_index when < 0).
+// Multi-GPU comm streams may live on a different device than the buffer's owner context; tracking the
+// device lets sync_recorded_streams() drain foreign streams without mixing device-bound CUDA events.
+mx_status record_stream_on_storage(mx_ctx_t* ctx, mx_storage_t* storage, cudaStream_t stream,
+                                   int32_t stream_device_index = -1) noexcept;
 mx_status sync_recorded_streams(mx_ctx_t* ctx, mx_storage_t* storage) noexcept;
 
 } // namespace mx::detail
+
+// P0-3: An auxiliary stream (plus the device it belongs to) recorded against a storage.
+struct mx_recorded_stream_t {
+    int32_t device_index = 0;
+    cudaStream_t stream = nullptr;
+};
 
 // P0-3: Intrusive atomic-refcounted backing storage shared by a base mx_buf_t and all mx_buf_slice views.
 // Guarantees zero GPU Use-After-Free even if a parent buffer is freed before its child slices.
@@ -38,7 +48,7 @@ struct mx_storage_t {
     bool is_ipc_import = false;
     std::atomic<uint32_t> refcount{1};
     // Auxiliary streams (other than compute_stream) that have touched this storage since last release.
-    std::vector<cudaStream_t> recorded_streams; // guarded by owner->alloc_mutex
+    std::vector<mx_recorded_stream_t> recorded_streams; // guarded by owner->alloc_mutex
 };
 
 struct mx_buf_t {

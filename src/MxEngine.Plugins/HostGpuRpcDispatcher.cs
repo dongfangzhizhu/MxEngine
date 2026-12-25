@@ -568,7 +568,7 @@ internal sealed class HostGpuRpcDispatcher : IDisposable
                 {
                     string kind = req["kind"]?.GetValue<string>() ?? string.Empty;
                     string id = req["id"]?.GetValue<string>() ?? string.Empty;
-                    DisposeResource(kind, id);
+                    DisposeResource(kind, id, gpu.DeviceIndex);
                     break;
                 }
                 default:
@@ -645,7 +645,13 @@ internal sealed class HostGpuRpcDispatcher : IDisposable
             case "conv1d": pb.AddConv1d(Buf(o, "x"), Buf(o, "w"), OptBuf(o, "b"), Buf(o, "y"), o["ci"]!.GetValue<int>(), o["co"]!.GetValue<int>(), o["len"]!.GetValue<int>(), o["ks"]!.GetValue<int>(), o["st"]!.GetValue<int>(), o["pad"]!.GetValue<int>(), o["dil"]!.GetValue<int>(), o["gelu"]!.GetValue<bool>(), (GpuDType)o["dt"]!.GetValue<int>(), seg); break;
             case "conv3d_causal": pb.AddConv3dCausal(Buf(o, "x"), Buf(o, "w"), OptBuf(o, "b"), Buf(o, "y"), o["ci"]!.GetValue<int>(), o["co"]!.GetValue<int>(), o["t"]!.GetValue<int>(), o["h"]!.GetValue<int>(), o["w_dim"]!.GetValue<int>(), o["kt"]!.GetValue<int>(), o["kh"]!.GetValue<int>(), o["kw"]!.GetValue<int>(), o["ph"]!.GetValue<int>(), o["pw"]!.GetValue<int>(), seg); break;
             case "snake": pb.AddSnake(Buf(o, "x"), Buf(o, "a"), Buf(o, "y"), o["c"]!.GetValue<int>(), o["len"]!.GetValue<int>(), seg); break;
-            case "convrot_linear": pb.AddConvRotLinear(_stores[o["st"]!.GetValue<string>()], o["pfx"]!.GetValue<string>(), Buf(o, "x"), Buf(o, "y"), Buf(o, "ai8"), Buf(o, "asc"), Buf(o, "g32"), o["rows"]!.GetValue<int>(), o["idim"]!.GetValue<int>(), o["odim"]!.GetValue<int>(), seg, o["bias"]!.GetValue<bool>()); break;
+            case "convrot_linear":
+            {
+                string storeId = o["st"]!.GetValue<string>();
+                EnsureStoreDevice(storeId, expectedDevice);
+                pb.AddConvRotLinear(_stores[storeId], o["pfx"]!.GetValue<string>(), Buf(o, "x"), Buf(o, "y"), Buf(o, "ai8"), Buf(o, "asc"), Buf(o, "g32"), o["rows"]!.GetValue<int>(), o["idim"]!.GetValue<int>(), o["odim"]!.GetValue<int>(), seg, o["bias"]!.GetValue<bool>());
+                break;
+            }
             case "dequant_q4km": pb.AddDequantQ4KM(Buf(o, "src"), Buf(o, "y"), o["nb"]!.GetValue<long>(), seg); break;
             case "dequant_gguf": pb.AddDequantGguf(Buf(o, "src"), Buf(o, "y"), o["nb"]!.GetValue<long>(), (GgufQuantType)o["qt"]!.GetValue<int>(), seg); break;
             case "dequant_fp8": pb.AddDequantFp8(Buf(o, "src"), OptBuf(o, "sc"), Buf(o, "y"), o["rows"]!.GetValue<int>(), o["cols"]!.GetValue<int>(), (GpuDType)o["dt"]!.GetValue<int>(), o["sm"]!.GetValue<int>(), seg); break;
@@ -656,7 +662,13 @@ internal sealed class HostGpuRpcDispatcher : IDisposable
             case "svdq_int4": pb.AddSvdqInt4DequantBf16(Buf(o, "qw"), Buf(o, "sc"), OptBuf(o, "sm"), Buf(o, "y"), o["rows"]!.GetValue<int>(), o["cols"]!.GetValue<int>(), o["gs"]!.GetValue<int>(), seg); break;
             case "dequant_i8": pb.AddDequantI8(Buf(o, "w"), Buf(o, "sc"), Buf(o, "y"), o["rows"]!.GetValue<int>(), o["cols"]!.GetValue<int>(), (GpuDType)o["dt"]!.GetValue<int>(), seg); break;
             case "dequant_w4a8": pb.AddDequantW4A8(Buf(o, "w"), Buf(o, "cb"), Buf(o, "sc"), Buf(o, "sr"), Buf(o, "y"), o["rows"]!.GetValue<int>(), o["cols"]!.GetValue<int>(), (GpuDType)o["dt"]!.GetValue<int>(), seg); break;
-            case "lora_bypass": pb.AddLoraLinearBypass(_patches[o["p"]!.GetValue<string>()], o["key"]!.GetValue<string>(), Buf(o, "x"), Buf(o, "y"), Buf(o, "mid"), o["rows"]!.GetValue<int>(), seg); break;
+            case "lora_bypass":
+            {
+                string patchId = o["p"]!.GetValue<string>();
+                EnsurePatchDevice(patchId, expectedDevice);
+                pb.AddLoraLinearBypass(_patches[patchId], o["key"]!.GetValue<string>(), Buf(o, "x"), Buf(o, "y"), Buf(o, "mid"), o["rows"]!.GetValue<int>(), seg);
+                break;
+            }
             case "transpose_2d": pb.AddTranspose2d(Buf(o, "x"), Buf(o, "y"), o["rows"]!.GetValue<int>(), o["cols"]!.GetValue<int>(), (GpuDType)o["dt"]!.GetValue<int>(), o["odt"] is not null ? (GpuDType)o["odt"]!.GetValue<int>() : null, seg); break;
             case "broadcast_add_ch": pb.AddBroadcastAddCh(Buf(o, "x"), Buf(o, "bias"), Buf(o, "y"), o["ch"]!.GetValue<int>(), o["hw"]!.GetValue<int>(), (GpuDType)o["dt"]!.GetValue<int>(), seg); break;
             case "cast": pb.AddCast(Buf(o, "src"), Buf(o, "dst"), o["n"]!.GetValue<long>(), (GpuDType)o["in_dt"]!.GetValue<int>(), (GpuDType)o["out_dt"]!.GetValue<int>(), seg); break;
@@ -709,11 +721,42 @@ internal sealed class HostGpuRpcDispatcher : IDisposable
         }
     }
 
-    private void DisposeResource(string kind, string id)
+    private void EnsureStoreDevice(string id, int expectedPhysicalDevice)
+    {
+        if (_storeDevices.TryGetValue(id, out int ownerDev) && ownerDev != expectedPhysicalDevice)
+        {
+            throw new UnauthorizedAccessException(
+                $"[{_pluginId}] PermissionDenied: weight store '{id}' belongs to physical GPU {ownerDev}, " +
+                $"but the current RPC targets physical GPU {expectedPhysicalDevice}.");
+        }
+    }
+
+    private void EnsurePatchDevice(string id, int expectedPhysicalDevice)
+    {
+        if (_patchDevices.TryGetValue(id, out int ownerDev) && ownerDev != expectedPhysicalDevice)
+        {
+            throw new UnauthorizedAccessException(
+                $"[{_pluginId}] PermissionDenied: LoRA patch '{id}' belongs to physical GPU {ownerDev}, " +
+                $"but the current RPC targets physical GPU {expectedPhysicalDevice}.");
+        }
+    }
+
+    private void EnsureDisposeDevice(Dictionary<string, int> devices, string kind, string id, int expectedPhysicalDevice)
+    {
+        if (devices.TryGetValue(id, out int ownerDev) && ownerDev != expectedPhysicalDevice)
+        {
+            throw new UnauthorizedAccessException(
+                $"[{_pluginId}] PermissionDenied: resource kind '{kind}' id '{id}' belongs to physical GPU {ownerDev}, " +
+                $"but the current RPC targets physical GPU {expectedPhysicalDevice}.");
+        }
+    }
+
+    private void DisposeResource(string kind, string id, int expectedPhysicalDevice)
     {
         switch (kind)
         {
             case "buf":
+                EnsureDisposeDevice(_bufferDevices, kind, id, expectedPhysicalDevice);
                 if (_buffers.Remove(id, out IGpuBuffer? b) && _ownedBufferSizes.Remove(id, out ulong sz))
                 {
                     int dev = _bufferDevices.Remove(id, out int d) ? d : _hostGpu.DeviceIndex;
@@ -722,6 +765,7 @@ internal sealed class HostGpuRpcDispatcher : IDisposable
                 }
                 break;
             case "plan":
+                EnsureDisposeDevice(_planDevices, kind, id, expectedPhysicalDevice);
                 if (_plans.Remove(id, out IGpuPlan? p))
                 {
                     _planDevices.Remove(id);
@@ -729,6 +773,7 @@ internal sealed class HostGpuRpcDispatcher : IDisposable
                 }
                 break;
             case "store":
+                EnsureDisposeDevice(_storeDevices, kind, id, expectedPhysicalDevice);
                 if (_stores.Remove(id, out IGpuWeightStore? s))
                 {
                     int dev = _storeDevices.Remove(id, out int d) ? d : _hostGpu.DeviceIndex;
@@ -737,6 +782,7 @@ internal sealed class HostGpuRpcDispatcher : IDisposable
                 }
                 break;
             case "patch":
+                EnsureDisposeDevice(_patchDevices, kind, id, expectedPhysicalDevice);
                 if (_patches.Remove(id, out IGpuWeightPatch? lp))
                 {
                     int dev = _patchDevices.Remove(id, out int d) ? d : _hostGpu.DeviceIndex;
@@ -745,9 +791,11 @@ internal sealed class HostGpuRpcDispatcher : IDisposable
                 }
                 break;
             case "tok":
+                // Tokenizers are CPU-only resources with no GPU device ownership.
                 if (_tokenizers.Remove(id, out ITokenizerService? tk) && tk is IDisposable td) td.Dispose();
                 break;
             case "ev":
+                EnsureDisposeDevice(_eventDevices, kind, id, expectedPhysicalDevice);
                 if (_events.Remove(id, out IGpuEvent? ev))
                 {
                     _eventDevices.Remove(id);

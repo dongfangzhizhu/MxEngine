@@ -50,7 +50,9 @@ public sealed class RemoteHostGpuComputeService : IGpuComputeService
         if (string.IsNullOrEmpty(id)) return;
         try
         {
-            _ = _rpc(new JsonObject { ["op"] = "dispose", ["kind"] = kind, ["id"] = id });
+            var req = new JsonObject { ["op"] = "dispose", ["kind"] = kind, ["id"] = id };
+            if (_deviceIndex != 0) req["device_index"] = _deviceIndex;
+            _ = _rpc(req);
         }
         catch
         {

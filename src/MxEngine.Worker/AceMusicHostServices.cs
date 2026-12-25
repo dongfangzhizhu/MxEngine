@@ -1,4 +1,5 @@
 using MxEngine.Interop;
+using MxEngine.Models.Abstractions;
 using MxEngine.Models.AceMusic;
 using MxEngine.Nodes.Sdk;
 using MxEngine.Runtime;
@@ -95,6 +96,8 @@ public sealed class AceMusicHostService : IMusicPlanLlmService, IMusicConditioni
             throw new InvalidOperationException(
                 $"ACE-Music sampler requires an ACE-Music diffusion model handle (got {model.GetType().Name}).");
         }
+        // AGENTS.md A-38: mark the A-38 runtime state machine as Executing for the duration of the sampling loop.
+        using IDisposable executionScope = dit.BeginExecutionScope();
         // Audit G07: support multi-sampler (ab3, euler, heun, dpmpp_2m), multi-scheduler (simple, normal, sgm_uniform, beta),
         // partial denoise (0 < denoise <= 1.0), and arbitrary batch_size >= 1 instead of hardcoding single options!
         string normSampler = string.IsNullOrWhiteSpace(samplerName) ? "ab3" : samplerName.Trim().ToLowerInvariant();
@@ -405,16 +408,36 @@ public sealed class AceMusicHostService : IMusicPlanLlmService, IMusicConditioni
         private readonly MxContextHandle _ctx;
         private readonly ResidentWeightStore _weights;
         private readonly BoundedLruCache<(int Frames, int PromptLen, int LyricLen), AceDiTPlan> _plans = new(capacity: 2);
+        private readonly ModelStateMachine _state;
         private bool _disposed;
 
         public AceMusicDiTHandle(MxContextHandle ctx, string filePath)
         {
             _ctx = ctx;
-            _weights = ResidentWeightStore.LoadFromSafeTensors(ctx, filePath, tensorFilter: AceDiTPlan.WeightFilter);
+            _state = ModelFamilyHostCatalog.CreateRuntimeState(ModelFamilyHostCatalog.AceMusicArchitectureId);
+            _state.Transition(ModelRuntimeState.Loading);
+            try
+            {
+                _weights = ResidentWeightStore.LoadFromSafeTensors(ctx, filePath, tensorFilter: AceDiTPlan.WeightFilter);
+                _state.Transition(ModelRuntimeState.Ready);
+            }
+            catch (Exception ex)
+            {
+                if (_state.State == ModelRuntimeState.Loading)
+                {
+                    _state.Fault(string.IsNullOrWhiteSpace(ex.Message) ? ex.GetType().Name : ex.Message);
+                }
+
+                _state.Dispose();
+                throw;
+            }
         }
 
-        public string ArchitectureId => "ace_music_v1_flash";
+        public string ArchitectureId => _state.ArchitectureId;
+        public ModelRuntimeState RuntimeState => _state.State;
         public string Fingerprint => _weights.ModelFingerprint;
+
+        public IDisposable BeginExecutionScope() => _state.BeginExecution();
 
         public AceDiTPlan GetOrCompilePlan(int frames, int promptLen, int lyricLen)
         {
@@ -430,6 +453,15 @@ public sealed class AceMusicHostService : IMusicPlanLlmService, IMusicConditioni
             _disposed = true;
             _plans.Dispose();
             _weights.Dispose();
+            if (_state.State != ModelRuntimeState.Disposed)
+            {
+                if (_state.State == ModelRuntimeState.Ready)
+                {
+                    _state.BeginUnload();
+                }
+
+                _state.Dispose();
+            }
         }
     }
 

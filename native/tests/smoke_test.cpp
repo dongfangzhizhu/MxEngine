@@ -1,6 +1,9 @@
 #include "mxengine/mx_abi.h"
 #include "mx_abi_v2_test_helpers.hpp"
+// P0-3 residual: native regression test reads ctx buffer pointers/storage to drive auxiliary CUDA streams.
+#include "core/mx_internal.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -10,6 +13,15 @@
 static int fail(const char* msg, mx_status st) {
     std::fprintf(stderr, "FAIL: %s (status=%d, err=%s)\n", msg, static_cast<int>(st), mx_last_error());
     return 1;
+}
+
+// Blocks an auxiliary CUDA stream long enough that the work queued behind it is still pending
+// when the owning buffers are freed on the compute stream (deterministic cross-stream race window).
+// Portable busy-wait (no <thread>/pthread linkage required); the callback runs on a CUDA driver thread.
+static void aux_stream_stall_callback(void*) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+    while (std::chrono::steady_clock::now() < deadline) {
+    }
 }
 
 static uint16_t f32_to_bf16(float f) {
@@ -958,6 +970,143 @@ int main() {
         std::printf("Dual-Stream Offload Prefetch + Multi-GPU Comm AllReduce (H03, backend=%s): %s\n",
             backend, comm_ok ? "PASSED" : "FAILED");
         if (!comm_ok) return fail("H03 dual-stream / comm allreduce", MX_ERR_INTERNAL_BUG);
+    }
+
+    // 15) Audit P0-3 residual: cross-stream record_stream() safety for the async memory pool
+    {
+        void* s_compute_v = nullptr;
+        void* s_aux_v = nullptr;
+        if ((st = mx_ctx_get_stream(ctx, MX_STREAM_COMPUTE, &s_compute_v)) != MX_STATUS_OK) return fail("xs get compute stream", st);
+        if ((st = mx_ctx_get_stream(ctx, MX_STREAM_H2D_COPY, &s_aux_v)) != MX_STATUS_OK) return fail("xs get aux stream", st);
+        cudaStream_t s_compute = static_cast<cudaStream_t>(s_compute_v);
+        cudaStream_t s_aux = static_cast<cudaStream_t>(s_aux_v);
+        if (s_aux == nullptr || s_aux == s_compute) {
+            return fail("xs aux stream must be distinct from compute stream", MX_ERR_INTERNAL_BUG);
+        }
+
+        constexpr uint64_t kPoolBytes = 64ULL * 1024ULL; // 64 KiB: tiny VRAM footprint
+        const size_t kWords = static_cast<size_t>(kPoolBytes / sizeof(uint32_t));
+        std::vector<uint32_t> h_pat1(kWords), h_pat2(kWords), h_pat3(kWords), h_read(kWords, 0u);
+        for (size_t i = 0; i < kWords; ++i) {
+            h_pat1[i] = 0xC0DE0000u ^ static_cast<uint32_t>(i * 2654435761u);
+            h_pat2[i] = 0xA5A50000u ^ static_cast<uint32_t>(i);
+            h_pat3[i] = 0x5A5A0000u ^ static_cast<uint32_t>(i * 40503u);
+        }
+
+        // (a) Second-stream use + free while the second stream still has pending work.
+        {
+            mx_buf d_src = nullptr, d_dst = nullptr, d_keep = nullptr;
+            if ((st = mx_buf_alloc(ctx, MX_POOL_ACTIVATION, kPoolBytes, &d_src)) != MX_STATUS_OK) return fail("xs alloc d_src", st);
+            if ((st = mx_buf_alloc(ctx, MX_POOL_ACTIVATION, kPoolBytes, &d_dst)) != MX_STATUS_OK) return fail("xs alloc d_dst", st);
+            if ((st = mx_buf_alloc(ctx, MX_POOL_ACTIVATION, kPoolBytes, &d_keep)) != MX_STATUS_OK) return fail("xs alloc d_keep", st);
+            if ((st = mx_buf_copy_h2d_async(ctx, d_src, h_pat1.data(), kPoolBytes, 0)) != MX_STATUS_OK) return fail("xs h2d d_src", st);
+
+            cudaEvent_t bridge = nullptr;
+            if (cudaEventCreateWithFlags(&bridge, cudaEventDisableTiming) != cudaSuccess) {
+                return fail("xs cudaEventCreate(bridge)", MX_ERR_CUDA_RECOVERABLE);
+            }
+            // Order s_aux after the compute stream's H2D fill, then stall s_aux in a host callback so the
+            // D2D copies below are guaranteed to still be pending when the buffers are freed on compute.
+            if (cudaEventRecord(bridge, s_compute) != cudaSuccess ||
+                cudaStreamWaitEvent(s_aux, bridge, 0) != cudaSuccess ||
+                cudaLaunchHostFunc(s_aux, aux_stream_stall_callback, nullptr) != cudaSuccess) {
+                cudaEventDestroy(bridge);
+                return fail("xs aux stream preamble", MX_ERR_CUDA_RECOVERABLE);
+            }
+            cudaEventDestroy(bridge);
+
+            // Public record_stream C ABI: all three buffers are used by s_aux (distinct from compute stream).
+            if ((st = mx_buf_record_stream(ctx, d_src, s_aux_v)) != MX_STATUS_OK) return fail("xs record_stream d_src", st);
+            if ((st = mx_buf_record_stream(ctx, d_dst, s_aux_v)) != MX_STATUS_OK) return fail("xs record_stream d_dst", st);
+            if ((st = mx_buf_record_stream(ctx, d_keep, s_aux_v)) != MX_STATUS_OK) return fail("xs record_stream d_keep", st);
+            for (int rep = 0; rep < 8; ++rep) {
+                if (cudaMemcpyAsync(d_dst->ptr, d_src->ptr, static_cast<size_t>(kPoolBytes), cudaMemcpyDeviceToDevice, s_aux) != cudaSuccess) {
+                    return fail("xs aux stream D2D copy", MX_ERR_CUDA_RECOVERABLE);
+                }
+            }
+            // Known-pattern copy produced by the second stream (survives; read back after sync below).
+            if (cudaMemcpyAsync(d_keep->ptr, d_src->ptr, static_cast<size_t>(kPoolBytes), cudaMemcpyDeviceToDevice, s_aux) != cudaSuccess) {
+                return fail("xs aux stream D2D copy keep", MX_ERR_CUDA_RECOVERABLE);
+            }
+
+            // Free on compute stream while s_aux still has pending work: mx_buf_free must make the compute
+            // stream wait for s_aux before the pooled blocks can be recycled.
+            if ((st = mx_buf_free(ctx, d_dst)) != MX_STATUS_OK) return fail("xs free d_dst", st);
+            if ((st = mx_buf_free(ctx, d_src)) != MX_STATUS_OK) return fail("xs free d_src", st);
+
+            // Re-allocate (pool reuses the just-freed blocks) and overwrite with fresh patterns on compute.
+            mx_buf d_reuse1 = nullptr, d_reuse2 = nullptr;
+            if ((st = mx_buf_alloc(ctx, MX_POOL_ACTIVATION, kPoolBytes, &d_reuse1)) != MX_STATUS_OK) return fail("xs alloc reuse1", st);
+            if ((st = mx_buf_alloc(ctx, MX_POOL_ACTIVATION, kPoolBytes, &d_reuse2)) != MX_STATUS_OK) return fail("xs alloc reuse2", st);
+            if ((st = mx_buf_copy_h2d_async(ctx, d_reuse1, h_pat2.data(), kPoolBytes, 0)) != MX_STATUS_OK) return fail("xs h2d reuse1", st);
+            if ((st = mx_buf_copy_h2d_async(ctx, d_reuse2, h_pat3.data(), kPoolBytes, 0)) != MX_STATUS_OK) return fail("xs h2d reuse2", st);
+            if ((st = mx_ctx_sync(ctx)) != MX_STATUS_OK) return fail("xs sync after free", st);
+            // With record_stream honored, compute_stream only completes after the recorded aux stream drained.
+            if (cudaStreamQuery(s_aux) != cudaSuccess) {
+                (void)cudaGetLastError();
+                (void)cudaStreamSynchronize(s_aux); // drain before bailing out so teardown is clean
+                return fail("xs compute stream did not wait for recorded aux stream before pool reuse", MX_ERR_INTERNAL_BUG);
+            }
+
+            // Read back the known pattern produced by the second stream and compare after sync.
+            std::fill(h_read.begin(), h_read.end(), 0u);
+            if ((st = mx_buf_copy_d2h_async(ctx, h_read.data(), d_keep, kPoolBytes, 0)) != MX_STATUS_OK) return fail("xs d2h keep", st);
+            if ((st = mx_ctx_sync(ctx)) != MX_STATUS_OK) return fail("xs sync d2h keep", st);
+            const bool keep_ok = (std::memcmp(h_read.data(), h_pat1.data(), static_cast<size_t>(kPoolBytes)) == 0);
+
+            std::fill(h_read.begin(), h_read.end(), 0u);
+            if ((st = mx_buf_copy_d2h_async(ctx, h_read.data(), d_reuse1, kPoolBytes, 0)) != MX_STATUS_OK) return fail("xs d2h reuse1", st);
+            if ((st = mx_ctx_sync(ctx)) != MX_STATUS_OK) return fail("xs sync d2h reuse1", st);
+            const bool reuse1_ok = (std::memcmp(h_read.data(), h_pat2.data(), static_cast<size_t>(kPoolBytes)) == 0);
+            std::fill(h_read.begin(), h_read.end(), 0u);
+            if ((st = mx_buf_copy_d2h_async(ctx, h_read.data(), d_reuse2, kPoolBytes, 0)) != MX_STATUS_OK) return fail("xs d2h reuse2", st);
+            if ((st = mx_ctx_sync(ctx)) != MX_STATUS_OK) return fail("xs sync d2h reuse2", st);
+            const bool reuse2_ok = (std::memcmp(h_read.data(), h_pat3.data(), static_cast<size_t>(kPoolBytes)) == 0);
+
+            if ((st = mx_buf_free(ctx, d_keep)) != MX_STATUS_OK) return fail("xs free d_keep", st);
+            if ((st = mx_buf_free(ctx, d_reuse2)) != MX_STATUS_OK) return fail("xs free reuse2", st);
+            if ((st = mx_buf_free(ctx, d_reuse1)) != MX_STATUS_OK) return fail("xs free reuse1", st);
+            if (!keep_ok || !reuse1_ok || !reuse2_ok) {
+                return fail("xs cross-stream pooled reuse corrupted data (record_stream not honored)", MX_ERR_INTERNAL_BUG);
+            }
+            if (cudaGetLastError() != cudaSuccess) return fail("xs CUDA error after (a)", MX_ERR_CUDA_RECOVERABLE);
+            std::printf("Cross-Stream Pool Record/Free (P0-3a): PASSED (aux stream drained before reuse, data isolated)\n");
+        }
+
+        // (b) Repeated release/re-allocate of the same size keeps contents intact and CUDA error-free.
+        {
+            bool loop_ok = true;
+            for (int it = 0; it < 32 && loop_ok; ++it) {
+                mx_buf b = nullptr;
+                if ((st = mx_buf_alloc(ctx, MX_POOL_ACTIVATION, kPoolBytes, &b)) != MX_STATUS_OK) return fail("xs reuse-loop alloc", st);
+                std::vector<uint32_t> h_in(kWords), h_out(kWords, 0u);
+                for (size_t i = 0; i < kWords; ++i) {
+                    h_in[i] = (0x01000000u * static_cast<uint32_t>(it + 1)) ^ static_cast<uint32_t>(i * 7u);
+                }
+                if ((st = mx_buf_copy_h2d_async(ctx, b, h_in.data(), kPoolBytes, 0)) != MX_STATUS_OK) return fail("xs reuse-loop h2d", st);
+                if ((st = mx_buf_copy_d2h_async(ctx, h_out.data(), b, kPoolBytes, 0)) != MX_STATUS_OK) return fail("xs reuse-loop d2h", st);
+                if ((st = mx_ctx_sync(ctx)) != MX_STATUS_OK) return fail("xs reuse-loop sync", st);
+                if (std::memcmp(h_in.data(), h_out.data(), static_cast<size_t>(kPoolBytes)) != 0) loop_ok = false;
+                if ((st = mx_buf_free(ctx, b)) != MX_STATUS_OK) return fail("xs reuse-loop free", st);
+            }
+            if (!loop_ok) return fail("xs pooled reuse loop corrupted data", MX_ERR_INTERNAL_BUG);
+            if (cudaGetLastError() != cudaSuccess) return fail("xs CUDA error after (b)", MX_ERR_CUDA_RECOVERABLE);
+            std::printf("Pooled Release/Re-Alloc 32x (P0-3b): PASSED\n");
+        }
+
+        // (c) Lightweight trim path: free pooled blocks, trim to 0, then confirm allocation still works.
+        {
+            mx_buf t1 = nullptr, t2 = nullptr, t3 = nullptr;
+            if ((st = mx_buf_alloc(ctx, MX_POOL_ACTIVATION, 1024ULL * 1024ULL, &t1)) != MX_STATUS_OK) return fail("xs trim alloc t1", st);
+            if ((st = mx_buf_alloc(ctx, MX_POOL_ACTIVATION, 1024ULL * 1024ULL, &t2)) != MX_STATUS_OK) return fail("xs trim alloc t2", st);
+            if ((st = mx_buf_free(ctx, t1)) != MX_STATUS_OK) return fail("xs trim free t1", st);
+            if ((st = mx_buf_free(ctx, t2)) != MX_STATUS_OK) return fail("xs trim free t2", st);
+            if ((st = mx_ctx_trim_pool(ctx, 0)) != MX_STATUS_OK) return fail("xs mx_ctx_trim_pool", st);
+            if ((st = mx_buf_alloc(ctx, MX_POOL_ACTIVATION, 1024ULL * 1024ULL, &t3)) != MX_STATUS_OK) return fail("xs post-trim alloc", st);
+            if ((st = mx_buf_free(ctx, t3)) != MX_STATUS_OK) return fail("xs post-trim free", st);
+            if (cudaGetLastError() != cudaSuccess) return fail("xs CUDA error after (c)", MX_ERR_CUDA_RECOVERABLE);
+            std::printf("Pool Trim Path (P0-3c): PASSED (alloc after trim to 0)\n");
+        }
     }
 
     mx_ctx_destroy(ctx);

@@ -259,7 +259,12 @@ enable_testing()
 add_executable(mxengine_native_smoke
   tests/smoke_test.cpp
 )
-target_link_libraries(mxengine_native_smoke PRIVATE mxengine_native)
+target_link_libraries(mxengine_native_smoke PRIVATE mxengine_native CUDA::cudart)
+# P0-3 residual: smoke test drives auxiliary CUDA streams directly against ctx buffer pointers.
+target_include_directories(mxengine_native_smoke PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/src
+  ${CUDAToolkit_INCLUDE_DIRS}
+)
 add_test(NAME mxengine_native_smoke COMMAND mxengine_native_smoke)
 
 add_executable(mxengine_dit_block_test

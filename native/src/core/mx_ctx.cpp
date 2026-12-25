@@ -70,20 +70,22 @@ mx_status map_cublas_error(cublasStatus_t err, const char* context) noexcept {
     }
 }
 
-mx_status record_stream_on_storage(mx_ctx_t* ctx, mx_storage_t* storage, cudaStream_t stream) noexcept {
+mx_status record_stream_on_storage(mx_ctx_t* ctx, mx_storage_t* storage, cudaStream_t stream,
+                                   int32_t stream_device_index) noexcept {
     if (ctx == nullptr || storage == nullptr || stream == nullptr) return MX_ERR_INVALID_ARGUMENT;
     if (stream == ctx->compute_stream) return MX_STATUS_OK; // compute_stream is the release stream
+    const int32_t stream_device = stream_device_index >= 0 ? stream_device_index : ctx->device_index;
     std::lock_guard<std::mutex> lock(ctx->alloc_mutex);
-    for (cudaStream_t existing : storage->recorded_streams) {
-        if (existing == stream) return MX_STATUS_OK;
+    for (const mx_recorded_stream_t& existing : storage->recorded_streams) {
+        if (existing.stream == stream && existing.device_index == stream_device) return MX_STATUS_OK;
     }
-    storage->recorded_streams.push_back(stream);
+    storage->recorded_streams.push_back(mx_recorded_stream_t{stream_device, stream});
     return MX_STATUS_OK;
 }
 
 mx_status sync_recorded_streams(mx_ctx_t* ctx, mx_storage_t* storage) noexcept {
     if (ctx == nullptr || storage == nullptr) return MX_ERR_INVALID_ARGUMENT;
-    std::vector<cudaStream_t> streams;
+    std::vector<mx_recorded_stream_t> streams;
     {
         std::lock_guard<std::mutex> lock(ctx->alloc_mutex);
         if (storage->recorded_streams.empty()) return MX_STATUS_OK;
@@ -91,13 +93,42 @@ mx_status sync_recorded_streams(mx_ctx_t* ctx, mx_storage_t* storage) noexcept {
     }
     // P0-3: Before cudaFreeAsync(base_ptr, compute_stream), ensure every auxiliary stream that
     // touched this storage has completed its work. Uses a reusable event + stream wait (no device sync).
+    int32_t saved_device = -1;
     std::lock_guard<std::mutex> evLock(ctx->stream_sync_mutex);
-    for (cudaStream_t s : streams) {
+    for (const mx_recorded_stream_t& rec : streams) {
+        cudaStream_t s = rec.stream;
         if (s == nullptr || s == ctx->compute_stream) continue;
+        if (rec.device_index != ctx->device_index) {
+            // Cross-device peer stream (e.g. mx_comm_copy_peer_async): ctx->release_sync_event is bound to
+            // the owner context's device, so drain the foreign stream on its own device instead.
+            if (saved_device < 0) {
+                if (cudaGetDevice(&saved_device) != cudaSuccess) saved_device = ctx->device_index;
+            }
+            cudaError_t derr = cudaSetDevice(rec.device_index);
+            if (derr != cudaSuccess) {
+                (void)cudaSetDevice(ctx->device_index);
+                return map_cuda_error(derr, "cudaSetDevice(record_stream)");
+            }
+            derr = cudaStreamSynchronize(s);
+            if (derr != cudaSuccess) {
+                (void)cudaSetDevice(ctx->device_index);
+                return map_cuda_error(derr, "cudaStreamSynchronize(record_stream)");
+            }
+            continue;
+        }
         cudaError_t err = cudaEventRecord(ctx->release_sync_event, s);
-        if (err != cudaSuccess) return map_cuda_error(err, "cudaEventRecord(record_stream)");
+        if (err != cudaSuccess) {
+            if (saved_device >= 0) (void)cudaSetDevice(saved_device);
+            return map_cuda_error(err, "cudaEventRecord(record_stream)");
+        }
         err = cudaStreamWaitEvent(ctx->compute_stream, ctx->release_sync_event, 0);
-        if (err != cudaSuccess) return map_cuda_error(err, "cudaStreamWaitEvent(record_stream)");
+        if (err != cudaSuccess) {
+            if (saved_device >= 0) (void)cudaSetDevice(saved_device);
+            return map_cuda_error(err, "cudaStreamWaitEvent(record_stream)");
+        }
+    }
+    if (saved_device >= 0) {
+        (void)cudaSetDevice(saved_device);
     }
     return MX_STATUS_OK;
 }

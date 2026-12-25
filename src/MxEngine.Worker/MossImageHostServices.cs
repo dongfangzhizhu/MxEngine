@@ -1,4 +1,5 @@
 using MxEngine.Interop;
+using MxEngine.Models.Abstractions;
 using MxEngine.Models.MossImage;
 using MxEngine.Nodes.Sdk;
 using MxEngine.Plugins;
@@ -257,8 +258,43 @@ public sealed class MossImageHostServices
             throw new InvalidDataException($"Unsupported built-in diffusion family '{family}' for '{Path.GetFileName(context.FilePath)}'.");
         }
 
-        ResidentWeightStore weights = ResidentWeightStore.LoadFromSafeTensors(_ctx, context.FilePath);
-        return new MossImageDitModelHandle(_ctx, weights);
+        // AGENTS.md A-38: validate against the catalog IModelFamily weight schema and drive its lifecycle state machine.
+        IModelFamily modelFamily = ModelFamilyHostCatalog.Catalog.ResolveArchitecture(ModelFamilyHostCatalog.MossImageArchitectureId);
+        ModelStateMachine state = modelFamily.CreateRuntimeState();
+        state.Transition(ModelRuntimeState.Loading);
+        try
+        {
+            if (context.Probe.HasTensorNames)
+            {
+                modelFamily.ValidateWeights(context.Probe.TensorNames);
+            }
+
+            ResidentWeightStore weights = ResidentWeightStore.LoadFromSafeTensors(_ctx, context.FilePath);
+            var handle = new MossImageDitModelHandle(_ctx, weights, state);
+            state.Transition(ModelRuntimeState.Ready);
+            return handle;
+        }
+        catch (Exception ex)
+        {
+            if (state.State == ModelRuntimeState.Loading)
+            {
+                state.Fault(string.IsNullOrWhiteSpace(ex.Message) ? ex.GetType().Name : ex.Message);
+            }
+
+            state.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Resolves and validates a request-time dynamic shape (width/height/batch_size for MOSS-Image, frames/batch_size
+    /// for ACE-Music) against the A-38 <see cref="DynamicShapeContract"/> of <paramref name="family"/>.
+    /// </summary>
+    public IReadOnlyDictionary<string, int> ResolveRequestShape(ModelFamilyKind family, IReadOnlyDictionary<string, int>? requested = null)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        string architectureId = ModelFamilyCapabilities.GetArchitectureId(family);
+        return ModelFamilyHostCatalog.ResolveShapes(architectureId, requested);
     }
 
     /// <inheritdoc />
@@ -583,6 +619,9 @@ public sealed class MossImageHostServices
             shift = modifierShift;
         }
 
+        // AGENTS.md A-38: mark the A-38 runtime state machine as Executing for the duration of the sampling loop.
+        using IDisposable executionScope = ditHandle.BeginExecutionScope();
+
         // Deterministic Box-Muller Gaussian initial noise on CPU (AGENTS.md V-15, N-03)
         float[] noise = GenerateGaussianNoise(initialLatent.Data.Length, seed);
         var schedule = new FlowMatchingSd3Schedule(shift);
@@ -857,21 +896,32 @@ public sealed class MossImageHostServices
         // Audit P0-01: bounded LRU PlanCache (capacity=2: cond + uncond) with Dispose() eviction to prevent OOM
         private readonly BoundedLruCache<(int H, int W, int TextLen, string SkipKey), MossImageDitPlan> _planCache = new(capacity: 2);
 
-        public string ArchitectureId => "moss_image_dit_42l";
+        private readonly ModelStateMachine _state;
+
+        public string ArchitectureId => _state.ArchitectureId;
+        public ModelRuntimeState RuntimeState => _state.State;
         public string Fingerprint => _loraPatch is null
             ? _weights.ModelFingerprint
             : $"{_weights.ModelFingerprint}+lora:{_loraPatch.PatchFingerprint}";
 
-        public MossImageDitModelHandle(MxContextHandle ctx, ResidentWeightStore weights, WeightPatch? loraPatch = null, bool ownsWeights = true)
+        public MossImageDitModelHandle(MxContextHandle ctx, ResidentWeightStore weights, ModelStateMachine state, WeightPatch? loraPatch = null, bool ownsWeights = true)
         {
             _ctx = ctx;
             _weights = weights;
+            _state = state;
             _loraPatch = loraPatch;
             _ownsWeights = ownsWeights;
         }
 
-        public MossImageDitModelHandle WithLoraPatch(WeightPatch patch) =>
-            new(_ctx, _weights, patch, ownsWeights: false);
+        public MossImageDitModelHandle WithLoraPatch(WeightPatch patch)
+        {
+            ModelStateMachine state = ModelFamilyHostCatalog.CreateRuntimeState(ArchitectureId);
+            state.Transition(ModelRuntimeState.Loading);
+            state.Transition(ModelRuntimeState.Ready);
+            return new(_ctx, _weights, state, patch, ownsWeights: false);
+        }
+
+        public IDisposable BeginExecutionScope() => _state.BeginExecution();
 
         public MossImageDitPlan GetOrCompilePlan(int h, int w, int textLen, HashSet<int>? skipLayers)
         {
@@ -896,6 +946,16 @@ public sealed class MossImageHostServices
             if (_ownsWeights)
             {
                 _weights.Dispose();
+            }
+
+            if (_state.State != ModelRuntimeState.Disposed)
+            {
+                if (_state.State == ModelRuntimeState.Ready)
+                {
+                    _state.BeginUnload();
+                }
+
+                _state.Dispose();
             }
         }
     }
