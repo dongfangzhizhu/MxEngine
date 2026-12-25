@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <!-- Audit P1-2 / Phase 3: family-specific model implementation lives outside core src/ as a co-located external plugin package. -->
+    <MxModelPackage>true</MxModelPackage>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\..\src\MxEngine.Models.Abstractions\MxEngine.Models.Abstractions.csproj" />
+    <ProjectReference Include="..\..\..\..\src\MxEngine.Formats\MxEngine.Formats.csproj" />
+    <ProjectReference Include="..\..\..\..\src\MxEngine.Tokenizers\MxEngine.Tokenizers.csproj" />
+  </ItemGroup>
+</Project>

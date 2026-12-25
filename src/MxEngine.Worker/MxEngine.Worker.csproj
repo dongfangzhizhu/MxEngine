@@ -4,8 +4,8 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\MxEngine.Engine\MxEngine.Engine.csproj" />
-    <ProjectReference Include="..\MxEngine.Models.AceMusic\MxEngine.Models.AceMusic.csproj" />
-    <ProjectReference Include="..\MxEngine.Models.MossImage\MxEngine.Models.MossImage.csproj" />
+    <ProjectReference Include="..\..\plugins\ace-music\model\MxEngine.Models.AceMusic\MxEngine.Models.AceMusic.csproj" />
+    <ProjectReference Include="..\..\plugins\moss-image\model\MxEngine.Models.MossImage\MxEngine.Models.MossImage.csproj" />
     <ProjectReference Include="..\MxEngine.Nodes.Core\MxEngine.Nodes.Core.csproj" />
     <ProjectReference Include="..\MxEngine.Nodes.MossImage\MxEngine.Nodes.MossImage.csproj" />
     <ProjectReference Include="..\MxEngine.Nodes.QwenImage\MxEngine.Nodes.QwenImage.csproj" />

@@ -89,7 +89,7 @@ public sealed class ArchitectureRulesTests
             }
         }
 
-        // Core layers must not depend on MxEngine.Models.MossImage (A-02)
+        // Core layers must not depend on external model packages (A-02, Audit P1-2)
         string[] coreProjects =
         [
             "MxEngine.Interop",
@@ -101,11 +101,34 @@ public sealed class ArchitectureRulesTests
             "MxEngine.Engine",
         ];
 
+        string[] externalModelPackages =
+        [
+            "MxEngine.Models.AceMusic",
+            "MxEngine.Models.MossImage",
+        ];
+
         foreach (string core in coreProjects)
         {
             if (refs.TryGetValue(core, out IReadOnlyList<string>? deps))
             {
-                Assert.DoesNotContain("MxEngine.Models.MossImage", deps);
+                foreach (string model in externalModelPackages)
+                {
+                    Assert.DoesNotContain(model, deps);
+                }
+            }
+        }
+
+        // Only the Worker composition root (and tests) may link external model packages.
+        foreach ((string proj, IReadOnlyList<string> deps) in refs)
+        {
+            if (proj == "MxEngine.Worker")
+            {
+                continue;
+            }
+
+            foreach (string model in externalModelPackages)
+            {
+                Assert.DoesNotContain(deps, d => string.Equals(d, model, StringComparison.OrdinalIgnoreCase));
             }
         }
     }
@@ -220,8 +243,33 @@ public sealed class ArchitectureRulesTests
                 continue;
             }
 
+            // External host-linked model packages (Audit P1-2) declare no NodeBase types, so they never consume the node generator.
+            if (IsModelPackageProject(csproj))
+            {
+                continue;
+            }
+
             yield return csproj;
         }
+    }
+
+    private static bool IsModelPackageProject(string csproj)
+    {
+        XDocument doc = XDocument.Load(csproj);
+        return doc.Descendants("MxModelPackage").Any(e =>
+            string.Equals(e.Value.Trim(), "true", StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static List<string> LoadPluginProjectReferences(string csproj)
+    {
+        XDocument doc = XDocument.Load(csproj);
+        return doc.Descendants("ProjectReference")
+            // A-47: analyzer-only generator references do not add runtime assembly dependencies.
+            .Where(e => !string.Equals(e.Attribute("OutputItemType")?.Value, "Analyzer", StringComparison.OrdinalIgnoreCase))
+            .Select(e => e.Attribute("Include")?.Value)
+            .Where(v => !string.IsNullOrWhiteSpace(v))
+            .Select(v => Path.GetFileNameWithoutExtension(v!.Replace('\\', '/')))
+            .ToList();
     }
 
     [Fact]
@@ -229,16 +277,24 @@ public sealed class ArchitectureRulesTests
     {
         string repoRoot = FindRepoRoot();
         string srcDir = Path.Combine(repoRoot, "src");
-        List<string> modelDirs = Directory.EnumerateDirectories(srcDir, "MxEngine.Models.*")
+        string pluginsDir = Path.Combine(repoRoot, "plugins");
+
+        // Audit P1-2 / Phase 3: core src/ must not host any family-specific model implementation.
+        List<string> coreModelDirs = Directory.EnumerateDirectories(srcDir, "MxEngine.Models.*")
             .Where(d => !Path.GetFileName(d).Equals("MxEngine.Models.Abstractions", StringComparison.Ordinal))
             .ToList();
+        Assert.Empty(coreModelDirs);
 
-        Assert.True(modelDirs.Count >= 2, $"Expected at least 2 core model family projects, found {modelDirs.Count}.");
+        // Every model family project is an external host-linked package under plugins/<family>/model/.
+        List<string> modelDirs = Directory.EnumerateDirectories(pluginsDir, "MxEngine.Models.*", SearchOption.AllDirectories)
+            .Where(d => !IsBuildArtifact(d))
+            .ToList();
+
+        Assert.True(modelDirs.Count >= 2, $"Expected at least 2 external model family projects under plugins/, found {modelDirs.Count}.");
         foreach (string dir in modelDirs)
         {
             bool implementsFamily = Directory.EnumerateFiles(dir, "*.cs", SearchOption.AllDirectories)
-                .Where(f => !f.Contains($"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}", StringComparison.Ordinal) &&
-                            !f.Contains($"{Path.DirectorySeparatorChar}bin{Path.DirectorySeparatorChar}", StringComparison.Ordinal))
+                .Where(f => !IsBuildArtifact(f))
                 .Any(f => File.ReadAllText(f).Contains(": IModelFamily", StringComparison.Ordinal));
             Assert.True(implementsFamily, $"Model project '{Path.GetFileName(dir)}' must implement IModelFamily (AGENTS.md A-38, Audit P2-01).");
         }
@@ -372,14 +428,15 @@ public sealed class ArchitectureRulesTests
                 {
                     continue;
                 }
-                XDocument doc = XDocument.Load(csproj);
-                List<string> refs = doc.Descendants("ProjectReference")
-                    // A-47: analyzer-only generator references do not add runtime assembly dependencies.
-                    .Where(e => !string.Equals(e.Attribute("OutputItemType")?.Value, "Analyzer", StringComparison.OrdinalIgnoreCase))
-                    .Select(e => e.Attribute("Include")?.Value)
-                    .Where(v => !string.IsNullOrWhiteSpace(v))
-                    .Select(v => Path.GetFileNameWithoutExtension(v!.Replace('\\', '/')))
-                    .ToList();
+
+                // Audit P1-2: host-linked external model packages co-located with a plugin are NOT SDK-only
+                // plugin entry assemblies; their dependency envelope is enforced by Rule_A03_ModelPackagesOnlyReferenceAllowedHostLayers.
+                if (IsModelPackageProject(csproj))
+                {
+                    continue;
+                }
+
+                List<string> refs = LoadPluginProjectReferences(csproj);
                 // Plugins may only reference MxEngine.Nodes.Sdk (and optionally MxEngine.Plugins for IPluginEntry).
                 // They must NEVER reference Interop, Runtime, Engine, Worker, Server, or Models.* (AGENTS.md A-03).
                 Assert.Contains("MxEngine.Nodes.Sdk", refs);
@@ -400,6 +457,44 @@ public sealed class ArchitectureRulesTests
         }
 
                 Assert.True(checkedPlugins >= 5, $"Expected at least 5 production plugin projects, found {checkedPlugins}.");
+    }
+
+    [Fact]
+    public void Rule_A03_ModelPackagesOnlyReferenceAllowedHostLayers()
+    {
+        string repoRoot = FindRepoRoot();
+        string pluginsDir = Path.Combine(repoRoot, "plugins");
+        var allowed = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "MxEngine.Interop",
+            "MxEngine.Runtime",
+            "MxEngine.Models.Abstractions",
+            "MxEngine.Formats",
+            "MxEngine.Tokenizers",
+            "MxEngine.Sampling",
+        };
+        int checkedPackages = 0;
+
+        foreach (string csproj in Directory.EnumerateFiles(pluginsDir, "*.csproj", SearchOption.AllDirectories))
+        {
+            if (IsBuildArtifact(csproj) || !IsModelPackageProject(csproj))
+            {
+                continue;
+            }
+
+            List<string> refs = LoadPluginProjectReferences(csproj);
+            Assert.NotEmpty(refs);
+            foreach (string dep in refs)
+            {
+                Assert.True(
+                    allowed.Contains(dep),
+                    $"External model package '{Path.GetFileName(csproj)}' has forbidden dependency '{dep}' (Audit P1-2).");
+            }
+
+            checkedPackages++;
+        }
+
+        Assert.True(checkedPackages >= 2, $"Expected at least 2 external model packages under plugins/, found {checkedPackages}.");
     }
 
     [Fact]
@@ -543,6 +638,17 @@ public sealed class ArchitectureRulesTests
         Assert.False(Directory.Exists(Path.Combine(srcDir, "MxEngine.Models.QwenImage")),
             "Audit C-1 violation: src/MxEngine.Models.QwenImage must be deleted (100% migrated to plugins/qwen-image).");
 
+        // P1-2 / Phase 3 Hard Gate: AceMusic and MossImage (6,904 LOC) MUST be completely stripped from core src/
+        // and delivered as external model packages co-located with their plugin packages.
+        Assert.False(Directory.Exists(Path.Combine(srcDir, "MxEngine.Models.AceMusic")),
+            "Audit P1-2 violation: src/MxEngine.Models.AceMusic must be stripped from core (moved to plugins/ace-music/model/).");
+        Assert.False(Directory.Exists(Path.Combine(srcDir, "MxEngine.Models.MossImage")),
+            "Audit P1-2 violation: src/MxEngine.Models.MossImage must be stripped from core (moved to plugins/moss-image/model/).");
+        Assert.True(Directory.Exists(Path.Combine(repoRoot, "plugins", "ace-music", "model", "MxEngine.Models.AceMusic")),
+            "Audit P1-2 violation: external model package plugins/ace-music/model/MxEngine.Models.AceMusic is missing.");
+        Assert.True(Directory.Exists(Path.Combine(repoRoot, "plugins", "moss-image", "model", "MxEngine.Models.MossImage")),
+            "Audit P1-2 violation: external model package plugins/moss-image/model/MxEngine.Models.MossImage is missing.");
+
         // C-2 Hard Gate: KernelVerifiedOnly unfinished families MUST be quarantined outside src/ in experimental/
         foreach (string exp in new[] { "LongCatAvatar", "MiniMaxH3", "YuE2" })
         {
@@ -574,35 +680,12 @@ public sealed class ArchitectureRulesTests
             .OrderBy(static n => n, StringComparer.Ordinal)
             .ToArray()!;
         Assert.Equal(
-            ["MxEngine.Models.Abstractions", "MxEngine.Models.AceMusic", "MxEngine.Models.MossImage"],
+            ["MxEngine.Models.Abstractions"],
             actualModelDirs);
 
         var frozenFiles = new HashSet<string>(StringComparer.Ordinal)
         {
             "MxEngine.Models.Abstractions/ModelContracts.cs",
-            "MxEngine.Models.MossImage/Flux2VaeDecoderPlan.cs",
-            "MxEngine.Models.MossImage/Flux2VaeEncoderPlan.cs",
-            "MxEngine.Models.MossImage/MossImageDitEngine.cs",
-            "MxEngine.Models.MossImage/MossImageEmbeddings.cs",
-            "MxEngine.Models.MossImage/MossImageModelFamily.cs",
-            "MxEngine.Models.MossImage/QuantMetadataParser.cs",
-            "MxEngine.Models.MossImage/Qwen35TextEncoderPlan.cs",
-            "MxEngine.Models.AceMusic/AceAb3Sampler.cs",
-            "MxEngine.Models.AceMusic/AceChatTemplate.cs",
-            "MxEngine.Models.AceMusic/AceDiTPlan.cs",
-            "MxEngine.Models.AceMusic/AceIstft.cs",
-            "MxEngine.Models.AceMusic/AceMusicConstants.cs",
-            "MxEngine.Models.AceMusic/AceMusicFlashLm.cs",
-            "MxEngine.Models.AceMusic/AceMusicModelFamily.cs",
-            "MxEngine.Models.AceMusic/AceMusicTextEncoder.cs",
-            "MxEngine.Models.AceMusic/AceMusicVaeDecoder.cs",
-            "MxEngine.Models.AceMusic/AceQwen35Encoder.cs",
-            "MxEngine.Models.AceMusic/AceStageSampler.cs",
-            "MxEngine.Models.AceMusic/AceStageSampling.cs",
-            "MxEngine.Models.AceMusic/AceTorchRng.cs",
-            "MxEngine.Models.AceMusic/AceYaml.cs",
-            "MxEngine.Models.AceMusic/FlashLmPlan.cs",
-            "MxEngine.Models.AceMusic/FlashLmSession.cs",
         };
         foreach (string dir in Directory.EnumerateDirectories(srcDir, "MxEngine.Models.*"))
         {

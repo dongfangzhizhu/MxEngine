@@ -8,8 +8,8 @@
     <ProjectReference Include="..\..\..\src\MxEngine.Engine\MxEngine.Engine.csproj" />
     <ProjectReference Include="..\..\..\src\MxEngine.Formats\MxEngine.Formats.csproj" />
     <ProjectReference Include="..\..\..\src\MxEngine.Interop\MxEngine.Interop.csproj" />
-    <ProjectReference Include="..\..\..\src\MxEngine.Models.AceMusic\MxEngine.Models.AceMusic.csproj" />
-    <ProjectReference Include="..\..\..\src\MxEngine.Models.MossImage\MxEngine.Models.MossImage.csproj" />
+    <ProjectReference Include="..\..\..\plugins\ace-music\model\MxEngine.Models.AceMusic\MxEngine.Models.AceMusic.csproj" />
+    <ProjectReference Include="..\..\..\plugins\moss-image\model\MxEngine.Models.MossImage\MxEngine.Models.MossImage.csproj" />
     <ProjectReference Include="..\..\..\src\MxEngine.Nodes.Core\MxEngine.Nodes.Core.csproj" />
     <ProjectReference Include="..\..\..\src\MxEngine.Nodes.MossImage\MxEngine.Nodes.MossImage.csproj" />
     <ProjectReference Include="..\..\..\src\MxEngine.Nodes.QwenImage\MxEngine.Nodes.QwenImage.csproj" />

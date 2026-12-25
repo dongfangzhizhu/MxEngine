@@ -7,6 +7,9 @@
     <!-- The probe harness lives in a nested folder and is a separate project. -->
     <Compile Remove="probe/**/*.cs" />
     <None Remove="probe/**/*" />
+    <!-- The co-located host-linked model implementation package (Audit P1-2) is a separate project. -->
+    <Compile Remove="model/**/*.cs" />
+    <None Remove="model/**/*" />
   </ItemGroup>
   <ItemGroup>
     <!-- A-03: a third-party plugin may only reference the public Nodes.Sdk. -->

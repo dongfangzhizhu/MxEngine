@@ -1,6 +1,6 @@
 # ACE-Music-V1-Flash 插件
 
-`ComfyUI_ACE-Music-V1-Flash` 的 MxEngine 迁移插件。11 个节点通过 `Worker --plugins-dir` 由宿主动态加载，模型计算（FlashLM、三编码器、DiT、`ab3` 采样、音频 VAE）由核心中的内置模型家族提供；插件本身只引用 `MxEngine.Nodes.Sdk`（AGENTS.md A-03）。
+`ComfyUI_ACE-Music-V1-Flash` 的 MxEngine 迁移插件。11 个节点通过 `Worker --plugins-dir` 由宿主动态加载；节点插件程序集（`MxEngine.Plugins.AceMusic`）只引用 `MxEngine.Nodes.Sdk`（AGENTS.md A-03）。模型计算实现（FlashLM、三编码器、DiT、`ab3` 采样、音频 VAE）已按 Audit P1-2 / Phase 3 从核心 `src/` 彻底剥离，作为外部模型包同包交付于 `model/MxEngine.Models.AceMusic/`，由 `MxEngine.Worker` 作为宿主组合根链接加载（不再属于核心 `src/MxEngine.Models.*`）。
 
 ## 节点与能力
 

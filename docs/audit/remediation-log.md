@@ -95,3 +95,16 @@
 - **端到端验证**：`AceMusicEndToEndTests` 3/3（含插件图 → WAV 落盘/回读）；真实 Worker IPC（本地临时脚本，未入库）54 节点目录 / 11 ACE 节点、1 秒 4 步工作流生成 48 kHz 2 声道 WAV（48000 帧）与 mp3 V0（35372 B）。
 - **构建与回归**：Windows Release 0 警告 0 错误；WSL Debian CUDA 13.0 native CMake 20/20 编译目标成功、ACE 相关 24/24、Arch 9/9；Windows 全量两轮均 93/94——唯一失败为既有的 YuE2 kernel 冒烟在全量串行上下文中出现 5 个 inf，单独复跑 1/1 通过（机器上另有外部 GPU 进程 `tela.exe`），未判定为本次迁移引入，保留记录待后续专项排查。
 - **已知偏离**：LM 随机采样 RNG 分布等价但不逐位复刻 CUDA Philox；iSTFT 走 CPU；ACE 性能基线/融合优化后置。
+
+### Batch 9 — Audit P1-2 / Phase 3：核心专有模型彻底剥离（AceMusic / MossImage → 外部模型包）
+
+- **核心清零**：将 `src/MxEngine.Models.AceMusic/`（16 个 `.cs`）与 `src/MxEngine.Models.MossImage/`（7 个 `.cs`）共 23 个源文件（7,054 行，审计口径 6,904 行）移出核心 `src/`，核心 `src/MxEngine.Models.*` 仅保留抽象契约 `MxEngine.Models.Abstractions`。命名空间/程序集名保持不变（`MxEngine.Models.AceMusic` / `MxEngine.Models.MossImage`），运行期数值行为零变更。
+- **外部模型包布局**：`plugins/ace-music/model/MxEngine.Models.AceMusic/`（与 11 节点 SDK-only 插件同包交付）与 `plugins/moss-image/model/MxEngine.Models.MossImage/`；两者以 `<MxModelPackage>true</MxModelPackage>` 标记，由宿主组合根 `MxEngine.Worker` 与单元测试直接链接，插件入口程序集仍只引用 `MxEngine.Nodes.Sdk`（A-03 不放松）。
+- **宿主与工程适配**：更新 `src/MxEngine.Worker/MxEngine.Worker.csproj`、`tests/unit/MxEngine.Tests.Unit/MxEngine.Tests.Unit.csproj`、`MxEngine.sln` 项目路径与 solution folder 归属；`plugins/ace-music/MxEngine.Plugins.AceMusic.csproj` 显式排除嵌套 `model/**` 源文件；`plugins/ace-music/README.md` 更新，新增 `plugins/moss-image/README.md`；未改动受保护文件与 NuGet lock 文件。
+- **架构守卫升级（`tests/arch/MxEngine.Tests.Arch/ArchitectureRulesTests.cs`，17 项）**：
+  - `Rule_C1_C2`：冻结 `src/MxEngine.Models.*` 仅允许 `Models.Abstractions/ModelContracts.cs`，并断言 `src/MxEngine.Models.AceMusic` / `Models.MossImage` 已删除且外部模型包目录存在；
+  - `Rule_A01_A02`：核心层（Interop/Platform/Runtime/Formats/Abstractions/Sampling/Engine）不得引用任何外部模型包，`src/` 中仅 `MxEngine.Worker` 组合根可链接；
+  - `Rule_A03`：新增 `Rule_A03_ModelPackagesOnlyReferenceAllowedHostLayers`，模型包只允许引用核心数据面库（Interop/Runtime/Abstractions/Formats/Tokenizers/Sampling），禁止 Worker/Server/Engine/Plugins/Nodes.*；原插件 SDK-only 规则保持不变；
+  - `Rule_A38`：改为扫描 `plugins/**/MxEngine.Models.*` 外部模型包并要求实现 `IModelFamily`，同时断言核心 `src/` 无模型实现；
+  - `Rule_A47`：模型包不消费节点源生成器。
+- **验证**：`dotnet build MxEngine.sln -c Release` 0 警告 0 错误；`MxEngine.Tests.Arch` 17/17 PASS；全量 `MxEngine.Tests.Unit` 回归通过（串行运行）。
