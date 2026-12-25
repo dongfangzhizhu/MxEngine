@@ -100,6 +100,14 @@ public sealed class MxGraphBufferDef
     /// <summary>Optional element offset expression within <see cref="AliasOf"/> (defaults to <c>"0"</c>).</summary>
     [JsonPropertyName("offset_elems")]
     public string? OffsetElems { get; init; }
+
+    /// <summary>
+    /// External boundary visibility (<c>"external"</c>, <c>"input"</c>, <c>"output"</c>, <c>"state"</c>).
+    /// Buffers declared here are excluded from liveness arena reuse and may be accessed via
+    /// <see cref="IGpuCompiledMxGraph.GetBuffer"/> (Audit P0-2).
+    /// </summary>
+    [JsonPropertyName("visibility")]
+    public string? Visibility { get; init; }
 }
 
 /// <summary>Declarative operator node (or <c>repeat</c> layer-loop macro) inside an <see cref="MxGraphDocument"/>.</summary>
@@ -173,7 +181,10 @@ public interface IGpuCompiledMxGraph : IDisposable
     /// <summary>Gets the resolved concrete symbolic dimensions used to compile this graph.</summary>
     IReadOnlyDictionary<string, int> ResolvedDims { get; }
 
-    /// <summary>Returns a named activation buffer (input, output, or intermediate).</summary>
+    /// <summary>
+    /// Returns a named externally-visible activation buffer (<c>inputs</c>, <c>outputs</c>, or
+    /// <c>visibility: "external"</c>). Accessing a private arena-packed intermediate is rejected (Audit P0-2).
+    /// </summary>
     IGpuBuffer GetBuffer(string name);
 
     /// <summary>Executes the compiled CUDA Graph Plan on GPU (zero allocations on hot path).</summary>

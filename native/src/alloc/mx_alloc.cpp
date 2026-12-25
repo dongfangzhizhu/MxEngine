@@ -71,18 +71,23 @@ MX_API mx_status mx_buf_alloc(mx_ctx ctx, int32_t pool, uint64_t bytes, mx_buf* 
 
     void* ptr = nullptr;
     bool used_mempool = false;
+    cudaMemPool_t target_pool = nullptr;
+    if (pool == MX_POOL_ACTIVATION && ctx->has_mempool) target_pool = ctx->activation_mempool;
+    else if (pool == MX_POOL_WEIGHT && ctx->weight_mempool_ipc_ok) target_pool = ctx->weight_mempool;
+
     if (pool == MX_POOL_PINNED_STAGING) {
         st = mx::detail::map_cuda_error(cudaMallocHost(&ptr, static_cast<size_t>(aligned_bytes)), "cudaMallocHost");
-    } else if (pool == MX_POOL_ACTIVATION && ctx->has_mempool && ctx->activation_mempool != nullptr) {
+    } else if (target_pool != nullptr) {
         // P0-3: Stream-ordered async pooled allocation (zero implicit device sync on reuse!)
-        cudaError_t perr = cudaMallocFromPoolAsync(&ptr, static_cast<size_t>(aligned_bytes), ctx->activation_mempool, ctx->compute_stream);
+        cudaError_t perr = cudaMallocFromPoolAsync(&ptr, static_cast<size_t>(aligned_bytes), target_pool, ctx->compute_stream);
         if (perr == cudaSuccess) {
             used_mempool = true;
             st = MX_STATUS_OK;
         } else {
-            // Trim idle cached pages and retry once before failing
-            (void)cudaMemPoolTrimTo(ctx->activation_mempool, 0);
-            perr = cudaMallocFromPoolAsync(&ptr, static_cast<size_t>(aligned_bytes), ctx->activation_mempool, ctx->compute_stream);
+            // Reclaim idle cached pages (stream-ordered sync + trim) and retry once before failing
+            (void)cudaStreamSynchronize(ctx->compute_stream);
+            (void)cudaMemPoolTrimTo(target_pool, 0);
+            perr = cudaMallocFromPoolAsync(&ptr, static_cast<size_t>(aligned_bytes), target_pool, ctx->compute_stream);
             if (perr == cudaSuccess) {
                 used_mempool = true;
                 st = MX_STATUS_OK;
@@ -185,12 +190,18 @@ MX_API mx_status mx_buf_free(mx_ctx ctx, mx_buf buf) {
         } else if (storage->pool == MX_POOL_PINNED_STAGING) {
             st = mx::detail::map_cuda_error(cudaFreeHost(storage->base_ptr), "cudaFreeHost");
         } else if (storage->from_mempool) {
-            st = mx::detail::map_cuda_error(cudaFreeAsync(storage->base_ptr, ctx->compute_stream), "cudaFreeAsync");
+            // P0-3: Ensure all auxiliary streams that touched this storage finish before returning
+            // the block to the pool; prevents silent cross-stream reuse data corruption.
+            st = mx::detail::sync_recorded_streams(ctx, storage);
+            if (st == MX_STATUS_OK) {
+                st = mx::detail::map_cuda_error(cudaFreeAsync(storage->base_ptr, ctx->compute_stream), "cudaFreeAsync");
+            }
         } else {
             st = mx::detail::map_cuda_error(cudaFree(storage->base_ptr), "cudaFree");
         }
     }
 
+    bool should_trim = false;
     if (!storage->is_ipc_import) {
         std::lock_guard<std::mutex> lock(ctx->alloc_mutex);
         ctx->total_free_calls++;
@@ -198,13 +209,35 @@ MX_API mx_status mx_buf_free(mx_ctx ctx, mx_buf buf) {
             ctx->weight_current_bytes -= storage->aligned_bytes;
         } else if (storage->pool == MX_POOL_ACTIVATION) {
             ctx->activation_current_bytes -= storage->aligned_bytes;
+            // Smooth budget-linked trim: reclaim idle pool pages only when activation pressure is low.
+            if (ctx->activation_mempool != nullptr &&
+                ctx->activation_current_bytes < ctx->release_threshold_bytes / 2ULL &&
+                (++ctx->weight_trim_countdown % 128ULL) == 0ULL) {
+                should_trim = true;
+            }
         } else {
             ctx->pinned_current_bytes -= storage->aligned_bytes;
         }
     }
+    if (should_trim) {
+        (void)cudaMemPoolTrimTo(ctx->activation_mempool, static_cast<size_t>(ctx->release_threshold_bytes));
+    }
 
     delete storage;
     return st;
+}
+
+MX_API mx_status mx_buf_record_stream(mx_ctx ctx, mx_buf buf, void* cuda_stream) {
+    mx::detail::set_last_error("");
+    if (ctx == nullptr || buf == nullptr || cuda_stream == nullptr) {
+        mx::detail::set_last_error("invalid arguments to mx_buf_record_stream");
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    if (buf->owner != ctx || buf->storage == nullptr) {
+        mx::detail::set_last_error("buffer does not belong to context");
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    return mx::detail::record_stream_on_storage(ctx, buf->storage, static_cast<cudaStream_t>(cuda_stream));
 }
 
 MX_API mx_status mx_buf_host_ptr(mx_buf buf, void** out_ptr) {

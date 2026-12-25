@@ -11,12 +11,19 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <vector>
+
+struct mx_storage_t;
 
 namespace mx::detail {
 
 void set_last_error(const char* msg) noexcept;
 mx_status map_cuda_error(cudaError_t err, const char* context) noexcept;
 mx_status map_cublas_error(cublasStatus_t err, const char* context) noexcept;
+
+// P0-3: PyTorch-style record_stream() tracking for stream-ordered pooled allocations.
+mx_status record_stream_on_storage(mx_ctx_t* ctx, mx_storage_t* storage, cudaStream_t stream) noexcept;
+mx_status sync_recorded_streams(mx_ctx_t* ctx, mx_storage_t* storage) noexcept;
 
 } // namespace mx::detail
 
@@ -30,6 +37,8 @@ struct mx_storage_t {
     bool from_mempool = false;
     bool is_ipc_import = false;
     std::atomic<uint32_t> refcount{1};
+    // Auxiliary streams (other than compute_stream) that have touched this storage since last release.
+    std::vector<cudaStream_t> recorded_streams; // guarded by owner->alloc_mutex
 };
 
 struct mx_buf_t {
@@ -51,7 +60,13 @@ struct mx_ctx_t {
     cudaStream_t compute_stream = nullptr;
     cudaStream_t h2d_copy_stream = nullptr; // Dedicated async offload H2D stream (Audit H03)
     cudaMemPool_t activation_mempool = nullptr; // P0-3: Per-context stream-ordered async memory pool (zero hot-path cudaMalloc sync!)
+    cudaMemPool_t weight_mempool = nullptr;     // P0-3: Stream-ordered weight pool (enabled only when IPC export is proven compatible)
     bool has_mempool = false;
+    bool weight_mempool_ipc_ok = false;
+    uint64_t release_threshold_bytes = 0;       // P0-3: Budget-linked cudaMemPoolAttrReleaseThreshold
+    uint64_t weight_trim_countdown = 0;
+    std::mutex stream_sync_mutex;               // serializes shared release_sync_event record/wait pairs
+    cudaEvent_t release_sync_event = nullptr;   // P0-3: cross-stream event used before cudaFreeAsync
     cudaEvent_t h2d_done_event = nullptr;
     cudaEvent_t compute_done_event = nullptr;
     void* h2d_pinned_ring[2] = { nullptr, nullptr }; // Double-buffered non-pageable pinned ring slots (H03)
@@ -109,8 +124,16 @@ struct mx_ctx_t {
             cudaEventDestroy(compute_done_event);
             compute_done_event = nullptr;
         }
+        if (release_sync_event != nullptr) {
+            cudaEventDestroy(release_sync_event);
+            release_sync_event = nullptr;
+        }
         if (compute_stream != nullptr) {
             cudaStreamSynchronize(compute_stream);
+        }
+        if (weight_mempool != nullptr) {
+            cudaMemPoolDestroy(weight_mempool);
+            weight_mempool = nullptr;
         }
         if (activation_mempool != nullptr) {
             cudaMemPoolDestroy(activation_mempool);

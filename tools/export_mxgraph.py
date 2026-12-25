@@ -15,8 +15,9 @@ Multi-pass compilation pipeline:
         * Convolution & Spatial: aten.conv2d / convolution (1D, 2D stride=1 & stride=2, 3D), aten.upsample_nearest2d
         * Activations & Elementwise: aten.gelu, aten.silu, aten.tanh, aten.add, aten.sub, aten.mul, aten.div,
           aten.cat, aten.chunk, aten.split, aten.slice, aten.embedding, aten.sin, aten.cos, aten.softmax
-        * Explicit Layout Transforms: 2D matrix transpose and NCHW<->NHWC permute emit EXPLICIT `transpose_2d` ops!
-          Any unsupported non-contiguous `transpose`/`permute` RAISES `NotImplementedError` — NEVER silently dropped!
+        * Explicit Layout Transforms: 2D matrix transpose and NCHW<->NHWC permute emit EXPLICIT `transpose_2d` ops;
+          general N-D `permute`/`transpose`, `slice`, `softmax(axis)` and N-D broadcast binary emit native
+          `permute`/`slice`/`softmax`/`elem_binary_nd` primitives (rank <= 8). Layout transforms are NEVER silently dropped!
   Pass 2 — Symbolic Shape Propagation & Static Liveness Buffer Aliasing:
     - Computes exact [first_def, last_use] intervals over intermediate buffers and emits `alias_of` buffer reuse slots.
 
@@ -24,7 +25,7 @@ Real export CLI modes:
   --diffusers-unet     Export a real `diffusers.UNet2DConditionModel` via `torch.export.export()`
   --diffusers-dit      Export a real multi-layer DiT (RMSNorm + MHA SDPA + SwiGLU) via `torch.export.export()`
   --torch-module       Export any user `file.py:factory_fn` returning `(nn.Module, example_inputs)`
-  --onnx               Import ONNX ModelProto graph (`Gemm`, `Add`, `LayerNormalization`, `Gelu`, `Silu`, `Conv`, `Transpose`)
+  --onnx               Import ONNX ModelProto graph (`Gemm`, `Add`/`Sub`/`Mul`/`Div`, `Softmax`, `LayerNormalization`, `Gelu`, `Silu`, `Tanh`, `Conv`, `Transpose`)
   --demo-torch-mlp     Export minimal ResidualMLP (smoke)
 """
 
@@ -97,6 +98,53 @@ def _detect_2d_transpose_dims(shape: list[int], perm: list[int]) -> tuple[int, i
             cols = _numel([shape[i] for i in first_block])
             return rows, cols
     return None
+
+
+def _broadcast_shapes(a: list[int], b: list[int]) -> tuple[list[int], list[int], list[int]] | None:
+    """Right-aligned numpy/ONNX broadcast; returns padded (a_shape, b_shape, out_shape) or None."""
+    rank = max(len(a), len(b))
+    a_pad = [1] * (rank - len(a)) + [int(d) for d in a]
+    b_pad = [1] * (rank - len(b)) + [int(d) for d in b]
+    out = []
+    for x, y in zip(a_pad, b_pad):
+        if x != y and x != 1 and y != 1:
+            return None
+        out.append(max(x, y))
+    return a_pad, b_pad, out
+
+
+def _emit_elem_binary_nd(
+    ops: list[dict[str, Any]],
+    out_name: str,
+    a_ref: str,
+    b_ref: str,
+    a_sh: list[int],
+    b_sh: list[int],
+    out_sh: list[int],
+    dtype: str,
+    op_kind: str,
+    seg: int,
+) -> None:
+    """Emits the general N-D broadcast binary primitive (rank <= 8)."""
+    bc = _broadcast_shapes(a_sh, b_sh)
+    if bc is None or len(bc[0]) > 8 or dtype not in ("f32", "bf16"):
+        raise NotImplementedError(f"Unsupported N-D broadcast {a_sh} vs {b_sh} (dtype={dtype})")
+    a_pad, b_pad, expected = bc
+    if expected != [int(d) for d in out_sh]:
+        raise NotImplementedError(f"Broadcast result shape mismatch: {expected} vs {out_sh}")
+    ops.append({
+        "op": "elem_binary_nd",
+        "segment": str(seg),
+        "args": {"a": a_ref, "b": b_ref, "y": out_name},
+        "attrs": {
+            "rank": len(expected),
+            "a_shape": a_pad,
+            "b_shape": b_pad,
+            "out_shape": expected,
+            "dtype": dtype,
+            "op_kind": op_kind,
+        },
+    })
 
 
 def _run_liveness_buffer_aliasing(
@@ -381,7 +429,26 @@ def export_torch_module_to_mxgraph(
                 seg_idx += 1
                 continue
 
-            # Case 5: Unsupported non-contiguous transpose/permute -> HARD ERROR! NEVER silently drop!
+            # Case 5: General N-D permute (Audit P1-4) -> EXPLICIT `permute` op, rank <= 8.
+            if rank <= 8 and out_dt in ("f32", "bf16"):
+                ensure_buf(out_name, [int(d) for d in out_shape], out_dt)
+                ops.append({
+                    "op": "permute",
+                    "segment": str(seg_idx),
+                    "args": {"x": resolve_ref(src_node), "y": out_name},
+                    "attrs": {
+                        "rank": rank,
+                        "in_shape": [int(d) for d in in_sh],
+                        "perm": perm,
+                        "dtype": out_dt,
+                        "out_dtype": out_dt,
+                    },
+                })
+                node_ref[out_name] = out_name
+                seg_idx += 1
+                continue
+
+            # Case 6: Unsupported permute -> HARD ERROR! NEVER silently drop!
             raise NotImplementedError(
                 f"Unsupported non-contiguous transpose/permute {perm} on shape {in_sh} (dtype={out_dt}) "
                 f"in node '{out_name}'; refusing to silently drop layout transform!"
@@ -604,6 +671,95 @@ def export_torch_module_to_mxgraph(
             ops.append({"op": "tanh", "segment": str(seg_idx), "args": {"x": resolve_ref(x_node), "y": out_name}, "attrs": {"count": _numel(out_shape)}})
             continue
 
+        # --- Audit P1-4: Generic Softmax (arbitrary axis via permute + row-wise softmax) ---
+        if "aten.softmax" in target_name or "aten._softmax" in target_name:
+            x_node = fx_node.args[0]
+            in_sh = [int(d) for d in node_shape[x_node.name]]
+            rank = len(in_sh)
+            dim = int(fx_node.args[1]) % rank
+            if out_dt not in ("f32", "bf16") or rank > 8:
+                raise NotImplementedError(f"Unsupported softmax dtype/rank: {out_dt}, rank={rank}")
+            src_ref = resolve_ref(x_node)
+            if dim != rank - 1:
+                perm = [d for d in range(rank) if d != dim] + [dim]
+                tmp_name = f"_softmax_perm_{out_name}"
+                ensure_buf(tmp_name, [in_sh[p] for p in perm], out_dt)
+                ops.append({
+                    "op": "permute", "segment": str(seg_idx),
+                    "args": {"x": src_ref, "y": tmp_name},
+                    "attrs": {"rank": rank, "in_shape": in_sh, "perm": perm, "dtype": out_dt, "out_dtype": out_dt},
+                })
+                src_ref = tmp_name
+            ensure_buf(out_name, [int(d) for d in out_shape], out_dt)
+            node_ref[out_name] = out_name
+            rows = _numel(in_sh) // in_sh[dim]
+            ops.append({
+                "op": "softmax", "segment": str(seg_idx),
+                "args": {"x": src_ref, "y": out_name},
+                "attrs": {"rows": rows, "cols": in_sh[dim], "dtype": out_dt},
+            })
+            seg_idx += 1
+            if dim != rank - 1:
+                inv_perm = [0] * rank
+                for p, orig in enumerate(perm):
+                    inv_perm[orig] = p
+                tmp_inv = f"_softmax_inv_{out_name}"
+                ensure_buf(tmp_inv, [int(d) for d in out_shape], out_dt)
+                ops.append({
+                    "op": "permute", "segment": str(seg_idx),
+                    "args": {"x": out_name, "y": tmp_inv},
+                    "attrs": {"rank": rank, "in_shape": [in_sh[p] for p in perm], "perm": inv_perm, "dtype": out_dt, "out_dtype": out_dt},
+                })
+                ops.append({
+                    "op": "copy", "segment": str(seg_idx),
+                    "args": {"src": tmp_inv, "dst": out_name},
+                    "attrs": {"count": _numel(out_shape), "dtype": out_dt},
+                })
+            seg_idx += 1
+            continue
+
+        # --- Audit P1-4: Generic N-D Slice (aten.slice.Tensor) ---
+        if "aten.slice" in target_name:
+            x_node = fx_node.args[0]
+            in_sh = [int(d) for d in node_shape[x_node.name]]
+            rank = len(in_sh)
+            dim = int(fx_node.args[1]) % rank
+            raw_start = fx_node.args[2] if len(fx_node.args) > 2 else 0
+            raw_end = fx_node.args[3] if len(fx_node.args) > 3 else None
+            raw_step = fx_node.args[4] if len(fx_node.args) > 4 else None
+            step = int(raw_step) if raw_step is not None else 1
+            start = int(raw_start) if raw_start is not None else 0
+            end = int(raw_end) if raw_end is not None else in_sh[dim]
+            if start < 0:
+                start += in_sh[dim]
+            if end < 0:
+                end += in_sh[dim]
+            if step > 0:
+                start = max(0, min(start, in_sh[dim]))
+                end = max(0, min(end, in_sh[dim]))
+            else:
+                start = max(-1, min(start, in_sh[dim] - 1))
+                end = max(-1, min(end, in_sh[dim] - 1))
+            starts = [0] * rank
+            ends = [in_sh[d] for d in range(rank)]
+            steps = [1] * rank
+            starts[dim], ends[dim], steps[dim] = start, end, step
+            out_sh = [int(d) for d in out_shape]
+            if rank > 8 or out_dt not in ("f32", "bf16"):
+                raise NotImplementedError(f"Unsupported slice rank/dtype: rank={rank}, dtype={out_dt}")
+            ensure_buf(out_name, out_sh, out_dt)
+            node_ref[out_name] = out_name
+            ops.append({
+                "op": "slice", "segment": str(seg_idx),
+                "args": {"x": resolve_ref(x_node), "y": out_name},
+                "attrs": {
+                    "rank": rank, "in_shape": in_sh, "out_shape": out_sh,
+                    "starts": starts, "ends": ends, "steps": steps, "dtype": out_dt,
+                },
+            })
+            seg_idx += 1
+            continue
+
         # --- Elementwise Add / Sub / Mul (incl. SwiGLU / GeGLU fusion & scalar scaling!) ---
         if "aten.add." in target_name:
             a_arg, b_arg = fx_node.args[0], fx_node.args[1]
@@ -624,7 +780,8 @@ def export_torch_module_to_mxgraph(
                 bc_mode = "scalar" if _numel(b_sh) == 1 else "row"
                 ops.append({"op": "elem_binary_bc", "segment": str(seg_idx), "args": {"a": resolve_ref(a_arg), "b": resolve_ref(b_arg), "y": out_name}, "attrs": {"rows": rows, "cols": cols, "dtype": out_dt, "op_kind": "add", "broadcast": bc_mode}})
             else:
-                raise NotImplementedError(f"Unsupported broadcast shape in aten.add: {a_sh} + {b_sh}")
+                _emit_elem_binary_nd(ops, out_name, resolve_ref(a_arg), resolve_ref(b_arg),
+                                     a_sh, b_sh, out_shape, out_dt, "add", seg_idx)
             continue
 
         if "aten.sub." in target_name:
@@ -636,8 +793,13 @@ def export_torch_module_to_mxgraph(
             node_ref[out_name] = out_name
             cols = int(out_shape[-1])
             rows = max(1, _numel(out_shape) // cols)
-            bc_mode = "same" if a_sh == b_sh else ("scalar" if _numel(b_sh) == 1 else ("row" if _numel(b_sh) == cols else "col"))
-            ops.append({"op": "elem_binary_bc", "segment": str(seg_idx), "args": {"a": resolve_ref(a_arg), "b": resolve_ref(b_arg), "y": out_name}, "attrs": {"rows": rows, "cols": cols, "dtype": out_dt, "op_kind": "sub", "broadcast": bc_mode}})
+            bc = _broadcast_shapes(a_sh, b_sh)
+            if bc is not None and len(bc[0]) <= 8 and (a_sh == b_sh or _numel(b_sh) in (1, cols, rows)):
+                bc_mode = "same" if a_sh == b_sh else ("scalar" if _numel(b_sh) == 1 else ("row" if _numel(b_sh) == cols else "col"))
+                ops.append({"op": "elem_binary_bc", "segment": str(seg_idx), "args": {"a": resolve_ref(a_arg), "b": resolve_ref(b_arg), "y": out_name}, "attrs": {"rows": rows, "cols": cols, "dtype": out_dt, "op_kind": "sub", "broadcast": bc_mode}})
+            else:
+                _emit_elem_binary_nd(ops, out_name, resolve_ref(a_arg), resolve_ref(b_arg),
+                                     a_sh, b_sh, out_shape, out_dt, "sub", seg_idx)
             continue
 
         if "aten.mul." in target_name or "aten.div." in target_name:
@@ -711,7 +873,11 @@ def export_torch_module_to_mxgraph(
                 elif _numel(b_sh) == rows:
                     bc_mode = "col"
                 else:
-                    raise NotImplementedError(f"Unsupported broadcast shape in {target_name}: {a_sh} vs {b_sh}")
+                    ensure_buf(out_name, out_shape, out_dt)
+                    node_ref[out_name] = out_name
+                    _emit_elem_binary_nd(ops, out_name, resolve_ref(a_arg), resolve_ref(b_arg),
+                                         a_sh, b_sh, out_shape, out_dt, "div" if is_div else "mul", seg_idx)
+                    continue
                 ensure_buf(out_name, out_shape, out_dt)
                 node_ref[out_name] = out_name
                 ops.append({"op": "elem_binary_bc", "segment": str(seg_idx), "args": {"a": resolve_ref(a_arg), "b": resolve_ref(b_arg), "y": out_name}, "attrs": {"rows": rows, "cols": cols, "dtype": out_dt, "op_kind": "div" if is_div else "mul", "broadcast": bc_mode}})
@@ -924,7 +1090,7 @@ def _save_state_dict_safetensors(state_dict: dict[str, torch.Tensor], out_path: 
 
 
 def export_onnx_to_mxgraph(onnx_path: Path, name: str) -> dict[str, Any]:
-    """Lowers an ONNX ModelProto graph (`Gemm`, `Add`, `LayerNormalization`, `Gelu`, `Silu`, `Conv`, `Transpose`) to MxGraph v1."""
+    """Lowers an ONNX ModelProto graph (`Gemm`, broadcast `Add`/`Sub`/`Mul`/`Div`, `Softmax`, `LayerNormalization`, `Gelu`, `Silu`, `Tanh`, `Conv`, `Transpose`) to MxGraph v1."""
     import onnx  # optional dev-only dependency when --onnx is specified
 
     model = onnx.load(str(onnx_path))
@@ -971,14 +1137,58 @@ def export_onnx_to_mxgraph(onnx_path: Path, name: str) -> dict[str, Any]:
             shapes[out_name] = sh
             add_buf(out_name, sh)
             ops.append({"op": op_type.lower(), "segment": str(idx), "args": {"x": ref(x), "y": out_name}, "attrs": {"count": _numel(sh)}})
-        elif op_type == "Add":
+        elif op_type in ("Add", "Sub", "Mul", "Div"):
             a, b = node.input[0], node.input[1]
             sh_a, sh_b = shapes[a], shapes[b]
-            if sh_a != sh_b:
-                raise NotImplementedError(f"Unsupported ONNX Add broadcast shapes: {sh_a} + {sh_b} (P0-3).")
-            shapes[out_name] = sh_a
-            add_buf(out_name, sh_a)
-            ops.append({"op": "residual", "segment": str(idx), "args": {"a": ref(a), "b": ref(b), "y": out_name}, "attrs": {"count": _numel(sh_a)}})
+            bc = _broadcast_shapes(sh_a, sh_b)
+            if bc is None:
+                raise NotImplementedError(f"Unsupported ONNX {op_type} broadcast shapes: {sh_a} + {sh_b}")
+            a_pad, b_pad, out_sh = bc
+            shapes[out_name] = out_sh
+            add_buf(out_name, out_sh)
+            if op_type == "Add" and sh_a == sh_b:
+                ops.append({"op": "residual", "segment": str(idx), "args": {"a": ref(a), "b": ref(b), "y": out_name}, "attrs": {"count": _numel(out_sh)}})
+            else:
+                _emit_elem_binary_nd(ops, out_name, ref(a), ref(b), a_pad, b_pad, out_sh, "bf16", op_type.lower(), idx)
+        elif op_type == "Softmax":
+            x = node.input[0]
+            sh = shapes[x]
+            axis = len(sh) - 1
+            for attr in node.attribute:
+                if attr.name == "axis":
+                    axis = int(attr.i) % len(sh)
+            if len(sh) > 8:
+                raise NotImplementedError(f"Unsupported ONNX Softmax rank {len(sh)}")
+            shapes[out_name] = sh
+            add_buf(out_name, sh)
+            src_ref = ref(x)
+            if axis != len(sh) - 1:
+                perm = [d for d in range(len(sh)) if d != axis] + [axis]
+                tmp_name = f"_softmax_perm_{out_name}"
+                add_buf(tmp_name, [sh[p] for p in perm])
+                ops.append({
+                    "op": "permute", "segment": str(idx),
+                    "args": {"x": src_ref, "y": tmp_name},
+                    "attrs": {"rank": len(sh), "in_shape": sh, "perm": perm, "dtype": "bf16", "out_dtype": "bf16"},
+                })
+                src_ref = tmp_name
+            ops.append({
+                "op": "softmax", "segment": str(idx),
+                "args": {"x": src_ref, "y": out_name},
+                "attrs": {"rows": _numel(sh) // sh[axis], "cols": sh[axis], "dtype": "bf16"},
+            })
+            if axis != len(sh) - 1:
+                inv_perm = [0] * len(sh)
+                for p, orig in enumerate(perm):
+                    inv_perm[orig] = p
+                tmp_inv = f"_softmax_inv_{out_name}"
+                add_buf(tmp_inv, sh)
+                ops.append({
+                    "op": "permute", "segment": str(idx),
+                    "args": {"x": out_name, "y": tmp_inv},
+                    "attrs": {"rank": len(sh), "in_shape": [sh[p] for p in perm], "perm": inv_perm, "dtype": "bf16", "out_dtype": "bf16"},
+                })
+                ops.append({"op": "copy", "segment": str(idx), "args": {"src": tmp_inv, "dst": out_name}, "attrs": {"count": _numel(sh), "dtype": "bf16"}})
         elif op_type == "LayerNormalization":
             x = node.input[0]
             sh = shapes[x]
@@ -1035,10 +1245,17 @@ def export_onnx_to_mxgraph(onnx_path: Path, name: str) -> dict[str, Any]:
             out_sh = [sh[p] for p in perm]
             shapes[out_name] = out_sh
             t2d = _detect_2d_transpose_dims(sh, perm)
-            if t2d is None:
-                raise NotImplementedError(f"Unsupported non-contiguous ONNX Transpose perm={perm} on shape {sh}.")
             add_buf(out_name, out_sh)
-            ops.append({"op": "transpose_2d", "segment": str(idx), "args": {"x": ref(x), "y": out_name}, "attrs": {"rows": t2d[0], "cols": t2d[1], "dtype": "bf16"}})
+            if t2d is not None:
+                ops.append({"op": "transpose_2d", "segment": str(idx), "args": {"x": ref(x), "y": out_name}, "attrs": {"rows": t2d[0], "cols": t2d[1], "dtype": "bf16"}})
+            elif len(sh) <= 8:
+                ops.append({
+                    "op": "permute", "segment": str(idx),
+                    "args": {"x": ref(x), "y": out_name},
+                    "attrs": {"rank": len(sh), "in_shape": sh, "perm": perm, "dtype": "bf16", "out_dtype": "bf16"},
+                })
+            else:
+                raise NotImplementedError(f"Unsupported ONNX Transpose perm={perm} on shape {sh} (rank > 8).")
         else:
             raise NotImplementedError(f"Unsupported ONNX op '{op_type}' in MxGraph importer.")
 

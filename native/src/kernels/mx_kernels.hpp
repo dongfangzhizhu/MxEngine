@@ -95,6 +95,48 @@ mx_status launch_elem_binary_bc(
     int32_t op_code,
     int32_t bc_mode) noexcept;
 
+// Audit P1-4: General N-D primitives for exported DiT / multimodal / MoE graphs (rank <= 8).
+mx_status launch_softmax(
+    cudaStream_t stream,
+    int32_t dtype,
+    const void* x,
+    void* y,
+    int32_t rows,
+    int32_t cols) noexcept;
+
+mx_status launch_permute(
+    cudaStream_t stream,
+    int32_t rank,
+    int32_t in_dtype,
+    int32_t out_dtype,
+    const void* x,
+    void* y,
+    const int32_t* in_shape,
+    const int32_t* perm) noexcept;
+
+mx_status launch_slice(
+    cudaStream_t stream,
+    int32_t rank,
+    int32_t dtype,
+    const void* x,
+    void* y,
+    const int32_t* in_shape,
+    const int32_t* out_shape,
+    const int32_t* starts,
+    const int32_t* steps) noexcept;
+
+mx_status launch_elem_binary_nd(
+    cudaStream_t stream,
+    int32_t rank,
+    int32_t dtype,
+    int32_t op_code,
+    const void* a,
+    const void* b,
+    void* y,
+    const int32_t* a_shape,
+    const int32_t* b_shape,
+    const int32_t* out_shape) noexcept;
+
 mx_status launch_add_bias(
     cudaStream_t stream,
     int32_t dtype,

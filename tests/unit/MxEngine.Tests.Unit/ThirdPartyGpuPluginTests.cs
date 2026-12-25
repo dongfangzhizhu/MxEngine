@@ -666,6 +666,9 @@ public sealed class ThirdPartyGpuPluginTests
             using (ctx)
             using (var host = new MossImageHostServices(ctx))
             {
+                // Audit H05 moved Z-Image to plugins/z-image; register a lightweight test provider
+                // so this E05 host-LRU eviction test stays independent of plugin loading order.
+                host.ModelFamilies.Register(new StubVramDiffusionProvider());
                 _ = host.LoadDiffusionModel(fakeCkpt);
                 Assert.Equal(1, host.CacheStats.ActiveDiffusionCount);
 
@@ -1686,5 +1689,26 @@ public sealed class ThirdPartyGpuPluginTests
         fs.Write(hdrBytes);
         fs.Write(w0);
         fs.Write(w1);
+    }
+
+    /// <summary>Minimal VRAM-holding diffusion provider for the E05 host LRU eviction test (post-H05 plugin split).</summary>
+    private sealed class StubVramDiffusionProvider : IDiffusionModelFamilyProvider
+    {
+        public string FamilyId => "audit_e05_vram_stub";
+        public string ArchitectureId => "audit_e05_vram_stub";
+        public int DetectionPriority => 10_000;
+        public bool TryDetect(CheckpointProbe probe) => probe.FileName.Contains("nitrofusion2_int8_convrot", StringComparison.Ordinal);
+        public IModelHandle CreateHandle(ModelFamilyLoadContext context)
+        {
+            IGpuBuffer? held = context.GpuCompute?.Alloc(GpuMemoryPool.Activation, 32UL * 1024UL * 1024UL);
+            return new StubVramModelHandle(held);
+        }
+    }
+
+    private sealed class StubVramModelHandle(IGpuBuffer? held) : IModelHandle, IDisposable
+    {
+        public string ArchitectureId => "audit_e05_vram_stub";
+        public string Fingerprint => "audit_e05_vram_stub";
+        public void Dispose() => held?.Dispose();
     }
 }

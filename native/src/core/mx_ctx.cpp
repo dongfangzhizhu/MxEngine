@@ -1,5 +1,6 @@
 #include "core/mx_internal.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <new>
@@ -67,6 +68,38 @@ mx_status map_cublas_error(cublasStatus_t err, const char* context) noexcept {
         default:
             return MX_ERR_CUDA_RECOVERABLE;
     }
+}
+
+mx_status record_stream_on_storage(mx_ctx_t* ctx, mx_storage_t* storage, cudaStream_t stream) noexcept {
+    if (ctx == nullptr || storage == nullptr || stream == nullptr) return MX_ERR_INVALID_ARGUMENT;
+    if (stream == ctx->compute_stream) return MX_STATUS_OK; // compute_stream is the release stream
+    std::lock_guard<std::mutex> lock(ctx->alloc_mutex);
+    for (cudaStream_t existing : storage->recorded_streams) {
+        if (existing == stream) return MX_STATUS_OK;
+    }
+    storage->recorded_streams.push_back(stream);
+    return MX_STATUS_OK;
+}
+
+mx_status sync_recorded_streams(mx_ctx_t* ctx, mx_storage_t* storage) noexcept {
+    if (ctx == nullptr || storage == nullptr) return MX_ERR_INVALID_ARGUMENT;
+    std::vector<cudaStream_t> streams;
+    {
+        std::lock_guard<std::mutex> lock(ctx->alloc_mutex);
+        if (storage->recorded_streams.empty()) return MX_STATUS_OK;
+        streams.swap(storage->recorded_streams);
+    }
+    // P0-3: Before cudaFreeAsync(base_ptr, compute_stream), ensure every auxiliary stream that
+    // touched this storage has completed its work. Uses a reusable event + stream wait (no device sync).
+    std::lock_guard<std::mutex> evLock(ctx->stream_sync_mutex);
+    for (cudaStream_t s : streams) {
+        if (s == nullptr || s == ctx->compute_stream) continue;
+        cudaError_t err = cudaEventRecord(ctx->release_sync_event, s);
+        if (err != cudaSuccess) return map_cuda_error(err, "cudaEventRecord(record_stream)");
+        err = cudaStreamWaitEvent(ctx->compute_stream, ctx->release_sync_event, 0);
+        if (err != cudaSuccess) return map_cuda_error(err, "cudaStreamWaitEvent(record_stream)");
+    }
+    return MX_STATUS_OK;
 }
 
 } // namespace mx::detail
@@ -147,6 +180,71 @@ MX_API mx_status mx_device_query(int32_t device_index, mx_device_info* out_info)
     return MX_STATUS_OK;
 }
 
+/* Audit A-11: hardware capability query for dynamic kernel dispatch & graph compiler */
+MX_API mx_status mx_query_device_caps(int32_t device_index, mx_device_caps* out_caps) {
+    mx::detail::set_last_error("");
+    if (out_caps == nullptr) {
+        mx::detail::set_last_error("out_caps is null");
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    if (out_caps->struct_size < sizeof(mx_device_caps) || out_caps->abi_version != MX_ABI_VERSION) {
+        mx::detail::set_last_error("mx_device_caps struct_size or abi_version mismatch");
+        return MX_ERR_ABI_MISMATCH;
+    }
+    int device_count = 0;
+    mx_status st = mx::detail::map_cuda_error(cudaGetDeviceCount(&device_count), "cudaGetDeviceCount");
+    if (st != MX_STATUS_OK) return st;
+    if (device_index < 0 || device_index >= device_count) {
+        mx::detail::set_last_error("device_index out of range");
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    cudaDeviceProp prop{};
+    st = mx::detail::map_cuda_error(cudaGetDeviceProperties(&prop, device_index), "cudaGetDeviceProperties");
+    if (st != MX_STATUS_OK) return st;
+
+    st = mx::detail::map_cuda_error(cudaSetDevice(device_index), "cudaSetDevice");
+    if (st != MX_STATUS_OK) return st;
+    size_t free_bytes = 0, total_bytes = 0;
+    st = mx::detail::map_cuda_error(cudaMemGetInfo(&free_bytes, &total_bytes), "cudaMemGetInfo");
+    if (st != MX_STATUS_OK) return st;
+
+    int mempool_supported = 0;
+    (void)cudaDeviceGetAttribute(&mempool_supported, cudaDevAttrMemoryPoolsSupported, device_index);
+
+    uint32_t caps = 0;
+    const int sm = prop.major * 10 + prop.minor;
+    if (sm >= 80 || prop.major >= 9) caps |= MX_CAP_TENSOR_CORE;
+    if (sm >= 80 || prop.major >= 9) caps |= MX_CAP_BF16;
+    if (sm >= 80 || prop.major >= 9) caps |= MX_CAP_FP8;
+    if (sm >= 53) caps |= MX_CAP_FP16;
+    if (mempool_supported != 0) caps |= MX_CAP_MEMPOOL;
+    if (prop.unifiedAddressing != 0) caps |= MX_CAP_UVA;
+    if (sm >= 70) caps |= MX_CAP_IPC;
+    if (prop.major >= 8) caps |= MX_CAP_TF32;
+
+    int memory_clock_khz = 0;
+    (void)cudaDeviceGetAttribute(&memory_clock_khz, cudaDevAttrMemoryClockRate, device_index);
+
+    out_caps->device_index = device_index;
+    out_caps->compute_major = prop.major;
+    out_caps->compute_minor = prop.minor;
+    out_caps->sm_count = prop.multiProcessorCount;
+    out_caps->max_threads_per_sm = prop.maxThreadsPerMultiProcessor;
+    out_caps->max_shared_memory_per_block = static_cast<int32_t>(prop.sharedMemPerBlock);
+    out_caps->max_shared_memory_per_sm = static_cast<int32_t>(prop.sharedMemPerMultiprocessor);
+    out_caps->l2_cache_size = static_cast<int32_t>(prop.l2CacheSize);
+    out_caps->capability_flags = caps;
+    out_caps->memory_clock_khz = memory_clock_khz;
+    out_caps->memory_bus_width_bits = prop.memoryBusWidth;
+    out_caps->memory_bandwidth_bytes_per_sec =
+        static_cast<uint64_t>(memory_clock_khz) * 1000ULL *
+        static_cast<uint64_t>(prop.memoryBusWidth) / 8ULL;
+    out_caps->total_vram_bytes = static_cast<uint64_t>(total_bytes);
+    out_caps->free_vram_bytes = static_cast<uint64_t>(free_bytes);
+    std::memset(out_caps->reserved, 0, sizeof(out_caps->reserved));
+    return MX_STATUS_OK;
+}
+
 MX_API mx_status mx_ctx_create(const mx_ctx_options* options, mx_ctx* out_ctx) {
     mx::detail::set_last_error("");
     if (options == nullptr || out_ctx == nullptr) {
@@ -211,6 +309,10 @@ MX_API mx_status mx_ctx_create(const mx_ctx_options* options, mx_ctx* out_ctx) {
         cudaEventCreateWithFlags(&ctx->compute_done_event, cudaEventDisableTiming), "cudaEventCreate(compute_done)");
     if (st != MX_STATUS_OK) { delete ctx; return st; }
 
+    st = mx::detail::map_cuda_error(
+        cudaEventCreateWithFlags(&ctx->release_sync_event, cudaEventDisableTiming), "cudaEventCreate(release_sync)");
+    if (st != MX_STATUS_OK) { delete ctx; return st; }
+
     for (int i = 0; i < 2; ++i) {
         st = mx::detail::map_cuda_error(
             cudaEventCreateWithFlags(&ctx->h2d_slot_events[i], cudaEventDisableTiming), "cudaEventCreate(h2d_slot)");
@@ -223,8 +325,14 @@ MX_API mx_status mx_ctx_create(const mx_ctx_options* options, mx_ctx* out_ctx) {
         return mx::detail::map_cublas_error(cst, "cublasLtCreate");
     }
 
-    // P0-3: Create a per-context CUDA stream-ordered memory pool for MX_POOL_ACTIVATION (zero global state, A-10).
-    // Setting release threshold to UINT64_MAX keeps freed blocks cached for sub-microsecond async reuse without OS sync.
+    // P0-3: Per-context CUDA stream-ordered memory pools with a budget-linked ReleaseThreshold.
+    // UINT64_MAX pins every freed page in the pool forever, causing spurious OOM for cuBLASLt
+    // workspace / NCCL / peer processes. Keep ~25% of the VRAM budget as a fast reuse cache and
+    // return the remainder to the CUDA driver; mx_ctx_trim_pool / allocation failure can trim to 0.
+    ctx->release_threshold_bytes = std::max<uint64_t>(64ULL * 1024ULL * 1024ULL, ctx->vram_budget_bytes / 4ULL);
+    if (ctx->release_threshold_bytes > ctx->vram_budget_bytes) {
+        ctx->release_threshold_bytes = ctx->vram_budget_bytes;
+    }
     int mempool_supported = 0;
     if (cudaDeviceGetAttribute(&mempool_supported, cudaDevAttrMemoryPoolsSupported, options->device_index) == cudaSuccess &&
         mempool_supported != 0) {
@@ -234,10 +342,14 @@ MX_API mx_status mx_ctx_create(const mx_ctx_options* options, mx_ctx* out_ctx) {
         pool_props.location.type = cudaMemLocationTypeDevice;
         pool_props.location.id = options->device_index;
         if (cudaMemPoolCreate(&ctx->activation_mempool, &pool_props) == cudaSuccess && ctx->activation_mempool != nullptr) {
-            uint64_t threshold = UINT64_MAX;
-            (void)cudaMemPoolSetAttribute(ctx->activation_mempool, cudaMemPoolAttrReleaseThreshold, &threshold);
+            (void)cudaMemPoolSetAttribute(ctx->activation_mempool, cudaMemPoolAttrReleaseThreshold, &ctx->release_threshold_bytes);
             ctx->has_mempool = true;
         }
+        // P0-3 / H02: MX_POOL_WEIGHT intentionally stays on synchronous cudaMalloc/cudaFree because
+        // mx_buf_export_ipc_handle (cross-process shared host context) requires cudaMalloc-backed
+        // pointers; probing cudaIpcGetMemHandle on mempool allocations poisons the CUDA context on
+        // CUDA 13 / WDDM. A future IPC-safe VMM shareable-handle path can enable a weight mempool.
+        ctx->weight_mempool_ipc_ok = false;
     }
 
     *out_ctx = ctx;
@@ -325,6 +437,10 @@ MX_API mx_status mx_ctx_prefetch_h2d_async(mx_ctx ctx, mx_buf dst_device, const 
         if (st != MX_STATUS_OK) return st;
 
         std::memcpy(ctx->h2d_pinned_ring[slot], src_bytes + off, static_cast<size_t>(chunk));
+        // P0-3: Track the auxiliary H2D stream so cudaFreeAsync never recycles dst_device
+        // before this asynchronous copy has completed.
+        st = mx::detail::record_stream_on_storage(ctx, dst_device->storage, ctx->h2d_copy_stream);
+        if (st != MX_STATUS_OK) return st;
         st = mx::detail::map_cuda_error(
             cudaMemcpyAsync(dst_bytes + off, ctx->h2d_pinned_ring[slot], static_cast<size_t>(chunk),
                             cudaMemcpyHostToDevice, ctx->h2d_copy_stream),
@@ -357,6 +473,38 @@ MX_API mx_status mx_ctx_h2d_wait_compute(mx_ctx ctx) {
     return mx::detail::map_cuda_error(
         cudaStreamWaitEvent(ctx->h2d_copy_stream, ctx->compute_done_event, 0),
         "cudaStreamWaitEvent(h2d_wait_compute)");
+}
+
+MX_API mx_status mx_ctx_get_stream(mx_ctx ctx, int32_t stream_kind, void** out_stream) {
+    mx::detail::set_last_error("");
+    if (ctx == nullptr || out_stream == nullptr) return MX_ERR_INVALID_ARGUMENT;
+    switch (stream_kind) {
+        case MX_STREAM_COMPUTE:  *out_stream = ctx->compute_stream; break;
+        case MX_STREAM_H2D_COPY: *out_stream = ctx->h2d_copy_stream; break;
+        default:
+            mx::detail::set_last_error("unknown MX stream kind");
+            return MX_ERR_INVALID_ARGUMENT;
+    }
+    return MX_STATUS_OK;
+}
+
+MX_API mx_status mx_ctx_trim_pool(mx_ctx ctx, uint64_t min_keep_bytes) {
+    mx::detail::set_last_error("");
+    if (ctx == nullptr) return MX_ERR_INVALID_ARGUMENT;
+    mx_status st = mx::detail::map_cuda_error(cudaSetDevice(ctx->device_index), "cudaSetDevice(trim)");
+    if (st != MX_STATUS_OK) return st;
+    // cudaMemPoolTrimTo is a stream-ordered operation: synchronize compute_stream first so all
+    // cudaFreeAsync calls are visible before reclaiming idle pages back to the CUDA driver.
+    st = mx::detail::map_cuda_error(cudaStreamSynchronize(ctx->compute_stream), "cudaStreamSynchronize(trim)");
+    if (st != MX_STATUS_OK) return st;
+    if (ctx->activation_mempool != nullptr) {
+        st = mx::detail::map_cuda_error(cudaMemPoolTrimTo(ctx->activation_mempool, static_cast<size_t>(min_keep_bytes)), "cudaMemPoolTrimTo(activation)");
+        if (st != MX_STATUS_OK) return st;
+    }
+    if (ctx->weight_mempool != nullptr) {
+        st = mx::detail::map_cuda_error(cudaMemPoolTrimTo(ctx->weight_mempool, static_cast<size_t>(min_keep_bytes)), "cudaMemPoolTrimTo(weight)");
+    }
+    return st;
 }
 
 } // extern "C"

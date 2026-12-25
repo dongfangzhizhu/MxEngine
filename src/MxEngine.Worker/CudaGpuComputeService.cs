@@ -15,7 +15,7 @@ namespace MxEngine.Worker;
 /// or raw pointers exposed to plugins, per-plugin permission scoping, full operator coverage, community GGUF/LoRA/Tokenizer
 /// support, and host LRU VRAM eviction coordination (Audit D01..D04, E01, E04, E05, E12).
 /// </summary>
-public sealed partial class CudaGpuComputeService : IGpuComputeService, IHostNativeExtensionLoader
+public sealed partial class CudaGpuComputeService : IGpuComputeService, IHostNativeExtensionLoader, IGpuCapabilityQuery
 {
     private readonly MxContextHandle _ctx;
     private readonly Func<ulong, ulong>? _headroomEvictor;
@@ -55,6 +55,23 @@ public sealed partial class CudaGpuComputeService : IGpuComputeService, IHostNat
                 info.FreeVramBytes));
         }
         return list;
+    }
+
+    /// <inheritdoc />
+    public GpuDeviceCaps QueryDeviceCaps(int deviceIndex)
+    {
+        var caps = new MxDeviceCaps
+        {
+            StructSize = (uint)Marshal.SizeOf<MxDeviceCaps>(),
+            AbiVersion = MxNativeMethods.ExpectedAbiVersion,
+        };
+        Check(MxNativeMethods.QueryDeviceCaps(deviceIndex, ref caps), "QueryDeviceCaps");
+        return new GpuDeviceCaps(
+            caps.DeviceIndex, caps.ComputeMajor, caps.ComputeMinor,
+            caps.SmCount, caps.MaxThreadsPerSm, caps.MaxSharedMemoryPerBlock,
+            caps.MaxSharedMemoryPerSm, caps.L2CacheSize, caps.CapabilityFlags,
+            caps.MemoryClockKhz, caps.MemoryBusWidthBits, caps.MemoryBandwidthBytesPerSec,
+            caps.TotalVramBytes, caps.FreeVramBytes);
     }
 
     /// <inheritdoc />

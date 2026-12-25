@@ -1324,6 +1324,48 @@ MX_API mx_status mx_crypto_ed25519_verify(
     const uint8_t* sig64,
     int32_t* out_valid);
 
+/* ============================================================================
+ * Audit P0-3 / A-11: Device capability query & stream-ordered allocation controls
+ * (strictly additive per A-08; no existing enum values or ABI version changed)
+ * ============================================================================ */
+#define MX_CAP_FP8           (1u << 0)
+#define MX_CAP_BF16          (1u << 1)
+#define MX_CAP_TENSOR_CORE   (1u << 2)
+#define MX_CAP_MEMPOOL       (1u << 3)
+#define MX_CAP_UVA           (1u << 4)
+#define MX_CAP_FP16          (1u << 5)
+#define MX_CAP_IPC           (1u << 6)
+#define MX_CAP_TF32          (1u << 7)
+
+typedef struct mx_device_caps {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int32_t  device_index;
+    int32_t  compute_major;
+    int32_t  compute_minor;
+    int32_t  sm_count;
+    int32_t  max_threads_per_sm;
+    int32_t  max_shared_memory_per_block;
+    int32_t  max_shared_memory_per_sm;
+    int32_t  l2_cache_size;
+    uint32_t capability_flags;
+    int32_t  memory_clock_khz;
+    int32_t  memory_bus_width_bits;
+    uint64_t memory_bandwidth_bytes_per_sec;
+    uint64_t total_vram_bytes;
+    uint64_t free_vram_bytes;
+    uint64_t reserved[4];
+} mx_device_caps;
+
+/* Context stream kinds for mx_ctx_get_stream / mx_buf_record_stream (P0-3) */
+#define MX_STREAM_COMPUTE   0
+#define MX_STREAM_H2D_COPY  1
+
+MX_API mx_status mx_query_device_caps(int32_t device_index, mx_device_caps* out_caps);
+MX_API mx_status mx_ctx_get_stream(mx_ctx ctx, int32_t stream_kind, void** out_stream);
+MX_API mx_status mx_buf_record_stream(mx_ctx ctx, mx_buf buf, void* cuda_stream);
+MX_API mx_status mx_ctx_trim_pool(mx_ctx ctx, uint64_t min_keep_bytes);
+
 #ifdef __cplusplus
 }
 #endif

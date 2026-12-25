@@ -53,13 +53,22 @@ public static class MxGraphPlanCompiler
 
         try
         {
-            // Pass 1 (Audit P1-3): Flat-graph SSA dependency validation, cycle detection, Kahn topological sort, and DCE.
-            (IReadOnlyList<MxGraphOpDef> scheduledOps, int eliminatedDeadOps) = OptimizeAndScheduleOps(
-                document, dims, stringTemplates, weights, weightOverrides, loraPatch);
+            // Pass 0 (Audit P0-2): Inline every `call` and unroll every `repeat` into a canonical
+            // flat basic-block sequence with per-op resolved dims, templates and buffer remapping.
+            // Guards are evaluated here so Pass 1/2 and emission all operate on the exact same real ops.
+            List<FlatOp> flatOps = FlattenOps(
+                document, document.Ops, dims, stringTemplates, weights, weightOverrides, loraPatch);
 
-            // Pass 2 (Audit P1-3): Static Liveness Analysis & 256B-aligned Activation Arena Memory Planning.
-            (ulong unaliasedActBytes, ulong plannedActBytes) = AllocateActivationBuffersWithLivenessArena(
-                gpu, document, scheduledOps, dims, stringTemplates, buffers, ownedBuffers);
+            // Pass 1 (Audit P0-2): RAW/WAR/WAW dependency DAG, cycle detection, deterministic Kahn
+            // topological sort, and backward-reachability DCE over ALL real model graphs (incl. non-SSA).
+            (IReadOnlyList<FlatOp> scheduledOps, int eliminatedDeadOps) = OptimizeAndScheduleOps(
+                document, flatOps);
+
+            // Pass 2 (Audit P0-2): Exact per-instruction static liveness & 256B-aligned Activation Arena
+            // packing, with explicit external-visibility boundary pins.
+            (ulong unaliasedActBytes, ulong plannedActBytes, HashSet<string> externalBuffers) =
+                AllocateActivationBuffersWithLivenessArena(
+                    gpu, document, scheduledOps, dims, stringTemplates, buffers, ownedBuffers);
 
             var helperCache = new HelperBufferCache(gpu, ownedBuffers);
 
@@ -82,10 +91,7 @@ public static class MxGraphPlanCompiler
                 GetBuilder,
                 EmitStage,
                 helperCache,
-                document.Subgraphs,
                 scheduledOps,
-                dims,
-                stringTemplates,
                 buffers,
                 weights,
                 weightOverrides,
@@ -94,7 +100,7 @@ public static class MxGraphPlanCompiler
             FlushBuilder();
 
             return new CompiledMxGraph(
-                document.Name, gpu, stages, dims, buffers, ownedBuffers,
+                document.Name, gpu, stages, dims, buffers, ownedBuffers, externalBuffers,
                 unaliasedActBytes, plannedActBytes, eliminatedDeadOps);
         }
         catch
@@ -135,19 +141,153 @@ public static class MxGraphPlanCompiler
         {
             foreach (KeyValuePair<string, int> kv in symbolicDimOverrides) dims[kv.Key] = kv.Value;
         }
+        List<FlatOp> flatOps = FlattenOps(
+            document, document.Ops, dims, stringTemplates, weights, weightOverrides, loraPatch);
         EmitOpsCore(
             () => pb,
             emitStage: null,
             helperCache: null,
-            document.Subgraphs,
-            document.Ops,
-            dims,
-            stringTemplates,
+            flatOps,
             buffers,
             weights,
             weightOverrides,
             loraPatch,
             loraKeyResolver);
+    }
+
+    /// <summary>
+    /// A control-flow-free instruction with its own resolved symbolic dims, string templates and
+    /// call-scoped buffer remapping. Produced by <see cref="FlattenOps"/> (Audit P0-2).
+    /// </summary>
+    private sealed record FlatOp(
+        MxGraphOpDef Op,
+        Dictionary<string, int> Dims,
+        Dictionary<string, string> Templates);
+
+    /// <summary>
+    /// Pass 0: fully inlines <c>call</c> subgraphs and unrolls <c>repeat</c> macros, evaluates compile-time
+    /// guards, and pre-expands all buffer argument names (including string templates and call arg bindings).
+    /// </summary>
+    private static List<FlatOp> FlattenOps(
+        MxGraphDocument document,
+        IReadOnlyList<MxGraphOpDef> ops,
+        Dictionary<string, int> dims,
+        IReadOnlyDictionary<string, string>? stringTemplates,
+        IGpuWeightStore? weights,
+        IReadOnlyDictionary<string, IGpuBuffer>? weightOverrides,
+        IGpuWeightPatch? loraPatch,
+        Dictionary<string, string>? bufferMap = null)
+    {
+        var result = new List<FlatOp>(ops.Count);
+        foreach (MxGraphOpDef op in ops)
+        {
+            if (!EvalGuard(op.When, dims, stringTemplates, weights, weightOverrides, loraPatch)) continue;
+            string opLower = op.Op.Trim().ToLowerInvariant();
+
+            if (opLower == "repeat")
+            {
+                string varName = string.IsNullOrWhiteSpace(op.Var) ? "i" : op.Var!;
+                int count = checked((int)EvalIntExpr(op.Count ?? "0", dims));
+                if (op.Body is null || op.Body.Count == 0) continue;
+                bool hadPrev = dims.TryGetValue(varName, out int prevVal);
+                try
+                {
+                    for (int idx = 0; idx < count; idx++)
+                    {
+                        dims[varName] = idx;
+                        result.AddRange(FlattenOps(
+                            document, op.Body, dims, stringTemplates, weights, weightOverrides, loraPatch, bufferMap));
+                    }
+                }
+                finally
+                {
+                    if (hadPrev) dims[varName] = prevVal;
+                    else dims.Remove(varName);
+                }
+                continue;
+            }
+
+            if (opLower == "call")
+            {
+                string target = ExpandTemplate(op.Target ?? string.Empty, dims, stringTemplates);
+                if (document.Subgraphs is null || !document.Subgraphs.TryGetValue(target, out MxGraphDocument? subDoc))
+                {
+                    throw new KeyNotFoundException($"MxGraph call target subgraph '{target}' not found.");
+                }
+                var subDims = new Dictionary<string, int>(subDoc.SymbolicDims, StringComparer.Ordinal);
+                foreach (KeyValuePair<string, int> kv in dims) subDims[kv.Key] = kv.Value;
+                if (op.Attrs is not null)
+                {
+                    foreach (KeyValuePair<string, JsonElement> kv in op.Attrs)
+                    {
+                        if (kv.Value.ValueKind == JsonValueKind.Number) subDims[kv.Key] = kv.Value.GetInt32();
+                        else if (kv.Value.ValueKind == JsonValueKind.String) subDims[kv.Key] = checked((int)EvalIntExpr(kv.Value.GetString()!, dims));
+                    }
+                }
+                var subTemplates = stringTemplates is not null
+                    ? new Dictionary<string, string>(stringTemplates, StringComparer.Ordinal)
+                    : new Dictionary<string, string>(StringComparer.Ordinal);
+                if (op.Templates is not null)
+                {
+                    foreach (KeyValuePair<string, string> kv in op.Templates)
+                    {
+                        subTemplates[kv.Key] = ExpandTemplate(kv.Value, dims, stringTemplates);
+                    }
+                }
+                Dictionary<string, string>? subBufferMap = bufferMap is not null
+                    ? new Dictionary<string, string>(bufferMap, StringComparer.Ordinal)
+                    : null;
+                if (op.Args is { Count: > 0 })
+                {
+                    subBufferMap ??= new Dictionary<string, string>(StringComparer.Ordinal);
+                    foreach (KeyValuePair<string, string> kv in op.Args)
+                    {
+                        string mapped = ExpandTemplate(kv.Value, dims, stringTemplates);
+                        if (bufferMap is not null && !mapped.StartsWith("w:", StringComparison.Ordinal) &&
+                            bufferMap.TryGetValue(mapped, out string? parentMapped))
+                        {
+                            mapped = parentMapped;
+                        }
+                        subBufferMap[kv.Key] = mapped;
+                    }
+                }
+                result.AddRange(FlattenOps(
+                    document, subDoc.Ops, subDims, subTemplates, weights, weightOverrides, loraPatch, subBufferMap));
+                continue;
+            }
+
+            Dictionary<string, string>? expandedArgs = op.Args is null
+                ? null
+                : new Dictionary<string, string>(op.Args.Count, StringComparer.Ordinal);
+            if (op.Args is not null && expandedArgs is not null)
+            {
+                foreach (KeyValuePair<string, string> kv in op.Args)
+                {
+                    string expanded = ExpandTemplate(kv.Value, dims, stringTemplates);
+                    if (bufferMap is not null && !expanded.StartsWith("w:", StringComparison.Ordinal) &&
+                        bufferMap.TryGetValue(expanded, out string? parentMapped))
+                    {
+                        expanded = parentMapped;
+                    }
+                    expandedArgs[kv.Key] = expanded;
+                }
+            }
+
+            var flatDef = new MxGraphOpDef
+            {
+                Op = op.Op,
+                Segment = op.Segment,
+                Args = expandedArgs,
+                Attrs = op.Attrs,
+            };
+            result.Add(new FlatOp(
+                flatDef,
+                new Dictionary<string, int>(dims, StringComparer.Ordinal),
+                stringTemplates is not null
+                    ? new Dictionary<string, string>(stringTemplates, StringComparer.Ordinal)
+                    : new Dictionary<string, string>(StringComparer.Ordinal)));
+        }
+        return result;
     }
 
     private static void InitializeBuffer(IGpuComputeService gpu, IGpuBuffer buf, GpuDType dt, long elems, long sideDim, string? init)
@@ -233,83 +373,18 @@ public static class MxGraphPlanCompiler
         Func<IGpuPlanBuilder> getBuilder,
         Action<CompiledStage>? emitStage,
         HelperBufferCache? helperCache,
-        Dictionary<string, MxGraphDocument>? subgraphs,
-        IReadOnlyList<MxGraphOpDef> ops,
-        Dictionary<string, int> dims,
-        IReadOnlyDictionary<string, string>? stringTemplates,
+        IReadOnlyList<FlatOp> flatOps,
         IReadOnlyDictionary<string, IGpuBuffer> buffers,
         IGpuWeightStore? weights,
         IReadOnlyDictionary<string, IGpuBuffer>? weightOverrides,
         IGpuWeightPatch? loraPatch,
         Func<IGpuWeightPatch, string, string?>? loraKeyResolver)
     {
-        foreach (MxGraphOpDef op in ops)
+        foreach (FlatOp flat in flatOps)
         {
-            if (!EvalGuard(op.When, dims, stringTemplates, weights, weightOverrides, loraPatch)) continue;
-
-            if (string.Equals(op.Op, "repeat", StringComparison.OrdinalIgnoreCase))
-            {
-                string varName = string.IsNullOrWhiteSpace(op.Var) ? "i" : op.Var!;
-                int count = (int)EvalIntExpr(op.Count ?? "0", dims);
-                if (op.Body is null || op.Body.Count == 0) continue;
-                bool hadPrev = dims.TryGetValue(varName, out int prevVal);
-                try
-                {
-                    for (int idx = 0; idx < count; idx++)
-                    {
-                        dims[varName] = idx;
-                        EmitOpsCore(getBuilder, emitStage, helperCache, subgraphs, op.Body, dims, stringTemplates, buffers, weights, weightOverrides, loraPatch, loraKeyResolver);
-                    }
-                }
-                finally
-                {
-                    if (hadPrev) dims[varName] = prevVal;
-                    else dims.Remove(varName);
-                }
-                continue;
-            }
-
-            if (string.Equals(op.Op, "call", StringComparison.OrdinalIgnoreCase))
-            {
-                string target = ExpandTemplate(op.Target ?? string.Empty, dims, stringTemplates);
-                if (subgraphs is null || !subgraphs.TryGetValue(target, out MxGraphDocument? subDoc))
-                {
-                    throw new KeyNotFoundException($"MxGraph call target subgraph '{target}' not found.");
-                }
-                var subDims = new Dictionary<string, int>(subDoc.SymbolicDims, StringComparer.Ordinal);
-                foreach (KeyValuePair<string, int> kv in dims) subDims[kv.Key] = kv.Value;
-                if (op.Attrs is not null)
-                {
-                    foreach (KeyValuePair<string, JsonElement> kv in op.Attrs)
-                    {
-                        if (kv.Value.ValueKind == JsonValueKind.Number) subDims[kv.Key] = kv.Value.GetInt32();
-                        else if (kv.Value.ValueKind == JsonValueKind.String) subDims[kv.Key] = checked((int)EvalIntExpr(kv.Value.GetString()!, dims));
-                    }
-                }
-                Dictionary<string, string>? subTemplates = stringTemplates is not null
-                    ? new Dictionary<string, string>(stringTemplates, StringComparer.Ordinal)
-                    : new Dictionary<string, string>(StringComparer.Ordinal);
-                if (op.Templates is not null)
-                {
-                    foreach (KeyValuePair<string, string> kv in op.Templates)
-                    {
-                        subTemplates[kv.Key] = ExpandTemplate(kv.Value, dims, stringTemplates);
-                    }
-                }
-                IReadOnlyDictionary<string, IGpuBuffer> subBuffers = buffers;
-                if (op.Args is { Count: > 0 })
-                {
-                    var mapped = new Dictionary<string, IGpuBuffer>(buffers, StringComparer.Ordinal);
-                    foreach (KeyValuePair<string, string> kv in op.Args)
-                    {
-                        IGpuBuffer resolved = ResolveBuffer(op, kv.Key, required: true, dims, stringTemplates, buffers, weights, weightOverrides)!;
-                        mapped[kv.Key] = resolved;
-                    }
-                    subBuffers = mapped;
-                }
-                EmitOpsCore(getBuilder, emitStage, helperCache, subgraphs, subDoc.Ops, subDims, subTemplates, subBuffers, weights, weightOverrides, loraPatch, loraKeyResolver);
-                continue;
-            }
+            MxGraphOpDef op = flat.Op;
+            Dictionary<string, int> dims = flat.Dims;
+            IReadOnlyDictionary<string, string> stringTemplates = flat.Templates;
 
             int seg = string.IsNullOrWhiteSpace(op.Segment) ? 0 : (int)EvalIntExpr(op.Segment!, dims);
             IGpuBuffer Arg(string key) => ResolveBuffer(op, key, required: true, dims, stringTemplates, buffers, weights, weightOverrides)!;
@@ -462,6 +537,105 @@ public static class MxGraphPlanCompiler
                     Span<byte> argsBytes = stackalloc byte[8];
                     System.Buffers.Binary.BinaryPrimitives.WriteUInt64LittleEndian(argsBytes, copyBytes);
                     pb.AddCustomOp("mx.primitive.copy", [srcBuf, dstBuf], argsBytes, seg);
+                    break;
+                }
+                // --- Audit P1-4: General N-D primitives for exported DiT / MoE / multimodal graphs ---
+                case "softmax":
+                {
+                    int rows = AttrInt("rows");
+                    int cols = AttrInt("cols");
+                    GpuDType dt = AttrDType("dtype", GpuDType.F32);
+                    Span<byte> argsBytes = stackalloc byte[16];
+                    System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(argsBytes[0..4], rows);
+                    System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(argsBytes[4..8], cols);
+                    System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(argsBytes[8..12], (int)dt);
+                    pb.AddCustomOp("mx.primitive.softmax", [Arg("x"), Arg("y")], argsBytes, seg);
+                    break;
+                }
+                case "permute":
+                {
+                    int rank = AttrInt("rank", 4);
+                    if (rank < 1 || rank > 8) throw new NotSupportedException($"permute rank {rank} outside [1, 8].");
+                    int[] inShape = ReadAttrIntArray(op, "in_shape", rank, dims);
+                    int[] perm = ReadAttrIntArray(op, "perm", rank, dims);
+                    GpuDType inDt = AttrDType("dtype", AttrDType("in_dtype", GpuDType.F32));
+                    GpuDType outDt = AttrDType("out_dtype", inDt);
+                    Span<byte> argsBytes = stackalloc byte[80];
+                    System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(argsBytes[0..4], rank);
+                    System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(argsBytes[4..8], (int)inDt);
+                    System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(argsBytes[8..12], (int)outDt);
+                    for (int i = 0; i < rank; i++)
+                    {
+                        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(argsBytes[(16 + i * 4)..(20 + i * 4)], inShape[i]);
+                        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(argsBytes[(48 + i * 4)..(52 + i * 4)], perm[i]);
+                    }
+                    pb.AddCustomOp("mx.primitive.permute", [Arg("x"), Arg("y")], argsBytes, seg);
+                    break;
+                }
+                case "slice":
+                {
+                    int rank = AttrInt("rank", 4);
+                    if (rank < 1 || rank > 8) throw new NotSupportedException($"slice rank {rank} outside [1, 8].");
+                    int[] inShape = ReadAttrIntArray(op, "in_shape", rank, dims);
+                    int[] outShape = ReadAttrIntArray(op, "out_shape", rank, dims);
+                    int[] starts = ReadAttrIntArray(op, "starts", rank, dims);
+                    int[] steps = ReadAttrIntArray(op, "steps", rank, dims);
+                    int[] ends = op.Attrs is not null && op.Attrs.ContainsKey("ends")
+                        ? ReadAttrIntArray(op, "ends", rank, dims)
+                        : inShape;
+                    for (int i = 0; i < rank; i++)
+                    {
+                        if (steps[i] == 0) steps[i] = 1;
+                        if (starts[i] < 0) starts[i] += inShape[i];
+                        if (ends[i] < 0) ends[i] += inShape[i];
+                        if (outShape[i] < 0)
+                        {
+                            int step = Math.Abs(steps[i]);
+                            int span = steps[i] > 0 ? Math.Max(0, ends[i] - starts[i]) : Math.Max(0, starts[i] - ends[i]);
+                            outShape[i] = (span + step - 1) / step;
+                        }
+                    }
+                    GpuDType dt = AttrDType("dtype", GpuDType.F32);
+                    Span<byte> argsBytes = stackalloc byte[144];
+                    System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(argsBytes[0..4], rank);
+                    System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(argsBytes[4..8], (int)dt);
+                    for (int i = 0; i < rank; i++)
+                    {
+                        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(argsBytes[(16 + i * 4)..(20 + i * 4)], inShape[i]);
+                        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(argsBytes[(48 + i * 4)..(52 + i * 4)], outShape[i]);
+                        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(argsBytes[(80 + i * 4)..(84 + i * 4)], starts[i]);
+                        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(argsBytes[(112 + i * 4)..(116 + i * 4)], steps[i]);
+                    }
+                    pb.AddCustomOp("mx.primitive.slice", [Arg("x"), Arg("y")], argsBytes, seg);
+                    break;
+                }
+                case "elem_binary_nd":
+                {
+                    int rank = AttrInt("rank", 4);
+                    if (rank < 1 || rank > 8) throw new NotSupportedException($"elem_binary_nd rank {rank} outside [1, 8].");
+                    int[] aShape = ReadAttrIntArray(op, "a_shape", rank, dims);
+                    int[] bShape = ReadAttrIntArray(op, "b_shape", rank, dims);
+                    int[] outShape = ReadAttrIntArray(op, "out_shape", rank, dims);
+                    GpuDType dt = AttrDType("dtype", GpuDType.F32);
+                    int opCode = AttrStr("op_kind", "add").ToLowerInvariant() switch
+                    {
+                        "add" => 0,
+                        "sub" => 1,
+                        "mul" => 2,
+                        "div" => 3,
+                        string other => throw new NotSupportedException($"Unsupported elem_binary_nd op_kind '{other}'."),
+                    };
+                    Span<byte> argsBytes = stackalloc byte[112];
+                    System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(argsBytes[0..4], rank);
+                    System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(argsBytes[4..8], (int)dt);
+                    System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(argsBytes[8..12], opCode);
+                    for (int i = 0; i < rank; i++)
+                    {
+                        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(argsBytes[(16 + i * 4)..(20 + i * 4)], aShape[i]);
+                        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(argsBytes[(48 + i * 4)..(52 + i * 4)], bShape[i]);
+                        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(argsBytes[(80 + i * 4)..(84 + i * 4)], outShape[i]);
+                    }
+                    pb.AddCustomOp("mx.primitive.elem_binary_nd", [Arg("a"), Arg("b"), Arg("y")], argsBytes, seg);
                     break;
                 }
 
@@ -774,6 +948,34 @@ public static class MxGraphPlanCompiler
         return el.ValueKind == JsonValueKind.String ? ParseDType(el.GetString()!) : def;
     }
 
+    /// <summary>Reads a fixed-length integer attribute array (JSON array or comma-separated string).</summary>
+    private static int[] ReadAttrIntArray(MxGraphOpDef op, string key, int length, Dictionary<string, int> dims)
+    {
+        var result = new int[length];
+        if (op.Attrs is null || !op.Attrs.TryGetValue(key, out JsonElement el)) return result;
+        if (el.ValueKind == JsonValueKind.Array)
+        {
+            int idx = 0;
+            foreach (JsonElement item in el.EnumerateArray())
+            {
+                if (idx >= length) break;
+                result[idx++] = item.ValueKind == JsonValueKind.Number
+                    ? item.GetInt32()
+                    : checked((int)EvalIntExpr(item.GetString() ?? "0", dims));
+            }
+            return result;
+        }
+        if (el.ValueKind == JsonValueKind.String)
+        {
+            string[] parts = (el.GetString() ?? string.Empty).Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            for (int i = 0; i < parts.Length && i < length; i++)
+            {
+                result[i] = checked((int)EvalIntExpr(parts[i], dims));
+            }
+        }
+        return result;
+    }
+
     /// <summary>Evaluates simple integer symbolic expressions supporting <c>+</c>, <c>-</c>, <c>*</c>, <c>/</c>.</summary>
     internal static long EvalIntExpr(string expr, Dictionary<string, int> dims)
     {
@@ -869,114 +1071,244 @@ public static class MxGraphPlanCompiler
         public static CompiledStage FromZeroBuffer(IGpuBuffer dst, ulong bytes) => new() { Kind = StageKind.ZeroBuffer, Dst = dst, Bytes = bytes };
     }
 
-    private static readonly HashSet<string> OutputArgKeys = new(StringComparer.OrdinalIgnoreCase)
+    /// <summary>
+    /// Resolves every <c>alias_of</c> buffer to its canonical storage root so dependency edges and
+    /// liveness intervals never split a buffer from its zero-copy slices (Audit P0-2).
+    /// </summary>
+    private static Dictionary<string, string> BuildAliasRoots(MxGraphDocument document)
     {
-        "y", "dst", "out", "c", "q_out", "k_out", "v_out",
-    };
+        var parents = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (MxGraphBufferDef b in document.Buffers)
+        {
+            if (!string.IsNullOrWhiteSpace(b.AliasOf)) parents[b.Name] = b.AliasOf!;
+        }
+        var roots = new Dictionary<string, string>(parents.Count, StringComparer.Ordinal);
+        foreach (string name in parents.Keys)
+        {
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            string cur = name;
+            while (parents.TryGetValue(cur, out string? p))
+            {
+                if (!seen.Add(cur))
+                {
+                    throw new InvalidDataException($"MxGraph '{document.Name}' contains an alias_of cycle involving '{name}'.");
+                }
+                cur = p;
+            }
+            roots[name] = cur;
+        }
+        return roots;
+    }
 
+    private static string Canonical(string name, IReadOnlyDictionary<string, string> aliasRoots) =>
+        aliasRoots.TryGetValue(name, out string? root) ? root : name;
+
+    private static string ArgName(FlatOp flat, string key, IReadOnlyDictionary<string, string> aliasRoots)
+    {
+        if (flat.Op.Args is null || !flat.Op.Args.TryGetValue(key, out string? raw) || string.IsNullOrWhiteSpace(raw))
+            return string.Empty;
+        string expanded = ExpandTemplate(raw, flat.Dims, flat.Templates);
+        return expanded.StartsWith("w:", StringComparison.Ordinal) ? string.Empty : Canonical(expanded, aliasRoots);
+    }
+
+    /// <summary>
+    /// Exact instruction-level read/write set for a flattened op, including in-place mutations,
+    /// scratch outputs (<c>convrot_linear</c>), KV-cache updates, and opaque custom/PTX buffer lists.
+    /// </summary>
     private static void ExtractOpIo(
-        MxGraphOpDef op,
-        Dictionary<string, int> dims,
-        IReadOnlyDictionary<string, string>? stringTemplates,
+        FlatOp flat,
+        IReadOnlyDictionary<string, string> aliasRoots,
         HashSet<string> reads,
         HashSet<string> writes)
     {
+        MxGraphOpDef op = flat.Op;
         if (op.Args is null) return;
         string opLower = op.Op.Trim().ToLowerInvariant();
+
         foreach (KeyValuePair<string, string> kv in op.Args)
         {
             if (string.IsNullOrWhiteSpace(kv.Value)) continue;
-            string name = ExpandTemplate(kv.Value, dims, stringTemplates);
-            if (name.StartsWith("w:", StringComparison.Ordinal)) continue;
-            bool isWrite = OutputArgKeys.Contains(kv.Key) ||
-                           (opLower == "split_qkv" && (kv.Key is "q" or "k" or "v")) ||
-                           (opLower == "custom_op" && kv.Key == "buf1") ||
-                           (opLower == "lora_bypass" && kv.Key is "y" or "mid");
+            string name = ArgName(flat, kv.Key, aliasRoots);
+            if (name.Length == 0) continue;
+            if (opLower is "custom_op" or "ptx_kernel")
+            {
+                // Custom/PTX kernels have opaque buffer roles: conservatively treat every buffer as RMW.
+                reads.Add(name);
+                writes.Add(name);
+                continue;
+            }
+            bool isWrite = kv.Key switch
+            {
+                "y" or "dst" or "out" or "q_out" or "k_out" or "v_out" => true,
+                "c" => opLower != "linear_combine_f32",
+                "scale" => opLower == "quant_fp8",
+                "q" or "k" or "v" => opLower == "split_qkv",
+                "k_cache" or "v_cache" => opLower == "gqa_cache",
+                "mid" => opLower == "lora_bypass",
+                "act_i8" or "act_scale" or "gemm_i32" => opLower == "convrot_linear",
+                _ => false,
+            };
             if (isWrite) writes.Add(name);
             else reads.Add(name);
+        }
+
+        // Accumulating GEMMs (beta != 0) read their destination before overwriting it.
+        if (opLower is "gemm" or "fp8_gemm" or "fused_w8a16_fp8" or "w4a16_gemm" &&
+            op.Attrs is not null && op.Attrs.TryGetValue("beta", out JsonElement betaEl) &&
+            betaEl.ValueKind == JsonValueKind.Number && betaEl.GetSingle() != 0f)
+        {
+            string cName = ArgName(flat, "c", aliasRoots);
+            if (cName.Length > 0) reads.Add(cName);
         }
     }
 
     /// <summary>
-    /// Compiler Pass 1 (Audit P1-3): On flat SSA graphs, performs dependency graph construction, cycle detection,
-    /// deterministic Kahn topological sorting, and backward-reachability Dead Code Elimination (DCE).
-    /// Non-SSA graphs (with in-place mutation or <c>call</c>/<c>repeat</c> control flow) preserve explicit op order.
+    /// Compiler Pass 1 (Audit P0-2): Builds a complete RAW/WAR/WAW dependency DAG over the flattened,
+    /// non-SSA real model graph, detects cycles via Kahn's topological sort, and performs backward-reachability
+    /// DCE from external boundary ports and side-effecting ops. Zero short-circuits on real graphs.
     /// </summary>
-    private static (IReadOnlyList<MxGraphOpDef> Ops, int EliminatedDeadOps) OptimizeAndScheduleOps(
+    private static (IReadOnlyList<FlatOp> Ops, int EliminatedDeadOps) OptimizeAndScheduleOps(
         MxGraphDocument document,
-        Dictionary<string, int> dims,
-        IReadOnlyDictionary<string, string>? stringTemplates,
-        IGpuWeightStore? weights,
-        IReadOnlyDictionary<string, IGpuBuffer>? weightOverrides,
-        IGpuWeightPatch? loraPatch)
+        IReadOnlyList<FlatOp> flatOps)
     {
-        if (document.Ops.Count == 0) return (document.Ops, 0);
-
-        // Filter statically-disabled ops first; fall back to original order if structured control flow (call/repeat) is present.
-        var activeOps = new List<MxGraphOpDef>(document.Ops.Count);
-        foreach (MxGraphOpDef op in document.Ops)
+        // Non-SSA WAR/WAW anti-dependencies can keep a dead reader alive until that reader itself
+        // is removed. Iterate to a fixed point so pure dead code is fully eliminated on real graphs.
+        List<FlatOp> current = [.. flatOps];
+        int totalEliminated = 0;
+        while (true)
         {
-            string opLower = op.Op.Trim().ToLowerInvariant();
-            if (opLower is "call" or "repeat") return (document.Ops, 0);
-            if (!EvalGuard(op.When, dims, stringTemplates, weights, weightOverrides, loraPatch)) continue;
-            activeOps.Add(op);
+            (IReadOnlyList<FlatOp> next, int eliminated) = ScheduleAndDceOnce(document, current);
+            totalEliminated += eliminated;
+            if (eliminated == 0) return (next, totalEliminated);
+            current = [.. next];
         }
-        if (activeOps.Count == 0) return (activeOps, 0);
+    }
 
-        // Check whether the flat graph is pure-SSA (no aliased buffers, no in-place self-mutation, single writer per buffer).
-        bool hasAliases = document.Buffers.Any(static b => !string.IsNullOrWhiteSpace(b.AliasOf));
-        if (hasAliases) return (activeOps, 0);
+    private static (IReadOnlyList<FlatOp> Ops, int EliminatedDeadOps) ScheduleAndDceOnce(
+        MxGraphDocument document,
+        IReadOnlyList<FlatOp> flatOps)
+    {
+        int n = flatOps.Count;
+        if (n == 0) return (flatOps, 0);
 
-        var inputSet = new HashSet<string>(document.Inputs, StringComparer.Ordinal);
-        var opReads = new HashSet<string>[activeOps.Count];
-        var opWrites = new HashSet<string>[activeOps.Count];
-        var writerOf = new Dictionary<string, int>(StringComparer.Ordinal);
-        bool isPureSsa = true;
-
-        for (int i = 0; i < activeOps.Count; i++)
+        Dictionary<string, string> aliasRoots = BuildAliasRoots(document);
+        var opReads = new HashSet<string>[n];
+        var opWrites = new HashSet<string>[n];
+        for (int i = 0; i < n; i++)
         {
             opReads[i] = new HashSet<string>(StringComparer.Ordinal);
             opWrites[i] = new HashSet<string>(StringComparer.Ordinal);
-            ExtractOpIo(activeOps[i], dims, stringTemplates, opReads[i], opWrites[i]);
+            ExtractOpIo(flatOps[i], aliasRoots, opReads[i], opWrites[i]);
+        }
 
+        // Producer -> consumer edges honouring RAW (flow), WAR (anti) and WAW (output) dependencies.
+        // `dceAdj` excludes WAR anti-dependencies: a dead reader must never be kept alive merely
+        // because it observed a buffer before a live overwrite (Audit P0-2).
+        var adj = new List<int>[n];
+        var dceAdj = new List<int>[n];
+        var edgeSets = new HashSet<(int, int)>[n];
+        var dceEdgeSets = new HashSet<(int, int)>[n];
+        for (int i = 0; i < n; i++)
+        {
+            adj[i] = [];
+            dceAdj[i] = [];
+            edgeSets[i] = [];
+            dceEdgeSets[i] = [];
+        }
+        int[] inDegree = new int[n];
+        void AddEdge(int from, int to, bool isAntiDependency = false)
+        {
+            if (from == to) return;
+            if (edgeSets[from].Add((from, to)))
+            {
+                adj[from].Add(to);
+                inDegree[to]++;
+            }
+            if (!isAntiDependency && dceEdgeSets[from].Add((from, to)))
+            {
+                dceAdj[from].Add(to);
+            }
+        }
+
+        var external = new HashSet<string>(document.Inputs, StringComparer.Ordinal);
+        foreach (string o in document.Outputs) external.Add(o);
+        foreach (MxGraphBufferDef b in document.Buffers)
+        {
+            if (IsExternalVisibility(b.Visibility)) external.Add(b.Name);
+        }
+        // A buffer is externally defined when it is an input/external/state port, initialized statically,
+        // or is an alias of such a buffer. Pure outputs are sinks defined by the graph's ops, not sources.
+        var externallyDefined = new HashSet<string>(StringComparer.Ordinal);
+        foreach (string e in document.Inputs) externallyDefined.Add(Canonical(e, aliasRoots));
+        foreach (MxGraphBufferDef b in document.Buffers)
+        {
+            if (IsExternalVisibility(b.Visibility) &&
+                !string.Equals(b.Visibility!.Trim(), "output", StringComparison.OrdinalIgnoreCase))
+                externallyDefined.Add(Canonical(b.Name, aliasRoots));
+            if (!string.IsNullOrWhiteSpace(b.Init)) externallyDefined.Add(Canonical(b.Name, aliasRoots));
+        }
+
+        var firstWriter = new Dictionary<string, int>(StringComparer.Ordinal);
+        var writerCount = new Dictionary<string, int>(StringComparer.Ordinal);
+        for (int i = 0; i < n; i++)
+        {
             foreach (string w in opWrites[i])
             {
-                if (inputSet.Contains(w) || opReads[i].Contains(w) || writerOf.ContainsKey(w))
-                {
-                    isPureSsa = false;
-                    break;
-                }
-                writerOf[w] = i;
+                if (!firstWriter.ContainsKey(w)) firstWriter[w] = i;
+                writerCount[w] = writerCount.GetValueOrDefault(w) + 1;
             }
-            if (!isPureSsa) break;
         }
+        // Pure SSA buffers have exactly one writer and no external initial value: their single
+        // definition dominates all uses (no WAR/WAW anti-dependencies, only def-before-use edges).
+        bool IsSsaBuffer(string buf) => !externallyDefined.Contains(buf) && writerCount.GetValueOrDefault(buf) == 1;
 
-        if (!isPureSsa) return (activeOps, 0);
-
-        // Build producer -> consumer DAG and detect cycles via Kahn's topological sort (min-heap preserves declaration order for ties).
-        int n = activeOps.Count;
-        var adj = new List<int>[n];
-        int[] inDegree = new int[n];
-        for (int i = 0; i < n; i++) adj[i] = [];
-
-        for (int consumer = 0; consumer < n; consumer++)
+        var lastWriter = new Dictionary<string, int>(StringComparer.Ordinal);
+        var readersSinceWrite = new Dictionary<string, List<int>>(StringComparer.Ordinal);
+        for (int i = 0; i < n; i++)
         {
-            foreach (string r in opReads[consumer])
+            foreach (string r in opReads[i])
             {
-                if (writerOf.TryGetValue(r, out int producer))
+                if (IsSsaBuffer(r))
                 {
-                    adj[producer].Add(consumer);
-                    inDegree[consumer]++;
+                    // Def-before-use edge works even for out-of-order SSA and detects value cycles.
+                    if (firstWriter.TryGetValue(r, out int def)) AddEdge(def, i);
                 }
+                else if (lastWriter.TryGetValue(r, out int producer))
+                {
+                    AddEdge(producer, i);
+                }
+            }
+            foreach (string w in opWrites[i])
+            {
+                if (IsSsaBuffer(w)) continue;
+                if (lastWriter.TryGetValue(w, out int producer)) AddEdge(producer, i);
+                if (readersSinceWrite.TryGetValue(w, out List<int>? readers))
+                {
+                    foreach (int reader in readers) AddEdge(reader, i, isAntiDependency: true);
+                }
+            }
+            foreach (string r in opReads[i])
+            {
+                if (!readersSinceWrite.TryGetValue(r, out List<int>? list))
+                {
+                    list = [];
+                    readersSinceWrite[r] = list;
+                }
+                list.Add(i);
+            }
+            foreach (string w in opWrites[i])
+            {
+                lastWriter[w] = i;
+                readersSinceWrite[w] = [];
             }
         }
 
+        // Deterministic Kahn topological sort (tie-break by declaration index preserves program order).
         var ready = new PriorityQueue<int, int>();
         for (int i = 0; i < n; i++)
         {
             if (inDegree[i] == 0) ready.Enqueue(i, i);
         }
-
         var topoIndices = new List<int>(n);
         while (ready.Count > 0)
         {
@@ -987,64 +1319,71 @@ public static class MxGraphPlanCompiler
                 if (--inDegree[v] == 0) ready.Enqueue(v, v);
             }
         }
-
         if (topoIndices.Count != n)
         {
             throw new InvalidDataException($"MxGraph '{document.Name}' contains a data dependency cycle.");
         }
 
-        // Backward-reachability Dead Code Elimination (DCE) from declared outputs.
-        if (document.Outputs.Count > 0)
+        // DCE roots: any op writing an external boundary buffer or carrying opaque side effects.
+        var predecessors = new List<int>[n];
+        for (int i = 0; i < n; i++) predecessors[i] = [];
+        for (int u = 0; u < n; u++)
         {
-            var neededOps = new bool[n];
-            var work = new Queue<int>();
-            foreach (string outBuf in document.Outputs)
-            {
-                if (writerOf.TryGetValue(outBuf, out int prod) && !neededOps[prod])
-                {
-                    neededOps[prod] = true;
-                    work.Enqueue(prod);
-                }
-            }
-            while (work.Count > 0)
-            {
-                int cur = work.Dequeue();
-                foreach (string r in opReads[cur])
-                {
-                    if (writerOf.TryGetValue(r, out int prod) && !neededOps[prod])
-                    {
-                        neededOps[prod] = true;
-                        work.Enqueue(prod);
-                    }
-                }
-            }
-
-            var liveOps = new List<MxGraphOpDef>(topoIndices.Count);
-            int deadCount = 0;
-            foreach (int idx in topoIndices)
-            {
-                if (neededOps[idx]) liveOps.Add(activeOps[idx]);
-                else deadCount++;
-            }
-            return (liveOps, deadCount);
+            foreach (int v in dceAdj[u]) predecessors[v].Add(u);
         }
 
-        var orderedOps = new List<MxGraphOpDef>(n);
-        foreach (int idx in topoIndices) orderedOps.Add(activeOps[idx]);
-        return (orderedOps, 0);
+        var neededOps = new bool[n];
+        var work = new Queue<int>();
+        for (int i = 0; i < n; i++)
+        {
+            bool sideEffect = flatOps[i].Op.Op.Trim().Equals("custom_op", StringComparison.OrdinalIgnoreCase) ||
+                              flatOps[i].Op.Op.Trim().Equals("ptx_kernel", StringComparison.OrdinalIgnoreCase);
+            bool writesExternal = opWrites[i].Any(w => external.Contains(w) || external.Contains(Canonical(w, aliasRoots)));
+            if (sideEffect || writesExternal)
+            {
+                neededOps[i] = true;
+                work.Enqueue(i);
+            }
+        }
+        while (work.Count > 0)
+        {
+            int cur = work.Dequeue();
+            foreach (int pred in predecessors[cur])
+            {
+                if (!neededOps[pred])
+                {
+                    neededOps[pred] = true;
+                    work.Enqueue(pred);
+                }
+            }
+        }
+
+        var liveOps = new List<FlatOp>(topoIndices.Count);
+        int deadCount = 0;
+        foreach (int idx in topoIndices)
+        {
+            if (neededOps[idx]) liveOps.Add(flatOps[idx]);
+            else deadCount++;
+        }
+        return (liveOps, deadCount);
     }
+
+    private static bool IsExternalVisibility(string? visibility) =>
+        visibility is not null &&
+        visibility.Trim().ToLowerInvariant() is "external" or "input" or "output" or "state";
 
     private sealed record BufferPlanMeta(MxGraphBufferDef Def, GpuDType DType, long Elems, long FirstDim, ulong Bytes);
 
     /// <summary>
-    /// Compiler Pass 2 (Audit P1-3): Computes static liveness intervals <c>[firstOp, lastOp]</c> for intermediate
-    /// activation buffers and packs non-overlapping lifetimes into a SINGLE 256-byte-aligned Activation Arena via
-    /// greedy interval-graph first-fit reuse (typically cutting peak activation VRAM by 40%-80% on deep graphs).
+    /// Compiler Pass 2 (Audit P0-2): Computes exact per-instruction static liveness intervals
+    /// <c>[firstOp, lastOp]</c> over the flattened real model graph and packs non-overlapping lifetimes into a
+    /// SINGLE 256-byte-aligned Activation Arena via greedy interval-graph first-fit reuse. Externally visible
+    /// boundary ports are explicitly pinned and never reused.
     /// </summary>
-    private static (ulong UnaliasedBytes, ulong PlannedBytes) AllocateActivationBuffersWithLivenessArena(
+    private static (ulong UnaliasedBytes, ulong PlannedBytes, HashSet<string> ExternalBuffers) AllocateActivationBuffersWithLivenessArena(
         IGpuComputeService gpu,
         MxGraphDocument document,
-        IReadOnlyList<MxGraphOpDef> scheduledOps,
+        IReadOnlyList<FlatOp> scheduledOps,
         Dictionary<string, int> dims,
         IReadOnlyDictionary<string, string>? stringTemplates,
         Dictionary<string, IGpuBuffer> buffers,
@@ -1052,6 +1391,13 @@ public static class MxGraphPlanCompiler
     {
         var metas = new List<BufferPlanMeta>(document.Buffers.Count);
         var aliasParents = new HashSet<string>(StringComparer.Ordinal);
+        var externalBuffers = new HashSet<string>(document.Inputs, StringComparer.Ordinal);
+        foreach (string o in document.Outputs) externalBuffers.Add(o);
+        foreach (MxGraphBufferDef b in document.Buffers)
+        {
+            if (IsExternalVisibility(b.Visibility)) externalBuffers.Add(b.Name);
+        }
+        Dictionary<string, string> aliasRoots = BuildAliasRoots(document);
         ulong unaliasedTotal = 0;
 
         foreach (MxGraphBufferDef bdef in document.Buffers)
@@ -1080,7 +1426,7 @@ public static class MxGraphPlanCompiler
             }
         }
 
-        // Compute [firstOp, lastOp] liveness intervals across top-level ops (conservatively expanding subgraph refs).
+        // Exact per-instruction [firstOp, lastOp] liveness intervals over the flattened graph.
         var firstUse = new Dictionary<string, int>(StringComparer.Ordinal);
         var lastUse = new Dictionary<string, int>(StringComparer.Ordinal);
         void Touch(string bufName, int opIdx)
@@ -1089,41 +1435,19 @@ public static class MxGraphPlanCompiler
             if (!lastUse.TryGetValue(bufName, out int l) || opIdx > l) lastUse[bufName] = opIdx;
         }
 
-        void TouchOpRecursive(MxGraphOpDef op, int topIdx)
-        {
-            if (op.Args is not null)
-            {
-                foreach (string rawVal in op.Args.Values)
-                {
-                    if (string.IsNullOrWhiteSpace(rawVal)) continue;
-                    string expanded = ExpandTemplate(rawVal, dims, stringTemplates);
-                    if (!expanded.StartsWith("w:", StringComparison.Ordinal)) Touch(expanded, topIdx);
-                }
-            }
-            string opLower = op.Op.Trim().ToLowerInvariant();
-            if (opLower == "repeat" && op.Body is not null)
-            {
-                foreach (MxGraphOpDef child in op.Body) TouchOpRecursive(child, topIdx);
-            }
-            else if (opLower == "call" && document.Subgraphs is not null)
-            {
-                string target = ExpandTemplate(op.Target ?? string.Empty, dims, stringTemplates);
-                if (document.Subgraphs.TryGetValue(target, out MxGraphDocument? sub))
-                {
-                    foreach (MxGraphOpDef subOp in sub.Ops) TouchOpRecursive(subOp, topIdx);
-                }
-            }
-        }
-
         for (int i = 0; i < scheduledOps.Count; i++)
         {
-            TouchOpRecursive(scheduledOps[i], i);
+            FlatOp flat = scheduledOps[i];
+            if (flat.Op.Args is null) continue;
+            foreach (string rawVal in flat.Op.Args.Values)
+            {
+                if (string.IsNullOrWhiteSpace(rawVal)) continue;
+                string expanded = ExpandTemplate(rawVal, flat.Dims, flat.Templates);
+                if (!expanded.StartsWith("w:", StringComparison.Ordinal)) Touch(Canonical(expanded, aliasRoots), i);
+            }
         }
 
-        var pinnedBuffers = new HashSet<string>(document.Inputs, StringComparer.Ordinal);
-        foreach (string o in document.Outputs) pinnedBuffers.Add(o);
-
-        // Identify arena-packable intermediates: non-input, non-output, no init, non-alias, non-alias-parent, and live.
+        // Identify arena-packable intermediates: non-external, no init, non-alias, non-alias-parent, and live.
         var packCandidates = new List<(BufferPlanMeta Meta, int First, int Last)>();
         var dedicated = new List<BufferPlanMeta>();
         var aliases = new List<BufferPlanMeta>();
@@ -1134,7 +1458,7 @@ public static class MxGraphPlanCompiler
             {
                 aliases.Add(m);
             }
-            else if (pinnedBuffers.Contains(m.Def.Name) ||
+            else if (externalBuffers.Contains(m.Def.Name) ||
                      !string.IsNullOrWhiteSpace(m.Def.Init) ||
                      aliasParents.Contains(m.Def.Name))
             {
@@ -1276,7 +1600,7 @@ public static class MxGraphPlanCompiler
             }
         }
 
-        return (unaliasedTotal, plannedTotal);
+        return (unaliasedTotal, plannedTotal, externalBuffers);
     }
 
     private sealed class CompiledMxGraph(
@@ -1286,6 +1610,7 @@ public static class MxGraphPlanCompiler
         Dictionary<string, int> resolvedDims,
         Dictionary<string, IGpuBuffer> buffers,
         List<IGpuBuffer> ownedBuffers,
+        HashSet<string> externalBuffers,
         ulong unaliasedActivationBytes,
         ulong plannedActivationArenaBytes,
         int eliminatedDeadOpsCount) : IGpuCompiledMxGraph
@@ -1299,7 +1624,16 @@ public static class MxGraphPlanCompiler
         public ulong PlannedActivationArenaBytes => plannedActivationArenaBytes;
         public int EliminatedDeadOpsCount => eliminatedDeadOpsCount;
         public IReadOnlyDictionary<string, int> ResolvedDims => resolvedDims;
-        public IGpuBuffer GetBuffer(string bufName) => buffers[bufName];
+        public IGpuBuffer GetBuffer(string bufName)
+        {
+            if (!externalBuffers.Contains(bufName))
+            {
+                throw new InvalidOperationException(
+                    $"MxGraph '{name}' buffer '{bufName}' is a private arena-packed intermediate; " +
+                    "declare it in inputs/outputs or set visibility='external' to access it externally (Audit P0-2).");
+            }
+            return buffers[bufName];
+        }
 
         public void Run()
         {

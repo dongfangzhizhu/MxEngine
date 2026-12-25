@@ -57,6 +57,62 @@ public sealed record GpuDeviceInfo(
     ulong TotalVramBytes,
     ulong FreeVramBytes);
 
+/// <summary>
+/// Hardware capability snapshot for dynamic kernel dispatch and compiler selection (Audit A-11).
+/// </summary>
+public sealed record GpuDeviceCaps(
+    int DeviceIndex,
+    int ComputeMajor,
+    int ComputeMinor,
+    int SmCount,
+    int MaxThreadsPerSm,
+    int MaxSharedMemoryPerBlock,
+    int MaxSharedMemoryPerSm,
+    int L2CacheSize,
+    uint CapabilityFlags,
+    int MemoryClockKhz,
+    int MemoryBusWidthBits,
+    ulong MemoryBandwidthBytesPerSec,
+    ulong TotalVramBytes,
+    ulong FreeVramBytes)
+{
+    /// <summary>FP8 hardware support flag.</summary>
+    public const uint CapFp8 = 1u << 0;
+    /// <summary>BF16 hardware support flag.</summary>
+    public const uint CapBf16 = 1u << 1;
+    /// <summary>Tensor Core support flag.</summary>
+    public const uint CapTensorCore = 1u << 2;
+    /// <summary>Stream-ordered memory pool support flag.</summary>
+    public const uint CapMemPool = 1u << 3;
+    /// <summary>Unified virtual addressing flag.</summary>
+    public const uint CapUva = 1u << 4;
+    /// <summary>FP16 hardware support flag.</summary>
+    public const uint CapFp16 = 1u << 5;
+    /// <summary>CUDA IPC support flag.</summary>
+    public const uint CapIpc = 1u << 6;
+    /// <summary>TF32 hardware support flag.</summary>
+    public const uint CapTf32 = 1u << 7;
+    /// <summary>True when the device natively supports FP8 Tensor Core operations.</summary>
+    public bool SupportsFp8 => (CapabilityFlags & CapFp8) != 0;
+    /// <summary>True when the device natively supports BF16.</summary>
+    public bool SupportsBf16 => (CapabilityFlags & CapBf16) != 0;
+    /// <summary>True when the device provides Tensor Cores.</summary>
+    public bool SupportsTensorCore => (CapabilityFlags & CapTensorCore) != 0;
+    /// <summary>True when the device supports stream-ordered CUDA memory pools.</summary>
+    public bool SupportsMemPool => (CapabilityFlags & CapMemPool) != 0;
+    /// <summary>True when the device supports CUDA IPC.</summary>
+    public bool SupportsIpc => (CapabilityFlags & CapIpc) != 0;
+    /// <summary>True when the device supports TF32 Tensor Core math.</summary>
+    public bool SupportsTf32 => (CapabilityFlags & CapTf32) != 0;
+}
+
+/// <summary>Optional capability-query contract implemented by the real CUDA service (Audit A-11).</summary>
+public interface IGpuCapabilityQuery
+{
+    /// <summary>Queries detailed hardware capabilities for a physical device index.</summary>
+    GpuDeviceCaps QueryDeviceCaps(int deviceIndex);
+}
+
 /// <summary>GPU memory pool selector matching the L0 3-pool allocator (AGENTS.md A-18).</summary>
 public enum GpuMemoryPool
 {

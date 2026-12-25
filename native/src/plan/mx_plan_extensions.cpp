@@ -1,5 +1,6 @@
 #include "plan/mx_plan_internal.hpp"
 
+#include <algorithm>
 #include <cstring>
 
 using mx::plan::CompiledPlanOp;
@@ -44,6 +45,44 @@ struct ElemBinaryBcArgs {
 
 struct CopyBytesArgs {
     uint64_t bytes;
+};
+
+// Audit P1-4: General N-D primitive argument payloads (fixed-width little-endian, rank <= 8).
+struct SoftmaxArgs {
+    int32_t rows;
+    int32_t cols;
+    int32_t dtype;
+    int32_t reserved;
+};
+
+struct PermuteArgs {
+    int32_t rank;
+    int32_t in_dtype;
+    int32_t out_dtype;
+    int32_t reserved;
+    int32_t in_shape[8];
+    int32_t perm[8];
+};
+
+struct SliceArgs {
+    int32_t rank;
+    int32_t dtype;
+    int32_t reserved0;
+    int32_t reserved1;
+    int32_t in_shape[8];
+    int32_t out_shape[8];
+    int32_t starts[8];
+    int32_t steps[8];
+};
+
+struct ElemBinaryNdArgs {
+    int32_t rank;
+    int32_t dtype;
+    int32_t op_code;
+    int32_t reserved;
+    int32_t a_shape[8];
+    int32_t b_shape[8];
+    int32_t out_shape[8];
 };
 
 mx_status exec_builtin_copy_bytes(
@@ -102,6 +141,45 @@ mx_status exec_builtin_elem_binary_bc(
         a.rows, a.cols, a.op_code, a.bc_mode);
 }
 
+mx_status exec_builtin_softmax(
+    void* cuda_stream, const void* user_data, uint32_t num_buffers, void* const* device_ptrs) {
+    if (num_buffers != 2 || !device_ptrs || !user_data) return MX_ERR_INVALID_ARGUMENT;
+    SoftmaxArgs a{};
+    std::memcpy(&a, user_data, sizeof(a));
+    return mx::kernels::launch_softmax(
+        static_cast<cudaStream_t>(cuda_stream), a.dtype, device_ptrs[0], device_ptrs[1], a.rows, a.cols);
+}
+
+mx_status exec_builtin_permute(
+    void* cuda_stream, const void* user_data, uint32_t num_buffers, void* const* device_ptrs) {
+    if (num_buffers != 2 || !device_ptrs || !user_data) return MX_ERR_INVALID_ARGUMENT;
+    PermuteArgs a{};
+    std::memcpy(&a, user_data, sizeof(a));
+    return mx::kernels::launch_permute(
+        static_cast<cudaStream_t>(cuda_stream), a.rank, a.in_dtype, a.out_dtype,
+        device_ptrs[0], device_ptrs[1], a.in_shape, a.perm);
+}
+
+mx_status exec_builtin_slice(
+    void* cuda_stream, const void* user_data, uint32_t num_buffers, void* const* device_ptrs) {
+    if (num_buffers != 2 || !device_ptrs || !user_data) return MX_ERR_INVALID_ARGUMENT;
+    SliceArgs a{};
+    std::memcpy(&a, user_data, sizeof(a));
+    return mx::kernels::launch_slice(
+        static_cast<cudaStream_t>(cuda_stream), a.rank, a.dtype,
+        device_ptrs[0], device_ptrs[1], a.in_shape, a.out_shape, a.starts, a.steps);
+}
+
+mx_status exec_builtin_elem_binary_nd(
+    void* cuda_stream, const void* user_data, uint32_t num_buffers, void* const* device_ptrs) {
+    if (num_buffers != 3 || !device_ptrs || !user_data) return MX_ERR_INVALID_ARGUMENT;
+    ElemBinaryNdArgs a{};
+    std::memcpy(&a, user_data, sizeof(a));
+    return mx::kernels::launch_elem_binary_nd(
+        static_cast<cudaStream_t>(cuda_stream), a.rank, a.dtype, a.op_code,
+        device_ptrs[0], device_ptrs[1], device_ptrs[2], a.a_shape, a.b_shape, a.out_shape);
+}
+
 void ensure_builtin_primitives_registered() noexcept {
     static std::once_flag s_once;
     std::call_once(s_once, []() {
@@ -111,6 +189,10 @@ void ensure_builtin_primitives_registered() noexcept {
         reg.register_op("mx.primitive.cast", &exec_builtin_cast);
         reg.register_op("mx.primitive.elem_binary_bc", &exec_builtin_elem_binary_bc);
         reg.register_op("mx.primitive.copy", &exec_builtin_copy_bytes);
+        reg.register_op("mx.primitive.softmax", &exec_builtin_softmax);
+        reg.register_op("mx.primitive.permute", &exec_builtin_permute);
+        reg.register_op("mx.primitive.slice", &exec_builtin_slice);
+        reg.register_op("mx.primitive.elem_binary_nd", &exec_builtin_elem_binary_nd);
     });
 }
 
@@ -205,6 +287,121 @@ mx_status validate_builtin_primitive_bounds(mx_ctx ctx, const mx_custom_op_desc*
             !mx::plan::buf_fits_bytes(ctx, desc->buffers[0], a.bytes) ||
             !mx::plan::buf_fits_bytes(ctx, desc->buffers[1], a.bytes)) {
             mx::detail::set_last_error("mx.primitive.copy buffer bounds exceeded");
+            return MX_ERR_INVALID_ARGUMENT;
+        }
+        return MX_STATUS_OK;
+    }
+    if (name == "mx.primitive.softmax") {
+        if (desc->num_buffers != 2 || !desc->user_data || desc->user_data_size < sizeof(SoftmaxArgs)) {
+            mx::detail::set_last_error("mx.primitive.softmax requires 2 buffers and SoftmaxArgs");
+            return MX_ERR_INVALID_ARGUMENT;
+        }
+        SoftmaxArgs a{};
+        std::memcpy(&a, desc->user_data, sizeof(a));
+        int64_t total = 0;
+        const size_t es = dtype_elem_size(a.dtype);
+        if (a.rows <= 0 || a.cols <= 0 || es == 0 || !mul_i64_safe(a.rows, a.cols, &total) ||
+            !buf_fits(ctx, desc->buffers[0], total, es) ||
+            !buf_fits(ctx, desc->buffers[1], total, es)) {
+            mx::detail::set_last_error("mx.primitive.softmax buffer bounds exceeded");
+            return MX_ERR_INVALID_ARGUMENT;
+        }
+        return MX_STATUS_OK;
+    }
+    if (name == "mx.primitive.permute") {
+        if (desc->num_buffers != 2 || !desc->user_data || desc->user_data_size < sizeof(PermuteArgs)) {
+            mx::detail::set_last_error("mx.primitive.permute requires 2 buffers and PermuteArgs");
+            return MX_ERR_INVALID_ARGUMENT;
+        }
+        PermuteArgs a{};
+        std::memcpy(&a, desc->user_data, sizeof(a));
+        int64_t total = 1;
+        if (a.rank < 1 || a.rank > 8 || dtype_elem_size(a.in_dtype) == 0 || dtype_elem_size(a.out_dtype) == 0) {
+            mx::detail::set_last_error("mx.primitive.permute invalid rank or dtype");
+            return MX_ERR_INVALID_ARGUMENT;
+        }
+        bool seen[8] = {};
+        for (int32_t d = 0; d < a.rank; ++d) {
+            if (a.in_shape[d] <= 0 || a.perm[d] < 0 || a.perm[d] >= a.rank || seen[a.perm[d]] ||
+                !mul_i64_safe(total, a.in_shape[d], &total)) {
+                mx::detail::set_last_error("mx.primitive.permute invalid shape or permutation");
+                return MX_ERR_INVALID_ARGUMENT;
+            }
+            seen[a.perm[d]] = true;
+        }
+        if (!buf_fits(ctx, desc->buffers[0], total, dtype_elem_size(a.in_dtype)) ||
+            !buf_fits(ctx, desc->buffers[1], total, dtype_elem_size(a.out_dtype))) {
+            mx::detail::set_last_error("mx.primitive.permute buffer bounds exceeded");
+            return MX_ERR_INVALID_ARGUMENT;
+        }
+        return MX_STATUS_OK;
+    }
+    if (name == "mx.primitive.slice") {
+        if (desc->num_buffers != 2 || !desc->user_data || desc->user_data_size < sizeof(SliceArgs)) {
+            mx::detail::set_last_error("mx.primitive.slice requires 2 buffers and SliceArgs");
+            return MX_ERR_INVALID_ARGUMENT;
+        }
+        SliceArgs a{};
+        std::memcpy(&a, desc->user_data, sizeof(a));
+        const size_t es = dtype_elem_size(a.dtype);
+        int64_t in_total = 1, out_total = 1;
+        if (a.rank < 1 || a.rank > 8 || es == 0) {
+            mx::detail::set_last_error("mx.primitive.slice invalid rank or dtype");
+            return MX_ERR_INVALID_ARGUMENT;
+        }
+        for (int32_t d = 0; d < a.rank; ++d) {
+            if (a.in_shape[d] <= 0 || a.out_shape[d] < 0 || a.steps[d] == 0 ||
+                !mul_i64_safe(in_total, a.in_shape[d], &in_total) ||
+                !mul_i64_safe(out_total, a.out_shape[d], &out_total)) {
+                mx::detail::set_last_error("mx.primitive.slice invalid shape or step");
+                return MX_ERR_INVALID_ARGUMENT;
+            }
+            if (a.out_shape[d] > 0) {
+                const int64_t last = static_cast<int64_t>(a.starts[d]) +
+                                     static_cast<int64_t>(a.out_shape[d] - 1) * a.steps[d];
+                const int64_t lo = std::min<int64_t>(a.starts[d], last);
+                const int64_t hi = std::max<int64_t>(a.starts[d], last);
+                if (lo < 0 || hi >= a.in_shape[d]) {
+                    mx::detail::set_last_error("mx.primitive.slice indices out of range");
+                    return MX_ERR_INVALID_ARGUMENT;
+                }
+            }
+        }
+        if (!buf_fits(ctx, desc->buffers[0], in_total, es) ||
+            !buf_fits(ctx, desc->buffers[1], out_total, es)) {
+            mx::detail::set_last_error("mx.primitive.slice buffer bounds exceeded");
+            return MX_ERR_INVALID_ARGUMENT;
+        }
+        return MX_STATUS_OK;
+    }
+    if (name == "mx.primitive.elem_binary_nd") {
+        if (desc->num_buffers != 3 || !desc->user_data || desc->user_data_size < sizeof(ElemBinaryNdArgs)) {
+            mx::detail::set_last_error("mx.primitive.elem_binary_nd requires 3 buffers and ElemBinaryNdArgs");
+            return MX_ERR_INVALID_ARGUMENT;
+        }
+        ElemBinaryNdArgs a{};
+        std::memcpy(&a, desc->user_data, sizeof(a));
+        const size_t es = dtype_elem_size(a.dtype);
+        int64_t a_total = 1, b_total = 1, out_total = 1;
+        if (a.rank < 1 || a.rank > 8 || es == 0 || a.op_code < 0 || a.op_code > 3) {
+            mx::detail::set_last_error("mx.primitive.elem_binary_nd invalid args");
+            return MX_ERR_INVALID_ARGUMENT;
+        }
+        for (int32_t d = 0; d < a.rank; ++d) {
+            if (a.out_shape[d] <= 0 || a.a_shape[d] <= 0 || a.b_shape[d] <= 0 ||
+                (a.a_shape[d] != 1 && a.a_shape[d] != a.out_shape[d]) ||
+                (a.b_shape[d] != 1 && a.b_shape[d] != a.out_shape[d]) ||
+                !mul_i64_safe(a_total, a.a_shape[d], &a_total) ||
+                !mul_i64_safe(b_total, a.b_shape[d], &b_total) ||
+                !mul_i64_safe(out_total, a.out_shape[d], &out_total)) {
+                mx::detail::set_last_error("mx.primitive.elem_binary_nd incompatible broadcast shapes");
+                return MX_ERR_INVALID_ARGUMENT;
+            }
+        }
+        if (!buf_fits(ctx, desc->buffers[0], a_total, es) ||
+            !buf_fits(ctx, desc->buffers[1], b_total, es) ||
+            !buf_fits(ctx, desc->buffers[2], out_total, es)) {
+            mx::detail::set_last_error("mx.primitive.elem_binary_nd buffer bounds exceeded");
             return MX_ERR_INVALID_ARGUMENT;
         }
         return MX_STATUS_OK;

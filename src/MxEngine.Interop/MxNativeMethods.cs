@@ -158,6 +158,75 @@ public unsafe struct MxDeviceInfo
 }
 
 /// <summary>
+/// Hardware capability snapshot matching <c>mx_device_caps</c> (Audit A-11, C-12).
+/// </summary>
+[StructLayout(LayoutKind.Sequential)]
+public struct MxDeviceCaps
+{
+    /// <summary>FP8 hardware support flag.</summary>
+    public const uint CapFp8 = 1u << 0;
+    /// <summary>BF16 hardware support flag.</summary>
+    public const uint CapBf16 = 1u << 1;
+    /// <summary>Tensor Core support flag.</summary>
+    public const uint CapTensorCore = 1u << 2;
+    /// <summary>Stream-ordered memory pool support flag.</summary>
+    public const uint CapMemPool = 1u << 3;
+    /// <summary>Unified virtual addressing flag.</summary>
+    public const uint CapUva = 1u << 4;
+    /// <summary>FP16 hardware support flag.</summary>
+    public const uint CapFp16 = 1u << 5;
+    /// <summary>CUDA IPC support flag.</summary>
+    public const uint CapIpc = 1u << 6;
+    /// <summary>TF32 hardware support flag.</summary>
+    public const uint CapTf32 = 1u << 7;
+    /// <summary>Context compute stream selector.</summary>
+    public const int StreamCompute = 0;
+    /// <summary>Context H2D copy stream selector.</summary>
+    public const int StreamH2dCopy = 1;
+
+    /// <summary>Size of this struct in bytes.</summary>
+    public uint StructSize;
+    /// <summary>Expected ABI version.</summary>
+    public uint AbiVersion;
+    /// <summary>CUDA device ordinal.</summary>
+    public int DeviceIndex;
+    /// <summary>Compute capability major.</summary>
+    public int ComputeMajor;
+    /// <summary>Compute capability minor.</summary>
+    public int ComputeMinor;
+    /// <summary>Number of streaming multiprocessors.</summary>
+    public int SmCount;
+    /// <summary>Maximum resident threads per SM.</summary>
+    public int MaxThreadsPerSm;
+    /// <summary>Maximum shared memory per block in bytes.</summary>
+    public int MaxSharedMemoryPerBlock;
+    /// <summary>Maximum shared memory per SM in bytes.</summary>
+    public int MaxSharedMemoryPerSm;
+    /// <summary>L2 cache size in bytes.</summary>
+    public int L2CacheSize;
+    /// <summary>Bitmask of hardware capability flags.</summary>
+    public uint CapabilityFlags;
+    /// <summary>Memory clock in kHz.</summary>
+    public int MemoryClockKhz;
+    /// <summary>Memory bus width in bits.</summary>
+    public int MemoryBusWidthBits;
+    /// <summary>Estimated theoretical memory bandwidth in bytes/sec.</summary>
+    public ulong MemoryBandwidthBytesPerSec;
+    /// <summary>Total device VRAM in bytes.</summary>
+    public ulong TotalVramBytes;
+    /// <summary>Free device VRAM in bytes.</summary>
+    public ulong FreeVramBytes;
+    /// <summary>Reserved padding.</summary>
+    public ulong Reserved0;
+    /// <summary>Reserved padding.</summary>
+    public ulong Reserved1;
+    /// <summary>Reserved padding.</summary>
+    public ulong Reserved2;
+    /// <summary>Reserved padding.</summary>
+    public ulong Reserved3;
+}
+
+/// <summary>
 /// Memory allocator statistics matching <c>mx_mem_stats</c> (AGENTS.md A-22, C-12).
 /// </summary>
 [StructLayout(LayoutKind.Sequential)]
@@ -338,6 +407,22 @@ public static partial class MxNativeMethods
     [LibraryImport(LibraryName, EntryPoint = "mx_device_query")]
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
     private static partial MxStatus NativeDeviceQuery(int deviceIndex, ref MxDeviceInfo info);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_query_device_caps")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativeQueryDeviceCaps(int deviceIndex, ref MxDeviceCaps caps);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_ctx_get_stream")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativeCtxGetStream(MxContextHandle ctx, int streamKind, out IntPtr outStream);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_buf_record_stream")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativeBufRecordStream(MxContextHandle ctx, IntPtr buf, IntPtr cudaStream);
+
+    [LibraryImport(LibraryName, EntryPoint = "mx_ctx_trim_pool")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static partial MxStatus NativeCtxTrimPool(MxContextHandle ctx, ulong minKeepBytes);
 
     [LibraryImport(LibraryName, EntryPoint = "mx_ctx_create")]
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
@@ -777,6 +862,26 @@ public static partial class MxNativeMethods
 
     /// <summary>Queries CUDA device metadata for startup self-check.</summary>
     public static MxStatus DeviceQuery(int deviceIndex, ref MxDeviceInfo info) => NativeDeviceQuery(deviceIndex, ref info);
+
+    /// <summary>Queries hardware capabilities for dynamic kernel dispatch (A-11).</summary>
+    public static MxStatus QueryDeviceCaps(int deviceIndex, ref MxDeviceCaps caps)
+    {
+        caps.StructSize = (uint)Marshal.SizeOf<MxDeviceCaps>();
+        caps.AbiVersion = ExpectedAbiVersion;
+        return NativeQueryDeviceCaps(deviceIndex, ref caps);
+    }
+
+    /// <summary>Returns a context-owned CUDA stream handle (compute or H2D copy).</summary>
+    public static MxStatus ContextGetStream(MxContextHandle context, int streamKind, out IntPtr stream) =>
+        NativeCtxGetStream(context, streamKind, out stream);
+
+    /// <summary>Records an auxiliary CUDA stream on a buffer for stream-ordered allocation safety (P0-3).</summary>
+    public static MxStatus BufRecordStream(MxContextHandle context, IntPtr buf, IntPtr cudaStream) =>
+        NativeBufRecordStream(context, buf, cudaStream);
+
+    /// <summary>Returns idle cached pages from activation/weight mempools to the CUDA driver (P0-3).</summary>
+    public static MxStatus ContextTrimPool(MxContextHandle context, ulong minKeepBytes) =>
+        NativeCtxTrimPool(context, minKeepBytes);
 
     /// <summary>Creates a new L0 execution context.</summary>
     public static MxStatus ContextCreate(in MxCtxOptions options, out MxContextHandle context) => NativeContextCreate(in options, out context);
