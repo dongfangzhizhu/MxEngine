@@ -1,5 +1,3 @@
-using System.Security.Cryptography;
-using System.Text;
 using MxEngine.Nodes.Sdk;
 
 namespace MxEngine.Plugins.Sdxl;
@@ -49,6 +47,7 @@ public sealed class SdxlDualClipLoaderNode : NodeBase
     public override IReadOnlyList<PortDescriptor> Inputs { get; } =
     [
         new("clip_path", PortTypes.Text, DefaultValue: "sdxl_dual_clip.safetensors", AssetRoot: "text_encoders"),
+        new("tokenizer_dir", PortTypes.Text, Optional: true, DefaultValue: ""),
     ];
     /// <inheritdoc />
     public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("text_encoder", PortTypes.TextEncoder)];
@@ -57,14 +56,20 @@ public sealed class SdxlDualClipLoaderNode : NodeBase
     protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)
     {
         IGpuComputeService gpu = context.GetRequiredService<IGpuComputeService>();
+        string path = context.GetInput<string>("clip_path");
+        string? tokDir = context.TryGetInput<string>("tokenizer_dir", out string? td) && !string.IsNullOrWhiteSpace(td) ? td : null;
         return new Dictionary<string, object?>(StringComparer.Ordinal)
         {
-            ["text_encoder"] = new SdxlDualClipEncoderHandle(gpu, context.GetInput<string>("clip_path")),
+            ["text_encoder"] = new SdxlDualClipEncoderHandle(gpu, path, tokDir),
         };
     }
 }
 
-/// <summary>GPU-backed SDXL Dual CLIP text encoder emitting 2048-dim sequence embeddings and 1280-dim pooled ADM embeddings.</summary>
+/// <summary>
+/// GPU-backed SDXL Dual CLIP text encoder emitting 2048-dim sequence embeddings and 1280-dim pooled ADM embeddings.
+/// Uses the host <see cref="IClipTokenizerService"/> (real CLIP byte-level BPE, <c>&lt;/w&gt;</c> merges, BOS/EOS padding)
+/// and fails fast when CLIP tokenizer files are missing or incompatible (Audit P0-1, C-18).
+/// </summary>
 public sealed class SdxlDualClipEncoderHandle : ITextEncoderHandle, IDisposable
 {
     /// <summary>Concatenated Dual CLIP hidden dimension (768 CLIP-L + 1280 OpenCLIP-bigG).</summary>
@@ -76,18 +81,33 @@ public sealed class SdxlDualClipEncoderHandle : ITextEncoderHandle, IDisposable
 
     private readonly IGpuComputeService _gpu;
     private readonly string _filePath;
+    private readonly IClipTokenizerService _tokenizer;
     private IGpuWeightStore? _weights;
     private bool _disposed;
 
     /// <summary>Creates an SDXL Dual CLIP text encoder handle.</summary>
-    public SdxlDualClipEncoderHandle(IGpuComputeService gpu, string filePath)
+    /// <exception cref="FileNotFoundException">Thrown when CLIP tokenizer files cannot be located (Audit P0-1).</exception>
+    /// <exception cref="NotSupportedException">Thrown when the loaded tokenizer is not a CLIP BPE tokenizer.</exception>
+    public SdxlDualClipEncoderHandle(IGpuComputeService gpu, string filePath, string? tokenizerDirectory = null)
     {
         _gpu = gpu ?? throw new ArgumentNullException(nameof(gpu));
         _filePath = filePath ?? throw new ArgumentNullException(nameof(filePath));
+        string tokenizerPath = ResolveTokenizerPath(_filePath, tokenizerDirectory);
+        ITokenizerService loaded = _gpu.LoadTokenizer(tokenizerPath);
+        if (loaded is not IClipTokenizerService clipTokenizer)
+        {
+            throw new NotSupportedException(
+                $"Host tokenizer '{loaded.Id}' loaded from '{tokenizerPath}' is not a CLIP byte-level BPE tokenizer. " +
+                "SDXL requires official CLIP vocab.json + merges.txt (or a CLIP tokenizer.json); refusing pseudo-tokenization (C-18).");
+        }
+        _tokenizer = clipTokenizer;
     }
 
     /// <inheritdoc />
     public string Fingerprint => _weights?.Fingerprint ?? $"sdxl_dual_clip:{Path.GetFileName(_filePath)}";
+
+    /// <summary>Gets the identifier of the CLIP tokenizer bound to this encoder.</summary>
+    public string TokenizerId => _tokenizer.Id;
 
     /// <inheritdoc />
     public ConditioningPayload Encode(string prompt)
@@ -97,16 +117,22 @@ public sealed class SdxlDualClipEncoderHandle : ITextEncoderHandle, IDisposable
 
         int vocabL = (int)_weights.GetTensorInfo("clip_l.token_embedding.weight").Shape[0];
         int vocabG = (int)_weights.GetTensorInfo("clip_g.token_embedding.weight").Shape[0];
-        int[] idsL = TokenizeDeterministic(prompt ?? string.Empty, SeqLen, vocabL);
-        int[] idsG = TokenizeDeterministic(prompt ?? string.Empty, SeqLen, vocabG);
+        int[] ids = _tokenizer.EncodeClip(prompt ?? string.Empty, SeqLen).ToArray();
+        if (ids.Length != SeqLen)
+        {
+            throw new InvalidOperationException(
+                $"CLIP tokenizer returned {ids.Length} tokens, expected fixed sequence length {SeqLen}.");
+        }
+        ValidateTokenIds(ids, vocabL, "clip_l.token_embedding.weight");
+        ValidateTokenIds(ids, vocabG, "clip_g.token_embedding.weight");
 
         using IGpuBuffer dIdsL = _gpu.Alloc(GpuMemoryPool.Activation, SeqLen * sizeof(int));
         using IGpuBuffer dIdsG = _gpu.Alloc(GpuMemoryPool.Activation, SeqLen * sizeof(int));
         using IGpuBuffer dEmbL = _gpu.Alloc(GpuMemoryPool.Activation, SeqLen * 768UL * 2UL);
         using IGpuBuffer dEmbG = _gpu.Alloc(GpuMemoryPool.Activation, SeqLen * 1280UL * 2UL);
         using IGpuBuffer dPooledBf16 = _gpu.Alloc(GpuMemoryPool.Activation, PooledDim * 2UL);
-        _gpu.CopyH2D<int>(dIdsL, idsL);
-        _gpu.CopyH2D<int>(dIdsG, idsG);
+        _gpu.CopyH2D<int>(dIdsL, ids);
+        _gpu.CopyH2D<int>(dIdsG, ids);
 
         using IGpuPlanBuilder pb = _gpu.CreatePlanBuilder();
         pb.AddEmbedBf16(dIdsL, _weights.GetWeight("clip_l.token_embedding.weight"), dEmbL, SeqLen, 768, vocabL, segmentId: 0);
@@ -139,23 +165,102 @@ public sealed class SdxlDualClipEncoderHandle : ITextEncoderHandle, IDisposable
         {
             ["pooled_embeds"] = pooledF32,
             ["encoder_family"] = "sdxl_dual_clip",
+            ["tokenizer_id"] = _tokenizer.Id,
+            ["token_ids"] = ids,
+            ["bos_token_id"] = _tokenizer.BosTokenId,
+            ["eos_token_id"] = _tokenizer.EosTokenId,
         });
     }
 
-    private static int[] TokenizeDeterministic(string text, int seqLen, int vocab)
+    private static void ValidateTokenIds(int[] ids, int vocabSize, string weightName)
     {
-        int[] ids = new int[seqLen];
-        string[] words = text.Split([' ', '\t', '\r', '\n', ',', '.'], StringSplitOptions.RemoveEmptyEntries);
-        int limit = Math.Min(words.Length, seqLen - 2);
-        ids[0] = Math.Min(1, vocab - 1);
-        for (int i = 0; i < limit; i++)
+        for (int i = 0; i < ids.Length; i++)
         {
-            byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes(words[i].ToLowerInvariant()));
-            uint v = BitConverter.ToUInt32(hash, 0);
-            ids[i + 1] = 2 + (int)(v % (uint)Math.Max(1, vocab - 3));
+            if ((uint)ids[i] >= (uint)vocabSize)
+            {
+                throw new InvalidDataException(
+                    $"SDXL CLIP tokenizer emitted token id {ids[i]} at position {i}, outside '{weightName}' " +
+                    $"vocabulary size {vocabSize}. Verify that the tokenizer files match the checkpoint.");
+            }
         }
-        for (int i = limit + 1; i < seqLen; i++) ids[i] = Math.Min(2, vocab - 1);
-        return ids;
+    }
+
+    internal static string ResolveTokenizerPath(string modelPath, string? explicitTokenizerDir)
+    {
+        if (!string.IsNullOrWhiteSpace(explicitTokenizerDir))
+        {
+            string? explicitResolved = TryResolveTokenizerCandidate(explicitTokenizerDir.Trim());
+            if (explicitResolved is null)
+            {
+                throw new FileNotFoundException(
+                    $"Explicit tokenizer_dir '{explicitTokenizerDir}' does not contain CLIP tokenizer files " +
+                    "(tokenizer.json or vocab.json + merges.txt).", explicitTokenizerDir);
+            }
+            return explicitResolved;
+        }
+
+        var searched = new List<string>();
+        var candidates = new List<string?>();
+        string? fullModel = null;
+        try { fullModel = Path.GetFullPath(modelPath); } catch (ArgumentException) { }
+        string? dir = fullModel is not null ? Path.GetDirectoryName(fullModel) : null;
+        if (!string.IsNullOrWhiteSpace(dir))
+        {
+            candidates.Add(dir);
+            candidates.Add(Path.Combine(dir, "tokenizer"));
+            string? parent = Directory.GetParent(dir)?.FullName;
+            if (!string.IsNullOrWhiteSpace(parent))
+            {
+                candidates.Add(Path.Combine(parent, "tokenizer"));
+            }
+        }
+        candidates.Add(Environment.GetEnvironmentVariable("MXENGINE_CLIP_TOKENIZER_DIR"));
+        candidates.Add(Environment.GetEnvironmentVariable("MXENGINE_SDXL_TOKENIZER_DIR"));
+
+        foreach (string? raw in candidates)
+        {
+            if (string.IsNullOrWhiteSpace(raw))
+            {
+                continue;
+            }
+            string rawPath;
+            try { rawPath = Path.GetFullPath(raw.Trim()); } catch (ArgumentException) { continue; }
+            if (searched.Contains(rawPath, StringComparer.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+            searched.Add(rawPath);
+            string? resolved = TryResolveTokenizerCandidate(rawPath);
+            if (resolved is not null)
+            {
+                return resolved;
+            }
+        }
+
+        throw new FileNotFoundException(
+            $"SDXL CLIP tokenizer files (tokenizer.json or vocab.json + merges.txt) not found for '{modelPath}'. " +
+            $"Searched: [{string.Join(", ", searched)}]. Pass tokenizer_dir or set MXENGINE_CLIP_TOKENIZER_DIR / MXENGINE_SDXL_TOKENIZER_DIR.",
+            Path.Combine(dir ?? string.Empty, "vocab.json"));
+    }
+
+    private static string? TryResolveTokenizerCandidate(string path)
+    {
+        if (File.Exists(path) && path.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
+        {
+            return path;
+        }
+        if (Directory.Exists(path))
+        {
+            if (File.Exists(Path.Combine(path, "tokenizer.json")))
+            {
+                return Path.Combine(path, "tokenizer.json");
+            }
+            if (File.Exists(Path.Combine(path, "vocab.json")) && File.Exists(Path.Combine(path, "merges.txt")))
+            {
+                return path;
+            }
+        }
+        return null;
     }
 
     /// <inheritdoc />

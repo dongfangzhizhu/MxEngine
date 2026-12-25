@@ -291,10 +291,18 @@ public sealed partial class CudaGpuComputeService : IGpuComputeService, IHostNat
         ArgumentException.ThrowIfNullOrWhiteSpace(pathOrDir);
         if (File.Exists(pathOrDir) && pathOrDir.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
         {
+            if (ClipBpeTokenizer.TryLoadFromTokenizerJson(pathOrDir, out ClipBpeTokenizer? clipJson) && clipJson is not null)
+            {
+                return new ClipTokenizerAdapter(clipJson, Path.GetFileName(pathOrDir));
+            }
             return new HuggingFaceTokenizerAdapter(HuggingFaceTokenizer.FromJsonFile(pathOrDir), Path.GetFileName(pathOrDir));
         }
         if (Directory.Exists(pathOrDir))
         {
+            if (ClipBpeTokenizer.TryLoadFromDirectory(pathOrDir, out ClipBpeTokenizer? clipDir) && clipDir is not null)
+            {
+                return new ClipTokenizerAdapter(clipDir, Path.GetFileName(pathOrDir));
+            }
             string hfPath = Path.Combine(pathOrDir, "tokenizer.json");
             if (File.Exists(hfPath))
             {

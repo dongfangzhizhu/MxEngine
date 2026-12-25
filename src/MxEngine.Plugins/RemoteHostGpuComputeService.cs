@@ -250,6 +250,17 @@ public sealed class RemoteHostGpuComputeService : IGpuComputeService
         string id = r["id"]?.GetValue<string>() ?? throw new InvalidDataException("Missing tokenizer id.");
         string tokId = r["tok_id"]?.GetValue<string>() ?? id;
         int vocabSize = r["vocab_size"]?.GetValue<int>() ?? 0;
+        if (string.Equals(r["kind"]?.GetValue<string>(), "clip", StringComparison.Ordinal))
+        {
+            return new RemoteClipTokenizerService(
+                this,
+                id,
+                tokId,
+                vocabSize,
+                r["bos"]?.GetValue<int>() ?? 0,
+                r["eos"]?.GetValue<int>() ?? 0,
+                r["pad"]?.GetValue<int>() ?? 0);
+        }
         return new RemoteTokenizerService(this, id, tokId, vocabSize);
     }
 
@@ -449,6 +460,52 @@ public sealed class RemoteHostGpuComputeService : IGpuComputeService
             for (int i = 0; i < arr.Count; i++) res[i] = arr[i]?.GetValue<int>() ?? 0;
             return res;
         }
+        public string Decode(IReadOnlyList<int> tokenIds)
+        {
+            var arr = new JsonArray();
+            foreach (int t in tokenIds) arr.Add(t);
+            JsonObject r = owner.Call("tok_decode", new JsonObject { ["id"] = id, ["ids"] = arr });
+            return r["text"]?.GetValue<string>() ?? string.Empty;
+        }
+    }
+
+    private sealed class RemoteClipTokenizerService(
+        RemoteHostGpuComputeService owner,
+        string id,
+        string tokId,
+        int vocabSize,
+        int bosTokenId,
+        int eosTokenId,
+        int padTokenId) : ITokenizerService, IClipTokenizerService
+    {
+        public string Id => tokId;
+        public int VocabularySize => vocabSize;
+        public int BosTokenId => bosTokenId;
+        public int EosTokenId => eosTokenId;
+        public int PadTokenId => padTokenId;
+
+        public IReadOnlyList<int> Encode(string text, int maxLength = -1, bool addSpecialTokens = true)
+        {
+            JsonObject r = owner.Call("tok_encode", new JsonObject
+            {
+                ["id"] = id,
+                ["text"] = text,
+                ["max_len"] = maxLength,
+                ["special"] = addSpecialTokens,
+            });
+            var arr = r["ids"] as JsonArray;
+            if (arr is null) return [];
+            int[] res = new int[arr.Count];
+            for (int i = 0; i < arr.Count; i++) res[i] = arr[i]?.GetValue<int>() ?? 0;
+            return res;
+        }
+
+        public IReadOnlyList<int> EncodeClip(string text, int sequenceLength = 77) =>
+            Encode(text, sequenceLength, addSpecialTokens: true);
+
+        public IReadOnlyList<int> EncodeClipContent(string text) =>
+            Encode(text, maxLength: -1, addSpecialTokens: false);
+
         public string Decode(IReadOnlyList<int> tokenIds)
         {
             var arr = new JsonArray();

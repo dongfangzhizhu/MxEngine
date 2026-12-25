@@ -280,6 +280,29 @@ public interface ITokenizerService
     string Decode(IReadOnlyList<int> tokenIds);
 }
 
+/// <summary>
+/// Optional capability interface implemented by host CLIP byte-level BPE tokenizers (SD1.5 / SDXL text encoders).
+/// Provides fixed-length <c>[BOS] + content + [EOS] + [EOS/PAD...]</c> encoding with explicit special-token ids so
+/// plugins never hand-roll hash/whitespace pseudo-tokenizers (Audit P0-1).
+/// </summary>
+public interface IClipTokenizerService : ITokenizerService
+{
+    /// <summary>Gets the start-of-text token id (49406 for official CLIP).</summary>
+    int BosTokenId { get; }
+
+    /// <summary>Gets the end-of-text token id (49407 for official CLIP).</summary>
+    int EosTokenId { get; }
+
+    /// <summary>Gets the padding token id (EOS by default for CLIP).</summary>
+    int PadTokenId { get; }
+
+    /// <summary>Encodes text into a fixed-length CLIP token sequence (BOS + content + EOS/padding).</summary>
+    IReadOnlyList<int> EncodeClip(string text, int sequenceLength = 77);
+
+    /// <summary>Encodes text into raw CLIP BPE content tokens without BOS/EOS or padding.</summary>
+    IReadOnlyList<int> EncodeClipContent(string text);
+}
+
 /// <summary>Sampling options for autoregressive text generation (E-10).</summary>
 /// <param name="Temperature">Softmax temperature; 0 selects greedy decoding.</param>
 /// <param name="TopK">Top-k truncation (0 disables).</param>

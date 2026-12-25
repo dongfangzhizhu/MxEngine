@@ -453,6 +453,13 @@ internal sealed class HostGpuRpcDispatcher : IDisposable
                     resp["id"] = id;
                     resp["tok_id"] = tok.Id;
                     resp["vocab_size"] = tok.VocabularySize;
+                    if (tok is IClipTokenizerService clipTok)
+                    {
+                        resp["kind"] = "clip";
+                        resp["bos"] = clipTok.BosTokenId;
+                        resp["eos"] = clipTok.EosTokenId;
+                        resp["pad"] = clipTok.PadTokenId;
+                    }
                     break;
                 }
                 case "tok_encode":

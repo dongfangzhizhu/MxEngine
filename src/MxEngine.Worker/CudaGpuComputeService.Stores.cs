@@ -212,6 +212,33 @@ public sealed partial class CudaGpuComputeService
         public string Decode(IReadOnlyList<int> tokenIds) => tok.Decode(tokenIds.ToArray());
     }
 
+    private sealed class ClipTokenizerAdapter(ClipBpeTokenizer tok, string id) : ITokenizerService, IClipTokenizerService
+    {
+        public string Id => $"{id}:{tok.Id}";
+        public int VocabularySize => tok.VocabularySize;
+        public int BosTokenId => tok.BosTokenId;
+        public int EosTokenId => tok.EosTokenId;
+        public int PadTokenId => tok.PadTokenId;
+
+        public IReadOnlyList<int> Encode(string text, int maxLength = -1, bool addSpecialTokens = true)
+        {
+            if (!addSpecialTokens)
+            {
+                return tok.EncodeContent(text, maxLength > 0 ? maxLength : -1);
+            }
+            return maxLength > 0
+                ? tok.EncodeClip(text, maxLength)
+                : tok.Encode(text, maxLength: 0, addSpecialTokens: true);
+        }
+
+        public IReadOnlyList<int> EncodeClip(string text, int sequenceLength = ClipBpeTokenizer.DefaultSequenceLength) =>
+            tok.EncodeClip(text, sequenceLength);
+
+        public IReadOnlyList<int> EncodeClipContent(string text) => tok.EncodeContent(text);
+
+        public string Decode(IReadOnlyList<int> tokenIds) => tok.Decode(tokenIds.ToArray());
+    }
+
     private sealed class CudaGpuPlan : IGpuPlan
     {
         private readonly MxPlanHandle _plan;

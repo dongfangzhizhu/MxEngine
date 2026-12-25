@@ -459,6 +459,7 @@ public sealed class AuditF6f11c9GatesTests
             string outPng = Path.Combine(tmp, "sdxl_e2e_output.png");
 
             WriteSdxlDualClipSafeTensors(clipPath);
+            WriteSdxlClipTokenizerFixture(Path.Combine(tmp, "tokenizer"));
             WriteSdxlUnetSafeTensors(unetPath, c0: 32, d1: 1, d2: 2);
             WriteSdxlLoraSafeTensors(loraPath, c1: 64, rank: 4);
             WriteSdxlVaeSafeTensors(vaePath, c: 16);
@@ -505,6 +506,14 @@ public sealed class AuditF6f11c9GatesTests
                 Assert.NotNull(pos.Metadata);
                 float[] pooled = Assert.IsType<float[]>(pos.Metadata!["pooled_embeds"]);
                 Assert.Equal(1280, pooled.Length);
+                int[] posTokenIds = Assert.IsType<int[]>(pos.Metadata!["token_ids"]);
+                Assert.Equal(77, posTokenIds.Length);
+                Assert.Equal(1, posTokenIds[0]);
+                Assert.Equal(2, posTokenIds[^1]);
+                Assert.Contains("clip_bpe", Assert.IsType<string>(pos.Metadata!["tokenizer_id"]), StringComparison.Ordinal);
+                int[] negTokenIds = Assert.IsType<int[]>(neg.Metadata!["token_ids"]);
+                Assert.Equal(77, negTokenIds.Length);
+                Assert.False(posTokenIds.SequenceEqual(negTokenIds));
 
                 // Create 128x128 SDXL empty latent (16x16x4) via plugin node
                 NodeBase emptyLatNode = plugin.NodeFactories["sdxl.empty_latent"]();
@@ -595,13 +604,58 @@ public sealed class AuditF6f11c9GatesTests
 
     private static void WriteSdxlDualClipSafeTensors(string path)
     {
+        const int vocab = 1024;
         var t = new Dictionary<string, (string, long[], byte[])>(StringComparer.Ordinal)
         {
-            ["clip_l.token_embedding.weight"] = ("BF16", [256, 768], MakeDetBytes("BF16", [256, 768], 11, 0.1f)),
-            ["clip_g.token_embedding.weight"] = ("BF16", [256, 1280], MakeDetBytes("BF16", [256, 1280], 12, 0.1f)),
+            ["clip_l.token_embedding.weight"] = ("BF16", [vocab, 768], MakeDetBytes("BF16", [vocab, 768], 11, 0.1f)),
+            ["clip_g.token_embedding.weight"] = ("BF16", [vocab, 1280], MakeDetBytes("BF16", [vocab, 1280], 12, 0.1f)),
             ["clip_g.text_projection.weight"] = ("BF16", [1280, 1280], MakeDetBytes("BF16", [1280, 1280], 13, 0.05f)),
         };
         WriteMultiTensorSafeTensors(path, t);
+    }
+
+    /// <summary>
+    /// Minimal CLIP-layout tokenizer (BOS=1, EOS=2, byte-level base vocab with &lt;/w&gt; end-of-word tokens)
+    /// so the external SDXL plugin exercises the real host <c>ClipBpeTokenizer</c> through <c>LoadTokenizer</c>.
+    /// </summary>
+    private static void WriteSdxlClipTokenizerFixture(string directory)
+    {
+        Directory.CreateDirectory(directory);
+        var b2u = new char[256];
+        var used = new bool[256];
+        for (int b = '!'; b <= '~'; b++) { b2u[b] = (char)b; used[b] = true; }
+        for (int b = 0xA1; b <= 0xAC; b++) { b2u[b] = (char)b; used[b] = true; }
+        for (int b = 0xAE; b <= 0xFF; b++) { b2u[b] = (char)b; used[b] = true; }
+        int extra = 256;
+        for (int b = 0; b < 256; b++) if (!used[b]) b2u[b] = (char)extra++;
+
+        var sb = new StringBuilder();
+        sb.Append('{');
+        sb.Append("\"<|startoftext|>\":1,\"<|endoftext|>\":2");
+        int nextId = 10;
+        for (int b = 0; b < 256; b++)
+        {
+            sb.Append(",\"").Append(EscapeJsonToken(b2u[b].ToString())).Append("\":").Append(nextId++);
+        }
+        for (int b = 0; b < 256; b++)
+        {
+            sb.Append(",\"").Append(EscapeJsonToken(b2u[b] + "</w>")).Append("\":").Append(nextId++);
+        }
+        sb.Append('}');
+        File.WriteAllText(Path.Combine(directory, "vocab.json"), sb.ToString(), new UTF8Encoding(false));
+        File.WriteAllText(Path.Combine(directory, "merges.txt"), "#version: 0.2\n", new UTF8Encoding(false));
+    }
+
+    private static string EscapeJsonToken(string token)
+    {
+        var sb = new StringBuilder(token.Length + 4);
+        foreach (char c in token)
+        {
+            if (c == '"' || c == '\\') sb.Append('\\').Append(c);
+            else if (c < 0x20 || c > 0x7E) sb.Append("\\u").Append(((int)c).ToString("x4", System.Globalization.CultureInfo.InvariantCulture));
+            else sb.Append(c);
+        }
+        return sb.ToString();
     }
 
     private static void WriteSdxlLoraSafeTensors(string path, int c1, int rank)
