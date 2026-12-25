@@ -7,26 +7,16 @@ namespace MxEngine.Nodes.Core;
 /// <summary>
 /// Generic reusable node that allocates an empty zero-initialized latent for any model family (AGENTS.md A-03, A-16).
 /// </summary>
-public sealed class EmptyLatentNode : NodeBase
+[MxNode("core.empty_latent", "Empty Latent", "Latent")]
+[MxInput("width", PortTypes.WholeNumber, Default = 1024)]
+[MxInput("height", PortTypes.WholeNumber, Default = 1024)]
+[MxInput("batch_size", PortTypes.WholeNumber, Default = 1)]
+[MxInput("channels", PortTypes.WholeNumber, Default = 128)]
+[MxInput("downsample", PortTypes.WholeNumber, Default = 16)]
+[MxInput("model_family", PortTypes.Text, Default = "moss_image_r4")]
+[MxOutput("latent", PortTypes.Latent)]
+public sealed partial class EmptyLatentNode : NodeBase
 {
-    /// <inheritdoc />
-    public override string TypeId => "core.empty_latent";
-    /// <inheritdoc />
-    public override string DisplayName => "Empty Latent";
-    /// <inheritdoc />
-    public override string Category => "Latent";
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Inputs { get; } =
-    [
-        new("width", PortTypes.WholeNumber, DefaultValue: 1024),
-        new("height", PortTypes.WholeNumber, DefaultValue: 1024),
-        new("batch_size", PortTypes.WholeNumber, DefaultValue: 1),
-        new("channels", PortTypes.WholeNumber, DefaultValue: 128),
-        new("downsample", PortTypes.WholeNumber, DefaultValue: 16),
-        new("model_family", PortTypes.Text, DefaultValue: "moss_image_r4"),
-    ];
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("latent", PortTypes.Latent)];
 
     /// <inheritdoc />
     protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)
@@ -54,22 +44,12 @@ public sealed class EmptyLatentNode : NodeBase
 /// <summary>
 /// Generic reusable VAE Decode node that decodes any compatible <c>LATENT</c> via an <see cref="IVaeHandle"/> (A-03, A-40).
 /// </summary>
-public sealed class VaeDecodeNode : NodeBase
+[MxNode("core.vae_decode", "VAE Decode", "VAE")]
+[MxInput("latent", PortTypes.Latent)]
+[MxInput("vae", PortTypes.Vae)]
+[MxOutput("image", PortTypes.Image)]
+public sealed partial class VaeDecodeNode : NodeBase
 {
-    /// <inheritdoc />
-    public override string TypeId => "core.vae_decode";
-    /// <inheritdoc />
-    public override string DisplayName => "VAE Decode";
-    /// <inheritdoc />
-    public override string Category => "VAE";
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Inputs { get; } =
-    [
-        new("latent", PortTypes.Latent),
-        new("vae", PortTypes.Vae),
-    ];
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("image", PortTypes.Image)];
 
     /// <inheritdoc />
     protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)
@@ -84,22 +64,12 @@ public sealed class VaeDecodeNode : NodeBase
 /// <summary>
 /// Generic reusable VAE Encode node that encodes any NHWC [0,1] sRGB <c>IMAGE</c> via an <see cref="IVaeHandle"/> (A-03, A-40, V-12).
 /// </summary>
-public sealed class VaeEncodeNode : NodeBase
+[MxNode("core.vae_encode", "VAE Encode", "VAE")]
+[MxInput("image", PortTypes.Image)]
+[MxInput("vae", PortTypes.Vae)]
+[MxOutput("latent", PortTypes.Latent)]
+public sealed partial class VaeEncodeNode : NodeBase
 {
-    /// <inheritdoc />
-    public override string TypeId => "core.vae_encode";
-    /// <inheritdoc />
-    public override string DisplayName => "VAE Encode";
-    /// <inheritdoc />
-    public override string Category => "VAE";
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Inputs { get; } =
-    [
-        new("image", PortTypes.Image),
-        new("vae", PortTypes.Vae),
-    ];
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("latent", PortTypes.Latent)];
 
     /// <inheritdoc />
     protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)
@@ -114,22 +84,12 @@ public sealed class VaeEncodeNode : NodeBase
 /// <summary>
 /// Generic reusable Text Encode node supporting any <see cref="ITextEncoderHandle"/> (A-03, A-40).
 /// </summary>
-public sealed class TextEncodeNode : NodeBase
+[MxNode("core.text_encode", "Text Encode", "Conditioning")]
+[MxInput("text", PortTypes.Text, Default = "")]
+[MxInput("text_encoder", PortTypes.TextEncoder)]
+[MxOutput("conditioning", PortTypes.Conditioning)]
+public sealed partial class TextEncodeNode : NodeBase
 {
-    /// <inheritdoc />
-    public override string TypeId => "core.text_encode";
-    /// <inheritdoc />
-    public override string DisplayName => "Text Encode";
-    /// <inheritdoc />
-    public override string Category => "Conditioning";
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Inputs { get; } =
-    [
-        new("text", PortTypes.Text, DefaultValue: ""),
-        new("text_encoder", PortTypes.TextEncoder),
-    ];
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("conditioning", PortTypes.Conditioning)];
 
     /// <inheritdoc />
     protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)
@@ -144,32 +104,22 @@ public sealed class TextEncodeNode : NodeBase
 /// <summary>
 /// Generic reusable KSampler node delegating to host <see cref="IDiffusionSamplerService"/> (A-03, A-44).
 /// </summary>
-public sealed class KSamplerNode : NodeBase
+[MxNode("core.ksampler", "KSampler", "Sampling")]
+[MxInput("model", PortTypes.Model)]
+[MxInput("positive", PortTypes.Conditioning)]
+[MxInput("negative", PortTypes.Conditioning)]
+[MxInput("latent", PortTypes.Latent)]
+[MxInput("seed", PortTypes.WholeNumber, Default = 42L)]
+[MxInput("steps", PortTypes.WholeNumber, Default = 8)]
+[MxInput("cfg", PortTypes.Number, Default = 1.0f)]
+[MxInput("shift", PortTypes.Number, Default = 5.0f)]
+[MxInput("denoise", PortTypes.Number, Optional = true, Default = 1.0f)]
+[MxInput("skip_layers", PortTypes.Text, Optional = true, Default = "22")]
+[MxInput("sampler_name", PortTypes.Text, Optional = true, Default = SamplerNames.Euler)]
+[MxInput("scheduler", PortTypes.Text, Optional = true, Default = SchedulerNames.Simple)]
+[MxOutput("latent", PortTypes.Latent)]
+public sealed partial class KSamplerNode : NodeBase
 {
-    /// <inheritdoc />
-    public override string TypeId => "core.ksampler";
-    /// <inheritdoc />
-    public override string DisplayName => "KSampler";
-    /// <inheritdoc />
-    public override string Category => "Sampling";
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Inputs { get; } =
-    [
-        new("model", PortTypes.Model),
-        new("positive", PortTypes.Conditioning),
-        new("negative", PortTypes.Conditioning),
-        new("latent", PortTypes.Latent),
-        new("seed", PortTypes.WholeNumber, DefaultValue: 42L),
-        new("steps", PortTypes.WholeNumber, DefaultValue: 8),
-        new("cfg", PortTypes.Number, DefaultValue: 1.0f),
-        new("shift", PortTypes.Number, DefaultValue: 5.0f),
-        new("denoise", PortTypes.Number, Optional: true, DefaultValue: 1.0f),
-        new("skip_layers", PortTypes.Text, Optional: true, DefaultValue: "22"),
-        new("sampler_name", PortTypes.Text, Optional: true, DefaultValue: SamplerNames.Euler),
-        new("scheduler", PortTypes.Text, Optional: true, DefaultValue: SchedulerNames.Simple),
-    ];
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("latent", PortTypes.Latent)];
 
     /// <inheritdoc />
     protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)
@@ -207,23 +157,13 @@ public sealed class KSamplerNode : NodeBase
 /// Generic reusable LoRA Loader node overlaying an immutable <c>WeightPatch</c> onto any <see cref="IModelHandle"/>
 /// without mutating base weights (AGENTS.md A-03, A-33).
 /// </summary>
-public sealed class LoraLoaderNode : NodeBase
+[MxNode("core.lora_loader", "LoRA Loader", "Loaders")]
+[MxInput("model", PortTypes.Model)]
+[MxInput("lora_path", PortTypes.Text, Default = "MOSS-Image-Base-8-steps-dmd.safetensors", AssetRoot = "loras")]
+[MxInput("strength", PortTypes.Number, Default = 1.0f)]
+[MxOutput("model", PortTypes.Model)]
+public sealed partial class LoraLoaderNode : NodeBase
 {
-    /// <inheritdoc />
-    public override string TypeId => "core.lora_loader";
-    /// <inheritdoc />
-    public override string DisplayName => "LoRA Loader";
-    /// <inheritdoc />
-    public override string Category => "Loaders";
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Inputs { get; } =
-    [
-        new("model", PortTypes.Model),
-        new("lora_path", PortTypes.Text, DefaultValue: "MOSS-Image-Base-8-steps-dmd.safetensors", AssetRoot: "loras"),
-        new("strength", PortTypes.Number, DefaultValue: 1.0f),
-    ];
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("model", PortTypes.Model)];
 
     /// <inheritdoc />
     protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)
@@ -241,24 +181,12 @@ public sealed class LoraLoaderNode : NodeBase
 /// Generic reusable SaveImage node writing NHWC FP32 [0,1] sRGB <see cref="ImagePayload"/> to a standard 24-bit RGB PNG file
 /// with zero third-party dependencies (AGENTS.md A-03, A-15, C-04).
 /// </summary>
-public sealed class SaveImageNode : NodeBase
+[MxNode("core.save_image", "Save Image", "Image", SideEffects = true)]
+[MxInput("image", PortTypes.Image)]
+[MxInput("output_path", PortTypes.Text, Default = "output/moss_preview.png")]
+[MxOutput("saved_path", PortTypes.Text)]
+public sealed partial class SaveImageNode : NodeBase
 {
-    /// <inheritdoc />
-    public override string TypeId => "core.save_image";
-    /// <inheritdoc />
-    public override string DisplayName => "Save Image";
-    /// <inheritdoc />
-    public override string Category => "Image";
-    /// <inheritdoc />
-    public override bool HasSideEffects => true;
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Inputs { get; } =
-    [
-        new("image", PortTypes.Image),
-        new("output_path", PortTypes.Text, DefaultValue: "output/moss_preview.png"),
-    ];
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("saved_path", PortTypes.Text)];
 
     /// <inheritdoc />
     protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)
@@ -364,21 +292,11 @@ public sealed class SaveImageNode : NodeBase
 /// Generic reusable LoadImage node reading standard 8-bit RGB/RGBA PNG files into NHWC FP32 [0,1] sRGB
 /// <see cref="ImagePayload"/> with zero third-party dependencies (AGENTS.md A-03, A-15, C-04).
 /// </summary>
-public sealed class LoadImageNode : NodeBase
+[MxNode("core.load_image", "Load Image", "Image", Deterministic = false)]
+[MxInput("image_path", PortTypes.Text, Default = "")]
+[MxOutput("image", PortTypes.Image)]
+public sealed partial class LoadImageNode : NodeBase
 {
-    /// <inheritdoc />
-    public override string TypeId => "core.load_image";
-    /// <inheritdoc />
-    public override string DisplayName => "Load Image";
-    /// <inheritdoc />
-    public override string Category => "Image";
-    /// <inheritdoc />
-    /// <remarks>Disabled because an empty <c>image_path</c> resolves to the most recent generated image at execution time (Audit P1-03).</remarks>
-    public override bool IsDeterministic => false;
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Inputs { get; } = [new("image_path", PortTypes.Text, DefaultValue: "")];
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("image", PortTypes.Image)];
 
     /// <inheritdoc />
     protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)

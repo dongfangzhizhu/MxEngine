@@ -2,5 +2,7 @@
   <ItemGroup>
     <!-- A-03: Built-in nodes may ONLY reference public MxEngine.Nodes.Sdk -->
     <ProjectReference Include="..\MxEngine.Nodes.Sdk\MxEngine.Nodes.Sdk.csproj" />
+    <!-- A-47: compile-time source generator emits node schema and typed input binding stubs (no runtime reflection). -->
+    <ProjectReference Include="..\MxEngine.Nodes.Sdk.Generators\MxEngine.Nodes.Sdk.Generators.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
   </ItemGroup>
 </Project>

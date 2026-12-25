@@ -265,27 +265,14 @@ public static partial class Sd15CheckpointKeyMapper
 /// Single-file Civitai / A1111 / ComfyUI SD 1.5 Checkpoint Loader node (<c>sd15.checkpoint_loader</c>, Audit I02).
 /// Outputs <c>(model, clip, vae)</c> from a single <c>.safetensors</c> checkpoint file.
 /// </summary>
-public sealed class Sd15CheckpointLoaderNode : NodeBase
+[MxNode("sd15.checkpoint_loader", "SD 1.5 Single-File Checkpoint Loader (Plugin)", "SD 1.5 (Plugin)")]
+[MxInput("ckpt_path", PortTypes.Text, Default = "v1-5-pruned-emaonly.safetensors", AssetRoot = "checkpoints")]
+[MxInput("tokenizer_dir", PortTypes.Text, Optional = true, Default = "")]
+[MxOutput("model", PortTypes.Model)]
+[MxOutput("clip", PortTypes.TextEncoder)]
+[MxOutput("vae", PortTypes.Vae)]
+public sealed partial class Sd15CheckpointLoaderNode : NodeBase
 {
-    /// <inheritdoc />
-    public override string TypeId => "sd15.checkpoint_loader";
-    /// <inheritdoc />
-    public override string DisplayName => "SD 1.5 Single-File Checkpoint Loader (Plugin)";
-    /// <inheritdoc />
-    public override string Category => "SD 1.5 (Plugin)";
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Inputs { get; } =
-    [
-        new("ckpt_path", PortTypes.Text, DefaultValue: "v1-5-pruned-emaonly.safetensors", AssetRoot: "checkpoints"),
-        new("tokenizer_dir", PortTypes.Text, Optional: true, DefaultValue: ""),
-    ];
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Outputs { get; } =
-    [
-        new("model", PortTypes.Model),
-        new("clip", PortTypes.TextEncoder),
-        new("vae", PortTypes.Vae),
-    ];
 
     /// <inheritdoc />
     protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)

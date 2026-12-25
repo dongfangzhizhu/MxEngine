@@ -3,22 +3,12 @@ using MxEngine.Nodes.Sdk;
 namespace MxEngine.Plugins.QwenImage;
 
 /// <summary>Loads a Qwen-Image 2.1 diffusion model via <see cref="IModelAssetLoader"/>.</summary>
-public sealed class QwenImageUnetLoaderNode : NodeBase
+[MxNode("qwen_image.unet_loader", "Qwen-Image 2.1 UNET Loader", "Qwen-Image")]
+[MxInput("unet_name", PortTypes.Text, Default = "qwen_image_2.1_int8_convrot.safetensors", AssetRoot = "diffusion_models")]
+[MxInput("weight_dtype", PortTypes.Text, Default = "default")]
+[MxOutput("model", PortTypes.Model)]
+public sealed partial class QwenImageUnetLoaderNode : NodeBase
 {
-    /// <inheritdoc />
-    public override string TypeId => "qwen_image.unet_loader";
-    /// <inheritdoc />
-    public override string DisplayName => "Qwen-Image 2.1 UNET Loader";
-    /// <inheritdoc />
-    public override string Category => "Qwen-Image";
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Inputs { get; } =
-    [
-        new("unet_name", PortTypes.Text, DefaultValue: "qwen_image_2.1_int8_convrot.safetensors", AssetRoot: "diffusion_models"),
-        new("weight_dtype", PortTypes.Text, DefaultValue: "default"),
-    ];
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("model", PortTypes.Model)];
 
     /// <inheritdoc />
     protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)
@@ -29,22 +19,12 @@ public sealed class QwenImageUnetLoaderNode : NodeBase
 }
 
 /// <summary>Loads Qwen3-VL-8B text encoder via <see cref="IModelAssetLoader"/>.</summary>
-public sealed class QwenImageClipLoaderNode : NodeBase
+[MxNode("qwen_image.clip_loader", "Qwen-Image 2.1 CLIP Loader (Qwen3-VL-8B)", "Qwen-Image")]
+[MxInput("clip_name", PortTypes.Text, Default = "qwen3vl_8b_int8_convrot.safetensors", AssetRoot = "text_encoders")]
+[MxInput("type", PortTypes.Text, Default = "qwen_image")]
+[MxOutput("text_encoder", PortTypes.TextEncoder)]
+public sealed partial class QwenImageClipLoaderNode : NodeBase
 {
-    /// <inheritdoc />
-    public override string TypeId => "qwen_image.clip_loader";
-    /// <inheritdoc />
-    public override string DisplayName => "Qwen-Image 2.1 CLIP Loader (Qwen3-VL-8B)";
-    /// <inheritdoc />
-    public override string Category => "Qwen-Image";
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Inputs { get; } =
-    [
-        new("clip_name", PortTypes.Text, DefaultValue: "qwen3vl_8b_int8_convrot.safetensors", AssetRoot: "text_encoders"),
-        new("type", PortTypes.Text, DefaultValue: "qwen_image"),
-    ];
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("text_encoder", PortTypes.TextEncoder)];
 
     /// <inheritdoc />
     protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)
@@ -55,21 +35,11 @@ public sealed class QwenImageClipLoaderNode : NodeBase
 }
 
 /// <summary>Loads Qwen-Image 2.1 64-channel 16x VAE via <see cref="IModelAssetLoader"/>.</summary>
-public sealed class QwenImageVaeLoaderNode : NodeBase
+[MxNode("qwen_image.vae_loader", "Qwen-Image 2.1 VAE Loader", "Qwen-Image")]
+[MxInput("vae_name", PortTypes.Text, Default = "qwen_image_2.1_vae_bf16.safetensors", AssetRoot = "vae")]
+[MxOutput("vae", PortTypes.Vae)]
+public sealed partial class QwenImageVaeLoaderNode : NodeBase
 {
-    /// <inheritdoc />
-    public override string TypeId => "qwen_image.vae_loader";
-    /// <inheritdoc />
-    public override string DisplayName => "Qwen-Image 2.1 VAE Loader";
-    /// <inheritdoc />
-    public override string Category => "Qwen-Image";
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Inputs { get; } =
-    [
-        new("vae_name", PortTypes.Text, DefaultValue: "qwen_image_2.1_vae_bf16.safetensors", AssetRoot: "vae"),
-    ];
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("vae", PortTypes.Vae)];
 
     /// <inheritdoc />
     protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)
@@ -80,28 +50,15 @@ public sealed class QwenImageVaeLoaderNode : NodeBase
 }
 
 /// <summary>Encodes positive and negative prompts for Qwen-Image 2.1 (<c>TextEncodeQwenImage21</c>).</summary>
-public sealed class QwenImageTextEncodeNode : NodeBase
+[MxNode("qwen_image.text_encode", "TextEncodeQwenImage21", "Qwen-Image")]
+[MxInput("text_encoder", PortTypes.TextEncoder)]
+[MxInput("prompt", PortTypes.Text, Default = "")]
+[MxInput("negative_prompt", PortTypes.Text, Default = "")]
+[MxInput("resolution", PortTypes.WholeNumber, Default = 1024)]
+[MxOutput("positive", PortTypes.Conditioning)]
+[MxOutput("negative", PortTypes.Conditioning)]
+public sealed partial class QwenImageTextEncodeNode : NodeBase
 {
-    /// <inheritdoc />
-    public override string TypeId => "qwen_image.text_encode";
-    /// <inheritdoc />
-    public override string DisplayName => "TextEncodeQwenImage21";
-    /// <inheritdoc />
-    public override string Category => "Qwen-Image";
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Inputs { get; } =
-    [
-        new("text_encoder", PortTypes.TextEncoder),
-        new("prompt", PortTypes.Text, DefaultValue: ""),
-        new("negative_prompt", PortTypes.Text, DefaultValue: ""),
-        new("resolution", PortTypes.WholeNumber, DefaultValue: 1024),
-    ];
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Outputs { get; } =
-    [
-        new("positive", PortTypes.Conditioning),
-        new("negative", PortTypes.Conditioning),
-    ];
 
     /// <inheritdoc />
     protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)
@@ -120,25 +77,14 @@ public sealed class QwenImageTextEncodeNode : NodeBase
 }
 
 /// <summary>Creates a 64-channel, 16x-downsampled empty latent for Qwen-Image 2.1.</summary>
-public sealed class QwenImageEmptyLatentNode : NodeBase
+[MxNode("qwen_image.empty_latent", "Qwen-Image 2.1 Empty Latent (64ch)", "Qwen-Image")]
+[MxInput("width", PortTypes.WholeNumber, Default = 1024)]
+[MxInput("height", PortTypes.WholeNumber, Default = 1024)]
+[MxInput("batch_size", PortTypes.WholeNumber, Default = 1)]
+[MxOutput("latent", PortTypes.Latent)]
+public sealed partial class QwenImageEmptyLatentNode : NodeBase
 {
     private static readonly LatentFormatInfo s_format = new("qwen_image_2_1_vae", 64, 16, false, 1.0f, 0.0f);
-
-    /// <inheritdoc />
-    public override string TypeId => "qwen_image.empty_latent";
-    /// <inheritdoc />
-    public override string DisplayName => "Qwen-Image 2.1 Empty Latent (64ch)";
-    /// <inheritdoc />
-    public override string Category => "Qwen-Image";
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Inputs { get; } =
-    [
-        new("width", PortTypes.WholeNumber, DefaultValue: 1024),
-        new("height", PortTypes.WholeNumber, DefaultValue: 1024),
-        new("batch_size", PortTypes.WholeNumber, DefaultValue: 1),
-    ];
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("latent", PortTypes.Latent)];
 
     /// <inheritdoc />
     protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)

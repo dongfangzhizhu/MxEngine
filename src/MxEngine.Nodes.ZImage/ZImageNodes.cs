@@ -3,22 +3,12 @@ using MxEngine.Nodes.Sdk;
 namespace MxEngine.Nodes.ZImage;
 
 /// <summary>Configures AuraFlow shifted flow-matching sampling schedule (<c>ModelSamplingAuraFlow</c>).</summary>
-public sealed class ModelSamplingAuraFlowNode : NodeBase
+[MxNode("zimage.sampling_auraflow", "Model Sampling AuraFlow", "Z-Image")]
+[MxInput("model", PortTypes.Model)]
+[MxInput("shift", PortTypes.Number, Optional = true, Default = 3.0f)]
+[MxOutput("model", PortTypes.Model)]
+public sealed partial class ModelSamplingAuraFlowNode : NodeBase
 {
-    /// <inheritdoc />
-    public override string TypeId => "zimage.sampling_auraflow";
-    /// <inheritdoc />
-    public override string DisplayName => "Model Sampling AuraFlow";
-    /// <inheritdoc />
-    public override string Category => "Z-Image";
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Inputs { get; } =
-    [
-        new("model", PortTypes.Model),
-        new("shift", PortTypes.Number, Optional: true, DefaultValue: 3.0f),
-    ];
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("model", PortTypes.Model)];
 
     /// <inheritdoc />
     protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)
@@ -34,18 +24,11 @@ public sealed class ModelSamplingAuraFlowNode : NodeBase
 }
 
 /// <summary>Zeroes out negative conditioning tensor for 1-step/turbo guidance-free Z-Image (<c>ConditioningZeroOut</c>).</summary>
-public sealed class ConditioningZeroOutNode : NodeBase
+[MxNode("zimage.conditioning_zero_out", "Conditioning Zero Out", "Z-Image")]
+[MxInput("conditioning", PortTypes.Conditioning)]
+[MxOutput("conditioning", PortTypes.Conditioning)]
+public sealed partial class ConditioningZeroOutNode : NodeBase
 {
-    /// <inheritdoc />
-    public override string TypeId => "zimage.conditioning_zero_out";
-    /// <inheritdoc />
-    public override string DisplayName => "Conditioning Zero Out";
-    /// <inheritdoc />
-    public override string Category => "Z-Image";
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Inputs { get; } = [new("conditioning", PortTypes.Conditioning)];
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("conditioning", PortTypes.Conditioning)];
 
     /// <inheritdoc />
     protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)
@@ -57,25 +40,15 @@ public sealed class ConditioningZeroOutNode : NodeBase
 }
 
 /// <summary>Applies ControlNet union conditioning (Depth / Pose / Canny) to Z-Image DiT (<c>QwenImageDiffsynthControlnet</c>).</summary>
-public sealed class ZImageControlNetApplyNode : NodeBase
+[MxNode("zimage.controlnet_apply", "Z-Image ControlNet Apply", "Z-Image")]
+[MxInput("model", PortTypes.Model)]
+[MxInput("vae", PortTypes.Vae)]
+[MxInput("control_image", PortTypes.Image)]
+[MxInput("strength", PortTypes.Number, Optional = true, Default = 0.85f)]
+[MxInput("control_type", PortTypes.Text, Optional = true, Default = "depth")]
+[MxOutput("model", PortTypes.Model)]
+public sealed partial class ZImageControlNetApplyNode : NodeBase
 {
-    /// <inheritdoc />
-    public override string TypeId => "zimage.controlnet_apply";
-    /// <inheritdoc />
-    public override string DisplayName => "Z-Image ControlNet Apply";
-    /// <inheritdoc />
-    public override string Category => "Z-Image";
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Inputs { get; } =
-    [
-        new("model", PortTypes.Model),
-        new("vae", PortTypes.Vae),
-        new("control_image", PortTypes.Image),
-        new("strength", PortTypes.Number, Optional: true, DefaultValue: 0.85f),
-        new("control_type", PortTypes.Text, Optional: true, DefaultValue: "depth"),
-    ];
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("model", PortTypes.Model)];
 
     /// <inheritdoc />
     protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)
@@ -97,22 +70,12 @@ public sealed class ZImageControlNetApplyNode : NodeBase
 }
 
 /// <summary>Loads a Nunchaku SVDQ quantized Z-Image DiT (<c>NunchakuZImageDiTLoader</c>).</summary>
-public sealed class NunchakuZImageDiTLoaderNode : NodeBase
+[MxNode("zimage.nunchaku_dit_loader", "Nunchaku Z-Image DiT Loader", "Z-Image")]
+[MxInput("model_path", PortTypes.Text, Default = "", AssetRoot = "diffusion_models")]
+[MxInput("cache_threshold", PortTypes.Number, Optional = true, Default = 0.0f)]
+[MxOutput("model", PortTypes.Model)]
+public sealed partial class NunchakuZImageDiTLoaderNode : NodeBase
 {
-    /// <inheritdoc />
-    public override string TypeId => "zimage.nunchaku_dit_loader";
-    /// <inheritdoc />
-    public override string DisplayName => "Nunchaku Z-Image DiT Loader";
-    /// <inheritdoc />
-    public override string Category => "Z-Image";
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Inputs { get; } =
-    [
-        new("model_path", PortTypes.Text, DefaultValue: "", AssetRoot: "diffusion_models"),
-        new("cache_threshold", PortTypes.Number, Optional: true, DefaultValue: 0.0f),
-    ];
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("model", PortTypes.Model)];
 
     /// <inheritdoc />
     protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)
@@ -124,23 +87,13 @@ public sealed class NunchakuZImageDiTLoaderNode : NodeBase
 }
 
 /// <summary>Overlays an immutable LoRA onto a Nunchaku/Z-Image DiT (<c>NunchakuZImageLoraLoader</c>).</summary>
-public sealed class NunchakuZImageLoraLoaderNode : NodeBase
+[MxNode("zimage.nunchaku_lora_loader", "Nunchaku Z-Image LoRA Loader", "Z-Image")]
+[MxInput("model", PortTypes.Model)]
+[MxInput("lora_path", PortTypes.Text, Default = "", AssetRoot = "loras")]
+[MxInput("strength", PortTypes.Number, Optional = true, Default = 1.0f)]
+[MxOutput("model", PortTypes.Model)]
+public sealed partial class NunchakuZImageLoraLoaderNode : NodeBase
 {
-    /// <inheritdoc />
-    public override string TypeId => "zimage.nunchaku_lora_loader";
-    /// <inheritdoc />
-    public override string DisplayName => "Nunchaku Z-Image LoRA Loader";
-    /// <inheritdoc />
-    public override string Category => "Z-Image";
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Inputs { get; } =
-    [
-        new("model", PortTypes.Model),
-        new("lora_path", PortTypes.Text, DefaultValue: "", AssetRoot: "loras"),
-        new("strength", PortTypes.Number, Optional: true, DefaultValue: 1.0f),
-    ];
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("model", PortTypes.Model)];
 
     /// <inheritdoc />
     protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)

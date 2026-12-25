@@ -178,24 +178,11 @@ public sealed class ExternalGpuDiffusionHandle : ISampleableModelHandle, ILoraCa
 }
 
 /// <summary>Minimal plugin node demonstrating custom loader/pass-through node alongside the GPU model family.</summary>
-public sealed class ExternalGpuDemoLoaderNode : NodeBase
+[MxNode("thirdparty_gpu_demo.loader", "Third-Party GPU Demo Loader", "ThirdParty/Demo")]
+[MxInput("checkpoint_path", PortTypes.Text, ValueKind = PortValueKinds.Path)]
+[MxOutput("model", PortTypes.Model)]
+public sealed partial class ExternalGpuDemoLoaderNode : NodeBase
 {
-    /// <inheritdoc />
-    public override string TypeId => "thirdparty_gpu_demo.loader";
-    /// <inheritdoc />
-    public override string DisplayName => "Third-Party GPU Demo Loader";
-    /// <inheritdoc />
-    public override string Category => "ThirdParty/Demo";
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Inputs =>
-    [
-        new("checkpoint_path", PortTypes.Text, ValueKind: PortValueKinds.Path),
-    ];
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Outputs =>
-    [
-        new("model", PortTypes.Model),
-    ];
 
     /// <inheritdoc />
     protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)

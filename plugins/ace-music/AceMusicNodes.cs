@@ -3,26 +3,13 @@ using MxEngine.Nodes.Sdk;
 namespace MxEngine.Plugins.AceMusic;
 
 /// <summary>Combined checkpoint loader (ComfyUI <c>CheckpointLoaderSimple</c>) for ACE-Music-V1-Flash.</summary>
-public sealed class AceMusicCheckpointLoaderNode : NodeBase
+[MxNode("ace_music.checkpoint_loader", "ACE-Music Checkpoint Loader (combined)", "ACE Music")]
+[MxInput("ckpt_name", PortTypes.Text, Default = "ace_music_v1_flash_int8_convrot.safetensors", AssetRoot = "checkpoints")]
+[MxOutput("model", PortTypes.Model)]
+[MxOutput("clip", MusicPortTypes.Clip)]
+[MxOutput("vae", PortTypes.Vae)]
+public sealed partial class AceMusicCheckpointLoaderNode : NodeBase
 {
-    /// <inheritdoc />
-    public override string TypeId => "ace_music.checkpoint_loader";
-    /// <inheritdoc />
-    public override string DisplayName => "ACE-Music Checkpoint Loader (combined)";
-    /// <inheritdoc />
-    public override string Category => "ACE Music";
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Inputs { get; } =
-    [
-        new("ckpt_name", PortTypes.Text, DefaultValue: "ace_music_v1_flash_int8_convrot.safetensors", AssetRoot: "checkpoints"),
-    ];
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Outputs { get; } =
-    [
-        new("model", PortTypes.Model),
-        new("clip", MusicPortTypes.Clip),
-        new("vae", PortTypes.Vae),
-    ];
 
     /// <inheritdoc />
     protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)
@@ -40,18 +27,11 @@ public sealed class AceMusicCheckpointLoaderNode : NodeBase
 }
 
 /// <summary>Multiline string primitive (ComfyUI <c>PrimitiveStringMultiline</c>).</summary>
-public sealed class AceMusicStringNode : NodeBase
+[MxNode("ace_music.string", "String (Multiline)", "ACE Music")]
+[MxInput("value", PortTypes.Text, Default = "")]
+[MxOutput("value", PortTypes.Text)]
+public sealed partial class AceMusicStringNode : NodeBase
 {
-    /// <inheritdoc />
-    public override string TypeId => "ace_music.string";
-    /// <inheritdoc />
-    public override string DisplayName => "String (Multiline)";
-    /// <inheritdoc />
-    public override string Category => "ACE Music";
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Inputs { get; } = [new("value", PortTypes.Text, DefaultValue: "")];
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("value", PortTypes.Text)];
 
     /// <inheritdoc />
     protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context) =>
@@ -59,18 +39,11 @@ public sealed class AceMusicStringNode : NodeBase
 }
 
 /// <summary>Float primitive (ComfyUI <c>PrimitiveFloat</c>).</summary>
-public sealed class AceMusicFloatNode : NodeBase
+[MxNode("ace_music.float", "Float", "ACE Music")]
+[MxInput("value", PortTypes.Number, Default = 31.0f)]
+[MxOutput("value", PortTypes.Number)]
+public sealed partial class AceMusicFloatNode : NodeBase
 {
-    /// <inheritdoc />
-    public override string TypeId => "ace_music.float";
-    /// <inheritdoc />
-    public override string DisplayName => "Float";
-    /// <inheritdoc />
-    public override string Category => "ACE Music";
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Inputs { get; } = [new("value", PortTypes.Number, DefaultValue: 31.0f)];
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("value", PortTypes.Number)];
 
     /// <inheritdoc />
     protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context) =>
@@ -78,18 +51,11 @@ public sealed class AceMusicFloatNode : NodeBase
 }
 
 /// <summary>Seed primitive (ComfyUI <c>SeedNode</c>).</summary>
-public sealed class AceMusicSeedNode : NodeBase
+[MxNode("ace_music.seed", "Seed", "ACE Music")]
+[MxInput("seed", PortTypes.WholeNumber, Default = 42L)]
+[MxOutput("seed", PortTypes.WholeNumber)]
+public sealed partial class AceMusicSeedNode : NodeBase
 {
-    /// <inheritdoc />
-    public override string TypeId => "ace_music.seed";
-    /// <inheritdoc />
-    public override string DisplayName => "Seed";
-    /// <inheritdoc />
-    public override string Category => "ACE Music";
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Inputs { get; } = [new("seed", PortTypes.WholeNumber, DefaultValue: 42L)];
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("seed", PortTypes.WholeNumber)];
 
     /// <inheritdoc />
     protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context) =>
@@ -97,42 +63,29 @@ public sealed class AceMusicSeedNode : NodeBase
 }
 
 /// <summary>ACE-Music "Generate ABC" node: caption + lyrics -> ABC score + YAML plan.</summary>
-public sealed class AceMusicGenerateAbcNode : NodeBase
+[MxNode("ace_music.generate_abc", "ACE Music Flash Generate ABC", "ACE Music")]
+[MxInput("clip", MusicPortTypes.Clip)]
+[MxInput("caption", PortTypes.Text, Default = "")]
+[MxInput("lyrics", PortTypes.Text, Default = "")]
+[MxInput("duration", PortTypes.Number, Default = 31.0f)]
+[MxInput("seed", PortTypes.WholeNumber, Default = 7L)]
+[MxInput("max_abc_tokens", PortTypes.WholeNumber, Default = 8192)]
+[MxInput("plan_mode", PortTypes.Text, Default = "generate")]
+[MxInput("plan_temperature", PortTypes.Number, Default = 1.0f)]
+[MxInput("plan_top_k", PortTypes.WholeNumber, Default = 30)]
+[MxInput("plan_top_p", PortTypes.Number, Default = 0.9f)]
+[MxInput("plan_repetition_penalty", PortTypes.Number, Default = 1.0f)]
+[MxInput("plan_penalty_window", PortTypes.WholeNumber, Default = 0)]
+[MxInput("abc_temperature", PortTypes.Number, Default = 0.7f)]
+[MxInput("abc_top_k", PortTypes.WholeNumber, Default = 30)]
+[MxInput("abc_top_p", PortTypes.Number, Default = 0.9f)]
+[MxInput("abc_repetition_penalty", PortTypes.Number, Default = 1.005f)]
+[MxInput("abc_penalty_window", PortTypes.WholeNumber, Default = 100)]
+[MxInput("loop_depth", PortTypes.WholeNumber, Default = 2)]
+[MxOutput("abc", PortTypes.Text)]
+[MxOutput("plan", PortTypes.Text)]
+public sealed partial class AceMusicGenerateAbcNode : NodeBase
 {
-    /// <inheritdoc />
-    public override string TypeId => "ace_music.generate_abc";
-    /// <inheritdoc />
-    public override string DisplayName => "ACE Music Flash Generate ABC";
-    /// <inheritdoc />
-    public override string Category => "ACE Music";
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Inputs { get; } =
-    [
-        new("clip", MusicPortTypes.Clip),
-        new("caption", PortTypes.Text, DefaultValue: ""),
-        new("lyrics", PortTypes.Text, DefaultValue: ""),
-        new("duration", PortTypes.Number, DefaultValue: 31.0f),
-        new("seed", PortTypes.WholeNumber, DefaultValue: 7L),
-        new("max_abc_tokens", PortTypes.WholeNumber, DefaultValue: 8192),
-        new("plan_mode", PortTypes.Text, DefaultValue: "generate"),
-        new("plan_temperature", PortTypes.Number, DefaultValue: 1.0f),
-        new("plan_top_k", PortTypes.WholeNumber, DefaultValue: 30),
-        new("plan_top_p", PortTypes.Number, DefaultValue: 0.9f),
-        new("plan_repetition_penalty", PortTypes.Number, DefaultValue: 1.0f),
-        new("plan_penalty_window", PortTypes.WholeNumber, DefaultValue: 0),
-        new("abc_temperature", PortTypes.Number, DefaultValue: 0.7f),
-        new("abc_top_k", PortTypes.WholeNumber, DefaultValue: 30),
-        new("abc_top_p", PortTypes.Number, DefaultValue: 0.9f),
-        new("abc_repetition_penalty", PortTypes.Number, DefaultValue: 1.005f),
-        new("abc_penalty_window", PortTypes.WholeNumber, DefaultValue: 100),
-        new("loop_depth", PortTypes.WholeNumber, DefaultValue: 2),
-    ];
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Outputs { get; } =
-    [
-        new("abc", PortTypes.Text),
-        new("plan", PortTypes.Text),
-    ];
 
     /// <inheritdoc />
     protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)
@@ -168,44 +121,31 @@ public sealed class AceMusicGenerateAbcNode : NodeBase
 }
 
 /// <summary>ACE-Music "Text Encode" node: caption + lyrics + ABC + plan -> conditioning + real seconds.</summary>
-public sealed class AceMusicTextEncodeNode : NodeBase
+[MxNode("ace_music.text_encode", "Text Encode ACE Music Flash", "ACE Music")]
+[MxInput("clip", MusicPortTypes.Clip)]
+[MxInput("caption", PortTypes.Text, Default = "")]
+[MxInput("lyrics", PortTypes.Text, Default = "")]
+[MxInput("duration", PortTypes.Number, Default = 31.0f)]
+[MxInput("seed", PortTypes.WholeNumber, Default = 7L)]
+[MxInput("use_abc", PortTypes.Boolean, Default = false)]
+[MxInput("plan_mode", PortTypes.Text, Default = "use supplied plan")]
+[MxInput("plan", PortTypes.Text, Optional = true, Default = "")]
+[MxInput("abc", PortTypes.Text, Optional = true, Default = "")]
+[MxInput("music_temperature", PortTypes.Number, Default = 1.0f)]
+[MxInput("music_top_k", PortTypes.WholeNumber, Default = 100)]
+[MxInput("music_top_p", PortTypes.Number, Default = 0.95f)]
+[MxInput("music_repetition_penalty", PortTypes.Number, Default = 1.2f)]
+[MxInput("music_penalty_window", PortTypes.WholeNumber, Default = 50)]
+[MxInput("abc_temperature", PortTypes.Number, Default = 0.7f)]
+[MxInput("abc_top_k", PortTypes.WholeNumber, Default = 30)]
+[MxInput("abc_top_p", PortTypes.Number, Default = 0.9f)]
+[MxInput("abc_repetition_penalty", PortTypes.Number, Default = 1.005f)]
+[MxInput("abc_penalty_window", PortTypes.WholeNumber, Default = 100)]
+[MxInput("loop_depth", PortTypes.WholeNumber, Default = 2)]
+[MxOutput("conditioning", PortTypes.Conditioning)]
+[MxOutput("seconds", PortTypes.Number)]
+public sealed partial class AceMusicTextEncodeNode : NodeBase
 {
-    /// <inheritdoc />
-    public override string TypeId => "ace_music.text_encode";
-    /// <inheritdoc />
-    public override string DisplayName => "Text Encode ACE Music Flash";
-    /// <inheritdoc />
-    public override string Category => "ACE Music";
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Inputs { get; } =
-    [
-        new("clip", MusicPortTypes.Clip),
-        new("caption", PortTypes.Text, DefaultValue: ""),
-        new("lyrics", PortTypes.Text, DefaultValue: ""),
-        new("duration", PortTypes.Number, DefaultValue: 31.0f),
-        new("seed", PortTypes.WholeNumber, DefaultValue: 7L),
-        new("use_abc", PortTypes.Boolean, DefaultValue: false),
-        new("plan_mode", PortTypes.Text, DefaultValue: "use supplied plan"),
-        new("plan", PortTypes.Text, Optional: true, DefaultValue: ""),
-        new("abc", PortTypes.Text, Optional: true, DefaultValue: ""),
-        new("music_temperature", PortTypes.Number, DefaultValue: 1.0f),
-        new("music_top_k", PortTypes.WholeNumber, DefaultValue: 100),
-        new("music_top_p", PortTypes.Number, DefaultValue: 0.95f),
-        new("music_repetition_penalty", PortTypes.Number, DefaultValue: 1.2f),
-        new("music_penalty_window", PortTypes.WholeNumber, DefaultValue: 50),
-        new("abc_temperature", PortTypes.Number, DefaultValue: 0.7f),
-        new("abc_top_k", PortTypes.WholeNumber, DefaultValue: 30),
-        new("abc_top_p", PortTypes.Number, DefaultValue: 0.9f),
-        new("abc_repetition_penalty", PortTypes.Number, DefaultValue: 1.005f),
-        new("abc_penalty_window", PortTypes.WholeNumber, DefaultValue: 100),
-        new("loop_depth", PortTypes.WholeNumber, DefaultValue: 2),
-    ];
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Outputs { get; } =
-    [
-        new("conditioning", PortTypes.Conditioning),
-        new("seconds", PortTypes.Number),
-    ];
 
     /// <inheritdoc />
     protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)
@@ -246,25 +186,14 @@ public sealed class AceMusicTextEncodeNode : NodeBase
 /// Empty ACE-Music audio latent following the SDK audio-latent convention
 /// (<c>Height = 1</c>, <c>Width = frames</c>, <c>BatchSize = batch</c>, channel-major <c>[128, frames]</c> data).
 /// </summary>
-public sealed class AceMusicEmptyLatentAudioNode : NodeBase
+[MxNode("ace_music.empty_latent_audio", "Empty ACE Music Flash Latent Audio", "ACE Music")]
+[MxInput("seconds", PortTypes.Number, Default = 31.0f)]
+[MxInput("batch_size", PortTypes.WholeNumber, Default = 1)]
+[MxOutput("latent", PortTypes.Latent)]
+public sealed partial class AceMusicEmptyLatentAudioNode : NodeBase
 {
     private const int Channels = 128;
     private const int FramesPerSecond = 25;
-
-    /// <inheritdoc />
-    public override string TypeId => "ace_music.empty_latent_audio";
-    /// <inheritdoc />
-    public override string DisplayName => "Empty ACE Music Flash Latent Audio";
-    /// <inheritdoc />
-    public override string Category => "ACE Music";
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Inputs { get; } =
-    [
-        new("seconds", PortTypes.Number, DefaultValue: 31.0f),
-        new("batch_size", PortTypes.WholeNumber, DefaultValue: 1),
-    ];
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("latent", PortTypes.Latent)];
 
     /// <inheritdoc />
     protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)
@@ -281,18 +210,11 @@ public sealed class AceMusicEmptyLatentAudioNode : NodeBase
 }
 
 /// <summary>Zeroes out negative conditioning for ACE-Music CFG=1 workflows.</summary>
-public sealed class AceMusicConditioningZeroOutNode : NodeBase
+[MxNode("ace_music.conditioning_zero_out", "Conditioning Zero Out", "ACE Music")]
+[MxInput("conditioning", PortTypes.Conditioning)]
+[MxOutput("conditioning", PortTypes.Conditioning)]
+public sealed partial class AceMusicConditioningZeroOutNode : NodeBase
 {
-    /// <inheritdoc />
-    public override string TypeId => "ace_music.conditioning_zero_out";
-    /// <inheritdoc />
-    public override string DisplayName => "Conditioning Zero Out";
-    /// <inheritdoc />
-    public override string Category => "ACE Music";
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Inputs { get; } = [new("conditioning", PortTypes.Conditioning)];
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("conditioning", PortTypes.Conditioning)];
 
     /// <inheritdoc />
     protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)
@@ -326,30 +248,20 @@ public sealed class AceMusicConditioningZeroOutNode : NodeBase
 }
 
 /// <summary>ACE-Music KSampler wrapper (sampler <c>ab3</c>, scheduler <c>simple</c>, cfg 1).</summary>
-public sealed class AceMusicKSamplerNode : NodeBase
+[MxNode("ace_music.ksampler", "KSampler (ACE Music)", "ACE Music")]
+[MxInput("model", PortTypes.Model)]
+[MxInput("seed", PortTypes.WholeNumber, Default = 7L)]
+[MxInput("steps", PortTypes.WholeNumber, Default = 15)]
+[MxInput("cfg", PortTypes.Number, Default = 1.0f)]
+[MxInput("sampler_name", PortTypes.Text, Default = "ab3")]
+[MxInput("scheduler", PortTypes.Text, Default = "simple")]
+[MxInput("positive", PortTypes.Conditioning)]
+[MxInput("negative", PortTypes.Conditioning)]
+[MxInput("latent", PortTypes.Latent)]
+[MxInput("denoise", PortTypes.Number, Default = 1.0f)]
+[MxOutput("latent", PortTypes.Latent)]
+public sealed partial class AceMusicKSamplerNode : NodeBase
 {
-    /// <inheritdoc />
-    public override string TypeId => "ace_music.ksampler";
-    /// <inheritdoc />
-    public override string DisplayName => "KSampler (ACE Music)";
-    /// <inheritdoc />
-    public override string Category => "ACE Music";
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Inputs { get; } =
-    [
-        new("model", PortTypes.Model),
-        new("seed", PortTypes.WholeNumber, DefaultValue: 7L),
-        new("steps", PortTypes.WholeNumber, DefaultValue: 15),
-        new("cfg", PortTypes.Number, DefaultValue: 1.0f),
-        new("sampler_name", PortTypes.Text, DefaultValue: "ab3"),
-        new("scheduler", PortTypes.Text, DefaultValue: "simple"),
-        new("positive", PortTypes.Conditioning),
-        new("negative", PortTypes.Conditioning),
-        new("latent", PortTypes.Latent),
-        new("denoise", PortTypes.Number, DefaultValue: 1.0f),
-    ];
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("latent", PortTypes.Latent)];
 
     /// <inheritdoc />
     protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)
@@ -372,22 +284,12 @@ public sealed class AceMusicKSamplerNode : NodeBase
 }
 
 /// <summary>Decodes an ACE-Music audio latent into an <see cref="AudioPayload"/>.</summary>
-public sealed class AceMusicVaeDecodeAudioNode : NodeBase
+[MxNode("ace_music.vae_decode_audio", "VAE Decode Audio (ACE Music)", "ACE Music")]
+[MxInput("latent", PortTypes.Latent)]
+[MxInput("vae", PortTypes.Vae)]
+[MxOutput("audio", PortTypes.Audio)]
+public sealed partial class AceMusicVaeDecodeAudioNode : NodeBase
 {
-    /// <inheritdoc />
-    public override string TypeId => "ace_music.vae_decode_audio";
-    /// <inheritdoc />
-    public override string DisplayName => "VAE Decode Audio (ACE Music)";
-    /// <inheritdoc />
-    public override string Category => "ACE Music";
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Inputs { get; } =
-    [
-        new("latent", PortTypes.Latent),
-        new("vae", PortTypes.Vae),
-    ];
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("audio", PortTypes.Audio)];
 
     /// <inheritdoc />
     protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)
@@ -405,30 +307,15 @@ public sealed class AceMusicVaeDecodeAudioNode : NodeBase
 }
 
 /// <summary>ACE-Music <c>SaveAudioAdvanced</c>: writes WAV/FLAC/MP3/Opus via host media codec.</summary>
-public sealed class AceMusicSaveAudioAdvancedNode : NodeBase
+[MxNode("ace_music.save_audio", "Save Audio (Advanced)", "ACE Music", SideEffects = true)]
+[MxInput("audio", PortTypes.Audio)]
+[MxInput("filename_prefix", PortTypes.Text, Default = "audio/ace_music_flash")]
+[MxInput("format", PortTypes.Text, Default = "mp3")]
+[MxInput("quality", PortTypes.Text, Optional = true, Default = "V0")]
+[MxOutput("saved_path", PortTypes.Text)]
+[MxOutput("audio", PortTypes.Audio)]
+public sealed partial class AceMusicSaveAudioAdvancedNode : NodeBase
 {
-    /// <inheritdoc />
-    public override string TypeId => "ace_music.save_audio";
-    /// <inheritdoc />
-    public override string DisplayName => "Save Audio (Advanced)";
-    /// <inheritdoc />
-    public override string Category => "ACE Music";
-    /// <inheritdoc />
-    public override bool HasSideEffects => true;
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Inputs { get; } =
-    [
-        new("audio", PortTypes.Audio),
-        new("filename_prefix", PortTypes.Text, DefaultValue: "audio/ace_music_flash"),
-        new("format", PortTypes.Text, DefaultValue: "mp3"),
-        new("quality", PortTypes.Text, Optional: true, DefaultValue: "V0"),
-    ];
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Outputs { get; } =
-    [
-        new("saved_path", PortTypes.Text),
-        new("audio", PortTypes.Audio),
-    ];
 
     /// <inheritdoc />
     protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)

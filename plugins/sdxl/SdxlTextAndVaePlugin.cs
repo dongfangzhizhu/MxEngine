@@ -41,22 +41,12 @@ public sealed class SdxlDualClipEncoderProvider : ITextEncoderFamilyProvider
 }
 
 /// <summary>Loads an SDXL Dual CLIP (CLIP-L + OpenCLIP-bigG) encoder.</summary>
-public sealed class SdxlDualClipLoaderNode : NodeBase
+[MxNode("sdxl.dual_clip_loader", "SDXL Dual CLIP Loader (External Plugin)", "SDXL (External Plugin)")]
+[MxInput("clip_path", PortTypes.Text, Default = "sdxl_dual_clip.safetensors", AssetRoot = "text_encoders")]
+[MxInput("tokenizer_dir", PortTypes.Text, Optional = true, Default = "")]
+[MxOutput("text_encoder", PortTypes.TextEncoder)]
+public sealed partial class SdxlDualClipLoaderNode : NodeBase
 {
-    /// <inheritdoc />
-    public override string TypeId => "sdxl.dual_clip_loader";
-    /// <inheritdoc />
-    public override string DisplayName => "SDXL Dual CLIP Loader (External Plugin)";
-    /// <inheritdoc />
-    public override string Category => "SDXL (External Plugin)";
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Inputs { get; } =
-    [
-        new("clip_path", PortTypes.Text, DefaultValue: "sdxl_dual_clip.safetensors", AssetRoot: "text_encoders"),
-        new("tokenizer_dir", PortTypes.Text, Optional: true, DefaultValue: ""),
-    ];
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("text_encoder", PortTypes.TextEncoder)];
 
     /// <inheritdoc />
     protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)
@@ -506,22 +496,12 @@ public sealed class SdxlVaeProvider : IVaeFamilyProvider
 }
 
 /// <summary>Loads an SDXL 4-channel 8x AutoencoderKL VAE.</summary>
-public sealed class SdxlVaeLoaderNode : NodeBase
+[MxNode("sdxl.vae_loader", "SDXL VAE Loader (External Plugin)", "SDXL (External Plugin)")]
+[MxInput("vae_path", PortTypes.Text, Default = "sdxl_vae.safetensors", AssetRoot = "vae")]
+[MxInput("encryption_key_hex", PortTypes.Text, Optional = true, Default = "")]
+[MxOutput("vae", PortTypes.Vae)]
+public sealed partial class SdxlVaeLoaderNode : NodeBase
 {
-    /// <inheritdoc />
-    public override string TypeId => "sdxl.vae_loader";
-    /// <inheritdoc />
-    public override string DisplayName => "SDXL VAE Loader (External Plugin)";
-    /// <inheritdoc />
-    public override string Category => "SDXL (External Plugin)";
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Inputs { get; } =
-    [
-        new("vae_path", PortTypes.Text, DefaultValue: "sdxl_vae.safetensors", AssetRoot: "vae"),
-        new("encryption_key_hex", PortTypes.Text, Optional: true, DefaultValue: ""),
-    ];
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("vae", PortTypes.Vae)];
 
     /// <inheritdoc />
     protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)
@@ -537,25 +517,14 @@ public sealed class SdxlVaeLoaderNode : NodeBase
 }
 
 /// <summary>Creates an empty 4-channel SDXL latent canvas (default 1024x1024, scale=0.13025).</summary>
-public sealed class SdxlEmptyLatentNode : NodeBase
+[MxNode("sdxl.empty_latent", "SDXL Empty Latent (External Plugin)", "SDXL (External Plugin)")]
+[MxInput("width", PortTypes.WholeNumber, Default = 1024)]
+[MxInput("height", PortTypes.WholeNumber, Default = 1024)]
+[MxInput("batch_size", PortTypes.WholeNumber, Default = 1)]
+[MxOutput("latent", PortTypes.Latent)]
+public sealed partial class SdxlEmptyLatentNode : NodeBase
 {
     private static readonly LatentFormatInfo s_format = new("sdxl_autoencoder_kl", 4, 8, false, SdxlAutoencoderKlHandle.ScalingFactor, 0.0f);
-
-    /// <inheritdoc />
-    public override string TypeId => "sdxl.empty_latent";
-    /// <inheritdoc />
-    public override string DisplayName => "SDXL Empty Latent (External Plugin)";
-    /// <inheritdoc />
-    public override string Category => "SDXL (External Plugin)";
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Inputs { get; } =
-    [
-        new("width", PortTypes.WholeNumber, DefaultValue: 1024),
-        new("height", PortTypes.WholeNumber, DefaultValue: 1024),
-        new("batch_size", PortTypes.WholeNumber, DefaultValue: 1),
-    ];
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("latent", PortTypes.Latent)];
 
     /// <inheritdoc />
     protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)

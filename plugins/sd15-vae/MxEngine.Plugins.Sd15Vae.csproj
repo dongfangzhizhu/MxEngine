@@ -6,6 +6,8 @@
   <ItemGroup>
     <!-- A-03: brand-new non-built-in model family referencing ONLY MxEngine.Nodes.Sdk! -->
     <ProjectReference Include="..\..\src\MxEngine.Nodes.Sdk\MxEngine.Nodes.Sdk.csproj" Private="false" />
+    <!-- A-47: compile-time source generator emits node schema and typed input binding stubs (no runtime reflection). -->
+    <ProjectReference Include="..\..\src\MxEngine.Nodes.Sdk.Generators\MxEngine.Nodes.Sdk.Generators.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
     <!-- I02, J01 & P0-2: Full-model Declarative MxGraph v1 + Pipeline + Mapping JSON specs embedded in plugin -->
     <EmbeddedResource Include="graphs\sd15_clip_vit_l14.mxgraph.json" LogicalName="MxEngine.Plugins.Sd15Vae.graphs.sd15_clip_vit_l14.mxgraph.json" />
     <EmbeddedResource Include="graphs\sd15_resblock.mxgraph.json" LogicalName="MxEngine.Plugins.Sd15Vae.graphs.sd15_resblock.mxgraph.json" />

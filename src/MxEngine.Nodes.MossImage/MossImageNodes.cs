@@ -7,21 +7,11 @@ namespace MxEngine.Nodes.MossImage;
 /// <summary>
 /// Reusable node for loading a MOSS-Image DiT checkpoint (BF16 or Int8-ConvRot) via SDK <see cref="IModelAssetLoader"/> (A-03).
 /// </summary>
-public sealed class MossImageDitLoaderNode : NodeBase
+[MxNode("moss_image.dit_loader", "MOSS-Image DiT Loader", "Loaders")]
+[MxInput("checkpoint_path", PortTypes.Text, Default = "1111_hina_MOSSImage_R4_int8-convrot.safetensors", AssetRoot = "diffusion_models")]
+[MxOutput("model", PortTypes.Model)]
+public sealed partial class MossImageDitLoaderNode : NodeBase
 {
-    /// <inheritdoc />
-    public override string TypeId => "moss_image.dit_loader";
-    /// <inheritdoc />
-    public override string DisplayName => "MOSS-Image DiT Loader";
-    /// <inheritdoc />
-    public override string Category => "Loaders";
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Inputs { get; } =
-    [
-        new("checkpoint_path", PortTypes.Text, DefaultValue: "1111_hina_MOSSImage_R4_int8-convrot.safetensors", AssetRoot: "diffusion_models"),
-    ];
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("model", PortTypes.Model)];
 
     /// <inheritdoc />
     protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)
@@ -36,21 +26,11 @@ public sealed class MossImageDitLoaderNode : NodeBase
 /// <summary>
 /// Reusable node for loading a FLUX.2 VAE checkpoint via SDK <see cref="IModelAssetLoader"/> (A-03, A-40).
 /// </summary>
-public sealed class MossImageVaeLoaderNode : NodeBase
+[MxNode("moss_image.vae_loader", "FLUX.2 VAE Loader", "Loaders")]
+[MxInput("vae_path", PortTypes.Text, Default = "flux2-vae_small.safetensors", AssetRoot = "vae")]
+[MxOutput("vae", PortTypes.Vae)]
+public sealed partial class MossImageVaeLoaderNode : NodeBase
 {
-    /// <inheritdoc />
-    public override string TypeId => "moss_image.vae_loader";
-    /// <inheritdoc />
-    public override string DisplayName => "FLUX.2 VAE Loader";
-    /// <inheritdoc />
-    public override string Category => "Loaders";
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Inputs { get; } =
-    [
-        new("vae_path", PortTypes.Text, DefaultValue: "flux2-vae_small.safetensors", AssetRoot: "vae"),
-    ];
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("vae", PortTypes.Vae)];
 
     /// <inheritdoc />
     protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)
@@ -65,21 +45,11 @@ public sealed class MossImageVaeLoaderNode : NodeBase
 /// <summary>
 /// Reusable node for loading a Qwen3.5-9B text encoder checkpoint via SDK <see cref="IModelAssetLoader"/> (A-03, A-40).
 /// </summary>
-public sealed class MossImageTextEncoderLoaderNode : NodeBase
+[MxNode("moss_image.text_encoder_loader", "Qwen3.5 Text Encoder Loader", "Loaders")]
+[MxInput("text_encoder_path", PortTypes.Text, Default = "qwen3.5_9b_w4a8_gptq.safetensors", AssetRoot = "text_encoders")]
+[MxOutput("text_encoder", PortTypes.TextEncoder)]
+public sealed partial class MossImageTextEncoderLoaderNode : NodeBase
 {
-    /// <inheritdoc />
-    public override string TypeId => "moss_image.text_encoder_loader";
-    /// <inheritdoc />
-    public override string DisplayName => "Qwen3.5 Text Encoder Loader";
-    /// <inheritdoc />
-    public override string Category => "Loaders";
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Inputs { get; } =
-    [
-        new("text_encoder_path", PortTypes.Text, DefaultValue: "qwen3.5_9b_w4a8_gptq.safetensors", AssetRoot: "text_encoders"),
-    ];
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("text_encoder", PortTypes.TextEncoder)];
 
     /// <inheritdoc />
     protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)
@@ -96,21 +66,11 @@ public sealed class MossImageTextEncoderLoaderNode : NodeBase
 /// center-origin <c>yxyx</c> prompt JSON (AGENTS.md V-11, A-03).
 /// Reference: OpenMOSS/MOSS-Image <c>skills/moss-image-prompt-enhancer/references/layout.md</c>.
 /// </summary>
-public sealed class MossImageLayoutPromptNode : NodeBase
+[MxNode("moss_image.layout_prompt", "MOSS-Image Layout Prompt", "Conditioning")]
+[MxInput("layout_json", PortTypes.Text, Default = "{\"width\":1024,\"height\":1024,\"bbox_coord_space\":\"abs\",\"bbox_format\":\"xyxy\",\"summary\":\"A red apple\",\"items\":[{\"bbox\":[256,256,768,768],\"desc\":\"red apple\"}]}")]
+[MxOutput("prompt", PortTypes.Text)]
+public sealed partial class MossImageLayoutPromptNode : NodeBase
 {
-    /// <inheritdoc />
-    public override string TypeId => "moss_image.layout_prompt";
-    /// <inheritdoc />
-    public override string DisplayName => "MOSS-Image Layout Prompt";
-    /// <inheritdoc />
-    public override string Category => "Conditioning";
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Inputs { get; } =
-    [
-        new("layout_json", PortTypes.Text, DefaultValue: "{\"width\":1024,\"height\":1024,\"bbox_coord_space\":\"abs\",\"bbox_format\":\"xyxy\",\"summary\":\"A red apple\",\"items\":[{\"bbox\":[256,256,768,768],\"desc\":\"red apple\"}]}"),
-    ];
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("prompt", PortTypes.Text)];
 
     /// <inheritdoc />
     protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)

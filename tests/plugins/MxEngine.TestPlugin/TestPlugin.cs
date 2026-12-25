@@ -18,21 +18,13 @@ public sealed class TestEchoService : ITestEchoService
 }
 
 /// <summary>Test plugin producer node emitting a custom port type.</summary>
-public sealed class TestProducerNode : NodeBase
+[MxNode("test.producer", "Test Producer", "Test Plugin")]
+[MxInput("value", PortTypes.Text, Default = "hello")]
+[MxOutput("out", TestProducerNode.CustomPortType)]
+public sealed partial class TestProducerNode : NodeBase
 {
     /// <summary>Custom port type declared only by the plugin.</summary>
     public const string CustomPortType = "TEST_CUSTOM";
-
-    /// <inheritdoc />
-    public override string TypeId => "test.producer";
-    /// <inheritdoc />
-    public override string DisplayName => "Test Producer";
-    /// <inheritdoc />
-    public override string Category => "Test Plugin";
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Inputs { get; } = [new("value", PortTypes.Text, DefaultValue: "hello")];
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("out", CustomPortType)];
 
     /// <inheritdoc />
     protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context) =>
@@ -43,23 +35,13 @@ public sealed class TestProducerNode : NodeBase
 }
 
 /// <summary>Test plugin consumer node requiring a custom port, an int widget and a plugin service.</summary>
-public sealed class TestConsumerNode : NodeBase
+[MxNode("test.consumer", "Test Consumer", "Test Plugin")]
+[MxInput("token", TestProducerNode.CustomPortType)]
+[MxInput("count", PortTypes.WholeNumber, Default = 1)]
+[MxInput("text", PortTypes.Text, Default = "")]
+[MxOutput("result", PortTypes.Text)]
+public sealed partial class TestConsumerNode : NodeBase
 {
-    /// <inheritdoc />
-    public override string TypeId => "test.consumer";
-    /// <inheritdoc />
-    public override string DisplayName => "Test Consumer";
-    /// <inheritdoc />
-    public override string Category => "Test Plugin";
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Inputs { get; } =
-    [
-        new("token", TestProducerNode.CustomPortType),
-        new("count", PortTypes.WholeNumber, DefaultValue: 1),
-        new("text", PortTypes.Text, DefaultValue: ""),
-    ];
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("result", PortTypes.Text)];
 
     /// <inheritdoc />
     protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)

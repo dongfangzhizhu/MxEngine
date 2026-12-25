@@ -3,25 +3,12 @@ using MxEngine.Nodes.Sdk;
 namespace MxEngine.Plugins.ZImage;
 
 /// <summary>Loads a Z-Image / NitroFusion2 diffusion model through the host <see cref="IModelAssetLoader"/>.</summary>
-public sealed class ZImageUnetLoaderNode : NodeBase
+[MxNode("z_image.unet_loader", "Z-Image UNET Loader", "Z-Image")]
+[MxInput("unet_name", PortTypes.Text, Default = "nitrofusion2_int8_convrot_gptq.safetensors", AssetRoot = "diffusion_models")]
+[MxInput("weight_dtype", PortTypes.Text, Default = "default")]
+[MxOutput("model", PortTypes.Model)]
+public sealed partial class ZImageUnetLoaderNode : NodeBase
 {
-    /// <inheritdoc />
-    public override string TypeId => "z_image.unet_loader";
-    /// <inheritdoc />
-    public override string DisplayName => "Z-Image UNET Loader";
-    /// <inheritdoc />
-    public override string Category => "Z-Image";
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Inputs { get; } =
-    [
-        new("unet_name", PortTypes.Text, DefaultValue: "nitrofusion2_int8_convrot_gptq.safetensors", AssetRoot: "diffusion_models"),
-        new("weight_dtype", PortTypes.Text, DefaultValue: "default"),
-    ];
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Outputs { get; } =
-    [
-        new("model", PortTypes.Model),
-    ];
 
     /// <inheritdoc />
     protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)
@@ -33,25 +20,12 @@ public sealed class ZImageUnetLoaderNode : NodeBase
 }
 
 /// <summary>Loads a Qwen3-4B (<c>lumina2</c>) text encoder through the host <see cref="IModelAssetLoader"/>.</summary>
-public sealed class ZImageClipLoaderNode : NodeBase
+[MxNode("z_image.clip_loader", "Z-Image CLIP Loader (Qwen3-4B)", "Z-Image")]
+[MxInput("clip_name", PortTypes.Text, Default = "qwen_3_4b.safetensors", AssetRoot = "text_encoders")]
+[MxInput("type", PortTypes.Text, Default = "lumina2")]
+[MxOutput("text_encoder", PortTypes.TextEncoder)]
+public sealed partial class ZImageClipLoaderNode : NodeBase
 {
-    /// <inheritdoc />
-    public override string TypeId => "z_image.clip_loader";
-    /// <inheritdoc />
-    public override string DisplayName => "Z-Image CLIP Loader (Qwen3-4B)";
-    /// <inheritdoc />
-    public override string Category => "Z-Image";
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Inputs { get; } =
-    [
-        new("clip_name", PortTypes.Text, DefaultValue: "qwen_3_4b.safetensors", AssetRoot: "text_encoders"),
-        new("type", PortTypes.Text, DefaultValue: "lumina2"),
-    ];
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Outputs { get; } =
-    [
-        new("text_encoder", PortTypes.TextEncoder),
-    ];
 
     /// <inheritdoc />
     protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)
@@ -63,24 +37,11 @@ public sealed class ZImageClipLoaderNode : NodeBase
 }
 
 /// <summary>Loads the shared FLUX.1 AE (<c>ae.safetensors</c>) VAE through the host <see cref="IModelAssetLoader"/>.</summary>
-public sealed class ZImageVaeLoaderNode : NodeBase
+[MxNode("z_image.vae_loader", "Z-Image VAE Loader (FLUX.1 AE)", "Z-Image")]
+[MxInput("vae_name", PortTypes.Text, Default = "ae.safetensors", AssetRoot = "vae")]
+[MxOutput("vae", PortTypes.Vae)]
+public sealed partial class ZImageVaeLoaderNode : NodeBase
 {
-    /// <inheritdoc />
-    public override string TypeId => "z_image.vae_loader";
-    /// <inheritdoc />
-    public override string DisplayName => "Z-Image VAE Loader (FLUX.1 AE)";
-    /// <inheritdoc />
-    public override string Category => "Z-Image";
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Inputs { get; } =
-    [
-        new("vae_name", PortTypes.Text, DefaultValue: "ae.safetensors", AssetRoot: "vae"),
-    ];
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Outputs { get; } =
-    [
-        new("vae", PortTypes.Vae),
-    ];
 
     /// <inheritdoc />
     protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)
@@ -92,25 +53,12 @@ public sealed class ZImageVaeLoaderNode : NodeBase
 }
 
 /// <summary>Attaches AuraFlow shift (<c>shift=3</c> for 1-step, <c>shift=6</c> for 2-step) via <see cref="ConfiguredModelHandle"/>.</summary>
-public sealed class ZImageAuraFlowShiftNode : NodeBase
+[MxNode("z_image.aura_flow_shift", "Z-Image ModelSamplingAuraFlow", "Z-Image")]
+[MxInput("model", PortTypes.Model)]
+[MxInput("shift", PortTypes.Number, Default = 3.0f)]
+[MxOutput("model", PortTypes.Model)]
+public sealed partial class ZImageAuraFlowShiftNode : NodeBase
 {
-    /// <inheritdoc />
-    public override string TypeId => "z_image.aura_flow_shift";
-    /// <inheritdoc />
-    public override string DisplayName => "Z-Image ModelSamplingAuraFlow";
-    /// <inheritdoc />
-    public override string Category => "Z-Image";
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Inputs { get; } =
-    [
-        new("model", PortTypes.Model),
-        new("shift", PortTypes.Number, DefaultValue: 3.0f),
-    ];
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Outputs { get; } =
-    [
-        new("model", PortTypes.Model),
-    ];
 
     /// <inheritdoc />
     protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)
@@ -126,28 +74,14 @@ public sealed class ZImageAuraFlowShiftNode : NodeBase
 }
 
 /// <summary>Creates a 16-channel, 8x-downsampled FLUX.1 AE empty latent for Z-Image workflows.</summary>
-public sealed class ZImageEmptyLatentNode : NodeBase
+[MxNode("z_image.empty_latent", "Z-Image Empty Latent (16ch)", "Z-Image")]
+[MxInput("width", PortTypes.WholeNumber, Default = 1024)]
+[MxInput("height", PortTypes.WholeNumber, Default = 1024)]
+[MxInput("batch_size", PortTypes.WholeNumber, Default = 1)]
+[MxOutput("latent", PortTypes.Latent)]
+public sealed partial class ZImageEmptyLatentNode : NodeBase
 {
     private static readonly LatentFormatInfo s_flux1Format = new("z_image_flux1_ae", 16, 8, false, 0.3611f, 0.1159f);
-
-    /// <inheritdoc />
-    public override string TypeId => "z_image.empty_latent";
-    /// <inheritdoc />
-    public override string DisplayName => "Z-Image Empty Latent (16ch)";
-    /// <inheritdoc />
-    public override string Category => "Z-Image";
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Inputs { get; } =
-    [
-        new("width", PortTypes.WholeNumber, DefaultValue: 1024),
-        new("height", PortTypes.WholeNumber, DefaultValue: 1024),
-        new("batch_size", PortTypes.WholeNumber, DefaultValue: 1),
-    ];
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Outputs { get; } =
-    [
-        new("latent", PortTypes.Latent),
-    ];
 
     /// <inheritdoc />
     protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)

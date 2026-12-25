@@ -38,7 +38,8 @@ public sealed class MossImageModelFamily : IModelFamily
         ScaleFactor: 1.0f,
         ShiftFactor: 0.0f);
 
-    private static readonly string[] RequiredSentinelKeys =
+    /// <summary>Mandatory sentinel tensor keys identifying a MOSS-Image DiT checkpoint (A-38).</summary>
+    public static IReadOnlyList<string> RequiredSentinelKeys { get; } =
     [
         "video_embedder.bias",
         "text_embedder.proj.weight",
@@ -50,6 +51,72 @@ public sealed class MossImageModelFamily : IModelFamily
         "video_head_modulation.weight",
         "time_embedding.0.bias",
     ];
+
+    /// <inheritdoc />
+    public ModelWeightSchema Weights { get; } = new(
+        DiffusionPrefix: string.Empty,
+        TextEncoderPrefix: "model.language_model.",
+        VaePrefix: string.Empty,
+        RequiredSentinelKeys: RequiredSentinelKeys,
+        RequiredPrefixes: Array.Empty<string>(),
+        SupportedDtypes: ["BF16", "F32", "I8"],
+        SupportedQuantizationSchemes: ["none", "int8_convrot"]);
+
+    /// <inheritdoc />
+    public ModelLoaderBinding Loaders { get; } = new(
+        DiffusionLoaderId: "moss_image.dit_loader",
+        TextEncoderLoaderId: "moss_image.text_encoder_loader",
+        VaeLoaderId: "moss_image.vae_loader",
+        WeightFormat: "safetensors");
+
+    /// <inheritdoc />
+    public ModelPlanBuilderBinding PlanBuilders { get; } = new(
+        DiffusionPlanBuilderId: "moss-image-dit-plan",
+        TextEncoderPlanBuilderId: "qwen35-text-encoder-plan",
+        VaePlanBuilderId: "flux2-vae-plan",
+        PlanFormat: "native-plan.v1");
+
+    /// <inheritdoc />
+    public ModelConditioningBinding Conditioning { get; } = new(
+        StrategyId: "qwen35_chat_prompt",
+        PromptEncoding: "qwen3.5_chat_template",
+        NegativeBranch: "separate_uncond_prompt",
+        DefaultSequenceLength: 512);
+
+    /// <inheritdoc />
+    public ModelSamplingDefaults SamplingDefaults { get; } = new(
+        Sampler: "euler",
+        Scheduler: "simple",
+        Steps: 8,
+        CfgScale: 1.0f,
+        Shift: 5.0f,
+        Denoise: 1.0f,
+        DefaultSeed: null,
+        UncondSkipLayers: "22");
+
+    /// <inheritdoc />
+    public DynamicShapeContract Shapes { get; } = new(
+        ArchitectureId: "moss-image-dit",
+        Axes:
+        [
+            new("width", 64, 4096, MultipleOf: 16, Default: 1024),
+            new("height", 64, 4096, MultipleOf: 16, Default: 1024),
+            new("batch_size", 1, 16, MultipleOf: 1, Default: 1),
+        ],
+        LatentLayout: "LATENT [B, 128, H/16, W/16] (FLUX.2 16x patchified)");
+
+    /// <inheritdoc />
+    public LatentFormat LatentFormat => DefaultLatentFormat;
+
+    /// <inheritdoc />
+    public bool MatchesArchitecture(IReadOnlyCollection<string> tensorNames, IReadOnlyDictionary<string, string>? metadata = null) =>
+        Weights.Matches(tensorNames);
+
+    /// <inheritdoc />
+    public void ValidateWeights(IReadOnlyCollection<string> tensorNames) => Weights.Validate(tensorNames);
+
+    /// <inheritdoc />
+    public ModelStateMachine CreateRuntimeState() => new(ArchitectureId);
 
     /// <summary>
     /// Infers and validates a <see cref="MossImageDitConfig"/> from a safetensors header.

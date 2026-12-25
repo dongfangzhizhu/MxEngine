@@ -52,22 +52,12 @@ public sealed class Sd15AutoencoderKlProvider : IVaeFamilyProvider
 }
 
 /// <summary>Node allowing explicit loading of an SD 1.5 AutoencoderKL checkpoint via the plugin SDK.</summary>
-public sealed class Sd15VaeLoaderNode : NodeBase
+[MxNode("sd15.vae_loader", "SD 1.5 AutoencoderKL Loader (Plugin)", "SD 1.5 (Plugin)")]
+[MxInput("vae_path", PortTypes.Text, Default = "diffusion_pytorch_model.safetensors", AssetRoot = "vae")]
+[MxInput("encryption_key_hex", PortTypes.Text, Optional = true, Default = "")]
+[MxOutput("vae", PortTypes.Vae)]
+public sealed partial class Sd15VaeLoaderNode : NodeBase
 {
-    /// <inheritdoc />
-    public override string TypeId => "sd15.vae_loader";
-    /// <inheritdoc />
-    public override string DisplayName => "SD 1.5 AutoencoderKL Loader (Plugin)";
-    /// <inheritdoc />
-    public override string Category => "SD 1.5 (Plugin)";
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Inputs { get; } =
-    [
-        new("vae_path", PortTypes.Text, DefaultValue: "diffusion_pytorch_model.safetensors", AssetRoot: "vae"),
-        new("encryption_key_hex", PortTypes.Text, Optional: true, DefaultValue: ""),
-    ];
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("vae", PortTypes.Vae)];
 
     /// <inheritdoc />
     protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)

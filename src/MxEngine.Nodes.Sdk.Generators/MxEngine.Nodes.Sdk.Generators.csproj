@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <!-- A-47: Roslyn incremental source generator for strongly typed node schemas (runs inside the .NET SDK compiler host). -->
+    <TargetFramework>net8.0</TargetFramework>
+    <AssemblyName>MxEngine.Nodes.Sdk.Generators</AssemblyName>
+    <RootNamespace>MxEngine.Nodes.Sdk.Generators</RootNamespace>
+    <EnableDefaultCompileItems>true</EnableDefaultCompileItems>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- Reference the Roslyn assemblies shipped with the pinned .NET SDK (no external NuGet dependency, AGENTS.md C-04). -->
+    <Reference Include="Microsoft.CodeAnalysis">
+      <HintPath>$(MSBuildToolsPath)/Roslyn/bincore/Microsoft.CodeAnalysis.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Microsoft.CodeAnalysis.CSharp">
+      <HintPath>$(MSBuildToolsPath)/Roslyn/bincore/Microsoft.CodeAnalysis.CSharp.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+</Project>

@@ -3,26 +3,13 @@ using MxEngine.Nodes.Sdk;
 namespace MxEngine.Plugins.YuE2;
 
 /// <summary>Loads a combined YuE2 checkpoint (<c>yue2_3b_int8_convrot.safetensors</c>) via <see cref="IModelAssetLoader"/>.</summary>
-public sealed class YuE2CheckpointLoaderNode : NodeBase
+[MxNode("yue2.checkpoint_loader", "YuE2 Checkpoint Loader (combined)", "YuE2")]
+[MxInput("ckpt_name", PortTypes.Text, Default = "yue2_3b_int8_convrot.safetensors", AssetRoot = "checkpoints")]
+[MxOutput("model", PortTypes.Model)]
+[MxOutput("text_encoder", PortTypes.TextEncoder)]
+[MxOutput("vae", PortTypes.Vae)]
+public sealed partial class YuE2CheckpointLoaderNode : NodeBase
 {
-    /// <inheritdoc />
-    public override string TypeId => "yue2.checkpoint_loader";
-    /// <inheritdoc />
-    public override string DisplayName => "YuE2 Checkpoint Loader (combined)";
-    /// <inheritdoc />
-    public override string Category => "YuE2";
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Inputs { get; } =
-    [
-        new("ckpt_name", PortTypes.Text, DefaultValue: "yue2_3b_int8_convrot.safetensors", AssetRoot: "checkpoints"),
-    ];
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Outputs { get; } =
-    [
-        new("model", PortTypes.Model),
-        new("text_encoder", PortTypes.TextEncoder),
-        new("vae", PortTypes.Vae),
-    ];
 
     /// <inheritdoc />
     protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)
@@ -39,24 +26,13 @@ public sealed class YuE2CheckpointLoaderNode : NodeBase
 }
 
 /// <summary>Creates a 64-channel 25 Hz empty audio latent for YuE2 (<c>EmptyYuE2LatentAudio</c>).</summary>
-public sealed class YuE2EmptyLatentAudioNode : NodeBase
+[MxNode("yue2.audio_latent", "Empty YuE2 Latent Audio", "YuE2")]
+[MxInput("seconds", PortTypes.Number, Default = 10.0f)]
+[MxInput("batch_size", PortTypes.WholeNumber, Default = 1)]
+[MxOutput("latent", PortTypes.Latent)]
+public sealed partial class YuE2EmptyLatentAudioNode : NodeBase
 {
     private static readonly LatentFormatInfo s_format = new("yue2_oobleck_audio", 64, 1920, true, 1.0f, 0.0f);
-
-    /// <inheritdoc />
-    public override string TypeId => "yue2.audio_latent";
-    /// <inheritdoc />
-    public override string DisplayName => "Empty YuE2 Latent Audio";
-    /// <inheritdoc />
-    public override string Category => "YuE2";
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Inputs { get; } =
-    [
-        new("seconds", PortTypes.Number, DefaultValue: 10.0f),
-        new("batch_size", PortTypes.WholeNumber, DefaultValue: 1),
-    ];
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("latent", PortTypes.Latent)];
 
     /// <inheritdoc />
     protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)
@@ -72,24 +48,14 @@ public sealed class YuE2EmptyLatentAudioNode : NodeBase
 }
 
 /// <summary>Decodes a YuE2 audio latent into 48 kHz stereo PCM via <see cref="IAudioVaeHandle"/> (<c>VAEDecodeAudioTiled</c>).</summary>
-public sealed class YuE2VaeDecodeAudioTiledNode : NodeBase
+[MxNode("yue2.vae_decode_audio_tiled", "YuE2 VAE Decode Audio (Tiled)", "YuE2")]
+[MxInput("samples", PortTypes.Latent)]
+[MxInput("vae", PortTypes.Vae)]
+[MxInput("tile_size", PortTypes.WholeNumber, Default = 1920)]
+[MxInput("overlap", PortTypes.WholeNumber, Default = 128)]
+[MxOutput("audio", PortTypes.Audio)]
+public sealed partial class YuE2VaeDecodeAudioTiledNode : NodeBase
 {
-    /// <inheritdoc />
-    public override string TypeId => "yue2.vae_decode_audio_tiled";
-    /// <inheritdoc />
-    public override string DisplayName => "YuE2 VAE Decode Audio (Tiled)";
-    /// <inheritdoc />
-    public override string Category => "YuE2";
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Inputs { get; } =
-    [
-        new("samples", PortTypes.Latent),
-        new("vae", PortTypes.Vae),
-        new("tile_size", PortTypes.WholeNumber, DefaultValue: 1920),
-        new("overlap", PortTypes.WholeNumber, DefaultValue: 128),
-    ];
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("audio", PortTypes.Audio)];
 
     /// <inheritdoc />
     protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)

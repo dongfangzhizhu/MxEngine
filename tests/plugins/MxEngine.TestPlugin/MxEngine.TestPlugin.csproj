@@ -5,6 +5,8 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\..\..\src\MxEngine.Nodes.Sdk\MxEngine.Nodes.Sdk.csproj" Private="false" />
+    <!-- A-47: compile-time source generator emits node schema and typed input binding stubs (no runtime reflection). -->
+    <ProjectReference Include="..\..\..\src\MxEngine.Nodes.Sdk.Generators\MxEngine.Nodes.Sdk.Generators.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
     <ProjectReference Include="..\..\..\src\MxEngine.Plugins\MxEngine.Plugins.csproj" Private="false" />
   </ItemGroup>
 </Project>

@@ -42,22 +42,12 @@ public sealed class SdxlUNet2DProvider : IDiffusionModelFamilyProvider
 }
 
 /// <summary>Loads an SDXL UNet2DConditionModel checkpoint (or <c>.mxenc</c> encrypted container).</summary>
-public sealed class SdxlUNetLoaderNode : NodeBase
+[MxNode("sdxl.unet_loader", "SDXL UNet2D Loader (External Plugin)", "SDXL (External Plugin)")]
+[MxInput("unet_path", PortTypes.Text, Default = "sd_xl_base_1.0_unet.safetensors", AssetRoot = "diffusion_models")]
+[MxInput("encryption_key_hex", PortTypes.Text, Optional = true, Default = "")]
+[MxOutput("model", PortTypes.Model)]
+public sealed partial class SdxlUNetLoaderNode : NodeBase
 {
-    /// <inheritdoc />
-    public override string TypeId => "sdxl.unet_loader";
-    /// <inheritdoc />
-    public override string DisplayName => "SDXL UNet2D Loader (External Plugin)";
-    /// <inheritdoc />
-    public override string Category => "SDXL (External Plugin)";
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Inputs { get; } =
-    [
-        new("unet_path", PortTypes.Text, DefaultValue: "sd_xl_base_1.0_unet.safetensors", AssetRoot: "diffusion_models"),
-        new("encryption_key_hex", PortTypes.Text, Optional: true, DefaultValue: ""),
-    ];
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("model", PortTypes.Model)];
 
     /// <inheritdoc />
     protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)

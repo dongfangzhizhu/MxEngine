@@ -3,21 +3,11 @@ using MxEngine.Nodes.Sdk;
 namespace MxEngine.Plugins.ZImageControlNet;
 
 /// <summary>Loads a Z-Image-Turbo Fun ControlNet Union patch file path (<c>ModelPatchLoader</c>).</summary>
-public sealed class ZImageControlNetPatchLoaderNode : NodeBase
+[MxNode("z_image_controlnet.patch_loader", "Z-Image ControlNet Patch Loader", "Z-Image ControlNet")]
+[MxInput("name", PortTypes.Text, Default = "Z-Image-Turbo-Fun-Controlnet-Union.safetensors", AssetRoot = "model_patches")]
+[MxOutput("model_patch", PortTypes.Text)]
+public sealed partial class ZImageControlNetPatchLoaderNode : NodeBase
 {
-    /// <inheritdoc />
-    public override string TypeId => "z_image_controlnet.patch_loader";
-    /// <inheritdoc />
-    public override string DisplayName => "Z-Image ControlNet Patch Loader";
-    /// <inheritdoc />
-    public override string Category => "Z-Image ControlNet";
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Inputs { get; } =
-    [
-        new("name", PortTypes.Text, DefaultValue: "Z-Image-Turbo-Fun-Controlnet-Union.safetensors", AssetRoot: "model_patches"),
-    ];
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("model_patch", PortTypes.Text)];
 
     /// <inheritdoc />
     protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)
@@ -28,25 +18,15 @@ public sealed class ZImageControlNetPatchLoaderNode : NodeBase
 }
 
 /// <summary>Attaches a ControlNet Union patch + control image + strength to a Z-Image model handle (<c>QwenImageDiffsynthControlnet</c>).</summary>
-public sealed class ZImageApplyDiffsynthControlNetNode : NodeBase
+[MxNode("z_image_controlnet.apply_diffsynth", "Z-Image Apply DiffSynth ControlNet", "Z-Image ControlNet")]
+[MxInput("model", PortTypes.Model)]
+[MxInput("model_patch", PortTypes.Text)]
+[MxInput("vae", PortTypes.Vae)]
+[MxInput("image", PortTypes.Image)]
+[MxInput("strength", PortTypes.Number, Default = 0.8f)]
+[MxOutput("model", PortTypes.Model)]
+public sealed partial class ZImageApplyDiffsynthControlNetNode : NodeBase
 {
-    /// <inheritdoc />
-    public override string TypeId => "z_image_controlnet.apply_diffsynth";
-    /// <inheritdoc />
-    public override string DisplayName => "Z-Image Apply DiffSynth ControlNet";
-    /// <inheritdoc />
-    public override string Category => "Z-Image ControlNet";
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Inputs { get; } =
-    [
-        new("model", PortTypes.Model),
-        new("model_patch", PortTypes.Text),
-        new("vae", PortTypes.Vae),
-        new("image", PortTypes.Image),
-        new("strength", PortTypes.Number, DefaultValue: 0.8f),
-    ];
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("model", PortTypes.Model)];
 
     /// <inheritdoc />
     protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)
@@ -80,23 +60,13 @@ public sealed class ZImageApplyDiffsynthControlNetNode : NodeBase
 }
 
 /// <summary>Zero-Python pure-.NET Sobel/Canny edge preprocessor for ControlNet Union conditioning.</summary>
-public sealed class ZImageCannyPreprocessorNode : NodeBase
+[MxNode("z_image_controlnet.canny_preprocessor", "Z-Image Canny Edge Preprocessor", "Z-Image ControlNet")]
+[MxInput("image", PortTypes.Image)]
+[MxInput("low_threshold", PortTypes.Number, Default = 0.1f)]
+[MxInput("high_threshold", PortTypes.Number, Default = 0.3f)]
+[MxOutput("image", PortTypes.Image)]
+public sealed partial class ZImageCannyPreprocessorNode : NodeBase
 {
-    /// <inheritdoc />
-    public override string TypeId => "z_image_controlnet.canny_preprocessor";
-    /// <inheritdoc />
-    public override string DisplayName => "Z-Image Canny Edge Preprocessor";
-    /// <inheritdoc />
-    public override string Category => "Z-Image ControlNet";
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Inputs { get; } =
-    [
-        new("image", PortTypes.Image),
-        new("low_threshold", PortTypes.Number, DefaultValue: 0.1f),
-        new("high_threshold", PortTypes.Number, DefaultValue: 0.3f),
-    ];
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("image", PortTypes.Image)];
 
     /// <inheritdoc />
     protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)

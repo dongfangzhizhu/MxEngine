@@ -55,22 +55,12 @@ public sealed class Sd15ClipTextEncoderProvider : ITextEncoderFamilyProvider
 }
 
 /// <summary>Node allowing explicit loading of an SD 1.5 CLIP ViT-L/14 text encoder checkpoint via the plugin SDK.</summary>
-public sealed class Sd15ClipLoaderNode : NodeBase
+[MxNode("sd15.clip_loader", "SD 1.5 CLIP Text Encoder Loader (Plugin)", "SD 1.5 (Plugin)")]
+[MxInput("clip_path", PortTypes.Text, Default = "model.fp16.safetensors", AssetRoot = "text_encoders")]
+[MxInput("tokenizer_dir", PortTypes.Text, Optional = true, Default = "")]
+[MxOutput("clip", PortTypes.TextEncoder)]
+public sealed partial class Sd15ClipLoaderNode : NodeBase
 {
-    /// <inheritdoc />
-    public override string TypeId => "sd15.clip_loader";
-    /// <inheritdoc />
-    public override string DisplayName => "SD 1.5 CLIP Text Encoder Loader (Plugin)";
-    /// <inheritdoc />
-    public override string Category => "SD 1.5 (Plugin)";
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Inputs { get; } =
-    [
-        new("clip_path", PortTypes.Text, DefaultValue: "model.fp16.safetensors", AssetRoot: "text_encoders"),
-        new("tokenizer_dir", PortTypes.Text, Optional: true, DefaultValue: ""),
-    ];
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("clip", PortTypes.TextEncoder)];
 
     /// <inheritdoc />
     protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)

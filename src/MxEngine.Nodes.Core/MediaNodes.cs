@@ -3,18 +3,11 @@ using MxEngine.Nodes.Sdk;
 namespace MxEngine.Nodes.Core;
 
 /// <summary>Loads a WAV audio file into an <see cref="AudioPayload"/> via <see cref="IMediaCodecService"/> (A-03, A-20).</summary>
-public sealed class LoadAudioNode : NodeBase
+[MxNode("core.load_audio", "Load Audio", "Audio")]
+[MxInput("audio_path", PortTypes.Text, Default = "")]
+[MxOutput("audio", PortTypes.Audio)]
+public sealed partial class LoadAudioNode : NodeBase
 {
-    /// <inheritdoc />
-    public override string TypeId => "core.load_audio";
-    /// <inheritdoc />
-    public override string DisplayName => "Load Audio";
-    /// <inheritdoc />
-    public override string Category => "Audio";
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Inputs { get; } = [new("audio_path", PortTypes.Text, DefaultValue: "")];
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("audio", PortTypes.Audio)];
 
     /// <inheritdoc />
     protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)
@@ -27,24 +20,12 @@ public sealed class LoadAudioNode : NodeBase
 }
 
 /// <summary>Saves an <see cref="AudioPayload"/> to a PCM16 WAV file via <see cref="IMediaCodecService"/>.</summary>
-public sealed class SaveAudioNode : NodeBase
+[MxNode("core.save_audio", "Save Audio", "Audio", SideEffects = true)]
+[MxInput("audio", PortTypes.Audio)]
+[MxInput("output_path", PortTypes.Text, Default = "output.wav")]
+[MxOutput("saved_path", PortTypes.Text)]
+public sealed partial class SaveAudioNode : NodeBase
 {
-    /// <inheritdoc />
-    public override string TypeId => "core.save_audio";
-    /// <inheritdoc />
-    public override string DisplayName => "Save Audio";
-    /// <inheritdoc />
-    public override string Category => "Audio";
-    /// <inheritdoc />
-    public override bool HasSideEffects => true;
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Inputs { get; } =
-    [
-        new("audio", PortTypes.Audio),
-        new("output_path", PortTypes.Text, DefaultValue: "output.wav"),
-    ];
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("saved_path", PortTypes.Text)];
 
     /// <inheritdoc />
     protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)
@@ -62,26 +43,13 @@ public sealed class SaveAudioNode : NodeBase
 }
 
 /// <summary>Computes duration in seconds and aligned frame count for an <see cref="AudioPayload"/>.</summary>
-public sealed class GetAudioDurationNode : NodeBase
+[MxNode("core.get_audio_duration", "Get Audio Duration", "Audio")]
+[MxInput("audio", PortTypes.Audio)]
+[MxInput("fps", PortTypes.Number, Optional = true, Default = 25.0f)]
+[MxOutput("duration_sec", PortTypes.Number)]
+[MxOutput("frame_count", PortTypes.WholeNumber)]
+public sealed partial class GetAudioDurationNode : NodeBase
 {
-    /// <inheritdoc />
-    public override string TypeId => "core.get_audio_duration";
-    /// <inheritdoc />
-    public override string DisplayName => "Get Audio Duration";
-    /// <inheritdoc />
-    public override string Category => "Audio";
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Inputs { get; } =
-    [
-        new("audio", PortTypes.Audio),
-        new("fps", PortTypes.Number, Optional: true, DefaultValue: 25.0f),
-    ];
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Outputs { get; } =
-    [
-        new("duration_sec", PortTypes.Number),
-        new("frame_count", PortTypes.WholeNumber),
-    ];
 
     /// <inheritdoc />
     protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)
@@ -99,18 +67,11 @@ public sealed class GetAudioDurationNode : NodeBase
 }
 
 /// <summary>Loads an audio encoder (e.g. Whisper-Large-V3) via <see cref="IModelAssetLoader"/> (A-03).</summary>
-public sealed class AudioEncoderLoaderNode : NodeBase
+[MxNode("core.audio_encoder_loader", "Audio Encoder Loader", "Loaders")]
+[MxInput("model_path", PortTypes.Text, Default = "", AssetRoot = "audio_encoders")]
+[MxOutput("audio_encoder", PortTypes.AudioEncoder)]
+public sealed partial class AudioEncoderLoaderNode : NodeBase
 {
-    /// <inheritdoc />
-    public override string TypeId => "core.audio_encoder_loader";
-    /// <inheritdoc />
-    public override string DisplayName => "Audio Encoder Loader";
-    /// <inheritdoc />
-    public override string Category => "Loaders";
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Inputs { get; } = [new("model_path", PortTypes.Text, DefaultValue: "", AssetRoot: "audio_encoders")];
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("audio_encoder", PortTypes.AudioEncoder)];
 
     /// <inheritdoc />
     protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)
@@ -123,22 +84,12 @@ public sealed class AudioEncoderLoaderNode : NodeBase
 }
 
 /// <summary>Encodes an <see cref="AudioPayload"/> using an <see cref="IAudioEncoderHandle"/> into <see cref="AudioConditioningPayload"/>.</summary>
-public sealed class AudioEncodeNode : NodeBase
+[MxNode("core.audio_encode", "Audio Encode", "Audio")]
+[MxInput("audio_encoder", PortTypes.AudioEncoder)]
+[MxInput("audio", PortTypes.Audio)]
+[MxOutput("audio_cond", PortTypes.AudioCond)]
+public sealed partial class AudioEncodeNode : NodeBase
 {
-    /// <inheritdoc />
-    public override string TypeId => "core.audio_encode";
-    /// <inheritdoc />
-    public override string DisplayName => "Audio Encode";
-    /// <inheritdoc />
-    public override string Category => "Audio";
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Inputs { get; } =
-    [
-        new("audio_encoder", PortTypes.AudioEncoder),
-        new("audio", PortTypes.Audio),
-    ];
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("audio_cond", PortTypes.AudioCond)];
 
     /// <inheritdoc />
     protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)
@@ -151,23 +102,13 @@ public sealed class AudioEncodeNode : NodeBase
 }
 
 /// <summary>Packs a batched <see cref="ImagePayload"/> (N frames) + optional <see cref="AudioPayload"/> into a <see cref="VideoPayload"/>.</summary>
-public sealed class CreateVideoNode : NodeBase
+[MxNode("core.create_video", "Create Video", "Video")]
+[MxInput("images", PortTypes.Image)]
+[MxInput("fps", PortTypes.Number, Optional = true, Default = 25.0f)]
+[MxInput("audio", PortTypes.Audio, Optional = true)]
+[MxOutput("video", PortTypes.Video)]
+public sealed partial class CreateVideoNode : NodeBase
 {
-    /// <inheritdoc />
-    public override string TypeId => "core.create_video";
-    /// <inheritdoc />
-    public override string DisplayName => "Create Video";
-    /// <inheritdoc />
-    public override string Category => "Video";
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Inputs { get; } =
-    [
-        new("images", PortTypes.Image),
-        new("fps", PortTypes.Number, Optional: true, DefaultValue: 25.0f),
-        new("audio", PortTypes.Audio, Optional: true),
-    ];
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("video", PortTypes.Video)];
 
     /// <inheritdoc />
     protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)
@@ -187,22 +128,12 @@ public sealed class CreateVideoNode : NodeBase
 }
 
 /// <summary>Concatenates two <see cref="VideoPayload"/> clips along the temporal axis (and concatenates audio if present).</summary>
-public sealed class ConcatenateVideoNode : NodeBase
+[MxNode("core.concatenate_video", "Concatenate Video", "Video")]
+[MxInput("video_a", PortTypes.Video)]
+[MxInput("video_b", PortTypes.Video)]
+[MxOutput("video", PortTypes.Video)]
+public sealed partial class ConcatenateVideoNode : NodeBase
 {
-    /// <inheritdoc />
-    public override string TypeId => "core.concatenate_video";
-    /// <inheritdoc />
-    public override string DisplayName => "Concatenate Video";
-    /// <inheritdoc />
-    public override string Category => "Video";
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Inputs { get; } =
-    [
-        new("video_a", PortTypes.Video),
-        new("video_b", PortTypes.Video),
-    ];
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("video", PortTypes.Video)];
 
     /// <inheritdoc />
     protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)
@@ -248,25 +179,13 @@ public sealed class ConcatenateVideoNode : NodeBase
 }
 
 /// <summary>Saves a <see cref="VideoPayload"/> to disk via <see cref="IMediaCodecService"/> (pure-.NET AVI or optional ffmpeg MP4).</summary>
-public sealed class SaveVideoNode : NodeBase
+[MxNode("core.save_video", "Save Video", "Video", SideEffects = true)]
+[MxInput("video", PortTypes.Video)]
+[MxInput("output_path", PortTypes.Text, Default = "output.mp4")]
+[MxInput("prefer_mp4", PortTypes.Boolean, Optional = true, Default = true)]
+[MxOutput("saved_path", PortTypes.Text)]
+public sealed partial class SaveVideoNode : NodeBase
 {
-    /// <inheritdoc />
-    public override string TypeId => "core.save_video";
-    /// <inheritdoc />
-    public override string DisplayName => "Save Video";
-    /// <inheritdoc />
-    public override string Category => "Video";
-    /// <inheritdoc />
-    public override bool HasSideEffects => true;
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Inputs { get; } =
-    [
-        new("video", PortTypes.Video),
-        new("output_path", PortTypes.Text, DefaultValue: "output.mp4"),
-        new("prefer_mp4", PortTypes.Boolean, Optional: true, DefaultValue: true),
-    ];
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("saved_path", PortTypes.Text)];
 
     /// <inheritdoc />
     protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)
@@ -285,26 +204,13 @@ public sealed class SaveVideoNode : NodeBase
 }
 
 /// <summary>Splits a <see cref="SigmasPayload"/> at <c>step</c> into high-noise and low-noise sub-schedules (for 2-stage video sampling).</summary>
-public sealed class SplitSigmasNode : NodeBase
+[MxNode("core.split_sigmas", "Split Sigmas", "Sampling")]
+[MxInput("sigmas", PortTypes.Sigmas)]
+[MxInput("step", PortTypes.WholeNumber, Default = 4L)]
+[MxOutput("high_sigmas", PortTypes.Sigmas)]
+[MxOutput("low_sigmas", PortTypes.Sigmas)]
+public sealed partial class SplitSigmasNode : NodeBase
 {
-    /// <inheritdoc />
-    public override string TypeId => "core.split_sigmas";
-    /// <inheritdoc />
-    public override string DisplayName => "Split Sigmas";
-    /// <inheritdoc />
-    public override string Category => "Sampling";
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Inputs { get; } =
-    [
-        new("sigmas", PortTypes.Sigmas),
-        new("step", PortTypes.WholeNumber, DefaultValue: 4L),
-    ];
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Outputs { get; } =
-    [
-        new("high_sigmas", PortTypes.Sigmas),
-        new("low_sigmas", PortTypes.Sigmas),
-    ];
 
     /// <inheritdoc />
     protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)

@@ -1,5 +1,6 @@
 using System.Reflection.Metadata;
 using System.Reflection.PortableExecutable;
+using System.Text.RegularExpressions;
 using System.Xml.Linq;
 using Xunit;
 
@@ -34,6 +35,8 @@ public sealed class ArchitectureRulesTests
             string name = Path.GetFileNameWithoutExtension(csproj);
             XDocument doc = XDocument.Load(csproj);
             List<string> refs = doc.Descendants("ProjectReference")
+                // A-47: analyzer-only generator references do not add runtime assembly dependencies.
+                .Where(e => !string.Equals(e.Attribute("OutputItemType")?.Value, "Analyzer", StringComparison.OrdinalIgnoreCase))
                 .Select(e => e.Attribute("Include")?.Value)
                 .Where(v => !string.IsNullOrWhiteSpace(v))
                 .Select(v => Path.GetFileNameWithoutExtension(v!.Replace('\\', '/')))
@@ -126,6 +129,98 @@ public sealed class ArchitectureRulesTests
         {
             Assert.True(refs.TryGetValue(proj, out IReadOnlyList<string>? deps), $"Missing project {proj}");
             Assert.Equal(["MxEngine.Nodes.Sdk"], deps);
+        }
+    }
+
+    [Fact]
+    public void Rule_A47_NodeSchemasAreGeneratedFromAttributesInsteadOfHandWrittenOverrides()
+    {
+        string repoRoot = FindRepoRoot();
+        string srcDir = Path.Combine(repoRoot, "src");
+        var files = new List<string>();
+
+        foreach (string dir in Directory.EnumerateDirectories(srcDir, "MxEngine.Nodes.*"))
+        {
+            string name = Path.GetFileName(dir);
+            if (name.Equals("MxEngine.Nodes.Sdk", StringComparison.Ordinal) ||
+                name.EndsWith(".Generators", StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            files.AddRange(Directory.EnumerateFiles(dir, "*.cs", SearchOption.AllDirectories)
+                .Where(f => !IsBuildArtifact(f)));
+        }
+
+        string pluginsDir = Path.Combine(repoRoot, "plugins");
+        files.AddRange(Directory.EnumerateFiles(pluginsDir, "*.cs", SearchOption.AllDirectories)
+            .Where(f => !IsBuildArtifact(f) &&
+                        !f.Contains($"{Path.DirectorySeparatorChar}probe{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase)));
+
+        int nodeClassCount = 0;
+        foreach (string file in files)
+        {
+            string content = File.ReadAllText(file);
+            if (!content.Contains(": NodeBase", StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            // A-47: runtime schema must come from the source generator, never hand-written overrides.
+            Assert.DoesNotContain("override string TypeId", content, StringComparison.Ordinal);
+            Assert.DoesNotContain("override string DisplayName", content, StringComparison.Ordinal);
+            Assert.DoesNotContain("override string Category", content, StringComparison.Ordinal);
+            Assert.DoesNotContain("override IReadOnlyList<PortDescriptor> Inputs", content, StringComparison.Ordinal);
+            Assert.DoesNotContain("override IReadOnlyList<PortDescriptor> Outputs", content, StringComparison.Ordinal);
+            Assert.DoesNotContain("override IReadOnlyList<NodeWidgetSpec> Widgets", content, StringComparison.Ordinal);
+
+            int declared = Regex.Matches(content, @"public sealed partial class \w+ : NodeBase").Count;
+            int attributed = Regex.Matches(content, @"\[MxNode\(").Count;
+            Assert.True(declared > 0, $"Node file '{file}' must declare 'public sealed partial class ... : NodeBase' for the A-47 generator.");
+            Assert.Equal(declared, attributed);
+            nodeClassCount += declared;
+        }
+
+        Assert.True(nodeClassCount >= 60, $"Expected >= 60 attribute-declared node classes, found {nodeClassCount}.");
+
+        // Every built-in node project and production plugin must wire the generator as an analyzer.
+        foreach (string csproj in EnumerateGeneratorConsumerProjects(repoRoot))
+        {
+            XDocument doc = XDocument.Load(csproj);
+            bool wired = doc.Descendants("ProjectReference").Any(e =>
+                (e.Attribute("Include")?.Value ?? string.Empty).EndsWith("MxEngine.Nodes.Sdk.Generators.csproj", StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(e.Attribute("OutputItemType")?.Value, "Analyzer", StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(e.Attribute("ReferenceOutputAssembly")?.Value, "false", StringComparison.OrdinalIgnoreCase));
+            Assert.True(wired, $"Project '{Path.GetFileName(csproj)}' must reference MxEngine.Nodes.Sdk.Generators as an analyzer (AGENTS.md A-47).");
+        }
+    }
+
+    private static bool IsBuildArtifact(string path) =>
+        path.Contains($"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}", StringComparison.Ordinal) ||
+        path.Contains($"{Path.DirectorySeparatorChar}bin{Path.DirectorySeparatorChar}", StringComparison.Ordinal);
+
+    private static IEnumerable<string> EnumerateGeneratorConsumerProjects(string repoRoot)
+    {
+        string srcDir = Path.Combine(repoRoot, "src");
+        foreach (string csproj in Directory.EnumerateFiles(srcDir, "*.csproj", SearchOption.AllDirectories))
+        {
+            string name = Path.GetFileNameWithoutExtension(csproj);
+            if (name.StartsWith("MxEngine.Nodes.", StringComparison.Ordinal) &&
+                !name.Equals("MxEngine.Nodes.Sdk", StringComparison.Ordinal) &&
+                !name.EndsWith(".Generators", StringComparison.Ordinal))
+            {
+                yield return csproj;
+            }
+        }
+
+        foreach (string csproj in Directory.EnumerateFiles(Path.Combine(repoRoot, "plugins"), "*.csproj", SearchOption.AllDirectories))
+        {
+            if (csproj.Contains($"{Path.DirectorySeparatorChar}probe{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            yield return csproj;
         }
     }
 
@@ -279,6 +374,8 @@ public sealed class ArchitectureRulesTests
                 }
                 XDocument doc = XDocument.Load(csproj);
                 List<string> refs = doc.Descendants("ProjectReference")
+                    // A-47: analyzer-only generator references do not add runtime assembly dependencies.
+                    .Where(e => !string.Equals(e.Attribute("OutputItemType")?.Value, "Analyzer", StringComparison.OrdinalIgnoreCase))
                     .Select(e => e.Attribute("Include")?.Value)
                     .Where(v => !string.IsNullOrWhiteSpace(v))
                     .Select(v => Path.GetFileNameWithoutExtension(v!.Replace('\\', '/')))

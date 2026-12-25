@@ -43,22 +43,12 @@ public sealed class Sd15UNet2DProvider : IDiffusionModelFamilyProvider
 }
 
 /// <summary>Node allowing explicit loading of an SD 1.5 UNet2D checkpoint (or encrypted <c>.mxenc</c> container).</summary>
-public sealed class Sd15UNetLoaderNode : NodeBase
+[MxNode("sd15.unet_loader", "SD 1.5 UNet2D Loader (Plugin)", "SD 1.5 (Plugin)")]
+[MxInput("unet_path", PortTypes.Text, Default = "diffusion_pytorch_model.fp16.safetensors", AssetRoot = "diffusion_models")]
+[MxInput("encryption_key_hex", PortTypes.Text, Optional = true, Default = "")]
+[MxOutput("model", PortTypes.Model)]
+public sealed partial class Sd15UNetLoaderNode : NodeBase
 {
-    /// <inheritdoc />
-    public override string TypeId => "sd15.unet_loader";
-    /// <inheritdoc />
-    public override string DisplayName => "SD 1.5 UNet2D Loader (Plugin)";
-    /// <inheritdoc />
-    public override string Category => "SD 1.5 (Plugin)";
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Inputs { get; } =
-    [
-        new("unet_path", PortTypes.Text, DefaultValue: "diffusion_pytorch_model.fp16.safetensors", AssetRoot: "diffusion_models"),
-        new("encryption_key_hex", PortTypes.Text, Optional: true, DefaultValue: ""),
-    ];
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("model", PortTypes.Model)];
 
     /// <inheritdoc />
     protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)
@@ -72,25 +62,14 @@ public sealed class Sd15UNetLoaderNode : NodeBase
 }
 
 /// <summary>Creates an empty 4-channel SD 1.5 latent canvas (<c>width/8 × height/8</c>).</summary>
-public sealed class Sd15EmptyLatentNode : NodeBase
+[MxNode("sd15.empty_latent", "SD 1.5 Empty Latent (Plugin)", "SD 1.5 (Plugin)")]
+[MxInput("width", PortTypes.WholeNumber, Default = 512)]
+[MxInput("height", PortTypes.WholeNumber, Default = 512)]
+[MxInput("batch_size", PortTypes.WholeNumber, Default = 1)]
+[MxOutput("latent", PortTypes.Latent)]
+public sealed partial class Sd15EmptyLatentNode : NodeBase
 {
     private static readonly LatentFormatInfo s_format = new("sd15_autoencoder_kl", 4, 8, false, Sd15AutoencoderKlHandle.ScalingFactor, 0.0f);
-
-    /// <inheritdoc />
-    public override string TypeId => "sd15.empty_latent";
-    /// <inheritdoc />
-    public override string DisplayName => "SD 1.5 Empty Latent (Plugin)";
-    /// <inheritdoc />
-    public override string Category => "SD 1.5 (Plugin)";
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Inputs { get; } =
-    [
-        new("width", PortTypes.WholeNumber, DefaultValue: 512),
-        new("height", PortTypes.WholeNumber, DefaultValue: 512),
-        new("batch_size", PortTypes.WholeNumber, DefaultValue: 1),
-    ];
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("latent", PortTypes.Latent)];
 
     /// <inheritdoc />
     protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)

@@ -6,6 +6,8 @@
   <ItemGroup>
     <!-- A-03: plugins may only reference the public Nodes.Sdk. -->
     <ProjectReference Include="..\..\src\MxEngine.Nodes.Sdk\MxEngine.Nodes.Sdk.csproj" Private="false" />
+    <!-- A-47: compile-time source generator emits node schema and typed input binding stubs (no runtime reflection). -->
+    <ProjectReference Include="..\..\src\MxEngine.Nodes.Sdk.Generators\MxEngine.Nodes.Sdk.Generators.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
     <!-- J01 & P0-2: Full-model Declarative MxGraph v1 + Pipeline + Mapping JSON specs embedded in plugin -->
     <EmbeddedResource Include="graphs\z_image_dit_block.mxgraph.json" LogicalName="MxEngine.Plugins.ZImage.graphs.z_image_dit_block.mxgraph.json" />
     <EmbeddedResource Include="graphs\z_image_dit.mxgraph.json" LogicalName="MxEngine.Plugins.ZImage.graphs.z_image_dit.mxgraph.json" />

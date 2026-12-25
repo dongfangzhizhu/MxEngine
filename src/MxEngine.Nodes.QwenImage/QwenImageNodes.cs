@@ -6,24 +6,14 @@ namespace MxEngine.Nodes.QwenImage;
 /// Multimodal text + optional reference-image encoder node for Qwen-Image 2.1 / 2.1-V4
 /// (<c>TextEncodeQwenImage21</c>, supports both T2I and Outfit-Swap / Image Edit, A-03, A-20).
 /// </summary>
-public sealed class TextEncodeQwenImage21Node : NodeBase
+[MxNode("qwen_image.text_encode_21", "Text Encode Qwen-Image 2.1", "Qwen-Image")]
+[MxInput("text_encoder", PortTypes.TextEncoder)]
+[MxInput("prompt", PortTypes.Text, Default = "")]
+[MxInput("ref_image", PortTypes.Image, Optional = true)]
+[MxInput("vae", PortTypes.Vae, Optional = true)]
+[MxOutput("conditioning", PortTypes.Conditioning)]
+public sealed partial class TextEncodeQwenImage21Node : NodeBase
 {
-    /// <inheritdoc />
-    public override string TypeId => "qwen_image.text_encode_21";
-    /// <inheritdoc />
-    public override string DisplayName => "Text Encode Qwen-Image 2.1";
-    /// <inheritdoc />
-    public override string Category => "Qwen-Image";
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Inputs { get; } =
-    [
-        new("text_encoder", PortTypes.TextEncoder),
-        new("prompt", PortTypes.Text, DefaultValue: ""),
-        new("ref_image", PortTypes.Image, Optional: true),
-        new("vae", PortTypes.Vae, Optional: true),
-    ];
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("conditioning", PortTypes.Conditioning)];
 
     /// <inheritdoc />
     protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)
@@ -60,22 +50,12 @@ public sealed class TextEncodeQwenImage21Node : NodeBase
 /// <summary>
 /// Activation / KV cache configuration node for Qwen-Image 2.1 (<c>QwenImage21Cache</c>, A-03).
 /// </summary>
-public sealed class QwenImage21CacheNode : NodeBase
+[MxNode("qwen_image.cache_21", "Qwen-Image 2.1 Cache", "Qwen-Image")]
+[MxInput("model", PortTypes.Model)]
+[MxInput("threshold", PortTypes.Number, Optional = true, Default = 0.1f)]
+[MxOutput("model", PortTypes.Model)]
+public sealed partial class QwenImage21CacheNode : NodeBase
 {
-    /// <inheritdoc />
-    public override string TypeId => "qwen_image.cache_21";
-    /// <inheritdoc />
-    public override string DisplayName => "Qwen-Image 2.1 Cache";
-    /// <inheritdoc />
-    public override string Category => "Qwen-Image";
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Inputs { get; } =
-    [
-        new("model", PortTypes.Model),
-        new("threshold", PortTypes.Number, Optional: true, DefaultValue: 0.1f),
-    ];
-    /// <inheritdoc />
-    public override IReadOnlyList<PortDescriptor> Outputs { get; } = [new("model", PortTypes.Model)];
 
     /// <inheritdoc />
     protected override IReadOnlyDictionary<string, object?> ExecuteCore(NodeExecutionContext context)
