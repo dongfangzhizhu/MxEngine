@@ -6,15 +6,5 @@
     ".transformer_blocks.",
     ".proj_in.",
     ".proj_out."
-  ],
-  "host_f32_tensors": [
-    "time_embedding.linear_1.weight",
-    "time_embedding.linear_1.bias",
-    "time_embedding.linear_2.weight",
-    "time_embedding.linear_2.bias",
-    "add_embedding.linear_1.weight",
-    "add_embedding.linear_1.bias",
-    "add_embedding.linear_2.weight",
-    "add_embedding.linear_2.bias"
   ]
 }

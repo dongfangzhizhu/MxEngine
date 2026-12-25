@@ -9,6 +9,7 @@
     <EmbeddedResource Include="graphs\sdxl_unet2d.mxgraph.json" />
     <EmbeddedResource Include="graphs\sdxl_unet2d.pipeline.json" />
     <EmbeddedResource Include="graphs\sdxl_unet2d.mapping.json" />
-    <EmbeddedResource Include="graphs\sdxl_vae_decoder.mxgraph.json" />
+    <EmbeddedResource Include="graphs\sdxl_clip_l.mxgraph.json" />
+    <EmbeddedResource Include="graphs\sdxl_clip_g.mxgraph.json" />
   </ItemGroup>
 </Project>

@@ -47,6 +47,20 @@ struct CopyBytesArgs {
     uint64_t bytes;
 };
 
+// Audit P0-1: In-graph sinusoidal embedding arguments (FP32 scalar array -> [count, dim] embedding).
+struct SinCosEmbeddingArgs {
+    int32_t count;
+    int32_t dim;
+    int32_t dtype;
+    int32_t flip_sin_to_cos;
+};
+
+// Audit P0-1: CLIP QuickGELU activation arguments (element count + dtype).
+struct QuickGeluArgs {
+    int32_t count;
+    int32_t dtype;
+};
+
 // Audit P1-4: General N-D primitive argument payloads (fixed-width little-endian, rank <= 8).
 struct SoftmaxArgs {
     int32_t rows;
@@ -180,6 +194,28 @@ mx_status exec_builtin_elem_binary_nd(
         device_ptrs[0], device_ptrs[1], device_ptrs[2], a.a_shape, a.b_shape, a.out_shape);
 }
 
+mx_status exec_builtin_sincos_embedding(
+    void* cuda_stream, const void* user_data, uint32_t num_buffers, void* const* device_ptrs) {
+    if (num_buffers != 2 || !device_ptrs || !user_data) {
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    SinCosEmbeddingArgs a{};
+    std::memcpy(&a, user_data, sizeof(a));
+    return mx::kernels::launch_sincos_embedding(
+        static_cast<cudaStream_t>(cuda_stream), device_ptrs[0], device_ptrs[1], a.count, a.dim, a.flip_sin_to_cos);
+}
+
+mx_status exec_builtin_quick_gelu(
+    void* cuda_stream, const void* user_data, uint32_t num_buffers, void* const* device_ptrs) {
+    if (num_buffers != 2 || !device_ptrs || !user_data) {
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    QuickGeluArgs a{};
+    std::memcpy(&a, user_data, sizeof(a));
+    return mx::kernels::launch_quick_gelu(
+        static_cast<cudaStream_t>(cuda_stream), a.dtype, device_ptrs[0], device_ptrs[1], static_cast<int64_t>(a.count));
+}
+
 void ensure_builtin_primitives_registered() noexcept {
     static std::once_flag s_once;
     std::call_once(s_once, []() {
@@ -193,6 +229,8 @@ void ensure_builtin_primitives_registered() noexcept {
         reg.register_op("mx.primitive.permute", &exec_builtin_permute);
         reg.register_op("mx.primitive.slice", &exec_builtin_slice);
         reg.register_op("mx.primitive.elem_binary_nd", &exec_builtin_elem_binary_nd);
+        reg.register_op("mx.primitive.sincos_embedding", &exec_builtin_sincos_embedding);
+        reg.register_op("mx.primitive.quick_gelu", &exec_builtin_quick_gelu);
     });
 }
 
@@ -370,6 +408,39 @@ mx_status validate_builtin_primitive_bounds(mx_ctx ctx, const mx_custom_op_desc*
         if (!buf_fits(ctx, desc->buffers[0], in_total, es) ||
             !buf_fits(ctx, desc->buffers[1], out_total, es)) {
             mx::detail::set_last_error("mx.primitive.slice buffer bounds exceeded");
+            return MX_ERR_INVALID_ARGUMENT;
+        }
+        return MX_STATUS_OK;
+    }
+    if (name == "mx.primitive.sincos_embedding") {
+        if (desc->num_buffers != 2 || !desc->user_data || desc->user_data_size < sizeof(SinCosEmbeddingArgs)) {
+            mx::detail::set_last_error("mx.primitive.sincos_embedding requires 2 buffers and SinCosEmbeddingArgs");
+            return MX_ERR_INVALID_ARGUMENT;
+        }
+        SinCosEmbeddingArgs a{};
+        std::memcpy(&a, desc->user_data, sizeof(a));
+        int64_t out_total = 0;
+        if (a.count <= 0 || a.dim <= 0 || (a.dim % 2) != 0 || a.dtype != MX_DTYPE_F32 || a.flip_sin_to_cos < 0 || a.flip_sin_to_cos > 1 ||
+            !mul_i64_safe(a.count, a.dim, &out_total) ||
+            !buf_fits(ctx, desc->buffers[0], a.count, sizeof(float)) ||
+            !buf_fits(ctx, desc->buffers[1], out_total, sizeof(float))) {
+            mx::detail::set_last_error("mx.primitive.sincos_embedding invalid args or buffer bounds exceeded");
+            return MX_ERR_INVALID_ARGUMENT;
+        }
+        return MX_STATUS_OK;
+    }
+    if (name == "mx.primitive.quick_gelu") {
+        if (desc->num_buffers != 2 || !desc->user_data || desc->user_data_size < sizeof(QuickGeluArgs)) {
+            mx::detail::set_last_error("mx.primitive.quick_gelu requires 2 buffers and QuickGeluArgs");
+            return MX_ERR_INVALID_ARGUMENT;
+        }
+        QuickGeluArgs a{};
+        std::memcpy(&a, desc->user_data, sizeof(a));
+        const size_t es = dtype_elem_size(a.dtype);
+        if (a.count <= 0 || es == 0 ||
+            !buf_fits(ctx, desc->buffers[0], a.count, es) ||
+            !buf_fits(ctx, desc->buffers[1], a.count, es)) {
+            mx::detail::set_last_error("mx.primitive.quick_gelu invalid args or buffer bounds exceeded");
             return MX_ERR_INVALID_ARGUMENT;
         }
         return MX_STATUS_OK;

@@ -58,6 +58,14 @@ mx_status launch_silu(
     void* out,
     int64_t count) noexcept;
 
+// Audit P0-1: CLIP QuickGELU (x * sigmoid(1.702 * x)) in-graph activation (FP32 math, F32/BF16 I/O).
+mx_status launch_quick_gelu(
+    cudaStream_t stream,
+    int32_t dtype,
+    const void* x,
+    void* out,
+    int64_t count) noexcept;
+
 mx_status launch_transpose_2d(
     cudaStream_t stream,
     int32_t in_dtype,
@@ -94,6 +102,15 @@ mx_status launch_elem_binary_bc(
     int32_t cols,
     int32_t op_code,
     int32_t bc_mode) noexcept;
+
+// Audit P0-1: In-graph Diffusers sinusoidal embedding for timestep / ADM time_ids (FP32, flip_sin_to_cos).
+mx_status launch_sincos_embedding(
+    cudaStream_t stream,
+    const void* values,
+    void* out,
+    int32_t count,
+    int32_t dim,
+    int32_t flip_sin_to_cos) noexcept;
 
 // Audit P1-4: General N-D primitives for exported DiT / multimodal / MoE graphs (rank <= 8).
 mx_status launch_softmax(

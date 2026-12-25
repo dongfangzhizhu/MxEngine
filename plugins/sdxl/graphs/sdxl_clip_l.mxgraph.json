@@ -1,0 +1,60 @@
+{
+  "schema_version": 1,
+  "name": "sdxl_clip_l",
+  "symbolic_dims": {
+    "seq": 77,
+    "hidden": 768,
+    "num_heads": 12,
+    "head_dim": 64,
+    "mlp": 3072,
+    "num_layers": 12,
+    "vocab": 49408
+  },
+  "buffers": [
+    { "name": "token_ids", "dtype": "i32", "shape": ["seq"] },
+    { "name": "pos_ids", "dtype": "i32", "shape": ["seq"] },
+    { "name": "x", "dtype": "bf16", "shape": ["seq", "hidden"] },
+    { "name": "pos", "dtype": "bf16", "shape": ["seq", "hidden"] },
+    { "name": "norm", "dtype": "bf16", "shape": ["seq", "hidden"] },
+    { "name": "q", "dtype": "bf16", "shape": ["seq", "hidden"] },
+    { "name": "k", "dtype": "bf16", "shape": ["seq", "hidden"] },
+    { "name": "v", "dtype": "bf16", "shape": ["seq", "hidden"] },
+    { "name": "attn", "dtype": "bf16", "shape": ["seq", "hidden"] },
+    { "name": "proj", "dtype": "bf16", "shape": ["seq", "hidden"] },
+    { "name": "mlp_buf", "dtype": "bf16", "shape": ["seq", "mlp"] },
+    { "name": "out", "dtype": "bf16", "shape": ["seq", "hidden"] }
+  ],
+  "inputs": ["token_ids", "pos_ids"],
+  "outputs": ["out"],
+  "ops": [
+    { "op": "embed_bf16", "segment": "0", "args": { "ids": "token_ids", "table": "w:clip_l.token_embedding.weight", "y": "x" }, "attrs": { "seq": "seq", "dim": "hidden", "vocab": "vocab" } },
+    { "op": "embed_bf16", "segment": "0", "args": { "ids": "pos_ids", "table": "w:clip_l.position_embedding.weight", "y": "pos" }, "attrs": { "seq": "seq", "dim": "hidden", "vocab": "seq" } },
+    { "op": "residual", "segment": "0", "args": { "a": "x", "b": "pos", "y": "x" }, "attrs": { "count": "seq * hidden" } },
+    {
+      "op": "repeat",
+      "var": "i",
+      "count": "num_layers",
+      "body": [
+        { "op": "layernorm", "segment": "i + 1", "args": { "x": "x", "y": "norm", "weight": "w:clip_l.encoder.layers.{i}.layer_norm1.weight", "bias": "w:clip_l.encoder.layers.{i}.layer_norm1.bias" }, "attrs": { "rows": "seq", "dim": "hidden", "eps": 1e-5 } },
+        { "op": "gemm", "segment": "i + 1", "args": { "a": "norm", "b": "w:clip_l.encoder.layers.{i}.self_attn.q_proj.weight", "c": "q" }, "attrs": { "m": "seq", "n": "hidden", "k": "hidden" } },
+        { "op": "add_bias", "segment": "i + 1", "args": { "x": "q", "bias": "w:clip_l.encoder.layers.{i}.self_attn.q_proj.bias", "y": "q" }, "attrs": { "rows": "seq", "cols": "hidden" } },
+        { "op": "gemm", "segment": "i + 1", "args": { "a": "norm", "b": "w:clip_l.encoder.layers.{i}.self_attn.k_proj.weight", "c": "k" }, "attrs": { "m": "seq", "n": "hidden", "k": "hidden" } },
+        { "op": "add_bias", "segment": "i + 1", "args": { "x": "k", "bias": "w:clip_l.encoder.layers.{i}.self_attn.k_proj.bias", "y": "k" }, "attrs": { "rows": "seq", "cols": "hidden" } },
+        { "op": "gemm", "segment": "i + 1", "args": { "a": "norm", "b": "w:clip_l.encoder.layers.{i}.self_attn.v_proj.weight", "c": "v" }, "attrs": { "m": "seq", "n": "hidden", "k": "hidden" } },
+        { "op": "add_bias", "segment": "i + 1", "args": { "x": "v", "bias": "w:clip_l.encoder.layers.{i}.self_attn.v_proj.bias", "y": "v" }, "attrs": { "rows": "seq", "cols": "hidden" } },
+        { "op": "gqa_sdpa", "segment": "i + 1", "args": { "q": "q", "k": "k", "v": "v", "y": "attn" }, "attrs": { "seq": "seq", "num_q_heads": "num_heads", "num_kv_heads": "num_heads", "head_dim": "head_dim", "is_causal": true } },
+        { "op": "gemm", "segment": "i + 1", "args": { "a": "attn", "b": "w:clip_l.encoder.layers.{i}.self_attn.out_proj.weight", "c": "proj" }, "attrs": { "m": "seq", "n": "hidden", "k": "hidden" } },
+        { "op": "add_bias", "segment": "i + 1", "args": { "x": "proj", "bias": "w:clip_l.encoder.layers.{i}.self_attn.out_proj.bias", "y": "proj" }, "attrs": { "rows": "seq", "cols": "hidden" } },
+        { "op": "residual", "segment": "i + 1", "args": { "a": "x", "b": "proj", "y": "x" }, "attrs": { "count": "seq * hidden" } },
+        { "op": "layernorm", "segment": "i + 1", "args": { "x": "x", "y": "norm", "weight": "w:clip_l.encoder.layers.{i}.layer_norm2.weight", "bias": "w:clip_l.encoder.layers.{i}.layer_norm2.bias" }, "attrs": { "rows": "seq", "dim": "hidden", "eps": 1e-5 } },
+        { "op": "gemm", "segment": "i + 1", "args": { "a": "norm", "b": "w:clip_l.encoder.layers.{i}.mlp.fc1.weight", "c": "mlp_buf" }, "attrs": { "m": "seq", "n": "mlp", "k": "hidden" } },
+        { "op": "add_bias", "segment": "i + 1", "args": { "x": "mlp_buf", "bias": "w:clip_l.encoder.layers.{i}.mlp.fc1.bias", "y": "mlp_buf" }, "attrs": { "rows": "seq", "cols": "mlp" } },
+        { "op": "quick_gelu", "segment": "i + 1", "args": { "x": "mlp_buf", "y": "mlp_buf" }, "attrs": { "count": "seq * mlp", "dtype": "bf16" } },
+        { "op": "gemm", "segment": "i + 1", "args": { "a": "mlp_buf", "b": "w:clip_l.encoder.layers.{i}.mlp.fc2.weight", "c": "proj" }, "attrs": { "m": "seq", "n": "hidden", "k": "mlp" } },
+        { "op": "add_bias", "segment": "i + 1", "args": { "x": "proj", "bias": "w:clip_l.encoder.layers.{i}.mlp.fc2.bias", "y": "proj" }, "attrs": { "rows": "seq", "cols": "hidden" } },
+        { "op": "residual", "segment": "i + 1", "args": { "a": "x", "b": "proj", "y": "x" }, "attrs": { "count": "seq * hidden" } }
+      ]
+    },
+    { "op": "layernorm", "segment": "num_layers + 1", "args": { "x": "x", "y": "out", "weight": "w:clip_l.final_layer_norm.weight", "bias": "w:clip_l.final_layer_norm.bias" }, "attrs": { "rows": "seq", "dim": "hidden", "eps": 1e-5 } }
+  ]
+}

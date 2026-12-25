@@ -1,4 +1,4 @@
-using System.Globalization;
+﻿using System.Globalization;
 using System.Text.Json;
 
 namespace MxEngine.Nodes.Sdk;
@@ -662,6 +662,36 @@ public static class MxGraphPlanCompiler
                 case "tanh":
                     pb.AddTanh(Arg("x"), Arg("y"), AttrLong("count"), seg);
                     break;
+                case "sincos_embedding":
+                {
+                    // Audit P0-1: Diffusers Timesteps sinusoidal embedding computed inside the GPU graph
+                    // (eliminates host CPU SinusoidalTimestepEmbedding / ADM time_ids tensor math).
+                    int count = AttrInt("count");
+                    int dim = AttrInt("dim");
+                    GpuDType dt = AttrDType("dtype", GpuDType.F32);
+                    if (dt != GpuDType.F32) throw new NotSupportedException("sincos_embedding supports f32 only.");
+                    bool flip = AttrBool("flip_sin_to_cos", true);
+                    Span<byte> argsBytes = stackalloc byte[16];
+                    System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(argsBytes[0..4], count);
+                    System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(argsBytes[4..8], dim);
+                    System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(argsBytes[8..12], (int)dt);
+                    System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(argsBytes[12..16], flip ? 1 : 0);
+                    pb.AddCustomOp("mx.primitive.sincos_embedding", [Arg("x"), Arg("y")], argsBytes, seg);
+                    break;
+                }
+                case "quick_gelu":
+                {
+                    // Audit P0-1: CLIP QuickGELU (x * sigmoid(1.702 * x)) executed inside the GPU graph.
+                    int qCount = AttrInt("count");
+                    GpuDType qdt = AttrDType("dtype", GpuDType.Bf16);
+                    if (qdt != GpuDType.Bf16 && qdt != GpuDType.F32)
+                        throw new NotSupportedException("quick_gelu supports bf16 and f32 only.");
+                    Span<byte> qArgs = stackalloc byte[8];
+                    System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(qArgs[0..4], qCount);
+                    System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(qArgs[4..8], (int)qdt);
+                    pb.AddCustomOp("mx.primitive.quick_gelu", [Arg("x"), Arg("y")], qArgs, seg);
+                    break;
+                }
                 case "swiglu":
                     pb.AddSwigluPair(Arg("gate"), Arg("up"), Arg("y"), AttrLong("count"), seg);
                     break;
@@ -678,7 +708,7 @@ public static class MxGraphPlanCompiler
                     pb.AddResidualGate(Arg("x"), Arg("residual"), Arg("gate"), Arg("y"), AttrInt("rows"), AttrInt("dim"), seg);
                     break;
                 case "concat_seq":
-                    pb.AddConcatSeq(Arg("a"), Arg("b"), Arg("y"), AttrLong("count_a"), AttrLong("count_b"), seg);
+                    pb.AddConcatSeq(Arg("a"), Arg("b"), Arg("y"), AttrLong("count_a"), AttrLong("count_b"), seg, AttrDType("dtype", GpuDType.Bf16));
                     break;
                 case "copy_submatrix":
                     pb.AddCopySubmatrix(Arg("src"), Arg("y"), AttrInt("rows"), AttrInt("cols"), AttrInt("src_stride_cols"), AttrInt("src_row_offset", 0), AttrInt("src_col_offset", 0), seg);

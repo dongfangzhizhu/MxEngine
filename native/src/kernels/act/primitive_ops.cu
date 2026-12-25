@@ -144,7 +144,43 @@ __global__ __launch_bounds__(256) void elem_binary_bc_kernel(
     y[idx] = from_f32<T>(res);
 }
 
+// Audit P0-1: CLIP QuickGELU activation used by OpenCLIP ViT-L/14 text tower.
+//   QuickGELU(x) = x * sigmoid(1.702 * x) = x / (1 + exp(-1.702 * x))
+template <typename T>
+__global__ __launch_bounds__(256) void quick_gelu_kernel(const T* __restrict__ x, T* __restrict__ out, int64_t n) {
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+    const float v = to_f32(x[idx]);
+    out[idx] = from_f32<T>(v / (1.0f + expf(-1.702f * v)));
+}
+
 // Audit P1-4: Stable row-wise softmax (one CTA per row, 256-thread block reduction, deterministic).
+// Audit P0-1: Diffusers Timesteps sinusoidal embedding computed 100% on device.
+// For each scalar value v in values[count], writes dim outputs:
+//   half = dim / 2; angle_j = v * exp(-ln(10000) * j / half)
+//   flip_sin_to_cos=1 -> [cos(angle_0..half-1), sin(angle_0..half-1)]
+//   flip_sin_to_cos=0 -> [sin(angle_0..half-1), cos(angle_0..half-1)]
+__global__ __launch_bounds__(256) void sincos_embedding_kernel(
+    const float* __restrict__ values,
+    float* __restrict__ out,
+    int32_t count,
+    int32_t dim,
+    int32_t flip_sin_to_cos) {
+    const int64_t total = static_cast<int64_t>(count) * dim;
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int32_t c = static_cast<int32_t>(idx / dim);
+    const int32_t i = static_cast<int32_t>(idx % dim);
+    const int32_t half = dim / 2;
+    const int32_t j = (i < half) ? i : (i - half);
+    const double angle = static_cast<double>(values[c]) * exp(-log(10000.0) * static_cast<double>(j) / static_cast<double>(half));
+    const double s = sin(angle);
+    const double co = cos(angle);
+    const bool first_is_cos = (flip_sin_to_cos != 0);
+    const double v = (i < half) ? (first_is_cos ? co : s) : (first_is_cos ? s : co);
+    out[idx] = static_cast<float>(v);
+}
+
 template <typename T>
 __global__ __launch_bounds__(256) void softmax_row_kernel(
     const T* __restrict__ x,
@@ -432,6 +468,51 @@ mx_status launch_elem_binary_bc(
     cudaError_t err = cudaGetLastError();
     nvtxRangePop();
     return mx::detail::map_cuda_error(err, "launch_elem_binary_bc");
+}
+
+mx_status launch_sincos_embedding(
+    cudaStream_t stream,
+    const void* values,
+    void* out,
+    int32_t count,
+    int32_t dim,
+    int32_t flip_sin_to_cos) noexcept {
+    if (!values || !out || count <= 0 || dim <= 0 || (dim % 2) != 0) return MX_ERR_INVALID_ARGUMENT;
+    nvtxRangePushA("act.sincos_embedding");
+    constexpr int kThreads = 256;
+    const size_t total = static_cast<size_t>(count) * static_cast<size_t>(dim);
+    const unsigned blocks = static_cast<unsigned>((total + kThreads - 1) / kThreads);
+    sincos_embedding_kernel<<<blocks, kThreads, 0, stream>>>(
+        static_cast<const float*>(values), static_cast<float*>(out), count, dim, flip_sin_to_cos);
+    cudaError_t err = cudaGetLastError();
+    nvtxRangePop();
+    return mx::detail::map_cuda_error(err, "launch_sincos_embedding");
+}
+
+mx_status launch_quick_gelu(
+    cudaStream_t stream,
+    int32_t dtype,
+    const void* x,
+    void* out,
+    int64_t count) noexcept {
+    if (!x || !out || count <= 0) return MX_ERR_INVALID_ARGUMENT;
+    nvtxRangePushA("act.quick_gelu");
+    constexpr int kThreads = 256;
+    const size_t total = static_cast<size_t>(count);
+    const unsigned blocks = static_cast<unsigned>((total + kThreads - 1) / kThreads);
+    if (dtype == MX_DTYPE_F32) {
+        quick_gelu_kernel<float><<<blocks, kThreads, 0, stream>>>(
+            static_cast<const float*>(x), static_cast<float*>(out), count);
+    } else if (dtype == MX_DTYPE_BF16) {
+        quick_gelu_kernel<__nv_bfloat16><<<blocks, kThreads, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(x), static_cast<__nv_bfloat16*>(out), count);
+    } else {
+        nvtxRangePop();
+        return MX_ERR_UNSUPPORTED;
+    }
+    cudaError_t err = cudaGetLastError();
+    nvtxRangePop();
+    return mx::detail::map_cuda_error(err, "launch_quick_gelu");
 }
 
 mx_status launch_copy_bytes(

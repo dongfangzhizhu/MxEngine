@@ -1,4 +1,4 @@
-using System.Runtime.InteropServices;
+﻿using System.Runtime.InteropServices;
 using System.Text.Json.Nodes;
 using MxEngine.Nodes.Sdk;
 
@@ -587,8 +587,8 @@ public sealed class RemoteHostGpuComputeService : IGpuComputeService
         public void AddResidualGate(IGpuBuffer x, IGpuBuffer residual, IGpuBuffer gate, IGpuBuffer y, int rows, int hiddenDim, int segmentId = 0) =>
             Add("residual_gate", new JsonObject { ["x"] = RequireBufId(x), ["r"] = RequireBufId(residual), ["g"] = RequireBufId(gate), ["y"] = RequireBufId(y), ["rows"] = rows, ["dim"] = hiddenDim, ["seg"] = segmentId });
 
-        public void AddConcatSeq(IGpuBuffer a, IGpuBuffer b, IGpuBuffer y, long countA, long countB, int segmentId = 0) =>
-            Add("concat_seq", new JsonObject { ["a"] = RequireBufId(a), ["b"] = RequireBufId(b), ["y"] = RequireBufId(y), ["na"] = countA, ["nb"] = countB, ["seg"] = segmentId });
+        public void AddConcatSeq(IGpuBuffer a, IGpuBuffer b, IGpuBuffer y, long countA, long countB, int segmentId = 0, GpuDType dtype = GpuDType.Bf16) =>
+            Add("concat_seq", new JsonObject { ["a"] = RequireBufId(a), ["b"] = RequireBufId(b), ["y"] = RequireBufId(y), ["na"] = countA, ["nb"] = countB, ["dt"] = (int)dtype, ["seg"] = segmentId });
 
         public void AddCopySubmatrix(IGpuBuffer src, IGpuBuffer y, int rows, int cols, int srcStrideCols, int srcRowOffset, int srcColOffset, int segmentId = 0) =>
             Add("copy_submatrix", new JsonObject { ["src"] = RequireBufId(src), ["y"] = RequireBufId(y), ["rows"] = rows, ["cols"] = cols, ["stride"] = srcStrideCols, ["ro"] = srcRowOffset, ["co"] = srcColOffset, ["seg"] = segmentId });

@@ -296,6 +296,35 @@ public static class MxGraphCpuInterpreter
                     for (int i = 0; i < cnt; i++) y[i] = MathF.Tanh(x[i]);
                     break;
                 }
+                case "quick_gelu":
+                {
+                    float[] x = Arg("x"), y = Arg("y");
+                    int cnt = AttrInt("count");
+                    for (int i = 0; i < cnt; i++) y[i] = x[i] / (1.0f + MathF.Exp(-1.702f * x[i]));
+                    break;
+                }
+                case "sincos_embedding":
+                {
+                    float[] x = Arg("x"), y = Arg("y");
+                    int count = AttrInt("count");
+                    int dim = AttrInt("dim");
+                    bool flipCosFirst = AttrBool("flip_sin_to_cos", true);
+                    int half = dim / 2;
+                    double logMax = Math.Log(10000.0);
+                    for (int c = 0; c < count; c++)
+                    {
+                        double v = x[c];
+                        for (int i = 0; i < half; i++)
+                        {
+                            double ang = v * Math.Exp(-logMax * i / half);
+                            float co = (float)Math.Cos(ang);
+                            float si = (float)Math.Sin(ang);
+                            y[c * dim + i] = flipCosFirst ? co : si;
+                            y[c * dim + half + i] = flipCosFirst ? si : co;
+                        }
+                    }
+                    break;
+                }
                 case "swiglu":
                 {
                     float[] gate = Arg("gate"), up = Arg("up"), y = Arg("y");

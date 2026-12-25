@@ -1,4 +1,4 @@
-using System.Runtime.InteropServices;
+﻿using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using MxEngine.Formats;
@@ -196,13 +196,13 @@ public sealed partial class CudaGpuComputeService
             Check(MxNativeMethods.PlanAddResidualGate(Plan, in desc), "PlanAddResidualGate");
         }
 
-        public void AddConcatSeq(IGpuBuffer a, IGpuBuffer b, IGpuBuffer y, long countA, long countB, int segmentId = 0)
+        public void AddConcatSeq(IGpuBuffer a, IGpuBuffer b, IGpuBuffer y, long countA, long countB, int segmentId = 0, GpuDType dtype = GpuDType.Bf16)
         {
             var desc = new MxConcatSeqDesc
             {
                 StructSize = (uint)Marshal.SizeOf<MxConcatSeqDesc>(),
                 AbiVersion = MxNativeMethods.ExpectedAbiVersion,
-                DType = MxDType.BF16,
+                DType = MapDType(dtype),
                 SegmentId = segmentId,
                 CountA = countA,
                 CountB = countB,

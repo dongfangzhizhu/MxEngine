@@ -1,4 +1,4 @@
-using System.Buffers.Binary;
+﻿using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Security.Cryptography;
@@ -462,7 +462,7 @@ public sealed class AuditF6f11c9GatesTests
             WriteSdxlClipTokenizerFixture(Path.Combine(tmp, "tokenizer"));
             WriteSdxlUnetSafeTensors(unetPath, c0: 32, d1: 1, d2: 2);
             WriteSdxlLoraSafeTensors(loraPath, c1: 64, rank: 4);
-            WriteSdxlVaeSafeTensors(vaePath, c: 16);
+            WriteSdxlVaeSafeTensors(vaePath);
 
             using PluginHost host = PluginHost.LoadFromDirectories([sdxlDir]);
             LoadedPlugin plugin = Assert.Single(host.Plugins);
@@ -506,6 +506,13 @@ public sealed class AuditF6f11c9GatesTests
                 Assert.NotNull(pos.Metadata);
                 float[] pooled = Assert.IsType<float[]>(pos.Metadata!["pooled_embeds"]);
                 Assert.Equal(1280, pooled.Length);
+                Assert.Equal("dual_clip_transformer", Assert.IsType<string>(pos.Metadata!["encoder_mode"]));
+                Assert.Equal(1, Assert.IsType<int>(pos.Metadata!["clip_l_layers"]));
+                Assert.Equal(1, Assert.IsType<int>(pos.Metadata!["clip_g_layers"]));
+                float[] negPooled = Assert.IsType<float[]>(neg.Metadata!["pooled_embeds"]);
+                Assert.False(pooled.SequenceEqual(negPooled), "Dual CLIP pooled EOS embeddings must depend on the prompt.");
+                Assert.Contains(pos.HiddenStatesBf16, v => v != 0);
+                Assert.Contains(neg.HiddenStatesBf16, v => v != 0);
                 int[] posTokenIds = Assert.IsType<int[]>(pos.Metadata!["token_ids"]);
                 Assert.Equal(77, posTokenIds.Length);
                 Assert.Equal(1, posTokenIds[0]);
@@ -547,9 +554,90 @@ public sealed class AuditF6f11c9GatesTests
                 Assert.Equal(128, rgb.Height);
                 Assert.Equal(128, rgb.Width);
                 Assert.All(rgb.DataNhwc, v => Assert.True(float.IsFinite(v) && v >= 0f && v <= 1f));
+                float rgbMin = float.PositiveInfinity, rgbMax = float.NegativeInfinity;
+                foreach (float v in rgb.DataNhwc) { rgbMin = MathF.Min(rgbMin, v); rgbMax = MathF.Max(rgbMax, v); }
+                Assert.True(rgbMax - rgbMin > 1e-4f, $"Full SDXL AutoencoderKL decoder output collapsed to a constant image ({rgbMin}..{rgbMax}).");
 
                 SaveImageNode.WritePng(rgb, outPng);
                 Assert.True(File.Exists(outPng) && new FileInfo(outPng).Length > 512, "Expected valid non-empty SDXL PNG.");
+            }
+        }
+        finally
+        {
+            try { Directory.Delete(tmp, recursive: true); } catch (IOException) { }
+        }
+    }
+
+    [Fact]
+    public void P0_1_SdxlInGraphTimeEmbedding_DependsOnTimestepAndPooledEmbeds_AndFailsFastOnMissingPooled()
+    {
+        // Audit P0-1: SDXL time_embedding/add_embedding MLPs + sinusoidal embedding execute INSIDE the UNet CUDA Graph.
+        // Verify time_step and pooled_embeds buffers visibly drive the denoiser and that missing pooled metadata fails fast.
+        string repoRoot = FindRepoRoot();
+        string sdxlDir = Path.Combine(repoRoot, "plugins", "sdxl");
+        Assert.True(File.Exists(Path.Combine(sdxlDir, "bin", "Release", "net8.0", "MxEngine.Plugins.Sdxl.dll")),
+            "Build plugins/sdxl in Release before running P0-1 acceptance test.");
+
+        string tmp = Path.Combine(Path.GetTempPath(), $"mx_p01_sdxl_time_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            string clipPath = Path.Combine(tmp, "sdxl_dual_clip.safetensors");
+            string unetPath = Path.Combine(tmp, "sdxl_base_unet.safetensors");
+            WriteSdxlDualClipSafeTensors(clipPath);
+            WriteSdxlClipTokenizerFixture(Path.Combine(tmp, "tokenizer"));
+            WriteSdxlUnetSafeTensors(unetPath, c0: 32, d1: 1, d2: 2);
+
+            using PluginHost host = PluginHost.LoadFromDirectories([sdxlDir]);
+            LoadedPlugin plugin = Assert.Single(host.Plugins);
+            var reg = new ModelFamilyRegistry();
+            reg.RegisterRange(plugin.ModelFamilyProviders);
+
+            using MxContextHandle ctx = CreateGpuContext();
+            var gpu = new CudaGpuComputeService(ctx);
+
+            CheckpointProbe clipProbe = CheckpointProbeFactory.Create(clipPath);
+            ITextEncoderFamilyProvider clipProv = reg.DetectTextEncoder(clipProbe)!;
+            ITextEncoderHandle clip = clipProv.CreateHandle(new ModelFamilyLoadContext(clipPath, clipProbe, gpu));
+            CheckpointProbe unetProbe = CheckpointProbeFactory.Create(unetPath);
+            IDiffusionModelFamilyProvider unetProv = reg.DetectDiffusionModel(unetProbe)!;
+            IModelHandle unet = unetProv.CreateHandle(new ModelFamilyLoadContext(unetPath, unetProbe, gpu));
+
+            using (clip as IDisposable)
+            using (unet as IDisposable)
+            {
+                ConditioningPayload pos = clip.Encode("a red fox walking through fresh snow");
+                NodeBase emptyLatNode = plugin.NodeFactories["sdxl.empty_latent"]();
+                var initLat = Assert.IsType<LatentPayload>(emptyLatNode.Execute(new NodeExecutionContext(
+                    new Dictionary<string, object?> { ["width"] = 128, ["height"] = 128, ["batch_size"] = 1 }))["latent"]);
+                var sampleable = Assert.IsAssignableFrom<ISampleableModelHandle>(unet);
+                var optsFull = new SamplerOptions(SamplerNames.Euler, SchedulerNames.Simple, Shift: 1.0f, Denoise: 1.0f);
+                var optsHalf = optsFull with { Denoise = 0.5f };
+
+                LatentPayload a = sampleable.Sample(unet, pos, null, initLat, seed: 11, steps: 1, cfgScale: 1.0f, optsFull, CancellationToken.None);
+                Assert.All(a.Data, v => Assert.True(float.IsFinite(v)));
+
+                // 1. Changing only the timestep (via denoise schedule) must change the in-graph time embedding output.
+                LatentPayload b = sampleable.Sample(unet, pos, null, initLat, seed: 11, steps: 1, cfgScale: 1.0f, optsHalf, CancellationToken.None);
+                float maxTsDelta = 0f;
+                for (int i = 0; i < a.Data.Length; i++) maxTsDelta = MathF.Max(maxTsDelta, MathF.Abs(a.Data[i] - b.Data[i]));
+                Assert.True(maxTsDelta > 1e-5f, $"Graph time_step buffer appears disconnected (delta={maxTsDelta:E3}).");
+
+                // 2. Changing only pooled_embeds (1280d ADM input) must change the denoiser output.
+                float[] pooled = Assert.IsType<float[]>(pos.Metadata!["pooled_embeds"]);
+                var altMeta = new Dictionary<string, object?>(pos.Metadata!, StringComparer.Ordinal) { ["pooled_embeds"] = pooled.Select(static v => -v).ToArray() };
+                var posAlt = new ConditioningPayload(pos.SequenceLength, pos.HiddenDim, pos.HiddenStatesBf16, pos.AttentionMask, altMeta);
+                LatentPayload c = sampleable.Sample(unet, posAlt, null, initLat, seed: 11, steps: 1, cfgScale: 1.0f, optsFull, CancellationToken.None);
+                float maxPooledDelta = 0f;
+                for (int i = 0; i < a.Data.Length; i++) maxPooledDelta = MathF.Max(maxPooledDelta, MathF.Abs(a.Data[i] - c.Data[i]));
+                Assert.True(maxPooledDelta > 1e-5f, $"Graph pooled_embeds buffer appears disconnected (delta={maxPooledDelta:E3}).");
+
+                // 3. C-18: missing pooled metadata must throw, never silently zero-fill.
+                var missingMeta = new Dictionary<string, object?>(pos.Metadata!, StringComparer.Ordinal);
+                missingMeta.Remove("pooled_embeds");
+                var posMissing = new ConditioningPayload(pos.SequenceLength, pos.HiddenDim, pos.HiddenStatesBf16, pos.AttentionMask, missingMeta);
+                Assert.Throws<InvalidOperationException>(() =>
+                    sampleable.Sample(unet, posMissing, null, initLat, seed: 11, steps: 1, cfgScale: 1.0f, optsFull, CancellationToken.None));
             }
         }
         finally
@@ -604,13 +692,32 @@ public sealed class AuditF6f11c9GatesTests
 
     private static void WriteSdxlDualClipSafeTensors(string path)
     {
+        // Real Dual CLIP transformer layout (CLIP-L 768d + OpenCLIP-bigG 1280d) with one synthetic layer per tower
+        // so the plugin runs its full declarative Transformer graph (layer count is detected from weights).
         const int vocab = 1024;
-        var t = new Dictionary<string, (string, long[], byte[])>(StringComparer.Ordinal)
+        int seed = 11;
+        var t = new Dictionary<string, (string, long[], byte[])>(StringComparer.Ordinal);
+        void AddBf(string k, params long[] sh) => t[k] = ("BF16", sh, MakeDetBytes("BF16", sh, seed++, 0.02f));
+        void AddOnes(string k, int n) { byte[] b = new byte[n * 2]; ushort one = DiffusionMath.FloatToBf16(1f); for (int i = 0; i < n; i++) BinaryPrimitives.WriteUInt16LittleEndian(b.AsSpan(i * 2, 2), one); t[k] = ("BF16", [n], b); }
+        void AddTower(string p, int hidden, int mlp)
         {
-            ["clip_l.token_embedding.weight"] = ("BF16", [vocab, 768], MakeDetBytes("BF16", [vocab, 768], 11, 0.1f)),
-            ["clip_g.token_embedding.weight"] = ("BF16", [vocab, 1280], MakeDetBytes("BF16", [vocab, 1280], 12, 0.1f)),
-            ["clip_g.text_projection.weight"] = ("BF16", [1280, 1280], MakeDetBytes("BF16", [1280, 1280], 13, 0.05f)),
-        };
+            AddBf($"{p}.token_embedding.weight", vocab, hidden);
+            AddBf($"{p}.position_embedding.weight", 77, hidden);
+            AddOnes($"{p}.final_layer_norm.weight", hidden); AddBf($"{p}.final_layer_norm.bias", hidden);
+            const string l0 = "encoder.layers.0";
+            AddOnes($"{p}.{l0}.layer_norm1.weight", hidden); AddBf($"{p}.{l0}.layer_norm1.bias", hidden);
+            foreach (string proj in new[] { "q_proj", "k_proj", "v_proj", "out_proj" })
+            {
+                AddBf($"{p}.{l0}.self_attn.{proj}.weight", hidden, hidden);
+                AddBf($"{p}.{l0}.self_attn.{proj}.bias", hidden);
+            }
+            AddOnes($"{p}.{l0}.layer_norm2.weight", hidden); AddBf($"{p}.{l0}.layer_norm2.bias", hidden);
+            AddBf($"{p}.{l0}.mlp.fc1.weight", mlp, hidden); AddBf($"{p}.{l0}.mlp.fc1.bias", mlp);
+            AddBf($"{p}.{l0}.mlp.fc2.weight", hidden, mlp); AddBf($"{p}.{l0}.mlp.fc2.bias", hidden);
+        }
+        AddTower("clip_l", 768, 3072);
+        AddTower("clip_g", 1280, 5120);
+        AddBf("clip_g.text_projection.weight", 1280, 1280);
         WriteMultiTensorSafeTensors(path, t);
     }
 
@@ -672,17 +779,51 @@ public sealed class AuditF6f11c9GatesTests
         WriteMultiTensorSafeTensors(path, t);
     }
 
-    private static void WriteSdxlVaeSafeTensors(string path, int c)
+    private static void WriteSdxlVaeSafeTensors(string path)
     {
-        int s = 200;
+        // Full SDXL AutoencoderKL decoder geometry: conv_in 4->512, 2 mid ResBlocks + 512ch MidAttn,
+        // up_blocks 512/512/512/256/128 (14 ResBlocks, 3 Upsamplers), conv_norm_out 128, conv_out 128->3.
+        int seed = 200;
         var t = new Dictionary<string, (string, long[], byte[])>(StringComparer.Ordinal);
-        void AddF32(string k, params long[] sh) => t[k] = ("F32", sh, MakeDetBytes("F32", sh, s++, 0.05f));
-        void AddOnes(string k, int n) { byte[] b = new byte[n * 4]; for (int i = 0; i < n; i++) BinaryPrimitives.WriteSingleLittleEndian(b.AsSpan(i * 4, 4), 1.0f); t[k] = ("F32", [n], b); }
-        AddF32("post_quant_conv.weight", 4, 4, 1, 1); AddF32("post_quant_conv.bias", 4);
-        AddF32("decoder.conv_in.weight", c, 4, 3, 3); AddF32("decoder.conv_in.bias", c);
-        for (int u = 0; u < 3; u++) { AddF32($"decoder.up_blocks.{u}.upsamplers.0.conv.weight", c, c, 3, 3); AddF32($"decoder.up_blocks.{u}.upsamplers.0.conv.bias", c); }
-        AddOnes("decoder.conv_norm_out.weight", c); AddF32("decoder.conv_norm_out.bias", c);
-        AddF32("decoder.conv_out.weight", 3, c, 3, 3); AddF32("decoder.conv_out.bias", 3);
+        void AddW(string k, params long[] sh) => t[k] = ("BF16", sh, MakeDetBytes("BF16", sh, seed++, 0.015f));
+        void AddOnes(string k, int n) { byte[] b = new byte[n * 2]; ushort one = DiffusionMath.FloatToBf16(1f); for (int i = 0; i < n; i++) BinaryPrimitives.WriteUInt16LittleEndian(b.AsSpan(i * 2, 2), one); t[k] = ("BF16", [n], b); }
+        void AddRes(string p, int ci, int co, bool shortcut)
+        {
+            AddOnes($"{p}.norm1.weight", ci); AddW($"{p}.norm1.bias", ci);
+            AddW($"{p}.conv1.weight", co, ci, 3, 3); AddW($"{p}.conv1.bias", co);
+            AddOnes($"{p}.norm2.weight", co); AddW($"{p}.norm2.bias", co);
+            AddW($"{p}.conv2.weight", co, co, 3, 3); AddW($"{p}.conv2.bias", co);
+            if (shortcut) { AddW($"{p}.conv_shortcut.weight", co, ci, 1, 1); AddW($"{p}.conv_shortcut.bias", co); }
+        }
+        void AddUpSample(string p, int c) { AddW($"{p}.weight", c, c, 3, 3); AddW($"{p}.bias", c); }
+
+        AddW("post_quant_conv.weight", 4, 4, 1, 1); AddW("post_quant_conv.bias", 4);
+        AddW("decoder.conv_in.weight", 512, 4, 3, 3); AddW("decoder.conv_in.bias", 512);
+
+        AddRes("decoder.mid_block.resnets.0", 512, 512, shortcut: false);
+        AddOnes("decoder.mid_block.attentions.0.group_norm.weight", 512);
+        AddW("decoder.mid_block.attentions.0.group_norm.bias", 512);
+        foreach (string p in new[] { "query", "key", "value", "proj_attn" })
+        {
+            AddW($"decoder.mid_block.attentions.0.{p}.weight", 512, 512, 1, 1);
+            AddW($"decoder.mid_block.attentions.0.{p}.bias", 512);
+        }
+        AddRes("decoder.mid_block.resnets.1", 512, 512, shortcut: false);
+
+        for (int i = 0; i < 3; i++) AddRes($"decoder.up_blocks.0.resnets.{i}", 512, 512, shortcut: false);
+        AddUpSample("decoder.up_blocks.0.upsamplers.0.conv", 512);
+        for (int i = 0; i < 3; i++) AddRes($"decoder.up_blocks.1.resnets.{i}", 512, 512, shortcut: false);
+        AddUpSample("decoder.up_blocks.1.upsamplers.0.conv", 512);
+        AddRes("decoder.up_blocks.2.resnets.0", 512, 256, shortcut: true);
+        AddRes("decoder.up_blocks.2.resnets.1", 256, 256, shortcut: false);
+        AddRes("decoder.up_blocks.2.resnets.2", 256, 256, shortcut: false);
+        AddUpSample("decoder.up_blocks.2.upsamplers.0.conv", 256);
+        AddRes("decoder.up_blocks.3.resnets.0", 256, 128, shortcut: true);
+        AddRes("decoder.up_blocks.3.resnets.1", 128, 128, shortcut: false);
+        AddRes("decoder.up_blocks.3.resnets.2", 128, 128, shortcut: false);
+
+        AddOnes("decoder.conv_norm_out.weight", 128); AddW("decoder.conv_norm_out.bias", 128);
+        AddW("decoder.conv_out.weight", 3, 128, 3, 3); AddW("decoder.conv_out.bias", 3);
         WriteMultiTensorSafeTensors(path, t);
     }
 
@@ -1195,7 +1336,7 @@ public sealed class AuditF6f11c9GatesTests
             public void AddAddBias(IGpuBuffer x, IGpuBuffer bias, IGpuBuffer y, int rows, int cols, int segmentId = 0, GpuDType dtype = GpuDType.Bf16) => _ops++;
             public void AddResidual(IGpuBuffer a, IGpuBuffer b, IGpuBuffer y, long count, int segmentId = 0, GpuDType dtype = GpuDType.Bf16) => _ops++;
             public void AddResidualGate(IGpuBuffer x, IGpuBuffer residual, IGpuBuffer gate, IGpuBuffer y, int rows, int hiddenDim, int segmentId = 0) => _ops++;
-            public void AddConcatSeq(IGpuBuffer a, IGpuBuffer b, IGpuBuffer y, long countA, long countB, int segmentId = 0) => _ops++;
+            public void AddConcatSeq(IGpuBuffer a, IGpuBuffer b, IGpuBuffer y, long countA, long countB, int segmentId = 0, GpuDType dtype = GpuDType.Bf16) => _ops++;
             public void AddCopySubmatrix(IGpuBuffer src, IGpuBuffer y, int rows, int cols, int srcStrideCols, int srcRowOffset, int srcColOffset, int segmentId = 0) => _ops++;
             public void AddSplitQkv(IGpuBuffer qkv, IGpuBuffer q, IGpuBuffer k, IGpuBuffer v, int rows, int hiddenDim, int segmentId = 0) => _ops++;
             public void AddEmbedBf16(IGpuBuffer? tokenIdsI32, IGpuBuffer tableBf16, IGpuBuffer yBf16, int seqLen, int hiddenDim, int vocabSize, int baseOffset = 0, int segmentId = 0) => _ops++;

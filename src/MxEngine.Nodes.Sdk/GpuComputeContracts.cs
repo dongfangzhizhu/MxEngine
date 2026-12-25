@@ -1,4 +1,4 @@
-namespace MxEngine.Nodes.Sdk;
+﻿namespace MxEngine.Nodes.Sdk;
 
 /// <summary>Tensor element dtypes supported by <see cref="IGpuComputeService"/> (Audit D01, E04, E12).</summary>
 public enum GpuDType
@@ -445,7 +445,7 @@ public interface IGpuPlanBuilder : IDisposable
     void AddResidualGate(IGpuBuffer x, IGpuBuffer residual, IGpuBuffer gate, IGpuBuffer y, int rows, int hiddenDim, int segmentId = 0);
 
     /// <summary>Concatenates two contiguous BF16 sequence tensors along the token axis.</summary>
-    void AddConcatSeq(IGpuBuffer a, IGpuBuffer b, IGpuBuffer y, long countA, long countB, int segmentId = 0);
+    void AddConcatSeq(IGpuBuffer a, IGpuBuffer b, IGpuBuffer y, long countA, long countB, int segmentId = 0, GpuDType dtype = GpuDType.Bf16);
 
     /// <summary>Copies a strided BF16 submatrix slice (e.g. splitting fused QKV or gate_up projections).</summary>
     void AddCopySubmatrix(IGpuBuffer src, IGpuBuffer y, int rows, int cols, int srcStrideCols, int srcRowOffset, int srcColOffset, int segmentId = 0);

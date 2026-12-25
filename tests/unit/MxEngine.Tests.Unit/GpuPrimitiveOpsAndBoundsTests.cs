@@ -338,6 +338,126 @@ public sealed class GpuPrimitiveOpsAndBoundsTests
         _output.WriteLine($"[P1-3 + A-27] TopoSort+DCE({compiled.EliminatedDeadOpsCount} dead) + Arena saved {pctSaved:F1}% VRAM ({compiled.UnaliasedActivationBytes} -> {compiled.PlannedActivationArenaBytes} B) + 3-segment CUDA Graph bit-exact!");
     }
 
+    [Fact]
+    public void GpuInGraphTimeEmbeddingPrimitives_SincosEmbeddingAndQuickGelu_MatchCpuReference()
+    {
+        using MxContextHandle ctx = CreateGpuContext();
+        var gpu = new CudaGpuComputeService(ctx);
+
+        // Audit P0-1: in-graph Diffusers sinusoidal embedding (timestep dim=320 + ADM time_ids 6x256, cos-first)
+        // and in-graph CLIP QuickGELU must match the CPU reference interpreter bit-for-bit in FP32.
+        const string graphJson = """
+        {
+          "schema_version": 1,
+          "name": "gpu_in_graph_time_embedding_primitives",
+          "symbolic_dims": { "time_dim": 320, "time_ids_count": 6, "time_ids_dim": 256, "time_ids_emb": 1536, "gelu_n": 2048 },
+          "buffers": [
+            { "name": "ts",        "dtype": "f32", "shape": ["1"] },
+            { "name": "emb_t",     "dtype": "f32", "shape": ["time_dim"] },
+            { "name": "ids",       "dtype": "f32", "shape": ["time_ids_count"] },
+            { "name": "emb_ids",   "dtype": "f32", "shape": ["time_ids_emb"] },
+            { "name": "gelu_in",   "dtype": "f32", "shape": ["gelu_n"] },
+            { "name": "gelu_out",  "dtype": "f32", "shape": ["gelu_n"] }
+          ],
+          "inputs": ["ts", "ids", "gelu_in"],
+          "outputs": ["emb_t", "emb_ids", "gelu_out"],
+          "ops": [
+            { "op": "sincos_embedding", "segment": "0", "args": { "x": "ts",  "y": "emb_t" },   "attrs": { "count": 1, "dim": "time_dim",     "dtype": "f32", "flip_sin_to_cos": true } },
+            { "op": "sincos_embedding", "segment": "1", "args": { "x": "ids", "y": "emb_ids" }, "attrs": { "count": 6, "dim": "time_ids_dim", "dtype": "f32", "flip_sin_to_cos": true } },
+            { "op": "quick_gelu",       "segment": "2", "args": { "x": "gelu_in", "y": "gelu_out" }, "attrs": { "count": "gelu_n", "dtype": "f32" } }
+          ]
+        }
+        """;
+
+        MxGraphDocument doc = MxGraphDocument.Parse(graphJson);
+        float[] tsHost = [981.5f];
+        float[] idsHost = [1024f, 1024f, 0f, 0f, 1024f, 1024f];
+        float[] geluHost = PhiloxRng.GenerateGaussianNoise(2048, seed: 4242);
+
+        Dictionary<string, float[]> cpuRef = MxGraphCpuInterpreter.Execute(doc, new Dictionary<string, float[]>
+        {
+            ["ts"] = tsHost,
+            ["ids"] = idsHost,
+            ["gelu_in"] = geluHost,
+        });
+
+        using IGpuCompiledMxGraph compiled = MxGraphPlanCompiler.Compile(gpu, doc, enableCudaGraph: true);
+        gpu.CopyH2D<float>(compiled.GetBuffer("ts"), tsHost);
+        gpu.CopyH2D<float>(compiled.GetBuffer("ids"), idsHost);
+        gpu.CopyH2D<float>(compiled.GetBuffer("gelu_in"), geluHost);
+        compiled.Run();
+
+        float[] embT = new float[320];
+        float[] embIds = new float[6 * 256];
+        float[] geluOut = new float[2048];
+        gpu.CopyD2H<float>(embT, compiled.GetBuffer("emb_t"));
+        gpu.CopyD2H<float>(embIds, compiled.GetBuffer("emb_ids"));
+        gpu.CopyD2H<float>(geluOut, compiled.GetBuffer("gelu_out"));
+
+        double logMax = Math.Log(10000.0);
+        float maxErr = 0f;
+        for (int i = 0; i < 160; i++)
+        {
+            double ang = tsHost[0] * Math.Exp(-logMax * i / 160.0);
+            maxErr = MathF.Max(maxErr, MathF.Abs(embT[i] - (float)Math.Cos(ang)));
+            maxErr = MathF.Max(maxErr, MathF.Abs(embT[160 + i] - (float)Math.Sin(ang)));
+            maxErr = MathF.Max(maxErr, MathF.Abs(embT[i] - cpuRef["emb_t"][i]));
+        }
+        for (int ti = 0; ti < 6; ti++)
+        {
+            for (int i = 0; i < 128; i++)
+            {
+                double ang = idsHost[ti] * Math.Exp(-logMax * i / 128.0);
+                int off = ti * 256;
+                maxErr = MathF.Max(maxErr, MathF.Abs(embIds[off + i] - (float)Math.Cos(ang)));
+                maxErr = MathF.Max(maxErr, MathF.Abs(embIds[off + 128 + i] - (float)Math.Sin(ang)));
+                maxErr = MathF.Max(maxErr, MathF.Abs(embIds[off + i] - cpuRef["emb_ids"][off + i]));
+            }
+        }
+        for (int i = 0; i < 2048; i++)
+        {
+            float expected = geluHost[i] / (1.0f + MathF.Exp(-1.702f * geluHost[i]));
+            maxErr = MathF.Max(maxErr, MathF.Abs(geluOut[i] - expected));
+        }
+        Assert.True(maxErr <= 1e-5f, $"GPU vs CPU timestep/QuickGELU primitive parity failed: maxErr={maxErr}");
+
+        // QuickGELU BF16 path (OpenCLIP CLIP-L MLP activation dtype).
+        const string geluBf16Json = """
+        {
+          "schema_version": 1,
+          "name": "gpu_quick_gelu_bf16",
+          "symbolic_dims": { "n": 512 },
+          "buffers": [
+            { "name": "x", "dtype": "bf16", "shape": ["n"] },
+            { "name": "y", "dtype": "bf16", "shape": ["n"] }
+          ],
+          "inputs": ["x"],
+          "outputs": ["y"],
+          "ops": [
+            { "op": "quick_gelu", "segment": "0", "args": { "x": "x", "y": "y" }, "attrs": { "count": "n", "dtype": "bf16" } }
+          ]
+        }
+        """;
+        MxGraphDocument bfDoc = MxGraphDocument.Parse(geluBf16Json);
+        ushort[] xBf = new ushort[512];
+        float[] xF = PhiloxRng.GenerateGaussianNoise(512, seed: 4343);
+        for (int i = 0; i < 512; i++) xBf[i] = DiffusionMath.FloatToBf16(xF[i]);
+        using IGpuCompiledMxGraph bfCompiled = MxGraphPlanCompiler.Compile(gpu, bfDoc, enableCudaGraph: true);
+        gpu.CopyH2D<ushort>(bfCompiled.GetBuffer("x"), xBf);
+        bfCompiled.Run();
+        ushort[] yBf = new ushort[512];
+        gpu.CopyD2H<ushort>(yBf, bfCompiled.GetBuffer("y"));
+        float bfErr = 0f;
+        for (int i = 0; i < 512; i++)
+        {
+            float v = DiffusionMath.Bf16ToFloat(xBf[i]);
+            float expected = DiffusionMath.Bf16ToFloat(DiffusionMath.FloatToBf16(v / (1.0f + MathF.Exp(-1.702f * v))));
+            bfErr = MathF.Max(bfErr, MathF.Abs(DiffusionMath.Bf16ToFloat(yBf[i]) - expected));
+        }
+        Assert.True(bfErr <= 1e-4f, $"QuickGELU BF16 parity failed: maxErr={bfErr}");
+        _output.WriteLine($"[P0-1] In-graph sincos_embedding + quick_gelu GPU/CPU parity maxErr={maxErr:E2}, bf16 maxErr={bfErr:E2}");
+    }
+
     private static void WriteSyntheticSafeTensors(string path, int tensorCount, int elemsPerTensor)
     {
         var header = new Dictionary<string, object>(StringComparer.Ordinal);

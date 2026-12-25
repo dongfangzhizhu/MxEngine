@@ -1,4 +1,4 @@
-using System.Text.Json.Nodes;
+﻿using System.Text.Json.Nodes;
 using MxEngine.Nodes.Sdk;
 using MxEngine.Platform;
 
@@ -611,7 +611,7 @@ internal sealed class HostGpuRpcDispatcher : IDisposable
             case "add_bias": pb.AddAddBias(Buf(o, "x"), Buf(o, "b"), Buf(o, "y"), o["rows"]!.GetValue<int>(), o["cols"]!.GetValue<int>(), seg, o["dt"] is not null ? (GpuDType)o["dt"]!.GetValue<int>() : GpuDType.Bf16); break;
             case "residual": pb.AddResidual(Buf(o, "a"), Buf(o, "b"), Buf(o, "y"), o["n"]!.GetValue<long>(), seg, (GpuDType)o["dt"]!.GetValue<int>()); break;
             case "residual_gate": pb.AddResidualGate(Buf(o, "x"), Buf(o, "r"), Buf(o, "g"), Buf(o, "y"), o["rows"]!.GetValue<int>(), o["dim"]!.GetValue<int>(), seg); break;
-            case "concat_seq": pb.AddConcatSeq(Buf(o, "a"), Buf(o, "b"), Buf(o, "y"), o["na"]!.GetValue<long>(), o["nb"]!.GetValue<long>(), seg); break;
+            case "concat_seq": pb.AddConcatSeq(Buf(o, "a"), Buf(o, "b"), Buf(o, "y"), o["na"]!.GetValue<long>(), o["nb"]!.GetValue<long>(), seg, o["dt"] is not null ? (GpuDType)o["dt"]!.GetValue<int>() : GpuDType.Bf16); break;
             case "copy_submatrix": pb.AddCopySubmatrix(Buf(o, "src"), Buf(o, "y"), o["rows"]!.GetValue<int>(), o["cols"]!.GetValue<int>(), o["stride"]!.GetValue<int>(), o["ro"]!.GetValue<int>(), o["co"]!.GetValue<int>(), seg); break;
             case "split_qkv": pb.AddSplitQkv(Buf(o, "qkv"), Buf(o, "q"), Buf(o, "k"), Buf(o, "v"), o["rows"]!.GetValue<int>(), o["dim"]!.GetValue<int>(), seg); break;
             case "embed_bf16": pb.AddEmbedBf16(OptBuf(o, "ids"), Buf(o, "tbl"), Buf(o, "y"), o["seq"]!.GetValue<int>(), o["dim"]!.GetValue<int>(), o["vocab"]!.GetValue<int>(), o["base"]!.GetValue<int>(), seg); break;

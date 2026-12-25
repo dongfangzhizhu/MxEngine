@@ -1,4 +1,4 @@
-using System.Reflection;
+﻿using System.Reflection;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -68,6 +68,21 @@ public sealed class MxPipelineSpec
     /// <summary>Time embedding MLP hidden dimension (for host-computed DDIM time embedding).</summary>
     [JsonPropertyName("time_emb_dim")]
     public int TimeEmbDim { get; init; } = 1280;
+
+    /// <summary>
+    /// Time embedding execution mode: <c>"host"</c> (legacy host MLP, default) or <c>"graph"</c>
+    /// (sinusoidal embedding + time/ADM MLPs executed inside the compiled GPU CUDA Graph, zero host tensor math).
+    /// </summary>
+    [JsonPropertyName("time_embed_mode")]
+    public string TimeEmbedMode { get; init; } = "host";
+
+    /// <summary>Conditioning metadata key holding host pooled text embeddings for in-graph ADM conditioning.</summary>
+    [JsonPropertyName("pooled_embeds_key")]
+    public string PooledEmbedsKey { get; init; } = "pooled_embeds";
+
+    /// <summary>Optional conditioning metadata key holding per-call time-id vectors for in-graph ADM conditioning.</summary>
+    [JsonPropertyName("time_ids_key")]
+    public string TimeIdsKey { get; init; } = "time_ids";
 
     /// <summary>Default flow shift multiplier.</summary>
     [JsonPropertyName("default_shift")]
@@ -181,6 +196,18 @@ public sealed class MxPipelineBuffers
     /// <summary>Optional int32 dynamic valid sequence length buffer name for masked attention.</summary>
     [JsonPropertyName("valid_seq_len")]
     public string? ValidSeqLen { get; init; }
+
+    /// <summary>Optional f32 scalar timestep input buffer name for <c>time_embed_mode="graph"</c>.</summary>
+    [JsonPropertyName("time_step")]
+    public string? TimeStep { get; init; }
+
+    /// <summary>Optional f32 ADM time-ids input buffer name for <c>time_embed_mode="graph"</c>.</summary>
+    [JsonPropertyName("time_ids")]
+    public string? TimeIds { get; init; }
+
+    /// <summary>Optional f32 pooled text embedding input buffer name for <c>time_embed_mode="graph"</c>.</summary>
+    [JsonPropertyName("pooled_embeds")]
+    public string? PooledEmbeds { get; init; }
 }
 
 /// <summary>
@@ -234,7 +261,6 @@ public sealed class MxDeclarativeDiffusionHandle : ISampleableModelHandle, ILora
     private readonly Func<string, string?>? _keyMapper;
     private readonly Func<IGpuWeightPatch, string, string?>? _loraKeyResolver;
     private readonly Action<Dictionary<string, int>, int, int, int, IGpuWeightStore?, IGpuWeightPatch?>? _extraDimsPopulator;
-    private readonly Func<int, ConditioningPayload?, int, int, IReadOnlyDictionary<string, float[]>, float[]>? _extraTimeEmbContributor;
     private readonly bool _ownsWeights;
     private readonly byte[]? _encryptionKey32;
     private IGpuWeightStore? _rawWeights;
@@ -263,6 +289,8 @@ public sealed class MxDeclarativeDiffusionHandle : ISampleableModelHandle, ILora
     /// <summary>Gets whether the last <see cref="Sample"/> call executed Multi-GPU CFG Parallel via <see cref="IGpuCommGroup"/>.</summary>
     public bool LastSampleUsedMultiGpuCfg { get; private set; }
 
+    private bool IsGraphTimeEmbedding => string.Equals(_pipeline.TimeEmbedMode?.Trim(), "graph", StringComparison.OrdinalIgnoreCase);
+
     /// <summary>Creates a declarative diffusion handle backed by <paramref name="graphDoc"/>, <paramref name="pipeline"/>, and <paramref name="mapping"/>.</summary>
     public MxDeclarativeDiffusionHandle(
         IGpuComputeService gpu,
@@ -273,8 +301,7 @@ public sealed class MxDeclarativeDiffusionHandle : ISampleableModelHandle, ILora
         Func<string, string?>? keyMapper = null,
         Func<IGpuWeightPatch, string, string?>? loraKeyResolver = null,
         Action<Dictionary<string, int>, int, int, int, IGpuWeightStore?, IGpuWeightPatch?>? extraDimsPopulator = null,
-        byte[]? encryptionKey32 = null,
-        Func<int, ConditioningPayload?, int, int, IReadOnlyDictionary<string, float[]>, float[]>? extraTimeEmbContributor = null)
+        byte[]? encryptionKey32 = null)
     {
         _gpu = gpu ?? throw new ArgumentNullException(nameof(gpu));
         _filePath = filePath ?? throw new ArgumentNullException(nameof(filePath));
@@ -284,7 +311,6 @@ public sealed class MxDeclarativeDiffusionHandle : ISampleableModelHandle, ILora
         _keyMapper = keyMapper;
         _loraKeyResolver = loraKeyResolver;
         _extraDimsPopulator = extraDimsPopulator;
-        _extraTimeEmbContributor = extraTimeEmbContributor;
         _encryptionKey32 = encryptionKey32;
         _ownsWeights = true;
         _convertedWeights = new Dictionary<string, IGpuBuffer>(StringComparer.Ordinal);
@@ -301,7 +327,6 @@ public sealed class MxDeclarativeDiffusionHandle : ISampleableModelHandle, ILora
         Func<IGpuWeightPatch, string, string?>? loraKeyResolver,
         Action<Dictionary<string, int>, int, int, int, IGpuWeightStore?, IGpuWeightPatch?>? extraDimsPopulator,
         byte[]? encryptionKey32,
-        Func<int, ConditioningPayload?, int, int, IReadOnlyDictionary<string, float[]>, float[]>? extraTimeEmbContributor,
         IGpuWeightStore sharedRaw,
         Dictionary<string, IGpuBuffer> sharedConverted,
         Dictionary<string, float[]> sharedHostF32,
@@ -317,7 +342,6 @@ public sealed class MxDeclarativeDiffusionHandle : ISampleableModelHandle, ILora
         _keyMapper = keyMapper;
         _loraKeyResolver = loraKeyResolver;
         _extraDimsPopulator = extraDimsPopulator;
-        _extraTimeEmbContributor = extraTimeEmbContributor;
         _encryptionKey32 = encryptionKey32;
         _ownsWeights = false;
         _rawWeights = sharedRaw;
@@ -358,7 +382,7 @@ public sealed class MxDeclarativeDiffusionHandle : ISampleableModelHandle, ILora
             EnsureWeights();
             IGpuWeightPatch patch = _gpu.LoadLoraPatch(loraPath, strength);
             return new MxDeclarativeDiffusionHandle(
-                _gpu, _filePath, _graphDoc, _pipeline, _mapping, _keyMapper, _loraKeyResolver, _extraDimsPopulator, _encryptionKey32, _extraTimeEmbContributor,
+                _gpu, _filePath, _graphDoc, _pipeline, _mapping, _keyMapper, _loraKeyResolver, _extraDimsPopulator, _encryptionKey32,
                 _rawWeights!, _convertedWeights, _hostF32, patch, loraPath, strength);
         });
     }
@@ -472,9 +496,17 @@ public sealed class MxDeclarativeDiffusionHandle : ISampleableModelHandle, ILora
         }
         else
         {
-            float[] tEmb = ComputeDdimTimeEmbeddingSilu((int)MathF.Round(sigmaOrT));
             float[] outEps = new float[latentNchw.Length];
-            entry.RunDdimStep(_gpu, latentNchw, tEmb, conditioning.HiddenStatesBf16, outEps);
+            if (IsGraphTimeEmbedding)
+            {
+                entry.SetGraphTimeInputs(_gpu, (int)MathF.Round(sigmaOrT), conditioning, _pipeline.PooledEmbedsKey, _pipeline.TimeIdsKey);
+                entry.RunDdimStepFromGraphTime(_gpu, latentNchw, conditioning.HiddenStatesBf16, outEps);
+            }
+            else
+            {
+                float[] tEmb = ComputeDdimTimeEmbeddingSilu((int)MathF.Round(sigmaOrT));
+                entry.RunDdimStep(_gpu, latentNchw, tEmb, conditioning.HiddenStatesBf16, outEps);
+            }
             return outEps;
         }
     }
@@ -521,6 +553,12 @@ public sealed class MxDeclarativeDiffusionHandle : ISampleableModelHandle, ILora
         string sch = string.IsNullOrWhiteSpace(options.Scheduler) ? allowedSchedulers[0] : options.Scheduler;
         if (!allowedSchedulers.Any(s => s.Equals(sch, StringComparison.OrdinalIgnoreCase)))
             throw new NotSupportedException($"Model '{_pipeline.ArchitectureId}' supports schedulers [{string.Join(", ", allowedSchedulers)}] (got '{sch}').");
+
+        if (_pipeline.ScheduleKind == "flow_match" && IsGraphTimeEmbedding)
+        {
+            throw new NotSupportedException(
+                $"Pipeline '{_pipeline.ArchitectureId}' declares time_embed_mode='graph', which is supported only for discrete DDIM/Euler pipelines.");
+        }
 
         return _pipeline.ScheduleKind == "flow_match"
             ? SampleFlowMatch(wrappedModel, positive, negative, initialLatent, seed, steps, cfgScale, options, cancellationToken)
@@ -700,6 +738,7 @@ public sealed class MxDeclarativeDiffusionHandle : ISampleableModelHandle, ILora
         (ushort[] posCtx, ushort[] negCtx, int ctxLen) = AlignConditioningPair(positive, useCfg ? negative : null, _pipeline.ContextDim);
 
         CompiledEntry pipe = GetOrCompile(latH, latW, ctxLen);
+        bool graphTime = IsGraphTimeEmbedding;
 
         double[] alphasCumprod = BuildScaledLinearAlphasCumprod(_pipeline.BetaStart, _pipeline.BetaEnd);
         int[] timesteps = BuildUniformTimesteps(steps, options.Denoise);
@@ -773,7 +812,7 @@ public sealed class MxDeclarativeDiffusionHandle : ISampleableModelHandle, ILora
                 ct.ThrowIfCancellationRequested();
                 int t = timesteps[s];
                 int tPrev = (s + 1 < timesteps.Length) ? timesteps[s + 1] : -1;
-                float[] timeEmbSilu = ComputeDdimTimeEmbeddingSilu(t, positive, latH * _pipeline.SpatialDownsample, latW * _pipeline.SpatialDownsample);
+                float[]? timeEmbSilu = graphTime ? null : ComputeDdimTimeEmbeddingSilu(t);
 
                 IGpuBuffer dEpsStep;
                 if (useDualGpuCfg && _peerComm is not null && dGpu0Uncond is not null && dPeerOut is not null && dEpsBlend is not null)
@@ -782,7 +821,8 @@ public sealed class MxDeclarativeDiffusionHandle : ISampleableModelHandle, ILora
                     {
                         _gpu.CopyD2D(pipe.DLatIn, dX, latBytes);
                         _gpu.CopyD2D(pipe.DContext, dPosCtx, ctxBytes);
-                        _gpu.CopyH2D<float>(pipe.DTimeEmb, timeEmbSilu);
+                        if (graphTime) pipe.SetGraphTimeInputs(_gpu, t, positive, _pipeline.PooledEmbedsKey, _pipeline.TimeIdsKey);
+                        else _gpu.CopyH2D<float>(pipe.DTimeEmb!, timeEmbSilu!);
 
                         // Peer GPU receives current latent via P2P copy, reusing pooled GPU0 (_evGatherDone) and GPU1 (_evNegDone) events
                         _gpu.RecordEvent(_evGatherDone!);
@@ -790,7 +830,8 @@ public sealed class MxDeclarativeDiffusionHandle : ISampleableModelHandle, ILora
                         _peerComm.CopyPeerAsync(1, peerPipe.DLatIn, 0, pipe.DLatIn, latBytes);
                         _peerComm.RecordEvent(1, _evNegDone!);
                         _peerGpu.WaitEvent(_evNegDone!);
-                        _peerGpu.CopyH2D<float>(peerPipe.DTimeEmb, timeEmbSilu);
+                        if (graphTime) peerPipe.SetGraphTimeInputs(_peerGpu, t, negative!, _pipeline.PooledEmbedsKey, _pipeline.TimeIdsKey);
+                        else _peerGpu.CopyH2D<float>(peerPipe.DTimeEmb!, timeEmbSilu!);
 
                         Task posTask = Task.Run(() => pipe.RunOnDevice(), ct);
                         Task negTask = Task.Run(() => peerPipe.RunOnDevice(), ct);
@@ -810,12 +851,15 @@ public sealed class MxDeclarativeDiffusionHandle : ISampleableModelHandle, ILora
                         // Single-GPU simulated multi-GPU comm path
                         _gpu.CopyD2D(pipe.DLatIn, dX, latBytes);
                         _gpu.CopyD2D(pipe.DContext, dPosCtx, ctxBytes);
-                        _gpu.CopyH2D<float>(pipe.DTimeEmb, timeEmbSilu);
+                        if (graphTime) pipe.SetGraphTimeInputs(_gpu, t, positive, _pipeline.PooledEmbedsKey, _pipeline.TimeIdsKey);
+                        else _gpu.CopyH2D<float>(pipe.DTimeEmb!, timeEmbSilu!);
                         pipe.RunOnDevice();
                         _gpu.CopyD2D(dEpsCond!, pipe.DLatOut, latBytes);
 
                         _gpu.CopyD2D(pipe.DLatIn, dX, latBytes);
                         _gpu.CopyD2D(pipe.DContext, dNegCtx!, ctxBytes);
+                        if (graphTime) pipe.SetGraphTimeInputs(_gpu, t, negative!, _pipeline.PooledEmbedsKey, _pipeline.TimeIdsKey);
+                        else _gpu.CopyH2D<float>(pipe.DTimeEmb!, timeEmbSilu!);
                         pipe.RunOnDevice();
                         _gpu.RecordEvent(_evNegDone!);
                         _peerComm.WaitEvent(0, _evNegDone!);
@@ -831,12 +875,15 @@ public sealed class MxDeclarativeDiffusionHandle : ISampleableModelHandle, ILora
                 {
                     _gpu.CopyD2D(pipe.DLatIn, dX, latBytes);
                     _gpu.CopyD2D(pipe.DContext, dPosCtx, ctxBytes);
-                    _gpu.CopyH2D<float>(pipe.DTimeEmb, timeEmbSilu);
+                    if (graphTime) pipe.SetGraphTimeInputs(_gpu, t, positive, _pipeline.PooledEmbedsKey, _pipeline.TimeIdsKey);
+                    else _gpu.CopyH2D<float>(pipe.DTimeEmb!, timeEmbSilu!);
                     pipe.RunOnDevice();
                     _gpu.CopyD2D(dEpsCond, pipe.DLatOut, latBytes);
 
                     _gpu.CopyD2D(pipe.DLatIn, dX, latBytes);
                     _gpu.CopyD2D(pipe.DContext, dNegCtx, ctxBytes);
+                    if (graphTime) pipe.SetGraphTimeInputs(_gpu, t, negative!, _pipeline.PooledEmbedsKey, _pipeline.TimeIdsKey);
+                    else _gpu.CopyH2D<float>(pipe.DTimeEmb!, timeEmbSilu!);
                     pipe.RunOnDevice();
 
                     // CFG on GPU: eps = (1 - cfg) * epsUncond + cfg * epsCond
@@ -846,7 +893,8 @@ public sealed class MxDeclarativeDiffusionHandle : ISampleableModelHandle, ILora
                 else
                 {
                     _gpu.CopyD2D(pipe.DLatIn, dX, latBytes);
-                    _gpu.CopyH2D<float>(pipe.DTimeEmb, timeEmbSilu);
+                    if (graphTime) pipe.SetGraphTimeInputs(_gpu, t, positive, _pipeline.PooledEmbedsKey, _pipeline.TimeIdsKey);
+                    else _gpu.CopyH2D<float>(pipe.DTimeEmb!, timeEmbSilu!);
                     pipe.RunOnDevice();
                     dEpsStep = pipe.DLatOut;
                 }
@@ -963,7 +1011,7 @@ public sealed class MxDeclarativeDiffusionHandle : ISampleableModelHandle, ILora
         {
             _peerNegHandle?.Dispose();
             var peerBase = new MxDeclarativeDiffusionHandle(
-                _peerGpu, _filePath, _graphDoc, _pipeline, _mapping, _keyMapper, _loraKeyResolver, _extraDimsPopulator, _encryptionKey32, _extraTimeEmbContributor);
+                _peerGpu, _filePath, _graphDoc, _pipeline, _mapping, _keyMapper, _loraKeyResolver, _extraDimsPopulator, _encryptionKey32);
             _peerNegHandle = _loraPath is not null
                 ? (MxDeclarativeDiffusionHandle)peerBase.ApplyLora(_loraPath, _loraStrength)
                 : peerBase;
@@ -1045,14 +1093,57 @@ public sealed class MxDeclarativeDiffusionHandle : ISampleableModelHandle, ILora
             ? compiled.GetBuffer(_pipeline.Buffers.ValidSeqLen!)
             : null;
         if (dValidSeqLen is not null) _gpu.CopyH2D<int>(dValidSeqLen, [totalLen]);
+
+        bool graphTime = IsGraphTimeEmbedding;
+        IGpuBuffer? dTimeEmb = graphTime ? null : compiled.GetBuffer(_pipeline.Buffers.TimeEmb);
+        IGpuBuffer? dTimeStep = null, dTimeIds = null, dPooledEmbeds = null;
+        if (graphTime)
+        {
+            dTimeStep = RequireExternalBuffer(compiled, _pipeline.Buffers.TimeStep, "buffers.time_step");
+            dTimeIds = RequireExternalBuffer(compiled, _pipeline.Buffers.TimeIds, "buffers.time_ids");
+            dPooledEmbeds = RequireExternalBuffer(compiled, _pipeline.Buffers.PooledEmbeds, "buffers.pooled_embeds");
+            // Default SDXL added-time-ids: [original_height, original_width, crop_top, crop_left, target_height, target_width].
+            int imgH = latH * Math.Max(1, _pipeline.SpatialDownsample);
+            int imgW = latW * Math.Max(1, _pipeline.SpatialDownsample);
+            int idsElems = checked((int)(dTimeIds.SizeBytes / sizeof(float)));
+            float[] tids = new float[idsElems];
+            if (idsElems >= 6)
+            {
+                tids[0] = imgH; tids[1] = imgW;
+                tids[2] = 0f; tids[3] = 0f;
+                tids[4] = imgH; tids[5] = imgW;
+            }
+            _gpu.CopyH2D<float>(dTimeIds, tids);
+        }
+
         return new CompiledEntry(
             compiled,
             compiled.GetBuffer(_pipeline.Buffers.LatentIn),
             compiled.GetBuffer(_pipeline.Buffers.LatentOut),
             compiled.GetBuffer(_pipeline.Buffers.Context),
-            compiled.GetBuffer(_pipeline.Buffers.TimeEmb),
+            dTimeEmb,
             dHint,
-            dValidSeqLen);
+            dValidSeqLen,
+            dTimeStep,
+            dTimeIds,
+            dPooledEmbeds);
+    }
+
+    private static IGpuBuffer RequireExternalBuffer(IGpuCompiledMxGraph compiled, string? bufferName, string configPath)
+    {
+        if (string.IsNullOrWhiteSpace(bufferName))
+        {
+            throw new InvalidDataException($"Pipeline declares time_embed_mode='graph' but {configPath} is not configured.");
+        }
+        try
+        {
+            return compiled.GetBuffer(bufferName!);
+        }
+        catch (Exception ex) when (ex is KeyNotFoundException or InvalidOperationException)
+        {
+            throw new InvalidDataException(
+                $"Pipeline declares time_embed_mode='graph' but graph buffer '{bufferName}' ({configPath}) is not an external input buffer.", ex);
+        }
     }
 
     /// <summary>Builds a 3D NeoX mRoPE table <c>[sin(0..half-1), cos(0..half-1)]</c> for <c>[img(hTok*wTok), txt(txtLen)]</c> tokens.</summary>
@@ -1093,7 +1184,7 @@ public sealed class MxDeclarativeDiffusionHandle : ISampleableModelHandle, ILora
         return table;
     }
 
-    private float[] ComputeDdimTimeEmbeddingSilu(int timestep, ConditioningPayload? cond = null, int imgH = 1024, int imgW = 1024)
+    private float[] ComputeDdimTimeEmbeddingSilu(int timestep)
     {
         int half = _pipeline.TimeDim / 2;
         float[] sinEmb = new float[_pipeline.TimeDim];
@@ -1121,13 +1212,6 @@ public sealed class MxDeclarativeDiffusionHandle : ISampleableModelHandle, ILora
             int row = o * _pipeline.TimeEmbDim;
             for (int k = 0; k < _pipeline.TimeEmbDim; k++) acc += w2[row + k] * h1[k];
             h2[o] = acc;
-        }
-        // Optional plugin-supplied additive conditioning hook (Audit P0-1: zero model-specific ADM logic in core SDK!)
-        if (_extraTimeEmbContributor is not null)
-        {
-            float[] extra = _extraTimeEmbContributor(timestep, cond, imgH, imgW, _hostF32);
-            int n = Math.Min(h2.Length, extra.Length);
-            for (int o = 0; o < n; o++) h2[o] += extra[o];
         }
         for (int o = 0; o < _pipeline.TimeEmbDim; o++)
         {
@@ -1288,16 +1372,66 @@ public sealed class MxDeclarativeDiffusionHandle : ISampleableModelHandle, ILora
     }
 
     private sealed class CompiledEntry(
-        IGpuCompiledMxGraph graph, IGpuBuffer dLatIn, IGpuBuffer dLatOut, IGpuBuffer dContext, IGpuBuffer dTimeEmb, IGpuBuffer? dControlHint, IGpuBuffer? dValidSeqLen) : IDisposable
+        IGpuCompiledMxGraph graph, IGpuBuffer dLatIn, IGpuBuffer dLatOut, IGpuBuffer dContext, IGpuBuffer? dTimeEmb,
+        IGpuBuffer? dControlHint, IGpuBuffer? dValidSeqLen, IGpuBuffer? dTimeStep = null, IGpuBuffer? dTimeIds = null,
+        IGpuBuffer? dPooledEmbeds = null) : IDisposable
     {
         private bool _hintZeroed = true;
         public IGpuBuffer DLatIn => dLatIn;
         public IGpuBuffer DLatOut => dLatOut;
         public IGpuBuffer DContext => dContext;
-        public IGpuBuffer DTimeEmb => dTimeEmb;
+        public IGpuBuffer? DTimeEmb => dTimeEmb;
         public IGpuBuffer? DControlHint => dControlHint;
 
         public void RunOnDevice() => graph.Run();
+
+        /// <summary>
+        /// Uploads the scalar timestep and pooled text embedding for <c>time_embed_mode="graph"</c> pipelines.
+        /// The sinusoidal embedding, time/ADM MLPs and final SiLU all execute inside the compiled CUDA Graph.
+        /// </summary>
+        public void SetGraphTimeInputs(IGpuComputeService gpu, int timestep, ConditioningPayload? cond, string pooledKey, string? timeIdsKey = "time_ids")
+        {
+            if (dTimeStep is null)
+            {
+                throw new InvalidOperationException("Graph time embedding buffers are not bound on this compiled entry.");
+            }
+            ReadOnlySpan<float> step = [timestep];
+            gpu.CopyH2D<float>(dTimeStep, step);
+            if (dTimeIds is not null && !string.IsNullOrWhiteSpace(timeIdsKey) &&
+                cond?.Metadata is not null && cond.Metadata.TryGetValue(timeIdsKey!, out object? rawIds) && rawIds is float[] timeIds)
+            {
+                int expectedIds = checked((int)(dTimeIds.SizeBytes / sizeof(float)));
+                if (timeIds.Length != expectedIds)
+                {
+                    throw new InvalidOperationException(
+                        $"Conditioning metadata '{timeIdsKey}' has {timeIds.Length} elements but graph time_ids buffer expects {expectedIds}.");
+                }
+                gpu.CopyH2D<float>(dTimeIds, timeIds);
+            }
+            if (dPooledEmbeds is not null)
+            {
+                int expected = checked((int)(dPooledEmbeds.SizeBytes / sizeof(float)));
+                if (cond?.Metadata is null || !cond.Metadata.TryGetValue(pooledKey, out object? raw) || raw is not float[] pooled)
+                {
+                    throw new InvalidOperationException(
+                        $"In-graph ADM time embedding requires float[] conditioning metadata '{pooledKey}' (C-18: no silent zero fallback).");
+                }
+                if (pooled.Length != expected)
+                {
+                    throw new InvalidOperationException(
+                        $"Conditioning metadata '{pooledKey}' has {pooled.Length} elements but graph pooled buffer expects {expected}.");
+                }
+                gpu.CopyH2D<float>(dPooledEmbeds, pooled);
+            }
+        }
+
+        public void RunDdimStepFromGraphTime(IGpuComputeService gpu, ReadOnlySpan<float> latIn, ReadOnlySpan<ushort> ctx, Span<float> epsOut)
+        {
+            gpu.CopyH2D(dLatIn, latIn);
+            gpu.CopyH2D(dContext, ctx);
+            graph.Run();
+            gpu.CopyD2H(epsOut, dLatOut);
+        }
 
         public void SetContext(IGpuComputeService gpu, ReadOnlySpan<ushort> cap, int validTotalSeq = 0)
         {
@@ -1316,12 +1450,14 @@ public sealed class MxDeclarativeDiffusionHandle : ISampleableModelHandle, ILora
 
         public void RunFlowStep(IGpuComputeService gpu, ReadOnlySpan<ushort> tSin)
         {
+            if (dTimeEmb is null) throw new InvalidOperationException("Host time embedding buffer is not bound on this compiled entry.");
             gpu.CopyH2D(dTimeEmb, tSin);
             graph.Run();
         }
 
         public void RunDdimOnDevice(IGpuComputeService gpu, ReadOnlySpan<float> latIn, ReadOnlySpan<float> timeEmb, ReadOnlySpan<ushort> ctx)
         {
+            if (dTimeEmb is null) throw new InvalidOperationException("Host time embedding buffer is not bound on this compiled entry.");
             gpu.CopyH2D(dLatIn, latIn);
             gpu.CopyH2D(dTimeEmb, timeEmb);
             gpu.CopyH2D(dContext, ctx);
