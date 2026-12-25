@@ -12,6 +12,7 @@
   "context_dim": 768,
   "time_dim": 320,
   "time_emb_dim": 1280,
+  "time_embed_mode": "graph",
   "beta_start": 0.00085,
   "beta_end": 0.012,
   "estimated_vram_mb": 3600,
@@ -23,6 +24,7 @@
     "latent_in": "lat_in",
     "latent_out": "lat_out",
     "context": "context",
-    "time_emb": "time_emb"
+    "time_emb": "time_emb",
+    "time_step": "time_step"
   }
 }

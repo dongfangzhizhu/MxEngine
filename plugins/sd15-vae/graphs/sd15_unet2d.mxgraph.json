@@ -8,6 +8,7 @@
     "h3": 8,  "w3": 8,  "hw3": 64,
     "ctx_len": 77,
     "ctx_dim": 768,
+    "time_dim": 320,
     "time_emb_dim": 1280,
     "num_heads": 8,
     "lora_max_rank": 1,
@@ -19,6 +20,9 @@
   "buffers": [
     { "name": "lat_in",     "dtype": "f32",  "shape": ["4", "hw0"] },
     { "name": "lat_out",    "dtype": "f32",  "shape": ["4", "hw0"] },
+    { "name": "time_step",  "dtype": "f32",  "shape": ["1"] },
+    { "name": "t_sin",      "dtype": "f32",  "shape": ["time_dim"] },
+    { "name": "t_h1",       "dtype": "f32",  "shape": ["time_emb_dim"] },
     { "name": "time_emb",   "dtype": "f32",  "shape": ["time_emb_dim"] },
     { "name": "time_proj",  "dtype": "f32",  "shape": ["time_emb_dim"] },
     { "name": "context",    "dtype": "bf16", "shape": ["ctx_len", "ctx_dim"] },
@@ -53,7 +57,7 @@
     { "name": "skip10",     "dtype": "f32",  "shape": ["1280", "hw3"] },
     { "name": "skip11",     "dtype": "f32",  "shape": ["1280", "hw3"] }
   ],
-  "inputs": ["lat_in", "time_emb", "context"],
+  "inputs": ["lat_in", "time_step", "context"],
   "outputs": ["lat_out"],
   "subgraphs": {
     "resblock": {
@@ -137,6 +141,13 @@
     }
   },
   "ops": [
+    { "op": "sincos_embedding", "segment": "0", "args": { "x": "time_step", "y": "t_sin" }, "attrs": { "count": 1, "dim": "time_dim", "dtype": "f32", "flip_sin_to_cos": true } },
+    { "op": "gemm", "segment": "0", "args": { "a": "t_sin", "b": "w:time_embedding.linear_1.weight", "c": "t_h1" }, "attrs": { "m": 1, "n": "time_emb_dim", "k": "time_dim", "dt_a": "f32", "dt_b": "f32", "dt_c": "f32", "trans_a": false, "trans_b": true, "alpha": 1.0, "beta": 0.0 } },
+    { "op": "residual", "segment": "0", "args": { "a": "t_h1", "b": "w:time_embedding.linear_1.bias", "y": "t_h1" }, "attrs": { "count": "time_emb_dim", "dtype": "f32" } },
+    { "op": "silu", "segment": "0", "args": { "x": "t_h1", "y": "t_h1" }, "attrs": { "count": "time_emb_dim", "dtype": "f32" } },
+    { "op": "gemm", "segment": "0", "args": { "a": "t_h1", "b": "w:time_embedding.linear_2.weight", "c": "time_emb" }, "attrs": { "m": 1, "n": "time_emb_dim", "k": "time_emb_dim", "dt_a": "f32", "dt_b": "f32", "dt_c": "f32", "trans_a": false, "trans_b": true, "alpha": 1.0, "beta": 0.0 } },
+    { "op": "residual", "segment": "0", "args": { "a": "time_emb", "b": "w:time_embedding.linear_2.bias", "y": "time_emb" }, "attrs": { "count": "time_emb_dim", "dtype": "f32" } },
+    { "op": "silu", "segment": "0", "args": { "x": "time_emb", "y": "time_emb" }, "attrs": { "count": "time_emb_dim", "dtype": "f32" } },
     { "op": "conv2d", "segment": "0", "args": { "x": "lat_in", "weight": "w:conv_in.weight", "bias": "w:conv_in.bias", "y": "cur" }, "attrs": { "c_in": 4, "c_out": 320, "h": "h0", "w": "w0", "k_size": 3, "pad": 1 } },
     { "op": "copy", "segment": "0", "args": { "src": "cur", "dst": "skip0" }, "attrs": { "count": "320 * hw0", "dtype": "f32" } },
 

@@ -31,4 +31,19 @@
     <ProjectReference Include="..\..\..\plugins\z-image-nunchaku\MxEngine.Plugins.ZImageNunchaku.csproj" />
     <ProjectReference Include="..\..\..\plugins\sd15-vae\MxEngine.Plugins.Sd15Vae.csproj" />
   </ItemGroup>
+  <ItemGroup>
+    <!-- Audit A-47 residual: unit tests drive NodeSchemaGenerator in-process through Roslyn's GeneratorDriver.
+         The generator is therefore referenced as a regular assembly (not as an analyzer), and the Roslyn
+         assemblies shipped with the pinned .NET SDK are copied next to the test binaries. No external NuGet
+         dependency is introduced (AGENTS.md C-04). -->
+    <ProjectReference Include="..\..\..\src\MxEngine.Nodes.Sdk.Generators\MxEngine.Nodes.Sdk.Generators.csproj" />
+    <Reference Include="Microsoft.CodeAnalysis">
+      <HintPath>$(MSBuildToolsPath)/Roslyn/bincore/Microsoft.CodeAnalysis.dll</HintPath>
+      <Private>true</Private>
+    </Reference>
+    <Reference Include="Microsoft.CodeAnalysis.CSharp">
+      <HintPath>$(MSBuildToolsPath)/Roslyn/bincore/Microsoft.CodeAnalysis.CSharp.dll</HintPath>
+      <Private>true</Private>
+    </Reference>
+  </ItemGroup>
 </Project>

@@ -2,6 +2,7 @@ using MxEngine.Interop;
 using MxEngine.Models.Abstractions;
 using MxEngine.Models.AceMusic;
 using MxEngine.Models.MossImage;
+using MxEngine.Nodes.Sdk;
 using MxEngine.Worker;
 using Xunit;
 
@@ -165,5 +166,30 @@ public sealed class ModelFamilyHostIntegrationTests
         Assert.Equal("synthetic load failure", aceState.FaultMessage);
 
         Assert.Throws<InvalidDataException>(() => ModelFamilyHostCatalog.CreateRuntimeState("missing-arch"));
+    }
+
+    [Fact]
+    public void RoutingHeuristics_DeriveFromFamilySchema_AndStayConsistent()
+    {
+        // Every MOSS sentinel declared by the A-38 family schema classifies as MOSS-Image even for partial headers
+        // (the loose routing heuristic is derived from the same schema list rather than duplicated literals).
+        foreach (string key in MossImageModelFamily.RequiredSentinelKeys)
+        {
+            Assert.Equal(ModelFamilyKind.MossImage, ModelFamilyDetector.DetectFromTensorNames([key]));
+        }
+
+        // ACE-Music combined-checkpoint detection requires every schema-required prefix plus the prompt/lyrics encoders.
+        var aceProbe = new CheckpointProbe("ace.safetensors", "ace.safetensors",
+        [
+            "model.diffusion_model.x", "text_encoders.lm.x", "vae.x",
+            "text_encoders.prompt_encoder.x", "text_encoders.lyrics_encoder.x",
+        ]);
+        Assert.True(AceMusicHostService.IsAceMusicCheckpoint(aceProbe));
+
+        var missingLyrics = new CheckpointProbe("ace.safetensors", "ace.safetensors",
+        [
+            "model.diffusion_model.x", "text_encoders.lm.x", "vae.x", "text_encoders.prompt_encoder.x",
+        ]);
+        Assert.False(AceMusicHostService.IsAceMusicCheckpoint(missingLyrics));
     }
 }

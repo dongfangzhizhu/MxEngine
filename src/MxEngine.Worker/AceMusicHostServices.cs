@@ -25,11 +25,19 @@ public sealed class AceMusicHostService : IMusicPlanLlmService, IMusicConditioni
     public static bool IsAceMusicCheckpoint(CheckpointProbe probe)
     {
         ArgumentNullException.ThrowIfNull(probe);
-        return probe.HasPrefix("model.diffusion_model.") &&
-               probe.HasPrefix("text_encoders.lm.") &&
-               probe.HasPrefix("text_encoders.prompt_encoder.") &&
-               probe.HasPrefix("text_encoders.lyrics_encoder.") &&
-               probe.HasPrefix("vae.");
+        // AGENTS.md A-38/A-40: structural prefixes come from the registry IModelFamily weight schema (single
+        // source of truth); ACE-Music combined checkpoints additionally embed the prompt and lyrics encoders.
+        IModelFamily family = ModelFamilyHostCatalog.Catalog.ResolveArchitecture(ModelFamilyHostCatalog.AceMusicArchitectureId);
+        foreach (string prefix in family.Weights.RequiredPrefixes)
+        {
+            if (!probe.HasPrefix(prefix))
+            {
+                return false;
+            }
+        }
+
+        return probe.HasPrefix("text_encoders.prompt_encoder.") &&
+               probe.HasPrefix("text_encoders.lyrics_encoder.");
     }
 
     /// <summary>Materializes the ACE-Music DiT handle.</summary>

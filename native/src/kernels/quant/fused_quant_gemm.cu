@@ -13,6 +13,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 
 namespace mx::kernels {
 namespace {
@@ -34,29 +35,60 @@ namespace {
 //     pipeline + compact-fragment decode structure.
 // ============================================================================
 
+// Audit A-11 residual: the SM >= 80 gate consumes the public ABI capability
+// query (mx_query_device_caps) instead of raw cudaDeviceGetAttribute, so the
+// fused quantized GEMM stack and external callers share one capability contract.
+// Outcome is cached per device: 0 = unknown, 1 = supported, 2 = unsupported.
+// Query failures (ABI mismatch, out-of-range device, CUDA error) are never
+// cached and are propagated fail-fast so an unverifiable device is never allowed.
 inline mx_status ensure_sm80_or_higher(const char* op_name) noexcept {
-    static std::atomic<int> s_cached_major[32] = {};
-    int dev = 0;
+    constexpr int kMaxCachedDevices = 32;
+    static std::atomic<int> s_cached_state[kMaxCachedDevices] = {};
+    int dev = -1;
     cudaError_t err = cudaGetDevice(&dev);
     if (err != cudaSuccess) {
         return mx::detail::map_cuda_error(err, op_name);
     }
-    int major = 0;
-    if (dev >= 0 && dev < 32) {
-        major = s_cached_major[dev].load(std::memory_order_relaxed);
-    }
-    if (major == 0) {
-        err = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
-        if (err != cudaSuccess) {
-            return mx::detail::map_cuda_error(err, op_name);
+    const bool cacheable = (dev >= 0 && dev < kMaxCachedDevices);
+    if (cacheable) {
+        const int state = s_cached_state[dev].load(std::memory_order_acquire);
+        if (state == 1) {
+            return MX_STATUS_OK;
         }
-        if (dev >= 0 && dev < 32) {
-            s_cached_major[dev].store(major, std::memory_order_relaxed);
+        if (state == 2) {
+            mx::detail::set_last_error("Fused Tensor Core quantized GEMM requires CUDA SM >= 80 (Ampere/Ada/Hopper); refusing silent zero fallback");
+            return MX_ERR_UNSUPPORTED;
         }
     }
-    if (major < 8) {
+    mx_device_caps caps{};
+    caps.struct_size = sizeof(mx_device_caps);
+    caps.abi_version = MX_ABI_VERSION;
+    const mx_status query_st = mx_query_device_caps(dev, &caps);
+    if (query_st != MX_STATUS_OK) {
+        // Propagate MX_ERR_ABI_MISMATCH / MX_ERR_INVALID_ARGUMENT (out-of-range device) /
+        // mapped CUDA errors with a descriptive last error; never silently allow < sm_80.
+        char msg[256];
+        const char* detail = mx_last_error();
+        std::snprintf(msg, sizeof(msg),
+            "%s: mx_query_device_caps(device=%d) failed (status=%d): %s",
+            (op_name != nullptr) ? op_name : "fused_quant_gemm",
+            dev, static_cast<int>(query_st),
+            (detail != nullptr && detail[0] != '\0') ? detail : "no detail");
+        mx::detail::set_last_error(msg);
+        return query_st;
+    }
+    // SM80 CuTe atom path requires BOTH the public TENSOR_CORE capability bit and sm_80+.
+    const bool has_tensor_core = (caps.capability_flags & MX_CAP_TENSOR_CORE) != 0u;
+    const bool sm80_or_higher = (caps.compute_major >= 8);
+    if (!has_tensor_core || !sm80_or_higher) {
+        if (cacheable) {
+            s_cached_state[dev].store(2, std::memory_order_release);
+        }
         mx::detail::set_last_error("Fused Tensor Core quantized GEMM requires CUDA SM >= 80 (Ampere/Ada/Hopper); refusing silent zero fallback");
         return MX_ERR_UNSUPPORTED;
+    }
+    if (cacheable) {
+        s_cached_state[dev].store(1, std::memory_order_release);
     }
     return MX_STATUS_OK;
 }

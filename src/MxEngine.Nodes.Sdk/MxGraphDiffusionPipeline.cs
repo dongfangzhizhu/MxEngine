@@ -1100,20 +1100,25 @@ public sealed class MxDeclarativeDiffusionHandle : ISampleableModelHandle, ILora
         if (graphTime)
         {
             dTimeStep = RequireExternalBuffer(compiled, _pipeline.Buffers.TimeStep, "buffers.time_step");
-            dTimeIds = RequireExternalBuffer(compiled, _pipeline.Buffers.TimeIds, "buffers.time_ids");
-            dPooledEmbeds = RequireExternalBuffer(compiled, _pipeline.Buffers.PooledEmbeds, "buffers.pooled_embeds");
-            // Default SDXL added-time-ids: [original_height, original_width, crop_top, crop_left, target_height, target_width].
-            int imgH = latH * Math.Max(1, _pipeline.SpatialDownsample);
-            int imgW = latW * Math.Max(1, _pipeline.SpatialDownsample);
-            int idsElems = checked((int)(dTimeIds.SizeBytes / sizeof(float)));
-            float[] tids = new float[idsElems];
-            if (idsElems >= 6)
+            // ADM time_ids / pooled_embeds inputs are optional: pure class-conditional UNets (e.g. SD 1.5)
+            // run in-graph time embedding with only the scalar time_step input.
+            dTimeIds = TryRequireOptionalExternalBuffer(compiled, _pipeline.Buffers.TimeIds, "buffers.time_ids");
+            dPooledEmbeds = TryRequireOptionalExternalBuffer(compiled, _pipeline.Buffers.PooledEmbeds, "buffers.pooled_embeds");
+            if (dTimeIds is not null)
             {
-                tids[0] = imgH; tids[1] = imgW;
-                tids[2] = 0f; tids[3] = 0f;
-                tids[4] = imgH; tids[5] = imgW;
+                // Default SDXL added-time-ids: [original_height, original_width, crop_top, crop_left, target_height, target_width].
+                int imgH = latH * Math.Max(1, _pipeline.SpatialDownsample);
+                int imgW = latW * Math.Max(1, _pipeline.SpatialDownsample);
+                int idsElems = checked((int)(dTimeIds.SizeBytes / sizeof(float)));
+                float[] tids = new float[idsElems];
+                if (idsElems >= 6)
+                {
+                    tids[0] = imgH; tids[1] = imgW;
+                    tids[2] = 0f; tids[3] = 0f;
+                    tids[4] = imgH; tids[5] = imgW;
+                }
+                _gpu.CopyH2D<float>(dTimeIds, tids);
             }
-            _gpu.CopyH2D<float>(dTimeIds, tids);
         }
 
         return new CompiledEntry(
@@ -1144,6 +1149,12 @@ public sealed class MxDeclarativeDiffusionHandle : ISampleableModelHandle, ILora
             throw new InvalidDataException(
                 $"Pipeline declares time_embed_mode='graph' but graph buffer '{bufferName}' ({configPath}) is not an external input buffer.", ex);
         }
+    }
+
+    private static IGpuBuffer? TryRequireOptionalExternalBuffer(IGpuCompiledMxGraph compiled, string? bufferName, string configPath)
+    {
+        if (string.IsNullOrWhiteSpace(bufferName)) return null;
+        return RequireExternalBuffer(compiled, bufferName, configPath);
     }
 
     /// <summary>Builds a 3D NeoX mRoPE table <c>[sin(0..half-1), cos(0..half-1)]</c> for <c>[img(hTok*wTok), txt(txtLen)]</c> tokens.</summary>

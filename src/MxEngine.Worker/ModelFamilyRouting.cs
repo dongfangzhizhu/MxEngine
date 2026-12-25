@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text;
 using MxEngine.Formats;
 using MxEngine.Models.Abstractions;
+using MxEngine.Models.MossImage;
 
 namespace MxEngine.Worker;
 
@@ -169,10 +170,9 @@ public static class ModelFamilyDetector
             }
         }
 
-        // MOSS-Image sentinel keys (see MossImageModelFamily.RequiredSentinelKeys)
-        if (keys.Contains("video_embedder.bias") ||
-            keys.Contains("text_embedder.proj.weight") ||
-            keys.Contains("final_linear_video.weight") ||
+        // Loose MOSS-Image heuristic for partial/synthetic headers: any sentinel declared by the A-38 family
+        // schema (single source of truth, AGENTS.md A-38/A-39) or the fused proj.qkv + q_norm pair alone.
+        if (MossImageModelFamily.RequiredSentinelKeys.Any(keys.Contains) ||
             (keys.Contains("layers.0.proj.qkv.weight") && keys.Contains("layers.0.q_norm.weight")))
         {
             return ModelFamilyKind.MossImage;

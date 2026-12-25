@@ -170,6 +170,9 @@
       "mxengine.nodes.sdk": {
         "type": "Project"
       },
+      "mxengine.nodes.sdk.generators": {
+        "type": "Project"
+      },
       "mxengine.nodes.zimage": {
         "type": "Project",
         "dependencies": {

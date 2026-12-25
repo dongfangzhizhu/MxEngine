@@ -1109,6 +1109,53 @@ int main() {
         }
     }
 
+    // 16) Audit A-11 residual: Public ABI device capability query contract (mx_query_device_caps)
+    {
+        mx_device_caps caps{};
+        caps.struct_size = sizeof(caps);
+        caps.abi_version = MX_ABI_VERSION;
+        st = mx_query_device_caps(0, &caps);
+        const uint32_t required_flags = MX_CAP_TENSOR_CORE | MX_CAP_BF16 | MX_CAP_MEMPOOL | MX_CAP_UVA;
+        const bool valid_ok =
+            (st == MX_STATUS_OK) &&
+            (caps.device_index == 0) &&
+            (caps.compute_major >= 8) &&
+            (caps.sm_count > 0) &&
+            ((caps.capability_flags & required_flags) == required_flags);
+
+        mx_device_caps small_caps{};
+        small_caps.struct_size = static_cast<uint32_t>(sizeof(mx_device_caps) - 1);
+        small_caps.abi_version = MX_ABI_VERSION;
+        const mx_status st_small = mx_query_device_caps(0, &small_caps);
+
+        mx_device_caps bad_abi_caps{};
+        bad_abi_caps.struct_size = sizeof(bad_abi_caps);
+        bad_abi_caps.abi_version = MX_ABI_VERSION + 1u;
+        const mx_status st_bad_abi = mx_query_device_caps(0, &bad_abi_caps);
+
+        const mx_status st_null = mx_query_device_caps(0, nullptr);
+
+        mx_device_caps range_caps{};
+        range_caps.struct_size = sizeof(range_caps);
+        range_caps.abi_version = MX_ABI_VERSION;
+        const mx_status st_range = mx_query_device_caps(999, &range_caps);
+
+        const bool contract_ok =
+            valid_ok &&
+            (st_small == MX_ERR_ABI_MISMATCH) &&
+            (st_bad_abi == MX_ERR_ABI_MISMATCH) &&
+            (st_null == MX_ERR_INVALID_ARGUMENT) &&
+            (st_range == MX_ERR_INVALID_ARGUMENT);
+
+        std::printf("Device Capability Query ABI (A-11): %s (sm_%d%d, sm_count=%d, flags=0x%x, small=%d, bad_abi=%d, null=%d, range=%d)\n",
+            contract_ok ? "PASSED" : "FAILED",
+            caps.compute_major, caps.compute_minor, caps.sm_count,
+            static_cast<unsigned>(caps.capability_flags),
+            static_cast<int>(st_small), static_cast<int>(st_bad_abi),
+            static_cast<int>(st_null), static_cast<int>(st_range));
+        if (!contract_ok) return fail("mx_query_device_caps contract", MX_ERR_INTERNAL_BUG);
+    }
+
     mx_ctx_destroy(ctx);
     return 0;
 }
