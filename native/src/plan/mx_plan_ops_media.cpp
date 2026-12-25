@@ -1,4 +1,5 @@
 #include "plan/mx_plan_internal.hpp"
+#include "plan/mx_plan_abi_detail.hpp"
 
 using mx::plan::CompiledPlanOp;
 using mx::plan::PlanOpKind;
@@ -9,9 +10,9 @@ using mx::plan::mul3_i64_safe;
 using mx::plan::mul4_i64_safe;
 using mx::plan::validate_plan_add;
 
-extern "C" {
+namespace mx::plan::abi_detail {
 
-MX_API mx_status mx_plan_add_vae_unpatchify(mx_plan plan, const mx_vae_unpatch_desc* desc) {
+mx_status add_vae_unpatchify(mx_plan plan, const mx_vae_unpatch_desc* desc) {
     mx_status st = validate_plan_add(plan, desc, "mx_vae_unpatch_desc ABI mismatch");
     if (st != MX_STATUS_OK) return st;
     if (desc->h <= 0 || desc->w <= 0 || !desc->x || !desc->bn_mean || !desc->bn_var || !desc->out_nchw) return MX_ERR_INVALID_ARGUMENT;
@@ -23,7 +24,7 @@ MX_API mx_status mx_plan_add_vae_unpatchify(mx_plan plan, const mx_vae_unpatch_d
     return MX_STATUS_OK;
 }
 
-MX_API mx_status mx_plan_add_groupnorm(mx_plan plan, const mx_groupnorm_desc* desc) {
+mx_status add_groupnorm(mx_plan plan, const mx_groupnorm_desc* desc) {
     mx_status st = validate_plan_add(plan, desc, "mx_groupnorm_desc ABI mismatch");
     if (st != MX_STATUS_OK) return st;
     int64_t total = 0;
@@ -44,7 +45,7 @@ MX_API mx_status mx_plan_add_groupnorm(mx_plan plan, const mx_groupnorm_desc* de
     return MX_STATUS_OK;
 }
 
-MX_API mx_status mx_plan_add_conv2d(mx_plan plan, const mx_conv2d_desc* desc) {
+mx_status add_conv2d(mx_plan plan, const mx_conv2d_desc* desc) {
     mx_status st = validate_plan_add(plan, desc, "mx_conv2d_desc ABI mismatch");
     if (st != MX_STATUS_OK) return st;
     int64_t x_n = 0, y_n = 0, kk = 0, w_n = 0;
@@ -68,7 +69,7 @@ MX_API mx_status mx_plan_add_conv2d(mx_plan plan, const mx_conv2d_desc* desc) {
     return MX_STATUS_OK;
 }
 
-MX_API mx_status mx_plan_add_upsample2x(mx_plan plan, const mx_upsample2x_desc* desc) {
+mx_status add_upsample2x(mx_plan plan, const mx_upsample2x_desc* desc) {
     mx_status st = validate_plan_add(plan, desc, "mx_upsample2x_desc ABI mismatch");
     if (st != MX_STATUS_OK) return st;
     int64_t in_n = 0, out_n = 0;
@@ -87,7 +88,7 @@ MX_API mx_status mx_plan_add_upsample2x(mx_plan plan, const mx_upsample2x_desc* 
     return MX_STATUS_OK;
 }
 
-MX_API mx_status mx_plan_add_vae_attn(mx_plan plan, const mx_vae_attn_desc* desc) {
+mx_status add_vae_attn(mx_plan plan, const mx_vae_attn_desc* desc) {
     mx_status st = validate_plan_add(plan, desc, "mx_vae_attn_desc ABI mismatch");
     if (st != MX_STATUS_OK) return st;
     int64_t total = 0;
@@ -107,7 +108,7 @@ MX_API mx_status mx_plan_add_vae_attn(mx_plan plan, const mx_vae_attn_desc* desc
     return MX_STATUS_OK;
 }
 
-MX_API mx_status mx_plan_add_nchw_to_nhwc(mx_plan plan, const mx_nchw_to_nhwc_desc* desc) {
+mx_status add_nchw_to_nhwc(mx_plan plan, const mx_nchw_to_nhwc_desc* desc) {
     mx_status st = validate_plan_add(plan, desc, "mx_nchw_to_nhwc_desc ABI mismatch");
     if (st != MX_STATUS_OK) return st;
     int64_t total = 0;
@@ -125,7 +126,7 @@ MX_API mx_status mx_plan_add_nchw_to_nhwc(mx_plan plan, const mx_nchw_to_nhwc_de
     return MX_STATUS_OK;
 }
 
-MX_API mx_status mx_plan_add_conv1d_k4(mx_plan plan, const mx_conv1d_k4_desc* desc) {
+mx_status add_conv1d_k4(mx_plan plan, const mx_conv1d_k4_desc* desc) {
     mx_status st = validate_plan_add(plan, desc, "mx_conv1d_k4_desc ABI mismatch");
     if (st != MX_STATUS_OK) return st;
     if (desc->seq_len <= 0 || desc->channels <= 0 || !desc->x || !desc->weight || !desc->out) return MX_ERR_INVALID_ARGUMENT;
@@ -137,7 +138,7 @@ MX_API mx_status mx_plan_add_conv1d_k4(mx_plan plan, const mx_conv1d_k4_desc* de
     return MX_STATUS_OK;
 }
 
-MX_API mx_status mx_plan_add_rmsnorm_unit_offset(mx_plan plan, const mx_rmsnorm_desc* desc) {
+mx_status add_rmsnorm_unit_offset(mx_plan plan, const mx_rmsnorm_desc* desc) {
     mx_status st = validate_plan_add(plan, desc, "mx_rmsnorm_desc ABI mismatch");
     if (st != MX_STATUS_OK) return st;
     if (desc->rows <= 0 || desc->hidden_dim <= 0 || !desc->x || !desc->weight || !desc->y) return MX_ERR_INVALID_ARGUMENT;
@@ -149,7 +150,7 @@ MX_API mx_status mx_plan_add_rmsnorm_unit_offset(mx_plan plan, const mx_rmsnorm_
     return MX_STATUS_OK;
 }
 
-MX_API mx_status mx_plan_add_embed_i8(mx_plan plan, const mx_embed_i8_desc* desc) {
+mx_status add_embed_i8(mx_plan plan, const mx_embed_i8_desc* desc) {
     mx_status st = validate_plan_add(plan, desc, "mx_embed_i8_desc ABI mismatch");
     if (st != MX_STATUS_OK) return st;
     if (desc->seq_len <= 0 || desc->hidden_dim <= 0 || desc->vocab_size <= 0 ||
@@ -164,7 +165,7 @@ MX_API mx_status mx_plan_add_embed_i8(mx_plan plan, const mx_embed_i8_desc* desc
     return MX_STATUS_OK;
 }
 
-MX_API mx_status mx_plan_add_deltanet(mx_plan plan, const mx_deltanet_desc* desc) {
+mx_status add_deltanet(mx_plan plan, const mx_deltanet_desc* desc) {
     mx_status st = validate_plan_add(plan, desc, "mx_deltanet_desc ABI mismatch");
     if (st != MX_STATUS_OK) return st;
     if (desc->seq_len <= 0 || !desc->qkv_conv || !desc->z_gate || !desc->a_in || !desc->b_in ||
@@ -179,7 +180,7 @@ MX_API mx_status mx_plan_add_deltanet(mx_plan plan, const mx_deltanet_desc* desc
     return MX_STATUS_OK;
 }
 
-MX_API mx_status mx_plan_add_qwen35_gqa(mx_plan plan, const mx_qwen35_gqa_desc* desc) {
+mx_status add_qwen35_gqa(mx_plan plan, const mx_qwen35_gqa_desc* desc) {
     mx_status st = validate_plan_add(plan, desc, "mx_qwen35_gqa_desc ABI mismatch");
     if (st != MX_STATUS_OK) return st;
     if (desc->seq_len <= 0 || !desc->q_and_gate || !desc->k_all || !desc->v_all ||
@@ -194,7 +195,7 @@ MX_API mx_status mx_plan_add_qwen35_gqa(mx_plan plan, const mx_qwen35_gqa_desc* 
     return MX_STATUS_OK;
 }
 
-MX_API mx_status mx_plan_add_embed_bf16(mx_plan plan, const mx_embed_bf16_desc* desc) {
+mx_status add_embed_bf16(mx_plan plan, const mx_embed_bf16_desc* desc) {
     mx_status st = validate_plan_add(plan, desc, "mx_embed_bf16_desc ABI mismatch");
     if (st != MX_STATUS_OK) return st;
     if (desc->seq_len <= 0 || desc->dim <= 0 || desc->vocab_size <= 0 || !desc->table || !desc->out) {
@@ -208,7 +209,7 @@ MX_API mx_status mx_plan_add_embed_bf16(mx_plan plan, const mx_embed_bf16_desc* 
     return MX_STATUS_OK;
 }
 
-MX_API mx_status mx_plan_add_state_inject(mx_plan plan, const mx_state_inject_desc* desc) {
+mx_status add_state_inject(mx_plan plan, const mx_state_inject_desc* desc) {
     mx_status st = validate_plan_add(plan, desc, "mx_state_inject_desc ABI mismatch");
     if (st != MX_STATUS_OK) return st;
     if (desc->rows <= 0 || desc->hidden_dim <= 0 || !desc->x || !desc->write_raw || !desc->scale ||
@@ -223,7 +224,7 @@ MX_API mx_status mx_plan_add_state_inject(mx_plan plan, const mx_state_inject_de
     return MX_STATUS_OK;
 }
 
-MX_API mx_status mx_plan_add_conv1d_k4_state(mx_plan plan, const mx_conv1d_k4_state_desc* desc) {
+mx_status add_conv1d_k4_state(mx_plan plan, const mx_conv1d_k4_state_desc* desc) {
     mx_status st = validate_plan_add(plan, desc, "mx_conv1d_k4_state_desc ABI mismatch");
     if (st != MX_STATUS_OK) return st;
     if (desc->seq_len <= 0 || desc->channels <= 0 || !desc->x || !desc->weight || !desc->state || !desc->out) {
@@ -237,7 +238,7 @@ MX_API mx_status mx_plan_add_conv1d_k4_state(mx_plan plan, const mx_conv1d_k4_st
     return MX_STATUS_OK;
 }
 
-MX_API mx_status mx_plan_add_deltanet_state(mx_plan plan, const mx_deltanet_state_desc* desc) {
+mx_status add_deltanet_state(mx_plan plan, const mx_deltanet_state_desc* desc) {
     mx_status st = validate_plan_add(plan, desc, "mx_deltanet_state_desc ABI mismatch");
     if (st != MX_STATUS_OK) return st;
     if (desc->seq_len <= 0 || !desc->qkv_conv || !desc->z_gate || !desc->a_in || !desc->b_in ||
@@ -252,7 +253,7 @@ MX_API mx_status mx_plan_add_deltanet_state(mx_plan plan, const mx_deltanet_stat
     return MX_STATUS_OK;
 }
 
-MX_API mx_status mx_plan_add_gqa_attn_cache(mx_plan plan, const mx_gqa_attn_cache_desc* desc) {
+mx_status add_gqa_attn_cache(mx_plan plan, const mx_gqa_attn_cache_desc* desc) {
     mx_status st = validate_plan_add(plan, desc, "mx_gqa_attn_cache_desc ABI mismatch");
     if (st != MX_STATUS_OK) return st;
     if (desc->seq_len <= 0 || desc->start_pos < 0 || desc->capacity <= 0 ||
@@ -269,7 +270,7 @@ MX_API mx_status mx_plan_add_gqa_attn_cache(mx_plan plan, const mx_gqa_attn_cach
     return MX_STATUS_OK;
 }
 
-MX_API mx_status mx_plan_add_logits_gemv_bf16(mx_plan plan, const mx_logits_gemv_bf16_desc* desc) {
+mx_status add_logits_gemv_bf16(mx_plan plan, const mx_logits_gemv_bf16_desc* desc) {
     mx_status st = validate_plan_add(plan, desc, "mx_logits_gemv_bf16_desc ABI mismatch");
     if (st != MX_STATUS_OK) return st;
     if (desc->rows <= 0 || desc->k <= 0 || !desc->x || !desc->table || !desc->out) {
@@ -283,7 +284,7 @@ MX_API mx_status mx_plan_add_logits_gemv_bf16(mx_plan plan, const mx_logits_gemv
     return MX_STATUS_OK;
 }
 
-MX_API mx_status mx_plan_add_concat_cols(mx_plan plan, const mx_concat_cols_desc* desc) {
+mx_status add_concat_cols(mx_plan plan, const mx_concat_cols_desc* desc) {
     mx_status st = validate_plan_add(plan, desc, "mx_concat_cols_desc ABI mismatch");
     if (st != MX_STATUS_OK) return st;
     if (desc->rows <= 0 || desc->total_cols <= 0 || desc->num_src <= 0 || desc->num_src > 4 || !desc->out) {
@@ -307,7 +308,7 @@ MX_API mx_status mx_plan_add_concat_cols(mx_plan plan, const mx_concat_cols_desc
     return MX_STATUS_OK;
 }
 
-MX_API mx_status mx_plan_add_seq_flip(mx_plan plan, const mx_seq_flip_desc* desc) {
+mx_status add_seq_flip(mx_plan plan, const mx_seq_flip_desc* desc) {
     mx_status st = validate_plan_add(plan, desc, "mx_seq_flip_desc ABI mismatch");
     if (st != MX_STATUS_OK) return st;
     if (desc->seq_len <= 0 || desc->width <= 0 || !desc->x || !desc->out) return MX_ERR_INVALID_ARGUMENT;
@@ -319,7 +320,7 @@ MX_API mx_status mx_plan_add_seq_flip(mx_plan plan, const mx_seq_flip_desc* desc
     return MX_STATUS_OK;
 }
 
-MX_API mx_status mx_plan_add_folded_snake(mx_plan plan, const mx_folded_snake_desc* desc) {
+mx_status add_folded_snake(mx_plan plan, const mx_folded_snake_desc* desc) {
     mx_status st = validate_plan_add(plan, desc, "mx_folded_snake_desc ABI mismatch");
     if (st != MX_STATUS_OK) return st;
     if (desc->channels <= 0 || desc->height <= 0 || desc->width <= 0 || (desc->mode != 0 && desc->mode != 1) ||
@@ -334,7 +335,7 @@ MX_API mx_status mx_plan_add_folded_snake(mx_plan plan, const mx_folded_snake_de
     return MX_STATUS_OK;
 }
 
-MX_API mx_status mx_plan_add_conv_transpose2d(mx_plan plan, const mx_conv_transpose2d_desc* desc) {
+mx_status add_conv_transpose2d(mx_plan plan, const mx_conv_transpose2d_desc* desc) {
     mx_status st = validate_plan_add(plan, desc, "mx_conv_transpose2d_desc ABI mismatch");
     if (st != MX_STATUS_OK) return st;
     if (desc->c_in <= 0 || desc->c_out <= 0 || desc->h_in <= 0 || desc->w_in <= 0 ||
@@ -350,7 +351,7 @@ MX_API mx_status mx_plan_add_conv_transpose2d(mx_plan plan, const mx_conv_transp
     return MX_STATUS_OK;
 }
 
-MX_API mx_status mx_plan_add_upsample_nearest(mx_plan plan, const mx_upsample_nearest_desc* desc) {
+mx_status add_upsample_nearest(mx_plan plan, const mx_upsample_nearest_desc* desc) {
     mx_status st = validate_plan_add(plan, desc, "mx_upsample_nearest_desc ABI mismatch");
     if (st != MX_STATUS_OK) return st;
     if (desc->channels <= 0 || desc->h_in <= 0 || desc->w_in <= 0 ||
@@ -365,7 +366,7 @@ MX_API mx_status mx_plan_add_upsample_nearest(mx_plan plan, const mx_upsample_ne
     return MX_STATUS_OK;
 }
 
-MX_API mx_status mx_plan_add_copy_submatrix(mx_plan plan, const mx_copy_submatrix_desc* desc) {
+mx_status add_copy_submatrix(mx_plan plan, const mx_copy_submatrix_desc* desc) {
     mx_status st = validate_plan_add(plan, desc, "mx_copy_submatrix_desc ABI mismatch");
     if (st != MX_STATUS_OK) return st;
     int64_t dst_n = 0, src_min = 0, last_row = 0;
@@ -390,7 +391,7 @@ MX_API mx_status mx_plan_add_copy_submatrix(mx_plan plan, const mx_copy_submatri
     return MX_STATUS_OK;
 }
 
-MX_API mx_status mx_plan_add_split_transpose_f32(mx_plan plan, const mx_split_transpose_desc* desc) {
+mx_status add_split_transpose_f32(mx_plan plan, const mx_split_transpose_desc* desc) {
     mx_status st = validate_plan_add(plan, desc, "mx_split_transpose_desc ABI mismatch");
     if (st != MX_STATUS_OK) return st;
     if (desc->outer <= 0 || desc->inner <= 0 || desc->frames <= 0 || !desc->x || !desc->out) {
@@ -404,7 +405,7 @@ MX_API mx_status mx_plan_add_split_transpose_f32(mx_plan plan, const mx_split_tr
     return MX_STATUS_OK;
 }
 
-MX_API mx_status mx_plan_add_phase_scatter_f32(mx_plan plan, const mx_phase_scatter_desc* desc) {
+mx_status add_phase_scatter_f32(mx_plan plan, const mx_phase_scatter_desc* desc) {
     mx_status st = validate_plan_add(plan, desc, "mx_phase_scatter_desc ABI mismatch");
     if (st != MX_STATUS_OK) return st;
     if (desc->c_out <= 0 || desc->h_in <= 0 || desc->w_in <= 0 ||
@@ -422,7 +423,7 @@ MX_API mx_status mx_plan_add_phase_scatter_f32(mx_plan plan, const mx_phase_scat
     return MX_STATUS_OK;
 }
 
-MX_API mx_status mx_plan_add_nhwc_to_nchw(mx_plan plan, const mx_nchw_to_nhwc_desc* desc) {
+mx_status add_nhwc_to_nchw(mx_plan plan, const mx_nchw_to_nhwc_desc* desc) {
     mx_status st = validate_plan_add(plan, desc, "mx_nchw_to_nhwc_desc ABI mismatch");
     if (st != MX_STATUS_OK) return st;
     if (desc->h <= 0 || desc->w <= 0 || !desc->x_nchw || !desc->y_nhwc) return MX_ERR_INVALID_ARGUMENT;
@@ -434,7 +435,7 @@ MX_API mx_status mx_plan_add_nhwc_to_nchw(mx_plan plan, const mx_nchw_to_nhwc_de
     return MX_STATUS_OK;
 }
 
-MX_API mx_status mx_plan_add_conv2d_s2(mx_plan plan, const mx_conv2d_desc* desc) {
+mx_status add_conv2d_s2(mx_plan plan, const mx_conv2d_desc* desc) {
     mx_status st = validate_plan_add(plan, desc, "mx_conv2d_desc ABI mismatch");
     if (st != MX_STATUS_OK) return st;
     if (desc->c_in <= 0 || desc->c_out <= 0 || desc->h <= 0 || desc->w <= 0 ||
@@ -449,7 +450,7 @@ MX_API mx_status mx_plan_add_conv2d_s2(mx_plan plan, const mx_conv2d_desc* desc)
     return MX_STATUS_OK;
 }
 
-MX_API mx_status mx_plan_add_vae_patchify(mx_plan plan, const mx_vae_unpatch_desc* desc) {
+mx_status add_vae_patchify(mx_plan plan, const mx_vae_unpatch_desc* desc) {
     mx_status st = validate_plan_add(plan, desc, "mx_vae_unpatch_desc ABI mismatch");
     if (st != MX_STATUS_OK) return st;
     if (desc->h <= 0 || desc->w <= 0 || !desc->x || !desc->bn_mean || !desc->bn_var || !desc->out_nchw) {
@@ -463,7 +464,7 @@ MX_API mx_status mx_plan_add_vae_patchify(mx_plan plan, const mx_vae_unpatch_des
     return MX_STATUS_OK;
 }
 
-MX_API mx_status mx_plan_add_conv1d(mx_plan plan, const mx_conv1d_desc* desc) {
+mx_status add_conv1d(mx_plan plan, const mx_conv1d_desc* desc) {
     mx_status st = validate_plan_add(plan, desc, "mx_conv1d_desc abi mismatch");
     if (st != MX_STATUS_OK) return st;
     if (!desc->x || !desc->weight || !desc->y || desc->c_in <= 0 || desc->c_out <= 0 || desc->l_in <= 0 || desc->ksize <= 0 || desc->stride <= 0 || desc->dilation <= 0)
@@ -476,7 +477,7 @@ MX_API mx_status mx_plan_add_conv1d(mx_plan plan, const mx_conv1d_desc* desc) {
     return MX_STATUS_OK;
 }
 
-MX_API mx_status mx_plan_add_cross_attn(mx_plan plan, const mx_cross_attn_desc* desc) {
+mx_status add_cross_attn(mx_plan plan, const mx_cross_attn_desc* desc) {
     mx_status st = validate_plan_add(plan, desc, "mx_cross_attn_desc abi mismatch");
     if (st != MX_STATUS_OK) return st;
     int64_t q_n = 0, kv_n = 0;
@@ -497,7 +498,7 @@ MX_API mx_status mx_plan_add_cross_attn(mx_plan plan, const mx_cross_attn_desc* 
     return MX_STATUS_OK;
 }
 
-MX_API mx_status mx_plan_add_snake(mx_plan plan, const mx_snake_desc* desc) {
+mx_status add_snake(mx_plan plan, const mx_snake_desc* desc) {
     mx_status st = validate_plan_add(plan, desc, "mx_snake_desc abi mismatch");
     if (st != MX_STATUS_OK) return st;
     if (!desc->x || !desc->alpha || !desc->y || desc->channels <= 0 || desc->length <= 0)
@@ -510,7 +511,7 @@ MX_API mx_status mx_plan_add_snake(mx_plan plan, const mx_snake_desc* desc) {
     return MX_STATUS_OK;
 }
 
-MX_API mx_status mx_plan_add_conv3d_causal(mx_plan plan, const mx_conv3d_causal_desc* desc) {
+mx_status add_conv3d_causal(mx_plan plan, const mx_conv3d_causal_desc* desc) {
     mx_status st = validate_plan_add(plan, desc, "mx_conv3d_causal_desc abi mismatch");
     if (st != MX_STATUS_OK) return st;
     if (!desc->x || !desc->weight || !desc->y || desc->c_in <= 0 || desc->c_out <= 0 || desc->t_len <= 0 || desc->h <= 0 || desc->w <= 0)
@@ -523,7 +524,7 @@ MX_API mx_status mx_plan_add_conv3d_causal(mx_plan plan, const mx_conv3d_causal_
     return MX_STATUS_OK;
 }
 
-MX_API mx_status mx_plan_add_time_unshuffle_2x(mx_plan plan, const mx_time_unshuffle_2x_desc* desc) {
+mx_status add_time_unshuffle_2x(mx_plan plan, const mx_time_unshuffle_2x_desc* desc) {
     mx_status st = validate_plan_add(plan, desc, "mx_time_unshuffle_2x_desc abi mismatch");
     if (st != MX_STATUS_OK) return st;
     if (!desc->x || !desc->y || desc->c_out <= 0 || desc->t_in <= 0 || desc->h <= 0 || desc->w <= 0)
@@ -536,7 +537,7 @@ MX_API mx_status mx_plan_add_time_unshuffle_2x(mx_plan plan, const mx_time_unshu
     return MX_STATUS_OK;
 }
 
-MX_API mx_status mx_plan_add_fp8_gemm(mx_plan plan, const mx_fp8_gemm_desc* desc) {
+mx_status add_fp8_gemm(mx_plan plan, const mx_fp8_gemm_desc* desc) {
     mx_status st = validate_plan_add(plan, desc, "mx_fp8_gemm_desc abi mismatch");
     if (st != MX_STATUS_OK) return st;
     int64_t mk = 0, kn = 0, mn = 0;
@@ -558,7 +559,7 @@ MX_API mx_status mx_plan_add_fp8_gemm(mx_plan plan, const mx_fp8_gemm_desc* desc
     return MX_STATUS_OK;
 }
 
-MX_API mx_status mx_plan_add_quant_fp8(mx_plan plan, const mx_quant_fp8_desc* desc) {
+mx_status add_quant_fp8(mx_plan plan, const mx_quant_fp8_desc* desc) {
     mx_status st = validate_plan_add(plan, desc, "mx_quant_fp8_desc abi mismatch");
     if (st != MX_STATUS_OK) return st;
     int64_t total = 0;
@@ -577,7 +578,7 @@ MX_API mx_status mx_plan_add_quant_fp8(mx_plan plan, const mx_quant_fp8_desc* de
     return MX_STATUS_OK;
 }
 
-MX_API mx_status mx_plan_add_vae_res_shortcut(mx_plan plan, const mx_vae_res_shortcut_desc* desc) {
+mx_status add_vae_res_shortcut(mx_plan plan, const mx_vae_res_shortcut_desc* desc) {
     mx_status st = validate_plan_add(plan, desc, "mx_vae_res_shortcut_desc abi mismatch");
     if (st != MX_STATUS_OK) return st;
     if ((desc->mode != 0 && desc->mode != 1) || desc->c_in <= 0 || desc->c_out <= 0 ||
@@ -592,7 +593,7 @@ MX_API mx_status mx_plan_add_vae_res_shortcut(mx_plan plan, const mx_vae_res_sho
     return MX_STATUS_OK;
 }
 
-MX_API mx_status mx_plan_add_fused_w8a16_fp8_gemm(mx_plan plan, const mx_fused_w8a16_fp8_gemm_desc* desc) {
+mx_status add_fused_w8a16_fp8_gemm(mx_plan plan, const mx_fused_w8a16_fp8_gemm_desc* desc) {
     mx_status st = validate_plan_add(plan, desc, "mx_fused_w8a16_fp8_gemm_desc abi mismatch");
     if (st != MX_STATUS_OK) return st;
     int64_t mk = 0, kn = 0, mn = 0;
@@ -613,7 +614,7 @@ MX_API mx_status mx_plan_add_fused_w8a16_fp8_gemm(mx_plan plan, const mx_fused_w
     return MX_STATUS_OK;
 }
 
-MX_API mx_status mx_plan_add_w4a16_gemm(mx_plan plan, const mx_w4a16_gemm_desc* desc) {
+mx_status add_w4a16_gemm(mx_plan plan, const mx_w4a16_gemm_desc* desc) {
     mx_status st = validate_plan_add(plan, desc, "mx_w4a16_gemm_desc abi mismatch");
     if (st != MX_STATUS_OK) return st;
     int64_t mk = 0, mn = 0, qw_u32 = 0;
@@ -634,6 +635,10 @@ MX_API mx_status mx_plan_add_w4a16_gemm(mx_plan plan, const mx_w4a16_gemm_desc* 
     plan->ops.push_back(op);
     return MX_STATUS_OK;
 }
+
+} // namespace mx::plan::abi_detail
+
+extern "C" {
 
 MX_API mx_status mx_sampler_linear_combine_f32(
     mx_ctx ctx,

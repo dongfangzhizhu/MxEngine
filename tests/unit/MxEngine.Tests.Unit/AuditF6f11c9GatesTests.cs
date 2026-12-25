@@ -1339,6 +1339,17 @@ public sealed class AuditF6f11c9GatesTests
             public void AddConcatSeq(IGpuBuffer a, IGpuBuffer b, IGpuBuffer y, long countA, long countB, int segmentId = 0, GpuDType dtype = GpuDType.Bf16) => _ops++;
             public void AddCopySubmatrix(IGpuBuffer src, IGpuBuffer y, int rows, int cols, int srcStrideCols, int srcRowOffset, int srcColOffset, int segmentId = 0) => _ops++;
             public void AddSplitQkv(IGpuBuffer qkv, IGpuBuffer q, IGpuBuffer k, IGpuBuffer v, int rows, int hiddenDim, int segmentId = 0) => _ops++;
+            public void AddTranspose2d(IGpuBuffer x, IGpuBuffer y, int rows, int cols, GpuDType dtype = GpuDType.Bf16, GpuDType? outDtype = null, int segmentId = 0) => _ops++;
+            public void AddBroadcastAddCh(IGpuBuffer x, IGpuBuffer bias, IGpuBuffer y, int channels, int hw, GpuDType dtype = GpuDType.F32, int segmentId = 0) => _ops++;
+            public void AddCast(IGpuBuffer src, IGpuBuffer dst, long count, GpuDType inDtype, GpuDType outDtype, int segmentId = 0) => _ops++;
+            public void AddElemBinaryBc(IGpuBuffer a, IGpuBuffer b, IGpuBuffer y, int rows, int cols, int opCode, int bcMode, GpuDType dtype = GpuDType.F32, int segmentId = 0) => _ops++;
+            public void AddCopy(IGpuBuffer src, IGpuBuffer dst, ulong bytes, int segmentId = 0) => _ops++;
+            public void AddSoftmax(IGpuBuffer x, IGpuBuffer y, int rows, int cols, GpuDType dtype = GpuDType.F32, int segmentId = 0) => _ops++;
+            public void AddPermute(IGpuBuffer x, IGpuBuffer y, int rank, ReadOnlySpan<int> inShape, ReadOnlySpan<int> perm, GpuDType inDtype, GpuDType outDtype, int segmentId = 0) => _ops++;
+            public void AddSlice(IGpuBuffer x, IGpuBuffer y, int rank, ReadOnlySpan<int> inShape, ReadOnlySpan<int> outShape, ReadOnlySpan<int> starts, ReadOnlySpan<int> steps, GpuDType dtype, int segmentId = 0) => _ops++;
+            public void AddElemBinaryNd(IGpuBuffer a, IGpuBuffer b, IGpuBuffer y, int rank, ReadOnlySpan<int> aShape, ReadOnlySpan<int> bShape, ReadOnlySpan<int> outShape, int opCode, GpuDType dtype = GpuDType.F32, int segmentId = 0) => _ops++;
+            public void AddSincosEmbedding(IGpuBuffer positionsF32, IGpuBuffer outF32, int count, int embeddingDim, bool flipSinToCos = true, int segmentId = 0) => _ops++;
+            public void AddQuickGelu(IGpuBuffer x, IGpuBuffer y, long count, GpuDType dtype = GpuDType.Bf16, int segmentId = 0) => _ops++;
             public void AddEmbedBf16(IGpuBuffer? tokenIdsI32, IGpuBuffer tableBf16, IGpuBuffer yBf16, int seqLen, int hiddenDim, int vocabSize, int baseOffset = 0, int segmentId = 0) => _ops++;
             public void AddEmbedI8(IGpuBuffer tokenIdsI32, IGpuBuffer tableI8, IGpuBuffer rowScalesF32, IGpuBuffer yBf16, int seqLen, int hiddenDim, int vocabSize, int segmentId = 0) => _ops++;
             public void AddRope(IGpuBuffer x, IGpuBuffer cosSinTable, IGpuBuffer y, int seqLen, int numHeads, int headDim, int segmentId = 0) => _ops++;

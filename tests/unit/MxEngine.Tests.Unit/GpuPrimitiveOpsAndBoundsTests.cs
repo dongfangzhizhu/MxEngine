@@ -65,19 +65,14 @@ public sealed class GpuPrimitiveOpsAndBoundsTests
                 pb.AddGemm(smallA, smallB, smallOut, m: 4, n: 4, k: 4, GpuDType.F32, GpuDType.F32, GpuDType.F32));
         }
 
-        // P0-2: Out-of-bounds mx.primitive.transpose_2d (4x4 > 4 floats) MUST fail at plan-build time!
+        // P0-2: Out-of-bounds typed ABI v2 transpose_2d (4x4 > 4 floats) MUST fail at plan-build time!
         using (IGpuPlanBuilder pb = gpu.CreatePlanBuilder())
         {
-            byte[] args = new byte[16];
-            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(args.AsSpan(0, 4), 4);
-            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(args.AsSpan(4, 4), 4);
-            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(args.AsSpan(8, 4), (int)GpuDType.F32);
-            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(args.AsSpan(12, 4), (int)GpuDType.F32);
             Assert.Throws<InvalidOperationException>(() =>
-                pb.AddCustomOp("mx.primitive.transpose_2d", [smallA, smallOut], args));
+                pb.AddTranspose2d(smallA, smallOut, rows: 4, cols: 4, GpuDType.F32, GpuDType.F32));
         }
 
-        _output.WriteLine("[P0-2] Out-of-bounds AddResidual, AddGemm, and mx.primitive.transpose_2d all cleanly rejected at plan-build time.");
+        _output.WriteLine("[P0-2] Out-of-bounds AddResidual, AddGemm, and AddTranspose2d all cleanly rejected at plan-build time.");
     }
 
     [Fact]
@@ -144,12 +139,7 @@ public sealed class GpuPrimitiveOpsAndBoundsTests
         using IGpuBuffer dEye = gpu.Alloc(GpuMemoryPool.Activation, (ulong)benchC * benchC * sizeof(float));
 
         using IGpuPlanBuilder pbFast = gpu.CreatePlanBuilder();
-        Span<byte> tArgs = stackalloc byte[16];
-        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(tArgs[0..4], benchC);
-        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(tArgs[4..8], benchHw);
-        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(tArgs[8..12], (int)GpuDType.F32);
-        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(tArgs[12..16], (int)GpuDType.F32);
-        pbFast.AddCustomOp("mx.primitive.transpose_2d", [dIn, dOut], tArgs);
+        pbFast.AddTranspose2d(dIn, dOut, benchC, benchHw, GpuDType.F32, GpuDType.F32);
         using IGpuPlan fastPlan = pbFast.Compile(enableCudaGraph: true);
 
         using IGpuPlanBuilder pbGemm = gpu.CreatePlanBuilder();

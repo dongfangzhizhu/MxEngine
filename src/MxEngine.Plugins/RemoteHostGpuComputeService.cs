@@ -554,6 +554,13 @@ public sealed class RemoteHostGpuComputeService : IGpuComputeService
             return arr;
         }
 
+        private static JsonArray IntArray(ReadOnlySpan<int> values)
+        {
+            var arr = new JsonArray();
+            foreach (int v in values) arr.Add(v);
+            return arr;
+        }
+
         public void AddGemm(IGpuBuffer a, IGpuBuffer b, IGpuBuffer c, int m, int n, int k, GpuDType dtA = GpuDType.Bf16, GpuDType dtB = GpuDType.Bf16, GpuDType dtC = GpuDType.Bf16, bool transA = false, bool transB = true, float alpha = 1f, float beta = 0f, int segmentId = 0) =>
             Add("gemm", new JsonObject { ["a"] = RequireBufId(a), ["b"] = RequireBufId(b), ["c"] = RequireBufId(c), ["m"] = m, ["n"] = n, ["k"] = k, ["dtA"] = (int)dtA, ["dtB"] = (int)dtB, ["dtC"] = (int)dtC, ["tA"] = transA, ["tB"] = transB, ["alpha"] = alpha, ["beta"] = beta, ["seg"] = segmentId });
 
@@ -694,6 +701,40 @@ public sealed class RemoteHostGpuComputeService : IGpuComputeService
 
         public void AddLoraLinearBypass(IGpuWeightPatch patch, string baseLinearKey, IGpuBuffer xBf16, IGpuBuffer yBf16, IGpuBuffer loraMidBf16, int rows, int segmentId = 0) =>
             Add("lora_bypass", new JsonObject { ["p"] = RequirePatchId(patch), ["key"] = baseLinearKey, ["x"] = RequireBufId(xBf16), ["y"] = RequireBufId(yBf16), ["mid"] = RequireBufId(loraMidBf16), ["rows"] = rows, ["seg"] = segmentId });
+
+
+        public void AddTranspose2d(IGpuBuffer x, IGpuBuffer y, int rows, int cols, GpuDType dtype = GpuDType.Bf16, GpuDType? outDtype = null, int segmentId = 0) =>
+            Add("transpose_2d", new JsonObject { ["x"] = RequireBufId(x), ["y"] = RequireBufId(y), ["rows"] = rows, ["cols"] = cols, ["dt"] = (int)dtype, ["odt"] = (int)(outDtype ?? dtype), ["seg"] = segmentId });
+
+        public void AddBroadcastAddCh(IGpuBuffer x, IGpuBuffer bias, IGpuBuffer y, int channels, int hw, GpuDType dtype = GpuDType.F32, int segmentId = 0) =>
+            Add("broadcast_add_ch", new JsonObject { ["x"] = RequireBufId(x), ["bias"] = RequireBufId(bias), ["y"] = RequireBufId(y), ["ch"] = channels, ["hw"] = hw, ["dt"] = (int)dtype, ["seg"] = segmentId });
+
+        public void AddCast(IGpuBuffer src, IGpuBuffer dst, long count, GpuDType inDtype, GpuDType outDtype, int segmentId = 0) =>
+            Add("cast", new JsonObject { ["src"] = RequireBufId(src), ["dst"] = RequireBufId(dst), ["n"] = count, ["in_dt"] = (int)inDtype, ["out_dt"] = (int)outDtype, ["seg"] = segmentId });
+
+        public void AddElemBinaryBc(IGpuBuffer a, IGpuBuffer b, IGpuBuffer y, int rows, int cols, int opCode, int bcMode, GpuDType dtype = GpuDType.F32, int segmentId = 0) =>
+            Add("elem_binary_bc", new JsonObject { ["a"] = RequireBufId(a), ["b"] = RequireBufId(b), ["y"] = RequireBufId(y), ["rows"] = rows, ["cols"] = cols, ["op"] = opCode, ["bc"] = bcMode, ["dt"] = (int)dtype, ["seg"] = segmentId });
+
+        public void AddCopy(IGpuBuffer src, IGpuBuffer dst, ulong bytes, int segmentId = 0) =>
+            Add("copy", new JsonObject { ["src"] = RequireBufId(src), ["dst"] = RequireBufId(dst), ["bytes"] = bytes, ["seg"] = segmentId });
+
+        public void AddSoftmax(IGpuBuffer x, IGpuBuffer y, int rows, int cols, GpuDType dtype = GpuDType.F32, int segmentId = 0) =>
+            Add("softmax", new JsonObject { ["x"] = RequireBufId(x), ["y"] = RequireBufId(y), ["rows"] = rows, ["cols"] = cols, ["dt"] = (int)dtype, ["seg"] = segmentId });
+
+        public void AddPermute(IGpuBuffer x, IGpuBuffer y, int rank, ReadOnlySpan<int> inShape, ReadOnlySpan<int> perm, GpuDType inDtype, GpuDType outDtype, int segmentId = 0) =>
+            Add("permute", new JsonObject { ["x"] = RequireBufId(x), ["y"] = RequireBufId(y), ["rank"] = rank, ["in_shape"] = IntArray(inShape), ["perm"] = IntArray(perm), ["in_dt"] = (int)inDtype, ["out_dt"] = (int)outDtype, ["seg"] = segmentId });
+
+        public void AddSlice(IGpuBuffer x, IGpuBuffer y, int rank, ReadOnlySpan<int> inShape, ReadOnlySpan<int> outShape, ReadOnlySpan<int> starts, ReadOnlySpan<int> steps, GpuDType dtype, int segmentId = 0) =>
+            Add("slice", new JsonObject { ["x"] = RequireBufId(x), ["y"] = RequireBufId(y), ["rank"] = rank, ["in_shape"] = IntArray(inShape), ["out_shape"] = IntArray(outShape), ["starts"] = IntArray(starts), ["steps"] = IntArray(steps), ["dt"] = (int)dtype, ["seg"] = segmentId });
+
+        public void AddElemBinaryNd(IGpuBuffer a, IGpuBuffer b, IGpuBuffer y, int rank, ReadOnlySpan<int> aShape, ReadOnlySpan<int> bShape, ReadOnlySpan<int> outShape, int opCode, GpuDType dtype = GpuDType.F32, int segmentId = 0) =>
+            Add("elem_binary_nd", new JsonObject { ["a"] = RequireBufId(a), ["b"] = RequireBufId(b), ["y"] = RequireBufId(y), ["rank"] = rank, ["a_shape"] = IntArray(aShape), ["b_shape"] = IntArray(bShape), ["out_shape"] = IntArray(outShape), ["op"] = opCode, ["dt"] = (int)dtype, ["seg"] = segmentId });
+
+        public void AddSincosEmbedding(IGpuBuffer positionsF32, IGpuBuffer outF32, int count, int embeddingDim, bool flipSinToCos = true, int segmentId = 0) =>
+            Add("sincos_embedding", new JsonObject { ["x"] = RequireBufId(positionsF32), ["y"] = RequireBufId(outF32), ["count"] = count, ["dim"] = embeddingDim, ["flip"] = flipSinToCos, ["seg"] = segmentId });
+
+        public void AddQuickGelu(IGpuBuffer x, IGpuBuffer y, long count, GpuDType dtype = GpuDType.Bf16, int segmentId = 0) =>
+            Add("quick_gelu", new JsonObject { ["x"] = RequireBufId(x), ["y"] = RequireBufId(y), ["n"] = count, ["dt"] = (int)dtype, ["seg"] = segmentId });
 
         public void AddCustomOp(string opName, IReadOnlyList<IGpuBuffer> buffers, ReadOnlySpan<byte> userData = default, int segmentId = 0) =>
             Add("custom_op", new JsonObject { ["name"] = opName, ["bufs"] = BufArray(buffers), ["ud"] = userData.IsEmpty ? null : Convert.ToBase64String(userData), ["seg"] = segmentId });

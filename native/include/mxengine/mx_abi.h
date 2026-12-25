@@ -29,7 +29,7 @@ extern "C" {
 #endif
 
 #define MX_ABI_VERSION_MAJOR 0u
-#define MX_ABI_VERSION_MINOR 9u
+#define MX_ABI_VERSION_MINOR 10u
 #define MX_ABI_VERSION ((MX_ABI_VERSION_MAJOR << 16u) | MX_ABI_VERSION_MINOR)
 
 #define MX_MAX_RANK 8
@@ -372,19 +372,6 @@ typedef struct mx_concat_seq_desc {
 
 /* Plan lifecycle: build -> compile (with CUDA Graph capture) -> run (AGENTS.md A-24..A-31) */
 MX_API mx_status mx_plan_create(mx_ctx ctx, mx_plan* out_plan);
-MX_API mx_status mx_plan_add_gemm(mx_plan plan, const mx_gemm_desc* desc);
-MX_API mx_status mx_plan_add_rmsnorm(mx_plan plan, const mx_rmsnorm_desc* desc);
-MX_API mx_status mx_plan_add_residual_gate(mx_plan plan, const mx_residual_gate_desc* desc);
-MX_API mx_status mx_plan_add_situ(mx_plan plan, const mx_situ_desc* desc);
-MX_API mx_status mx_plan_add_split_qkv(mx_plan plan, const mx_split_qkv_desc* desc);
-MX_API mx_status mx_plan_add_rope(mx_plan plan, const mx_rope_desc* desc);
-MX_API mx_status mx_plan_add_sdpa(mx_plan plan, const mx_sdpa_desc* desc);
-MX_API mx_status mx_plan_add_fwht256(mx_plan plan, const mx_fwht256_desc* desc);
-MX_API mx_status mx_plan_add_dequant_i8(mx_plan plan, const mx_dequant_i8_desc* desc);
-MX_API mx_status mx_plan_add_silu(mx_plan plan, const mx_elem_unary_desc* desc);
-MX_API mx_status mx_plan_add_add_bias(mx_plan plan, const mx_add_bias_desc* desc);
-MX_API mx_status mx_plan_add_add_residual(mx_plan plan, const mx_elem_binary_desc* desc);
-MX_API mx_status mx_plan_add_situ_pair(mx_plan plan, const mx_elem_binary_desc* desc);
 /* VAE decoder Plan op descriptors (FP32, AGENTS.md V-08, C-12) */
 typedef struct mx_vae_unpatch_desc {
     uint32_t struct_size;
@@ -476,12 +463,6 @@ typedef struct mx_nchw_to_nhwc_desc {
     uint64_t reserved[4];
 } mx_nchw_to_nhwc_desc;
 
-MX_API mx_status mx_plan_add_concat_seq(mx_plan plan, const mx_concat_seq_desc* desc);
-MX_API mx_status mx_plan_add_vae_unpatchify(mx_plan plan, const mx_vae_unpatch_desc* desc);
-MX_API mx_status mx_plan_add_groupnorm(mx_plan plan, const mx_groupnorm_desc* desc);
-MX_API mx_status mx_plan_add_conv2d(mx_plan plan, const mx_conv2d_desc* desc);
-MX_API mx_status mx_plan_add_upsample2x(mx_plan plan, const mx_upsample2x_desc* desc);
-MX_API mx_status mx_plan_add_vae_attn(mx_plan plan, const mx_vae_attn_desc* desc);
 /* W8A8 Int8-ConvRot fused rotation+quant and I32 dequant epilogue descriptors (P-08 #1, C-12) */
 typedef struct mx_fwht256_quant_i8_desc {
     uint32_t struct_size;
@@ -538,10 +519,6 @@ typedef struct mx_dequant_i32_desc {
     uint64_t reserved[4];
 } mx_dequant_i32_desc;
 
-MX_API mx_status mx_plan_add_nchw_to_nhwc(mx_plan plan, const mx_nchw_to_nhwc_desc* desc);
-MX_API mx_status mx_plan_add_fwht256_quant_i8(mx_plan plan, const mx_fwht256_quant_i8_desc* desc);
-MX_API mx_status mx_plan_add_fwht256_quant_i8_rmsnorm(mx_plan plan, const mx_fwht256_quant_i8_rmsnorm_desc* desc);
-MX_API mx_status mx_plan_add_fwht256_quant_i8_swiglu(mx_plan plan, const mx_fwht256_quant_i8_swiglu_desc* desc);
 /* Qwen3.5-9B Text Encoder Plan op descriptors (C-12, V-01, V-10) */
 typedef struct mx_dequant_w4a8_desc {
     uint32_t struct_size;
@@ -841,31 +818,6 @@ typedef struct mx_logits_gemv_bf16_desc {
     uint64_t reserved[4];
 } mx_logits_gemv_bf16_desc;
 
-MX_API mx_status mx_plan_add_dequant_i32(mx_plan plan, const mx_dequant_i32_desc* desc);
-MX_API mx_status mx_plan_add_dequant_w4a8(mx_plan plan, const mx_dequant_w4a8_desc* desc);
-MX_API mx_status mx_plan_add_swiglu_pair(mx_plan plan, const mx_elem_binary_desc* desc);
-MX_API mx_status mx_plan_add_conv1d_k4(mx_plan plan, const mx_conv1d_k4_desc* desc);
-MX_API mx_status mx_plan_add_rmsnorm_unit_offset(mx_plan plan, const mx_rmsnorm_desc* desc);
-MX_API mx_status mx_plan_add_embed_i8(mx_plan plan, const mx_embed_i8_desc* desc);
-MX_API mx_status mx_plan_add_deltanet(mx_plan plan, const mx_deltanet_desc* desc);
-MX_API mx_status mx_plan_add_qwen35_gqa(mx_plan plan, const mx_qwen35_gqa_desc* desc);
-MX_API mx_status mx_plan_add_embed_bf16(mx_plan plan, const mx_embed_bf16_desc* desc);
-MX_API mx_status mx_plan_add_state_inject(mx_plan plan, const mx_state_inject_desc* desc);
-MX_API mx_status mx_plan_add_conv1d_k4_state(mx_plan plan, const mx_conv1d_k4_state_desc* desc);
-MX_API mx_status mx_plan_add_deltanet_state(mx_plan plan, const mx_deltanet_state_desc* desc);
-MX_API mx_status mx_plan_add_gqa_attn_cache(mx_plan plan, const mx_gqa_attn_cache_desc* desc);
-MX_API mx_status mx_plan_add_logits_gemv_bf16(mx_plan plan, const mx_logits_gemv_bf16_desc* desc);
-MX_API mx_status mx_plan_add_concat_cols(mx_plan plan, const mx_concat_cols_desc* desc);
-MX_API mx_status mx_plan_add_seq_flip(mx_plan plan, const mx_seq_flip_desc* desc);
-MX_API mx_status mx_plan_add_folded_snake(mx_plan plan, const mx_folded_snake_desc* desc);
-MX_API mx_status mx_plan_add_conv_transpose2d(mx_plan plan, const mx_conv_transpose2d_desc* desc);
-MX_API mx_status mx_plan_add_upsample_nearest(mx_plan plan, const mx_upsample_nearest_desc* desc);
-MX_API mx_status mx_plan_add_copy_submatrix(mx_plan plan, const mx_copy_submatrix_desc* desc);
-MX_API mx_status mx_plan_add_split_transpose_f32(mx_plan plan, const mx_split_transpose_desc* desc);
-MX_API mx_status mx_plan_add_phase_scatter_f32(mx_plan plan, const mx_phase_scatter_desc* desc);
-MX_API mx_status mx_plan_add_nhwc_to_nchw(mx_plan plan, const mx_nchw_to_nhwc_desc* desc);
-MX_API mx_status mx_plan_add_conv2d_s2(mx_plan plan, const mx_conv2d_desc* desc);
-MX_API mx_status mx_plan_add_vae_patchify(mx_plan plan, const mx_vae_unpatch_desc* desc);
 
 /* ABI v0.9 Video/Audio & GGUF Plan op descriptors (LongCat-Avatar & MiniMax-H3) */
 typedef struct mx_layernorm_desc {
@@ -971,14 +923,6 @@ typedef struct mx_conv3d_causal_desc {
     uint64_t reserved[4];
 } mx_conv3d_causal_desc;
 
-MX_API mx_status mx_plan_add_layernorm(mx_plan plan, const mx_layernorm_desc* desc);
-MX_API mx_status mx_plan_add_gelu(mx_plan plan, const mx_elem_unary_desc* desc);
-MX_API mx_status mx_plan_add_geglu_pair(mx_plan plan, const mx_elem_binary_desc* desc);
-MX_API mx_status mx_plan_add_conv1d(mx_plan plan, const mx_conv1d_desc* desc);
-MX_API mx_status mx_plan_add_cross_attn(mx_plan plan, const mx_cross_attn_desc* desc);
-MX_API mx_status mx_plan_add_snake(mx_plan plan, const mx_snake_desc* desc);
-MX_API mx_status mx_plan_add_dequant_q4_k_m(mx_plan plan, const mx_dequant_q4_k_m_desc* desc);
-MX_API mx_status mx_plan_add_conv3d_causal(mx_plan plan, const mx_conv3d_causal_desc* desc);
 
 typedef struct mx_gqa_sdpa_desc {
     uint32_t struct_size;
@@ -1012,10 +956,6 @@ typedef struct mx_svdq_int4_dequant_desc {
     uint64_t reserved[4];
 } mx_svdq_int4_dequant_desc;
 
-MX_API mx_status mx_plan_add_tanh(mx_plan plan, const mx_elem_unary_desc* desc);
-MX_API mx_status mx_plan_add_rope_interleaved(mx_plan plan, const mx_rope_desc* desc);
-MX_API mx_status mx_plan_add_gqa_sdpa(mx_plan plan, const mx_gqa_sdpa_desc* desc);
-MX_API mx_status mx_plan_add_svdq_int4_dequant_bf16(mx_plan plan, const mx_svdq_int4_dequant_desc* desc);
 
 MX_API mx_status mx_plan_compile(mx_plan plan, int32_t enable_cuda_graph);
 MX_API mx_status mx_plan_get_info(mx_plan plan, mx_plan_info* out_info);
@@ -1100,7 +1040,6 @@ typedef struct mx_sdpa_masked_desc {
     uint64_t reserved[4];
 } mx_sdpa_masked_desc;
 
-MX_API mx_status mx_plan_add_sdpa_masked(mx_plan plan, const mx_sdpa_masked_desc* desc);
 
 /* Device-to-device async copy & pure-GPU BF16 scaling (Audit D07, C-09) */
 MX_API mx_status mx_buf_copy_d2d_async(mx_ctx ctx, mx_buf dst_device, mx_buf src_device, uint64_t bytes);
@@ -1187,11 +1126,6 @@ typedef struct mx_quant_fp8_desc {
     uint64_t reserved[4];
 } mx_quant_fp8_desc;
 
-MX_API mx_status mx_plan_add_dequant_fp8(mx_plan plan, const mx_dequant_fp8_desc* desc);
-MX_API mx_status mx_plan_add_dequant_gguf(mx_plan plan, const mx_dequant_gguf_desc* desc);
-MX_API mx_status mx_plan_add_time_unshuffle_2x(mx_plan plan, const mx_time_unshuffle_2x_desc* desc);
-MX_API mx_status mx_plan_add_fp8_gemm(mx_plan plan, const mx_fp8_gemm_desc* desc);
-MX_API mx_status mx_plan_add_quant_fp8(mx_plan plan, const mx_quant_fp8_desc* desc);
 
 /* Wan 2.2 / Qwen-Image 2.1 residual VAE stage shortcut (mode 0 = AvgDown2D, mode 1 = DupUp2D, T=1 image fast-path) */
 typedef struct mx_vae_res_shortcut_desc {
@@ -1210,7 +1144,6 @@ typedef struct mx_vae_res_shortcut_desc {
     uint64_t reserved[4];
 } mx_vae_res_shortcut_desc;
 
-MX_API mx_status mx_plan_add_vae_res_shortcut(mx_plan plan, const mx_vae_res_shortcut_desc* desc);
 
 /* Async GPU zero-fill (zero host allocation) & general FP32 sampler linear combination (Audit G04, G05) */
 MX_API mx_status mx_buf_memset_zero_async(mx_ctx ctx, mx_buf dst_device, uint64_t bytes);
@@ -1262,8 +1195,527 @@ typedef struct mx_w4a16_gemm_desc {
     uint64_t reserved[4];
 } mx_w4a16_gemm_desc;
 
-MX_API mx_status mx_plan_add_fused_w8a16_fp8_gemm(mx_plan plan, const mx_fused_w8a16_fp8_gemm_desc* desc);
-MX_API mx_status mx_plan_add_w4a16_gemm(mx_plan plan, const mx_w4a16_gemm_desc* desc);
+
+
+/* ============================================================================
+ * Audit P1-2 — L0 C ABI v2 (MX_ABI_VERSION 0.10): 11 orthogonal op families.
+ *
+ * The former 71 per-operator mx_plan_add_* exports and the string-keyed
+ * "mx.primitive.*" CustomOpRegistry double track are unified into 11 strongly
+ * typed descriptor families plus the two escape hatches that stay public:
+ *   - mx_plan_add_custom_op  : third-party external extensions via CustomOpRegistry
+ *   - mx_plan_add_ptx_kernel : raw PTX kernel launch escape hatch
+ *
+ * Every family descriptor is laid out as:
+ *     { uint32 struct_size; uint32 abi_version; int32 variant; int32 segment_id;
+ *       [family-specific fields] union { ...payloads... } u; }
+ * The variant payload structs below are the exact byte-for-byte layouts used by
+ * the 0.9 ABI, so the migration is semantics-preserving (zero numerical drift).
+ * CustomOpRegistry must NOT be used for engine built-ins anymore.
+ * ============================================================================ */
+
+/* A-34: unified quantization scheme descriptor shared by quantized primitives.
+ * kind selects the scheme; the remaining fields parameterize it. When a family
+ * descriptor embeds a scheme, this descriptor is authoritative for the
+ * quantization parameters (scale buffers, group size, format, scale mode). */
+typedef enum mx_quant_scheme_kind {
+    MX_QSCHEME_NONE              = 0,
+    MX_QSCHEME_FP8_E4M3          = 1,
+    MX_QSCHEME_FP8_E5M2          = 2,
+    MX_QSCHEME_INT8_CONVROT      = 3,
+    MX_QSCHEME_ASYM_W4A8_INT8    = 4,
+    MX_QSCHEME_W4A16_AWQ         = 5,
+    MX_QSCHEME_W4A16_GPTQ        = 6,
+    MX_QSCHEME_W8A16_FP8         = 7,
+    MX_QSCHEME_Q4_K_M            = 8,
+    MX_QSCHEME_GGUF              = 9,
+    MX_QSCHEME_SVDQ_INT4         = 10,
+    MX_QSCHEME_MAX               = 0x7FFFFFFF
+} mx_quant_scheme_kind;
+
+typedef struct mx_quant_scheme_desc {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int32_t  kind;                /* mx_quant_scheme_kind */
+    int32_t  group_size;          /* 0 = per-tensor/per-row */
+    int32_t  scale_mode;          /* 0=none, 1=scalar, 2=per-row, 3=blockwise */
+    int32_t  format;              /* vendor format id (AWQ=0, GPTQ=1, ggml_type, ...) */
+    int32_t  segment_id;          /* must equal the owning descriptor segment_id */
+    int32_t  reserved_i32;
+    mx_buf   scales;              /* primary scale tensor (nullable) */
+    mx_buf   scale_a;             /* nullable */
+    mx_buf   scale_b;             /* nullable */
+    mx_buf   zeros;               /* nullable (AWQ/GPTQ zero points) */
+    uint64_t reserved[4];
+} mx_quant_scheme_desc;
+
+/* ---- Typed payloads for built-in tensor primitives (formerly "mx.primitive.*") ---- */
+
+typedef struct mx_transpose_2d_desc {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int32_t  segment_id;
+    int32_t  in_dtype;
+    int32_t  out_dtype;
+    int32_t  rows;
+    int32_t  cols;
+    int32_t  reserved_i32;
+    mx_buf   x;
+    mx_buf   out;
+    uint64_t reserved[4];
+} mx_transpose_2d_desc;
+
+typedef struct mx_copy_desc {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int32_t  segment_id;
+    int32_t  reserved_i32;
+    uint64_t bytes;
+    mx_buf   x;
+    mx_buf   out;
+    uint64_t reserved[4];
+} mx_copy_desc;
+
+typedef struct mx_cast_desc {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int32_t  segment_id;
+    int32_t  in_dtype;
+    int32_t  out_dtype;
+    int32_t  reserved_i32;
+    int64_t  count;
+    mx_buf   x;
+    mx_buf   out;
+    uint64_t reserved[4];
+} mx_cast_desc;
+
+typedef struct mx_softmax_desc {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int32_t  segment_id;
+    int32_t  dtype;
+    int32_t  rows;
+    int32_t  cols;
+    int32_t  reserved_i32;
+    int32_t  reserved_i32_2;
+    mx_buf   x;
+    mx_buf   out;
+    uint64_t reserved[4];
+} mx_softmax_desc;
+
+typedef struct mx_permute_desc {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int32_t  segment_id;
+    int32_t  in_dtype;
+    int32_t  out_dtype;
+    int32_t  rank;
+    int32_t  reserved_i32;
+    int32_t  reserved_i32_2;
+    mx_buf   x;
+    mx_buf   out;
+    int32_t  in_shape[8];
+    int32_t  perm[8];
+    uint64_t reserved[4];
+} mx_permute_desc;
+
+typedef struct mx_slice_desc {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int32_t  segment_id;
+    int32_t  dtype;
+    int32_t  rank;
+    int32_t  reserved_i32;
+    int32_t  reserved_i32_2;
+    int32_t  reserved_i32_3;
+    mx_buf   x;
+    mx_buf   out;
+    int32_t  in_shape[8];
+    int32_t  out_shape[8];
+    int32_t  starts[8];
+    int32_t  steps[8];
+    uint64_t reserved[4];
+} mx_slice_desc;
+
+typedef struct mx_broadcast_add_ch_desc {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int32_t  segment_id;
+    int32_t  dtype;
+    int32_t  channels;
+    int32_t  hw;
+    int32_t  reserved_i32;
+    int32_t  reserved_i32_2;
+    mx_buf   x;
+    mx_buf   bias;
+    mx_buf   out;
+    uint64_t reserved[4];
+} mx_broadcast_add_ch_desc;
+
+typedef struct mx_elem_binary_bc_desc {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int32_t  segment_id;
+    int32_t  dtype;
+    int32_t  rows;
+    int32_t  cols;
+    int32_t  op_code;             /* 0=add, 1=sub, 2=mul, 3=div */
+    int32_t  bc_mode;             /* 0=same, 1=row(C), 2=col(R), 3=scalar */
+    mx_buf   a;
+    mx_buf   b;
+    mx_buf   out;
+    uint64_t reserved[4];
+} mx_elem_binary_bc_desc;
+
+typedef struct mx_elem_binary_nd_desc {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int32_t  segment_id;
+    int32_t  dtype;
+    int32_t  op_code;             /* 0=add, 1=sub, 2=mul, 3=div */
+    int32_t  rank;                /* 1..8 */
+    int32_t  reserved_i32;
+    int32_t  reserved_i32_2;
+    mx_buf   a;
+    mx_buf   b;
+    mx_buf   out;
+    int32_t  a_shape[8];
+    int32_t  b_shape[8];
+    int32_t  out_shape[8];
+    uint64_t reserved[4];
+} mx_elem_binary_nd_desc;
+
+typedef struct mx_sincos_embedding_desc {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int32_t  segment_id;
+    int32_t  dtype;               /* MX_DTYPE_F32 */
+    int32_t  count;
+    int32_t  dim;
+    int32_t  flip_sin_to_cos;     /* 0 or 1 */
+    int32_t  reserved_i32;
+    mx_buf   x;                   /* F32 [count] positions */
+    mx_buf   out;                 /* F32 [count, dim] */
+    uint64_t reserved[4];
+} mx_sincos_embedding_desc;
+
+/* ---- Family 1: linear (dense / FP8 / fused W8A16-FP8 / W4A16 / BF16 logits GEMV) ---- */
+typedef enum mx_linear_variant {
+    MX_LINEAR_DENSE            = 0,   /* payload: u.dense       (quant.kind must be MX_QSCHEME_NONE) */
+    MX_LINEAR_FP8              = 1,   /* payload: u.fp8         (quant.kind FP8_E4M3/E5M2 authoritative) */
+    MX_LINEAR_FUSED_W8A16_FP8  = 2,   /* payload: u.fused_w8a16_fp8 (quant.kind FP8_E4M3/E5M2) */
+    MX_LINEAR_W4A16            = 3,   /* payload: u.w4a16       (quant.kind W4A16_AWQ/GPTQ) */
+    MX_LINEAR_LOGITS_BF16      = 4,   /* payload: u.logits_bf16 (quant.kind must be MX_QSCHEME_NONE) */
+    MX_LINEAR_VARIANT_MAX      = 0x7FFFFFFF
+} mx_linear_variant;
+
+typedef struct mx_linear_desc {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int32_t  variant;             /* mx_linear_variant */
+    int32_t  segment_id;          /* authoritative plan segment */
+    mx_quant_scheme_desc quant;   /* A-34 unified quant scheme (authoritative when variant is quantized) */
+    union {
+        mx_gemm_desc dense;
+        mx_fp8_gemm_desc fp8;
+        mx_fused_w8a16_fp8_gemm_desc fused_w8a16_fp8;
+        mx_w4a16_gemm_desc w4a16;
+        mx_logits_gemv_bf16_desc logits_bf16;
+    } u;
+} mx_linear_desc;
+
+/* ---- Family 2: conv ---- */
+typedef enum mx_conv_variant {
+    MX_CONV_1D             = 0,
+    MX_CONV_2D             = 1,
+    MX_CONV_2D_S2          = 2,
+    MX_CONV_3D_CAUSAL      = 3,
+    MX_CONV_1D_K4          = 4,
+    MX_CONV_1D_K4_STATEFUL = 5,
+    MX_CONV_TRANSPOSE2D    = 6,
+    MX_CONV_VARIANT_MAX    = 0x7FFFFFFF
+} mx_conv_variant;
+
+typedef struct mx_conv_desc {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int32_t  variant;             /* mx_conv_variant */
+    int32_t  segment_id;
+    union {
+        mx_conv1d_desc conv1d;
+        mx_conv2d_desc conv2d;
+        mx_conv3d_causal_desc conv3d_causal;
+        mx_conv1d_k4_desc conv1d_k4;
+        mx_conv1d_k4_state_desc conv1d_k4_state;
+        mx_conv_transpose2d_desc transpose2d;
+    } u;
+} mx_conv_desc;
+
+/* ---- Family 3: norm ---- */
+typedef enum mx_norm_variant {
+    MX_NORM_RMSNORM            = 0,
+    MX_NORM_RMSNORM_UNIT_OFFSET = 1,
+    MX_NORM_LAYERNORM          = 2,
+    MX_NORM_GROUPNORM          = 3,
+    MX_NORM_VARIANT_MAX        = 0x7FFFFFFF
+} mx_norm_variant;
+
+typedef struct mx_norm_desc {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int32_t  variant;             /* mx_norm_variant */
+    int32_t  segment_id;
+    union {
+        mx_rmsnorm_desc rmsnorm;
+        mx_layernorm_desc layernorm;
+        mx_groupnorm_desc groupnorm;
+    } u;
+} mx_norm_desc;
+
+/* ---- Family 4: activation / unary / elementwise-pair ---- */
+typedef enum mx_activation_variant {
+    MX_ACTIVATION_SILU         = 0,
+    MX_ACTIVATION_GELU         = 1,
+    MX_ACTIVATION_TANH         = 2,
+    MX_ACTIVATION_QUICK_GELU   = 3,   /* payload u.unary; dtype bf16|f32 only */
+    MX_ACTIVATION_CAST         = 4,
+    MX_ACTIVATION_SOFTMAX      = 5,
+    MX_ACTIVATION_SNAKE        = 6,
+    MX_ACTIVATION_FOLDED_SNAKE = 7,
+    MX_ACTIVATION_SITU         = 8,
+    MX_ACTIVATION_SITU_PAIR    = 9,
+    MX_ACTIVATION_SWIGLU_PAIR  = 10,
+    MX_ACTIVATION_GEGLU_PAIR   = 11,
+    MX_ACTIVATION_VARIANT_MAX  = 0x7FFFFFFF
+} mx_activation_variant;
+
+typedef struct mx_activation_desc {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int32_t  variant;             /* mx_activation_variant */
+    int32_t  segment_id;
+    union {
+        mx_elem_unary_desc unary;
+        mx_cast_desc cast;
+        mx_softmax_desc softmax;
+        mx_snake_desc snake;
+        mx_folded_snake_desc folded_snake;
+        mx_situ_desc situ;
+        mx_elem_binary_desc pair;
+    } u;
+} mx_activation_desc;
+
+/* ---- Family 5: binary (bias/residual/gate/broadcast elementwise) ---- */
+typedef enum mx_binary_variant {
+    MX_BINARY_ADD_BIAS          = 0,
+    MX_BINARY_ADD_RESIDUAL      = 1,
+    MX_BINARY_RESIDUAL_GATE     = 2,
+    MX_BINARY_BROADCAST_ADD_CH  = 3,
+    MX_BINARY_ELEM_BC           = 4,
+    MX_BINARY_ELEM_ND           = 5,
+    MX_BINARY_VARIANT_MAX       = 0x7FFFFFFF
+} mx_binary_variant;
+
+typedef struct mx_binary_desc {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int32_t  variant;             /* mx_binary_variant */
+    int32_t  segment_id;
+    union {
+        mx_add_bias_desc add_bias;
+        mx_elem_binary_desc elem;
+        mx_residual_gate_desc residual_gate;
+        mx_broadcast_add_ch_desc broadcast_add_ch;
+        mx_elem_binary_bc_desc elem_bc;
+        mx_elem_binary_nd_desc elem_nd;
+    } u;
+} mx_binary_desc;
+
+/* ---- Family 6: attention ---- */
+typedef enum mx_attention_variant {
+    MX_ATTENTION_SDPA           = 0,
+    MX_ATTENTION_SDPA_MASKED    = 1,
+    MX_ATTENTION_GQA_SDPA       = 2,
+    MX_ATTENTION_CROSS_ATTN     = 3,
+    MX_ATTENTION_VAE_ATTN       = 4,
+    MX_ATTENTION_GQA_ATTN_CACHE = 5,
+    MX_ATTENTION_GQA_FUSED_QNORM = 6,
+    MX_ATTENTION_VARIANT_MAX    = 0x7FFFFFFF
+} mx_attention_variant;
+
+typedef struct mx_attention_desc {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int32_t  variant;             /* mx_attention_variant */
+    int32_t  segment_id;
+    union {
+        mx_sdpa_desc sdpa;
+        mx_sdpa_masked_desc sdpa_masked;
+        mx_gqa_sdpa_desc gqa_sdpa;
+        mx_cross_attn_desc cross_attn;
+        mx_vae_attn_desc vae_attn;
+        mx_gqa_attn_cache_desc gqa_attn_cache;
+        mx_qwen35_gqa_desc gqa_fused_qnorm;
+    } u;
+} mx_attention_desc;
+
+/* ---- Family 7: layout / shape / reshape / resize ---- */
+typedef enum mx_layout_variant {
+    MX_LAYOUT_TRANSPOSE_2D      = 0,
+    MX_LAYOUT_PERMUTE           = 1,
+    MX_LAYOUT_SLICE             = 2,
+    MX_LAYOUT_COPY              = 3,
+    MX_LAYOUT_SPLIT_QKV         = 4,
+    MX_LAYOUT_CONCAT_SEQ        = 5,
+    MX_LAYOUT_CONCAT_COLS       = 6,
+    MX_LAYOUT_SEQ_FLIP          = 7,
+    MX_LAYOUT_NCHW_TO_NHWC      = 8,
+    MX_LAYOUT_NHWC_TO_NCHW      = 9,
+    MX_LAYOUT_VAE_PATCHIFY      = 10,
+    MX_LAYOUT_VAE_UNPATCHIFY    = 11,
+    MX_LAYOUT_UPSAMPLE2X        = 12,
+    MX_LAYOUT_UPSAMPLE_NEAREST  = 13,
+    MX_LAYOUT_COPY_SUBMATRIX    = 14,
+    MX_LAYOUT_SPLIT_TRANSPOSE_F32 = 15,
+    MX_LAYOUT_PHASE_SCATTER_F32 = 16,
+    MX_LAYOUT_TIME_UNSHUFFLE_2X = 17,
+    MX_LAYOUT_RES_SHORTCUT      = 18,
+    MX_LAYOUT_VARIANT_MAX       = 0x7FFFFFFF
+} mx_layout_variant;
+
+typedef struct mx_layout_desc {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int32_t  variant;             /* mx_layout_variant */
+    int32_t  segment_id;
+    union {
+        mx_transpose_2d_desc transpose_2d;
+        mx_permute_desc permute;
+        mx_slice_desc slice;
+        mx_copy_desc copy;
+        mx_split_qkv_desc split_qkv;
+        mx_concat_seq_desc concat_seq;
+        mx_concat_cols_desc concat_cols;
+        mx_seq_flip_desc seq_flip;
+        mx_nchw_to_nhwc_desc nchw_to_nhwc;
+        mx_vae_unpatch_desc vae_unpatch;
+        mx_upsample2x_desc upsample2x;
+        mx_upsample_nearest_desc upsample_nearest;
+        mx_copy_submatrix_desc copy_submatrix;
+        mx_split_transpose_desc split_transpose;
+        mx_phase_scatter_desc phase_scatter;
+        mx_time_unshuffle_2x_desc time_unshuffle;
+        mx_vae_res_shortcut_desc res_shortcut;
+    } u;
+} mx_layout_desc;
+
+/* ---- Family 8: embedding (token embedding / positional encoding / RoPE) ---- */
+typedef enum mx_embedding_variant {
+    MX_EMBED_BF16          = 0,
+    MX_EMBED_I8            = 1,
+    MX_EMBED_ROPE          = 2,
+    MX_EMBED_ROPE_INTERLEAVED = 3,
+    MX_EMBED_SINCOS        = 4,
+    MX_EMBED_VARIANT_MAX   = 0x7FFFFFFF
+} mx_embedding_variant;
+
+typedef struct mx_embedding_desc {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int32_t  variant;             /* mx_embedding_variant */
+    int32_t  segment_id;
+    union {
+        mx_embed_bf16_desc embed_bf16;
+        mx_embed_i8_desc embed_i8;
+        mx_rope_desc rope;
+        mx_sincos_embedding_desc sincos;
+    } u;
+} mx_embedding_desc;
+
+/* ---- Family 9: quantize / dequantize ---- */
+typedef enum mx_quantize_variant {
+    MX_QUANTIZE_QUANT_FP8            = 0,
+    MX_QUANTIZE_DEQUANT_I8           = 1,
+    MX_QUANTIZE_DEQUANT_I32          = 2,
+    MX_QUANTIZE_DEQUANT_W4A8         = 3,
+    MX_QUANTIZE_DEQUANT_FP8          = 4,
+    MX_QUANTIZE_DEQUANT_GGUF         = 5,
+    MX_QUANTIZE_DEQUANT_Q4_K_M       = 6,
+    MX_QUANTIZE_SVDQ_INT4_DEQUANT_BF16 = 7,
+    MX_QUANTIZE_VARIANT_MAX          = 0x7FFFFFFF
+} mx_quantize_variant;
+
+typedef struct mx_quantize_desc {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int32_t  variant;             /* mx_quantize_variant */
+    int32_t  segment_id;
+    union {
+        mx_quant_fp8_desc quant_fp8;
+        mx_dequant_i8_desc dequant_i8;
+        mx_dequant_i32_desc dequant_i32;
+        mx_dequant_w4a8_desc dequant_w4a8;
+        mx_dequant_fp8_desc dequant_fp8;
+        mx_dequant_gguf_desc dequant_gguf;
+        mx_dequant_q4_k_m_desc dequant_q4_k_m;
+        mx_svdq_int4_dequant_desc svdq_int4;
+    } u;
+} mx_quantize_desc;
+
+/* ---- Family 10: transform (FWHT / ConvRot fused transforms) ---- */
+typedef enum mx_transform_variant {
+    MX_TRANSFORM_FWHT256                  = 0,
+    MX_TRANSFORM_FWHT256_QUANT_I8         = 1,
+    MX_TRANSFORM_FWHT256_QUANT_I8_RMSNORM = 2,
+    MX_TRANSFORM_FWHT256_QUANT_I8_SWIGLU  = 3,
+    MX_TRANSFORM_VARIANT_MAX              = 0x7FFFFFFF
+} mx_transform_variant;
+
+typedef struct mx_transform_desc {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int32_t  variant;             /* mx_transform_variant */
+    int32_t  segment_id;
+    union {
+        mx_fwht256_desc fwht256;
+        mx_fwht256_quant_i8_desc fwht256_quant_i8;
+        mx_fwht256_quant_i8_rmsnorm_desc fwht256_quant_i8_rmsnorm;
+        mx_fwht256_quant_i8_swiglu_desc fwht256_quant_i8_swiglu;
+    } u;
+} mx_transform_desc;
+
+/* ---- Family 11: state (persistent recurrent / injected state) ---- */
+typedef enum mx_state_variant {
+    MX_STATE_STATE_INJECT      = 0,
+    MX_STATE_DELTANET          = 1,
+    MX_STATE_DELTANET_STATEFUL = 2,
+    MX_STATE_VARIANT_MAX       = 0x7FFFFFFF
+} mx_state_variant;
+
+typedef struct mx_state_desc {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int32_t  variant;             /* mx_state_variant */
+    int32_t  segment_id;
+    union {
+        mx_state_inject_desc state_inject;
+        mx_deltanet_desc deltanet;
+        mx_deltanet_state_desc deltanet_state;
+    } u;
+} mx_state_desc;
+
+/* L0 ABI v2 plan primitive entry points (11 orthogonal families, replacing 71 legacy exports) */
+MX_API mx_status mx_plan_add_linear(mx_plan plan, const mx_linear_desc* desc);
+MX_API mx_status mx_plan_add_conv(mx_plan plan, const mx_conv_desc* desc);
+MX_API mx_status mx_plan_add_norm(mx_plan plan, const mx_norm_desc* desc);
+MX_API mx_status mx_plan_add_activation(mx_plan plan, const mx_activation_desc* desc);
+MX_API mx_status mx_plan_add_binary(mx_plan plan, const mx_binary_desc* desc);
+MX_API mx_status mx_plan_add_attention(mx_plan plan, const mx_attention_desc* desc);
+MX_API mx_status mx_plan_add_layout(mx_plan plan, const mx_layout_desc* desc);
+MX_API mx_status mx_plan_add_embedding(mx_plan plan, const mx_embedding_desc* desc);
+MX_API mx_status mx_plan_add_quantize(mx_plan plan, const mx_quantize_desc* desc);
+MX_API mx_status mx_plan_add_transform(mx_plan plan, const mx_transform_desc* desc);
+MX_API mx_status mx_plan_add_state(mx_plan plan, const mx_state_desc* desc);
 
 /* Dual-stream zero-host-block offload prefetch & GPU-side stream event sync (Audit H03) */
 MX_API mx_status mx_ctx_prefetch_h2d_async(mx_ctx ctx, mx_buf dst_device, const void* src_host, uint64_t bytes);

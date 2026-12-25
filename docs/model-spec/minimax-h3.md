@@ -34,4 +34,4 @@ Total weights are `~33.1 GB` (`Qwen3VL-32B Q4_K_M` 14.58 GB + `DiT` 15.89–16.3
 - **917 FP32 tensors**: `dec_in_proj [2048, 32, 1]` → `decoder.conv_pre [1024, 2048, 7]` → `decoder.ups` + `decoder.resblocks` (Conv1d + BigVGAN Snake activation $x + \frac{1}{\alpha}\sin^2(\alpha x)$) → `decoder.conv_post [1, 8, 7]`, `latents_mean/std: F32 [32]`.
 
 ### 2.4 Qwen3VL-32B Text/Multimodal Encoder (`qwen3vl-32B-MiniMax-H3-Q4_K_M.gguf`)
-- GGUF v3 `Q4_K_M` quantized weights (`14.58 GB`), parsed by zero-dependency `MxEngine.Formats.GgufReader` and dequantized on GPU via ABI v0.9 `mx_plan_add_dequant_q4_k_m`.
+- GGUF v3 `Q4_K_M` quantized weights (`14.58 GB`), parsed by zero-dependency `MxEngine.Formats.GgufReader` and dequantized on GPU via ABI v0.10 `mx_plan_add_quantize(MX_QUANTIZE_DEQUANT_Q4_K_M)`.

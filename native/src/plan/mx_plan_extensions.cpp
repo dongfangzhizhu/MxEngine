@@ -1,4 +1,5 @@
 #include "plan/mx_plan_internal.hpp"
+#include "plan/mx_plan_abi_detail.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -6,13 +7,16 @@
 using mx::plan::CompiledPlanOp;
 using mx::plan::PlanOpKind;
 using mx::plan::buf_fits;
+using mx::plan::buf_fits_bytes;
 using mx::plan::dtype_elem_size;
 using mx::plan::mul_i64_safe;
 using mx::plan::validate_plan_add;
 
 namespace {
 
-// P2-2 / P3-2: Built-in audited primitive ops registered in the generic op registry (zero mx_abi.h breakage).
+// Audit P1-2: private execution payload structs for the built-in tensor primitives.
+// These remain the stable internal ABI between built-in primitive lowering (which packs
+// them into CompiledPlanOp::custom_user_data) and the exec_builtin_* kernel thunks.
 // User-data binary payloads use explicit fixed-width little-endian int32/int64 fields.
 struct Transpose2dArgs {
     int32_t rows;
@@ -216,279 +220,339 @@ mx_status exec_builtin_quick_gelu(
         static_cast<cudaStream_t>(cuda_stream), a.dtype, device_ptrs[0], device_ptrs[1], static_cast<int64_t>(a.count));
 }
 
-void ensure_builtin_primitives_registered() noexcept {
-    static std::once_flag s_once;
-    std::call_once(s_once, []() {
-        auto& reg = mx::plan::CustomOpRegistry::instance();
-        reg.register_op("mx.primitive.transpose_2d", &exec_builtin_transpose_2d);
-        reg.register_op("mx.primitive.broadcast_add_ch", &exec_builtin_broadcast_add_ch);
-        reg.register_op("mx.primitive.cast", &exec_builtin_cast);
-        reg.register_op("mx.primitive.elem_binary_bc", &exec_builtin_elem_binary_bc);
-        reg.register_op("mx.primitive.copy", &exec_builtin_copy_bytes);
-        reg.register_op("mx.primitive.softmax", &exec_builtin_softmax);
-        reg.register_op("mx.primitive.permute", &exec_builtin_permute);
-        reg.register_op("mx.primitive.slice", &exec_builtin_slice);
-        reg.register_op("mx.primitive.elem_binary_nd", &exec_builtin_elem_binary_nd);
-        reg.register_op("mx.primitive.sincos_embedding", &exec_builtin_sincos_embedding);
-        reg.register_op("mx.primitive.quick_gelu", &exec_builtin_quick_gelu);
-    });
+// Audit P1-2: pack a typed built-in primitive into a CompiledPlanOp::CustomOp payload.
+// CustomOpRegistry is NOT involved: the exec thunk + args bytes are bound directly.
+template <typename TArgs>
+void push_builtin_custom_op(
+    mx_plan plan, int32_t segment_id, const char* name, mx_custom_op_fn fn,
+    const TArgs& args, uint32_t num_buffers, const mx_buf* buffers) {
+    CompiledPlanOp op{};
+    op.kind = PlanOpKind::CustomOp;
+    op.segment_id = segment_id;
+    op.custom_op_name = name;
+    op.custom_op_fn = fn;
+    op.custom_num_buffers = num_buffers;
+    for (uint32_t i = 0; i < num_buffers; ++i) {
+        op.custom_device_ptrs[i] = buffers[i] ? buffers[i]->ptr : nullptr;
+    }
+    const auto* bytes = reinterpret_cast<const uint8_t*>(&args);
+    op.custom_user_data.assign(bytes, bytes + sizeof(TArgs));
+    plan->ops.push_back(std::move(op));
 }
 
-mx_status validate_builtin_primitive_bounds(mx_ctx ctx, const mx_custom_op_desc* desc) noexcept {
-    const std::string_view name(desc->op_name);
-    if (name == "mx.primitive.transpose_2d") {
-        if (desc->num_buffers != 2 || !desc->user_data || desc->user_data_size < sizeof(Transpose2dArgs)) {
-            mx::detail::set_last_error("mx.primitive.transpose_2d requires 2 buffers and Transpose2dArgs");
-            return MX_ERR_INVALID_ARGUMENT;
-        }
-        Transpose2dArgs a{};
-        std::memcpy(&a, desc->user_data, sizeof(a));
-        int64_t total = 0;
-        const size_t in_es = dtype_elem_size(a.in_dtype);
-        const size_t out_es = dtype_elem_size(a.out_dtype);
-        if (!mul_i64_safe(a.rows, a.cols, &total) || in_es == 0 || out_es == 0 ||
-            !buf_fits(ctx, desc->buffers[0], total, in_es) ||
-            !buf_fits(ctx, desc->buffers[1], total, out_es)) {
-            mx::detail::set_last_error("mx.primitive.transpose_2d buffer bounds exceeded");
-            return MX_ERR_INVALID_ARGUMENT;
-        }
-        return MX_STATUS_OK;
-    }
-    if (name == "mx.primitive.broadcast_add_ch") {
-        if (desc->num_buffers != 3 || !desc->user_data || desc->user_data_size < sizeof(BroadcastAddChArgs)) {
-            mx::detail::set_last_error("mx.primitive.broadcast_add_ch requires 3 buffers and BroadcastAddChArgs");
-            return MX_ERR_INVALID_ARGUMENT;
-        }
-        BroadcastAddChArgs a{};
-        std::memcpy(&a, desc->user_data, sizeof(a));
-        int64_t total = 0;
-        const size_t es = dtype_elem_size(a.dtype);
-        if (!mul_i64_safe(a.channels, a.hw, &total) || es == 0 ||
-            !buf_fits(ctx, desc->buffers[0], total, es) ||
-            !buf_fits(ctx, desc->buffers[1], a.channels, es) ||
-            !buf_fits(ctx, desc->buffers[2], total, es)) {
-            mx::detail::set_last_error("mx.primitive.broadcast_add_ch buffer bounds exceeded");
-            return MX_ERR_INVALID_ARGUMENT;
-        }
-        return MX_STATUS_OK;
-    }
-    if (name == "mx.primitive.cast") {
-        if (desc->num_buffers != 2 || !desc->user_data || desc->user_data_size < sizeof(ElemCastArgs)) {
-            mx::detail::set_last_error("mx.primitive.cast requires 2 buffers and ElemCastArgs");
-            return MX_ERR_INVALID_ARGUMENT;
-        }
-        ElemCastArgs a{};
-        std::memcpy(&a, desc->user_data, sizeof(a));
-        const size_t in_es = dtype_elem_size(a.in_dtype);
-        const size_t out_es = dtype_elem_size(a.out_dtype);
-        if (a.count <= 0 || in_es == 0 || out_es == 0 ||
-            !buf_fits(ctx, desc->buffers[0], a.count, in_es) ||
-            !buf_fits(ctx, desc->buffers[1], a.count, out_es)) {
-            mx::detail::set_last_error("mx.primitive.cast buffer bounds exceeded");
-            return MX_ERR_INVALID_ARGUMENT;
-        }
-        return MX_STATUS_OK;
-    }
-    if (name == "mx.primitive.elem_binary_bc") {
-        if (desc->num_buffers != 3 || !desc->user_data || desc->user_data_size < sizeof(ElemBinaryBcArgs)) {
-            mx::detail::set_last_error("mx.primitive.elem_binary_bc requires 3 buffers and ElemBinaryBcArgs");
-            return MX_ERR_INVALID_ARGUMENT;
-        }
-        ElemBinaryBcArgs a{};
-        std::memcpy(&a, desc->user_data, sizeof(a));
-        int64_t total = 0;
-        const size_t es = dtype_elem_size(a.dtype);
-        if (!mul_i64_safe(a.rows, a.cols, &total) || es == 0 || a.op_code < 0 || a.op_code > 3 || a.bc_mode < 0 || a.bc_mode > 3) {
-            mx::detail::set_last_error("mx.primitive.elem_binary_bc invalid args");
-            return MX_ERR_INVALID_ARGUMENT;
-        }
-        int64_t b_elems = total;
-        if (a.bc_mode == 1) b_elems = a.cols;
-        else if (a.bc_mode == 2) b_elems = a.rows;
-        else if (a.bc_mode == 3) b_elems = 1;
-        if (!buf_fits(ctx, desc->buffers[0], total, es) ||
-            !buf_fits(ctx, desc->buffers[1], b_elems, es) ||
-            !buf_fits(ctx, desc->buffers[2], total, es)) {
-            mx::detail::set_last_error("mx.primitive.elem_binary_bc buffer bounds exceeded");
-            return MX_ERR_INVALID_ARGUMENT;
-        }
-        return MX_STATUS_OK;
-    }
-    if (name == "mx.primitive.copy") {
-        if (desc->num_buffers != 2 || !desc->user_data || desc->user_data_size < sizeof(CopyBytesArgs)) {
-            mx::detail::set_last_error("mx.primitive.copy requires 2 buffers and CopyBytesArgs");
-            return MX_ERR_INVALID_ARGUMENT;
-        }
-        CopyBytesArgs a{};
-        std::memcpy(&a, desc->user_data, sizeof(a));
-        if (a.bytes == 0 ||
-            !mx::plan::buf_fits_bytes(ctx, desc->buffers[0], a.bytes) ||
-            !mx::plan::buf_fits_bytes(ctx, desc->buffers[1], a.bytes)) {
-            mx::detail::set_last_error("mx.primitive.copy buffer bounds exceeded");
-            return MX_ERR_INVALID_ARGUMENT;
-        }
-        return MX_STATUS_OK;
-    }
-    if (name == "mx.primitive.softmax") {
-        if (desc->num_buffers != 2 || !desc->user_data || desc->user_data_size < sizeof(SoftmaxArgs)) {
-            mx::detail::set_last_error("mx.primitive.softmax requires 2 buffers and SoftmaxArgs");
-            return MX_ERR_INVALID_ARGUMENT;
-        }
-        SoftmaxArgs a{};
-        std::memcpy(&a, desc->user_data, sizeof(a));
-        int64_t total = 0;
-        const size_t es = dtype_elem_size(a.dtype);
-        if (a.rows <= 0 || a.cols <= 0 || es == 0 || !mul_i64_safe(a.rows, a.cols, &total) ||
-            !buf_fits(ctx, desc->buffers[0], total, es) ||
-            !buf_fits(ctx, desc->buffers[1], total, es)) {
-            mx::detail::set_last_error("mx.primitive.softmax buffer bounds exceeded");
-            return MX_ERR_INVALID_ARGUMENT;
-        }
-        return MX_STATUS_OK;
-    }
-    if (name == "mx.primitive.permute") {
-        if (desc->num_buffers != 2 || !desc->user_data || desc->user_data_size < sizeof(PermuteArgs)) {
-            mx::detail::set_last_error("mx.primitive.permute requires 2 buffers and PermuteArgs");
-            return MX_ERR_INVALID_ARGUMENT;
-        }
-        PermuteArgs a{};
-        std::memcpy(&a, desc->user_data, sizeof(a));
-        int64_t total = 1;
-        if (a.rank < 1 || a.rank > 8 || dtype_elem_size(a.in_dtype) == 0 || dtype_elem_size(a.out_dtype) == 0) {
-            mx::detail::set_last_error("mx.primitive.permute invalid rank or dtype");
-            return MX_ERR_INVALID_ARGUMENT;
-        }
-        bool seen[8] = {};
-        for (int32_t d = 0; d < a.rank; ++d) {
-            if (a.in_shape[d] <= 0 || a.perm[d] < 0 || a.perm[d] >= a.rank || seen[a.perm[d]] ||
-                !mul_i64_safe(total, a.in_shape[d], &total)) {
-                mx::detail::set_last_error("mx.primitive.permute invalid shape or permutation");
-                return MX_ERR_INVALID_ARGUMENT;
-            }
-            seen[a.perm[d]] = true;
-        }
-        if (!buf_fits(ctx, desc->buffers[0], total, dtype_elem_size(a.in_dtype)) ||
-            !buf_fits(ctx, desc->buffers[1], total, dtype_elem_size(a.out_dtype))) {
-            mx::detail::set_last_error("mx.primitive.permute buffer bounds exceeded");
-            return MX_ERR_INVALID_ARGUMENT;
-        }
-        return MX_STATUS_OK;
-    }
-    if (name == "mx.primitive.slice") {
-        if (desc->num_buffers != 2 || !desc->user_data || desc->user_data_size < sizeof(SliceArgs)) {
-            mx::detail::set_last_error("mx.primitive.slice requires 2 buffers and SliceArgs");
-            return MX_ERR_INVALID_ARGUMENT;
-        }
-        SliceArgs a{};
-        std::memcpy(&a, desc->user_data, sizeof(a));
-        const size_t es = dtype_elem_size(a.dtype);
-        int64_t in_total = 1, out_total = 1;
-        if (a.rank < 1 || a.rank > 8 || es == 0) {
-            mx::detail::set_last_error("mx.primitive.slice invalid rank or dtype");
-            return MX_ERR_INVALID_ARGUMENT;
-        }
-        for (int32_t d = 0; d < a.rank; ++d) {
-            if (a.in_shape[d] <= 0 || a.out_shape[d] < 0 || a.steps[d] == 0 ||
-                !mul_i64_safe(in_total, a.in_shape[d], &in_total) ||
-                !mul_i64_safe(out_total, a.out_shape[d], &out_total)) {
-                mx::detail::set_last_error("mx.primitive.slice invalid shape or step");
-                return MX_ERR_INVALID_ARGUMENT;
-            }
-            if (a.out_shape[d] > 0) {
-                const int64_t last = static_cast<int64_t>(a.starts[d]) +
-                                     static_cast<int64_t>(a.out_shape[d] - 1) * a.steps[d];
-                const int64_t lo = std::min<int64_t>(a.starts[d], last);
-                const int64_t hi = std::max<int64_t>(a.starts[d], last);
-                if (lo < 0 || hi >= a.in_shape[d]) {
-                    mx::detail::set_last_error("mx.primitive.slice indices out of range");
-                    return MX_ERR_INVALID_ARGUMENT;
-                }
-            }
-        }
-        if (!buf_fits(ctx, desc->buffers[0], in_total, es) ||
-            !buf_fits(ctx, desc->buffers[1], out_total, es)) {
-            mx::detail::set_last_error("mx.primitive.slice buffer bounds exceeded");
-            return MX_ERR_INVALID_ARGUMENT;
-        }
-        return MX_STATUS_OK;
-    }
-    if (name == "mx.primitive.sincos_embedding") {
-        if (desc->num_buffers != 2 || !desc->user_data || desc->user_data_size < sizeof(SinCosEmbeddingArgs)) {
-            mx::detail::set_last_error("mx.primitive.sincos_embedding requires 2 buffers and SinCosEmbeddingArgs");
-            return MX_ERR_INVALID_ARGUMENT;
-        }
-        SinCosEmbeddingArgs a{};
-        std::memcpy(&a, desc->user_data, sizeof(a));
-        int64_t out_total = 0;
-        if (a.count <= 0 || a.dim <= 0 || (a.dim % 2) != 0 || a.dtype != MX_DTYPE_F32 || a.flip_sin_to_cos < 0 || a.flip_sin_to_cos > 1 ||
-            !mul_i64_safe(a.count, a.dim, &out_total) ||
-            !buf_fits(ctx, desc->buffers[0], a.count, sizeof(float)) ||
-            !buf_fits(ctx, desc->buffers[1], out_total, sizeof(float))) {
-            mx::detail::set_last_error("mx.primitive.sincos_embedding invalid args or buffer bounds exceeded");
-            return MX_ERR_INVALID_ARGUMENT;
-        }
-        return MX_STATUS_OK;
-    }
-    if (name == "mx.primitive.quick_gelu") {
-        if (desc->num_buffers != 2 || !desc->user_data || desc->user_data_size < sizeof(QuickGeluArgs)) {
-            mx::detail::set_last_error("mx.primitive.quick_gelu requires 2 buffers and QuickGeluArgs");
-            return MX_ERR_INVALID_ARGUMENT;
-        }
-        QuickGeluArgs a{};
-        std::memcpy(&a, desc->user_data, sizeof(a));
-        const size_t es = dtype_elem_size(a.dtype);
-        if (a.count <= 0 || es == 0 ||
-            !buf_fits(ctx, desc->buffers[0], a.count, es) ||
-            !buf_fits(ctx, desc->buffers[1], a.count, es)) {
-            mx::detail::set_last_error("mx.primitive.quick_gelu invalid args or buffer bounds exceeded");
-            return MX_ERR_INVALID_ARGUMENT;
-        }
-        return MX_STATUS_OK;
-    }
-    if (name == "mx.primitive.elem_binary_nd") {
-        if (desc->num_buffers != 3 || !desc->user_data || desc->user_data_size < sizeof(ElemBinaryNdArgs)) {
-            mx::detail::set_last_error("mx.primitive.elem_binary_nd requires 3 buffers and ElemBinaryNdArgs");
-            return MX_ERR_INVALID_ARGUMENT;
-        }
-        ElemBinaryNdArgs a{};
-        std::memcpy(&a, desc->user_data, sizeof(a));
-        const size_t es = dtype_elem_size(a.dtype);
-        int64_t a_total = 1, b_total = 1, out_total = 1;
-        if (a.rank < 1 || a.rank > 8 || es == 0 || a.op_code < 0 || a.op_code > 3) {
-            mx::detail::set_last_error("mx.primitive.elem_binary_nd invalid args");
-            return MX_ERR_INVALID_ARGUMENT;
-        }
-        for (int32_t d = 0; d < a.rank; ++d) {
-            if (a.out_shape[d] <= 0 || a.a_shape[d] <= 0 || a.b_shape[d] <= 0 ||
-                (a.a_shape[d] != 1 && a.a_shape[d] != a.out_shape[d]) ||
-                (a.b_shape[d] != 1 && a.b_shape[d] != a.out_shape[d]) ||
-                !mul_i64_safe(a_total, a.a_shape[d], &a_total) ||
-                !mul_i64_safe(b_total, a.b_shape[d], &b_total) ||
-                !mul_i64_safe(out_total, a.out_shape[d], &out_total)) {
-                mx::detail::set_last_error("mx.primitive.elem_binary_nd incompatible broadcast shapes");
-                return MX_ERR_INVALID_ARGUMENT;
-            }
-        }
-        if (!buf_fits(ctx, desc->buffers[0], a_total, es) ||
-            !buf_fits(ctx, desc->buffers[1], b_total, es) ||
-            !buf_fits(ctx, desc->buffers[2], out_total, es)) {
-            mx::detail::set_last_error("mx.primitive.elem_binary_nd buffer bounds exceeded");
-            return MX_ERR_INVALID_ARGUMENT;
-        }
-        return MX_STATUS_OK;
-    }
-    return MX_STATUS_OK;
+// Audit P1-2: reserve the whole "mx." namespace for engine built-ins.
+bool is_reserved_mx_name(const char* name) noexcept {
+    // "mx." is 3 chars; strncmp stops at the first difference or NUL, so short names never match.
+    return name != nullptr && std::strncmp(name, "mx.", 3) == 0;
 }
 
 } // namespace
+
+namespace mx::plan::abi_detail {
+
+// ---- Typed built-in tensor primitives (formerly "mx.primitive.*" CustomOpRegistry entries) ----
+// Validation semantics are identical to the former validate_builtin_primitive_bounds branches.
+
+mx_status add_builtin_transpose_2d(mx_plan plan, const mx_transpose_2d_desc* desc) {
+    mx_status st = validate_plan_add(plan, desc, "mx_transpose_2d_desc ABI mismatch");
+    if (st != MX_STATUS_OK) return st;
+    int64_t total = 0;
+    const size_t in_es = dtype_elem_size(desc->in_dtype);
+    const size_t out_es = dtype_elem_size(desc->out_dtype);
+    if (!mul_i64_safe(desc->rows, desc->cols, &total) || in_es == 0 || out_es == 0 ||
+        !buf_fits(plan->ctx, desc->x, total, in_es) ||
+        !buf_fits(plan->ctx, desc->out, total, out_es)) {
+        mx::detail::set_last_error("mx_transpose_2d_desc invalid args or buffer bounds exceeded");
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    Transpose2dArgs a{};
+    a.rows = desc->rows;
+    a.cols = desc->cols;
+    a.in_dtype = desc->in_dtype;
+    a.out_dtype = desc->out_dtype;
+    const mx_buf bufs[2] = { desc->x, desc->out };
+    push_builtin_custom_op(plan, desc->segment_id, "builtin.transpose_2d", &exec_builtin_transpose_2d, a, 2, bufs);
+    return MX_STATUS_OK;
+}
+
+mx_status add_builtin_copy(mx_plan plan, const mx_copy_desc* desc) {
+    mx_status st = validate_plan_add(plan, desc, "mx_copy_desc ABI mismatch");
+    if (st != MX_STATUS_OK) return st;
+    if (desc->bytes == 0 ||
+        !buf_fits_bytes(plan->ctx, desc->x, desc->bytes) ||
+        !buf_fits_bytes(plan->ctx, desc->out, desc->bytes)) {
+        mx::detail::set_last_error("mx_copy_desc invalid args or buffer bounds exceeded");
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    CopyBytesArgs a{};
+    a.bytes = desc->bytes;
+    const mx_buf bufs[2] = { desc->x, desc->out };
+    push_builtin_custom_op(plan, desc->segment_id, "builtin.copy", &exec_builtin_copy_bytes, a, 2, bufs);
+    return MX_STATUS_OK;
+}
+
+mx_status add_builtin_cast(mx_plan plan, const mx_cast_desc* desc) {
+    mx_status st = validate_plan_add(plan, desc, "mx_cast_desc ABI mismatch");
+    if (st != MX_STATUS_OK) return st;
+    const size_t in_es = dtype_elem_size(desc->in_dtype);
+    const size_t out_es = dtype_elem_size(desc->out_dtype);
+    if (desc->count <= 0 || in_es == 0 || out_es == 0 ||
+        !buf_fits(plan->ctx, desc->x, desc->count, in_es) ||
+        !buf_fits(plan->ctx, desc->out, desc->count, out_es)) {
+        mx::detail::set_last_error("mx_cast_desc invalid args or buffer bounds exceeded");
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    ElemCastArgs a{};
+    a.count = desc->count;
+    a.in_dtype = desc->in_dtype;
+    a.out_dtype = desc->out_dtype;
+    const mx_buf bufs[2] = { desc->x, desc->out };
+    push_builtin_custom_op(plan, desc->segment_id, "builtin.cast", &exec_builtin_cast, a, 2, bufs);
+    return MX_STATUS_OK;
+}
+
+mx_status add_builtin_softmax(mx_plan plan, const mx_softmax_desc* desc) {
+    mx_status st = validate_plan_add(plan, desc, "mx_softmax_desc ABI mismatch");
+    if (st != MX_STATUS_OK) return st;
+    int64_t total = 0;
+    const size_t es = dtype_elem_size(desc->dtype);
+    if (desc->rows <= 0 || desc->cols <= 0 || es == 0 || !mul_i64_safe(desc->rows, desc->cols, &total) ||
+        !buf_fits(plan->ctx, desc->x, total, es) ||
+        !buf_fits(plan->ctx, desc->out, total, es)) {
+        mx::detail::set_last_error("mx_softmax_desc invalid args or buffer bounds exceeded");
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    SoftmaxArgs a{};
+    a.rows = desc->rows;
+    a.cols = desc->cols;
+    a.dtype = desc->dtype;
+    const mx_buf bufs[2] = { desc->x, desc->out };
+    push_builtin_custom_op(plan, desc->segment_id, "builtin.softmax", &exec_builtin_softmax, a, 2, bufs);
+    return MX_STATUS_OK;
+}
+
+mx_status add_builtin_permute(mx_plan plan, const mx_permute_desc* desc) {
+    mx_status st = validate_plan_add(plan, desc, "mx_permute_desc ABI mismatch");
+    if (st != MX_STATUS_OK) return st;
+    int64_t total = 1;
+    const size_t in_es = dtype_elem_size(desc->in_dtype);
+    const size_t out_es = dtype_elem_size(desc->out_dtype);
+    if (desc->rank < 1 || desc->rank > 8 || in_es == 0 || out_es == 0) {
+        mx::detail::set_last_error("mx_permute_desc invalid rank or dtype");
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    bool seen[8] = {};
+    for (int32_t d = 0; d < desc->rank; ++d) {
+        if (desc->in_shape[d] <= 0 || desc->perm[d] < 0 || desc->perm[d] >= desc->rank || seen[desc->perm[d]] ||
+            !mul_i64_safe(total, desc->in_shape[d], &total)) {
+            mx::detail::set_last_error("mx_permute_desc invalid shape or permutation");
+            return MX_ERR_INVALID_ARGUMENT;
+        }
+        seen[desc->perm[d]] = true;
+    }
+    if (!buf_fits(plan->ctx, desc->x, total, in_es) ||
+        !buf_fits(plan->ctx, desc->out, total, out_es)) {
+        mx::detail::set_last_error("mx_permute_desc buffer bounds exceeded");
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    PermuteArgs a{};
+    a.rank = desc->rank;
+    a.in_dtype = desc->in_dtype;
+    a.out_dtype = desc->out_dtype;
+    std::memcpy(a.in_shape, desc->in_shape, sizeof(a.in_shape));
+    std::memcpy(a.perm, desc->perm, sizeof(a.perm));
+    const mx_buf bufs[2] = { desc->x, desc->out };
+    push_builtin_custom_op(plan, desc->segment_id, "builtin.permute", &exec_builtin_permute, a, 2, bufs);
+    return MX_STATUS_OK;
+}
+
+mx_status add_builtin_slice(mx_plan plan, const mx_slice_desc* desc) {
+    mx_status st = validate_plan_add(plan, desc, "mx_slice_desc ABI mismatch");
+    if (st != MX_STATUS_OK) return st;
+    const size_t es = dtype_elem_size(desc->dtype);
+    int64_t in_total = 1, out_total = 1;
+    if (desc->rank < 1 || desc->rank > 8 || es == 0) {
+        mx::detail::set_last_error("mx_slice_desc invalid rank or dtype");
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    for (int32_t d = 0; d < desc->rank; ++d) {
+        if (desc->in_shape[d] <= 0 || desc->out_shape[d] < 0 || desc->steps[d] == 0 ||
+            !mul_i64_safe(in_total, desc->in_shape[d], &in_total) ||
+            !mul_i64_safe(out_total, desc->out_shape[d], &out_total)) {
+            mx::detail::set_last_error("mx_slice_desc invalid shape or step");
+            return MX_ERR_INVALID_ARGUMENT;
+        }
+        if (desc->out_shape[d] > 0) {
+            const int64_t last = static_cast<int64_t>(desc->starts[d]) +
+                                 static_cast<int64_t>(desc->out_shape[d] - 1) * desc->steps[d];
+            const int64_t lo = std::min<int64_t>(desc->starts[d], last);
+            const int64_t hi = std::max<int64_t>(desc->starts[d], last);
+            if (lo < 0 || hi >= desc->in_shape[d]) {
+                mx::detail::set_last_error("mx_slice_desc indices out of range");
+                return MX_ERR_INVALID_ARGUMENT;
+            }
+        }
+    }
+    if (!buf_fits(plan->ctx, desc->x, in_total, es) ||
+        !buf_fits(plan->ctx, desc->out, out_total, es)) {
+        mx::detail::set_last_error("mx_slice_desc buffer bounds exceeded");
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    SliceArgs a{};
+    a.rank = desc->rank;
+    a.dtype = desc->dtype;
+    std::memcpy(a.in_shape, desc->in_shape, sizeof(a.in_shape));
+    std::memcpy(a.out_shape, desc->out_shape, sizeof(a.out_shape));
+    std::memcpy(a.starts, desc->starts, sizeof(a.starts));
+    std::memcpy(a.steps, desc->steps, sizeof(a.steps));
+    const mx_buf bufs[2] = { desc->x, desc->out };
+    push_builtin_custom_op(plan, desc->segment_id, "builtin.slice", &exec_builtin_slice, a, 2, bufs);
+    return MX_STATUS_OK;
+}
+
+mx_status add_builtin_broadcast_add_ch(mx_plan plan, const mx_broadcast_add_ch_desc* desc) {
+    mx_status st = validate_plan_add(plan, desc, "mx_broadcast_add_ch_desc ABI mismatch");
+    if (st != MX_STATUS_OK) return st;
+    int64_t total = 0;
+    const size_t es = dtype_elem_size(desc->dtype);
+    if (!mul_i64_safe(desc->channels, desc->hw, &total) || es == 0 ||
+        !buf_fits(plan->ctx, desc->x, total, es) ||
+        !buf_fits(plan->ctx, desc->bias, desc->channels, es) ||
+        !buf_fits(plan->ctx, desc->out, total, es)) {
+        mx::detail::set_last_error("mx_broadcast_add_ch_desc invalid args or buffer bounds exceeded");
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    BroadcastAddChArgs a{};
+    a.channels = desc->channels;
+    a.hw = desc->hw;
+    a.dtype = desc->dtype;
+    const mx_buf bufs[3] = { desc->x, desc->bias, desc->out };
+    push_builtin_custom_op(plan, desc->segment_id, "builtin.broadcast_add_ch", &exec_builtin_broadcast_add_ch, a, 3, bufs);
+    return MX_STATUS_OK;
+}
+
+mx_status add_builtin_elem_binary_bc(mx_plan plan, const mx_elem_binary_bc_desc* desc) {
+    mx_status st = validate_plan_add(plan, desc, "mx_elem_binary_bc_desc ABI mismatch");
+    if (st != MX_STATUS_OK) return st;
+    int64_t total = 0;
+    const size_t es = dtype_elem_size(desc->dtype);
+    if (!mul_i64_safe(desc->rows, desc->cols, &total) || es == 0 ||
+        desc->op_code < 0 || desc->op_code > 3 || desc->bc_mode < 0 || desc->bc_mode > 3) {
+        mx::detail::set_last_error("mx_elem_binary_bc_desc invalid args");
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    int64_t b_elems = total;
+    if (desc->bc_mode == 1) b_elems = desc->cols;
+    else if (desc->bc_mode == 2) b_elems = desc->rows;
+    else if (desc->bc_mode == 3) b_elems = 1;
+    if (!buf_fits(plan->ctx, desc->a, total, es) ||
+        !buf_fits(plan->ctx, desc->b, b_elems, es) ||
+        !buf_fits(plan->ctx, desc->out, total, es)) {
+        mx::detail::set_last_error("mx_elem_binary_bc_desc buffer bounds exceeded");
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    ElemBinaryBcArgs a{};
+    a.rows = desc->rows;
+    a.cols = desc->cols;
+    a.dtype = desc->dtype;
+    a.op_code = desc->op_code;
+    a.bc_mode = desc->bc_mode;
+    const mx_buf bufs[3] = { desc->a, desc->b, desc->out };
+    push_builtin_custom_op(plan, desc->segment_id, "builtin.elem_binary_bc", &exec_builtin_elem_binary_bc, a, 3, bufs);
+    return MX_STATUS_OK;
+}
+
+mx_status add_builtin_elem_binary_nd(mx_plan plan, const mx_elem_binary_nd_desc* desc) {
+    mx_status st = validate_plan_add(plan, desc, "mx_elem_binary_nd_desc ABI mismatch");
+    if (st != MX_STATUS_OK) return st;
+    const size_t es = dtype_elem_size(desc->dtype);
+    int64_t a_total = 1, b_total = 1, out_total = 1;
+    if (desc->rank < 1 || desc->rank > 8 || es == 0 || desc->op_code < 0 || desc->op_code > 3) {
+        mx::detail::set_last_error("mx_elem_binary_nd_desc invalid args");
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    for (int32_t d = 0; d < desc->rank; ++d) {
+        if (desc->out_shape[d] <= 0 || desc->a_shape[d] <= 0 || desc->b_shape[d] <= 0 ||
+            (desc->a_shape[d] != 1 && desc->a_shape[d] != desc->out_shape[d]) ||
+            (desc->b_shape[d] != 1 && desc->b_shape[d] != desc->out_shape[d]) ||
+            !mul_i64_safe(a_total, desc->a_shape[d], &a_total) ||
+            !mul_i64_safe(b_total, desc->b_shape[d], &b_total) ||
+            !mul_i64_safe(out_total, desc->out_shape[d], &out_total)) {
+            mx::detail::set_last_error("mx_elem_binary_nd_desc incompatible broadcast shapes");
+            return MX_ERR_INVALID_ARGUMENT;
+        }
+    }
+    if (!buf_fits(plan->ctx, desc->a, a_total, es) ||
+        !buf_fits(plan->ctx, desc->b, b_total, es) ||
+        !buf_fits(plan->ctx, desc->out, out_total, es)) {
+        mx::detail::set_last_error("mx_elem_binary_nd_desc buffer bounds exceeded");
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    ElemBinaryNdArgs a{};
+    a.rank = desc->rank;
+    a.dtype = desc->dtype;
+    a.op_code = desc->op_code;
+    std::memcpy(a.a_shape, desc->a_shape, sizeof(a.a_shape));
+    std::memcpy(a.b_shape, desc->b_shape, sizeof(a.b_shape));
+    std::memcpy(a.out_shape, desc->out_shape, sizeof(a.out_shape));
+    const mx_buf bufs[3] = { desc->a, desc->b, desc->out };
+    push_builtin_custom_op(plan, desc->segment_id, "builtin.elem_binary_nd", &exec_builtin_elem_binary_nd, a, 3, bufs);
+    return MX_STATUS_OK;
+}
+
+mx_status add_builtin_sincos_embedding(mx_plan plan, const mx_sincos_embedding_desc* desc) {
+    mx_status st = validate_plan_add(plan, desc, "mx_sincos_embedding_desc ABI mismatch");
+    if (st != MX_STATUS_OK) return st;
+    int64_t out_total = 0;
+    if (desc->count <= 0 || desc->dim <= 0 || (desc->dim % 2) != 0 || desc->dtype != MX_DTYPE_F32 ||
+        desc->flip_sin_to_cos < 0 || desc->flip_sin_to_cos > 1 ||
+        !mul_i64_safe(desc->count, desc->dim, &out_total) ||
+        !buf_fits(plan->ctx, desc->x, desc->count, sizeof(float)) ||
+        !buf_fits(plan->ctx, desc->out, out_total, sizeof(float))) {
+        mx::detail::set_last_error("mx_sincos_embedding_desc invalid args or buffer bounds exceeded");
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    SinCosEmbeddingArgs a{};
+    a.count = desc->count;
+    a.dim = desc->dim;
+    a.dtype = desc->dtype;
+    a.flip_sin_to_cos = desc->flip_sin_to_cos;
+    const mx_buf bufs[2] = { desc->x, desc->out };
+    push_builtin_custom_op(plan, desc->segment_id, "builtin.sincos_embedding", &exec_builtin_sincos_embedding, a, 2, bufs);
+    return MX_STATUS_OK;
+}
+
+mx_status add_builtin_quick_gelu(mx_plan plan, const mx_elem_unary_desc* desc) {
+    mx_status st = validate_plan_add(plan, desc, "mx_elem_unary_desc ABI mismatch");
+    if (st != MX_STATUS_OK) return st;
+    if (desc->dtype != MX_DTYPE_BF16 && desc->dtype != MX_DTYPE_F32) {
+        mx::detail::set_last_error("mx_elem_unary_desc quick_gelu supports bf16 and f32 only");
+        return MX_ERR_UNSUPPORTED;
+    }
+    const size_t es = dtype_elem_size(desc->dtype);
+    // QuickGeluArgs carries a 32-bit count (legacy layout); reject values that would wrap.
+    if (desc->count <= 0 || desc->count > INT32_MAX || es == 0 ||
+        !buf_fits(plan->ctx, desc->x, desc->count, es) ||
+        !buf_fits(plan->ctx, desc->out, desc->count, es)) {
+        mx::detail::set_last_error("mx_elem_unary_desc invalid args or buffer bounds exceeded (quick_gelu)");
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    QuickGeluArgs a{};
+    a.count = static_cast<int32_t>(desc->count);
+    a.dtype = desc->dtype;
+    const mx_buf bufs[2] = { desc->x, desc->out };
+    push_builtin_custom_op(plan, desc->segment_id, "builtin.quick_gelu", &exec_builtin_quick_gelu, a, 2, bufs);
+    return MX_STATUS_OK;
+}
+
+} // namespace mx::plan::abi_detail
 
 extern "C" {
 
 MX_API mx_status mx_register_custom_op(const char* op_name, mx_custom_op_fn fn) {
     mx::detail::set_last_error("");
-    ensure_builtin_primitives_registered();
-    if (op_name != nullptr && std::strncmp(op_name, "mx.primitive.", 13) == 0) {
-        mx::detail::set_last_error("cannot overwrite reserved built-in mx.primitive.* operator");
+    if (is_reserved_mx_name(op_name)) {
+        mx::detail::set_last_error("mx_register_custom_op: 'mx.' prefix is reserved for engine built-in ops; use typed ABI v2 families (mx_plan_add_linear/conv/norm/activation/binary/attention/layout/embedding/quantize/transform/state)");
         return MX_ERR_INVALID_ARGUMENT;
     }
     mx_status st = mx::plan::CustomOpRegistry::instance().register_op(op_name, fn);
@@ -505,15 +569,14 @@ MX_API mx_status mx_plan_add_custom_op(mx_plan plan, const mx_custom_op_desc* de
         mx::detail::set_last_error("invalid custom_op_desc op_name or num_buffers > 16");
         return MX_ERR_INVALID_ARGUMENT;
     }
-    ensure_builtin_primitives_registered();
+    if (is_reserved_mx_name(desc->op_name)) {
+        mx::detail::set_last_error("mx_plan_add_custom_op: 'mx.' prefix is reserved; built-in primitives now use typed ABI v2 family functions (mx_plan_add_layout/binary/activation/embedding)");
+        return MX_ERR_INVALID_ARGUMENT;
+    }
     mx_custom_op_fn fn = mx::plan::CustomOpRegistry::instance().lookup(desc->op_name);
     if (fn == nullptr) {
         mx::detail::set_last_error("custom op is not registered");
         return MX_ERR_UNSUPPORTED;
-    }
-    if (std::strncmp(desc->op_name, "mx.primitive.", 13) == 0) {
-        st = validate_builtin_primitive_bounds(plan->ctx, desc);
-        if (st != MX_STATUS_OK) return st;
     }
     CompiledPlanOp op{};
     op.kind = PlanOpKind::CustomOp;

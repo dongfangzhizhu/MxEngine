@@ -590,6 +590,16 @@ internal sealed class HostGpuRpcDispatcher : IDisposable
         IGpuBuffer Buf(JsonObject obj, string field) => GetBuf(obj, field, expectedDevice);
         IGpuBuffer? OptBuf(JsonObject obj, string field) => GetOptBuf(obj, field, expectedDevice);
         List<IGpuBuffer> BufList(JsonObject obj, string field) => GetBufList(obj, field, expectedDevice);
+
+        int[] IntList(JsonObject obj, string field)
+        {
+            var list = new List<int>();
+            if (obj[field] is JsonArray arr)
+            {
+                foreach (JsonNode? n in arr) list.Add(n?.GetValue<int>() ?? 0);
+            }
+            return list.ToArray();
+        }
         string op = o["op"]?.GetValue<string>() ?? string.Empty;
         int seg = o["seg"]?.GetValue<int>() ?? 0;
         switch (op)
@@ -647,6 +657,17 @@ internal sealed class HostGpuRpcDispatcher : IDisposable
             case "dequant_i8": pb.AddDequantI8(Buf(o, "w"), Buf(o, "sc"), Buf(o, "y"), o["rows"]!.GetValue<int>(), o["cols"]!.GetValue<int>(), (GpuDType)o["dt"]!.GetValue<int>(), seg); break;
             case "dequant_w4a8": pb.AddDequantW4A8(Buf(o, "w"), Buf(o, "cb"), Buf(o, "sc"), Buf(o, "sr"), Buf(o, "y"), o["rows"]!.GetValue<int>(), o["cols"]!.GetValue<int>(), (GpuDType)o["dt"]!.GetValue<int>(), seg); break;
             case "lora_bypass": pb.AddLoraLinearBypass(_patches[o["p"]!.GetValue<string>()], o["key"]!.GetValue<string>(), Buf(o, "x"), Buf(o, "y"), Buf(o, "mid"), o["rows"]!.GetValue<int>(), seg); break;
+            case "transpose_2d": pb.AddTranspose2d(Buf(o, "x"), Buf(o, "y"), o["rows"]!.GetValue<int>(), o["cols"]!.GetValue<int>(), (GpuDType)o["dt"]!.GetValue<int>(), o["odt"] is not null ? (GpuDType)o["odt"]!.GetValue<int>() : null, seg); break;
+            case "broadcast_add_ch": pb.AddBroadcastAddCh(Buf(o, "x"), Buf(o, "bias"), Buf(o, "y"), o["ch"]!.GetValue<int>(), o["hw"]!.GetValue<int>(), (GpuDType)o["dt"]!.GetValue<int>(), seg); break;
+            case "cast": pb.AddCast(Buf(o, "src"), Buf(o, "dst"), o["n"]!.GetValue<long>(), (GpuDType)o["in_dt"]!.GetValue<int>(), (GpuDType)o["out_dt"]!.GetValue<int>(), seg); break;
+            case "elem_binary_bc": pb.AddElemBinaryBc(Buf(o, "a"), Buf(o, "b"), Buf(o, "y"), o["rows"]!.GetValue<int>(), o["cols"]!.GetValue<int>(), o["op"]!.GetValue<int>(), o["bc"]!.GetValue<int>(), (GpuDType)o["dt"]!.GetValue<int>(), seg); break;
+            case "copy": pb.AddCopy(Buf(o, "src"), Buf(o, "dst"), o["bytes"]!.GetValue<ulong>(), seg); break;
+            case "softmax": pb.AddSoftmax(Buf(o, "x"), Buf(o, "y"), o["rows"]!.GetValue<int>(), o["cols"]!.GetValue<int>(), (GpuDType)o["dt"]!.GetValue<int>(), seg); break;
+            case "permute": pb.AddPermute(Buf(o, "x"), Buf(o, "y"), o["rank"]!.GetValue<int>(), IntList(o, "in_shape"), IntList(o, "perm"), (GpuDType)o["in_dt"]!.GetValue<int>(), (GpuDType)o["out_dt"]!.GetValue<int>(), seg); break;
+            case "slice": pb.AddSlice(Buf(o, "x"), Buf(o, "y"), o["rank"]!.GetValue<int>(), IntList(o, "in_shape"), IntList(o, "out_shape"), IntList(o, "starts"), IntList(o, "steps"), (GpuDType)o["dt"]!.GetValue<int>(), seg); break;
+            case "elem_binary_nd": pb.AddElemBinaryNd(Buf(o, "a"), Buf(o, "b"), Buf(o, "y"), o["rank"]!.GetValue<int>(), IntList(o, "a_shape"), IntList(o, "b_shape"), IntList(o, "out_shape"), o["op"]!.GetValue<int>(), (GpuDType)o["dt"]!.GetValue<int>(), seg); break;
+            case "sincos_embedding": pb.AddSincosEmbedding(Buf(o, "x"), Buf(o, "y"), o["count"]!.GetValue<int>(), o["dim"]!.GetValue<int>(), o["flip"]!.GetValue<bool>(), seg); break;
+            case "quick_gelu": pb.AddQuickGelu(Buf(o, "x"), Buf(o, "y"), o["n"]!.GetValue<long>(), (GpuDType)o["dt"]!.GetValue<int>(), seg); break;
             case "custom_op":
             {
                 string? udB64 = o["ud"]?.GetValue<string>();

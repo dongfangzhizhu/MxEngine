@@ -399,7 +399,7 @@ public static class MxGraphPlanCompiler
             string opLower = op.Op.ToLowerInvariant();
 
             // --- Stage-boundary GPU ops (auto-flushed around CUDA Graph Plans) ---
-            // Note (P3-2): cast_f32_to_bf16 / cast now execute INSIDE CUDA Graph Plans via mx.primitive.cast
+            // Note (P3-2): cast_f32_to_bf16 / cast now execute INSIDE CUDA Graph Plans via the typed ABI v2 AddCast primitive
             // so UNets and DiTs compile into ONE unified CUDA Graph without stage fragmentation!
             if (opLower is "scale_bf16" or "linear_combine_f32" or "copy_d2d" or "zero_buffer")
             {
@@ -441,52 +441,36 @@ public static class MxGraphPlanCompiler
             switch (opLower)
             {
                 // --- P3-2: True O(R*C) Tiled Shared-Memory 2D Transpose (eliminates O(C^2*HW) identity-GEMM!) ---
-                case "transpose_2d":
+                                case "transpose_2d":
                 {
                     int rows = AttrInt("rows");
                     int cols = AttrInt("cols");
                     GpuDType dt = AttrDType("dtype", GpuDType.Bf16);
                     GpuDType outDt = AttrDType("out_dtype", dt);
-                    IGpuBuffer x = Arg("x");
-                    IGpuBuffer y = Arg("y");
-                    Span<byte> argsBytes = stackalloc byte[16];
-                    System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(argsBytes[0..4], rows);
-                    System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(argsBytes[4..8], cols);
-                    System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(argsBytes[8..12], (int)dt);
-                    System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(argsBytes[12..16], (int)outDt);
-                    pb.AddCustomOp("mx.primitive.transpose_2d", [x, y], argsBytes, seg);
+                    pb.AddTranspose2d(Arg("x"), Arg("y"), rows, cols, dt, outDt, seg);
                     break;
                 }
                 // --- P3-2: True O(C*HW) Channel Broadcast Add (eliminates ones-vector outer-product GEMM!) ---
-                case "broadcast_add_ch":
+                                case "broadcast_add_ch":
                 {
                     int channels = AttrInt("channels");
                     int hw = AttrInt("hw");
                     GpuDType dt = AttrDType("dtype", GpuDType.F32);
-                    Span<byte> argsBytes = stackalloc byte[16];
-                    System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(argsBytes[0..4], channels);
-                    System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(argsBytes[4..8], hw);
-                    System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(argsBytes[8..12], (int)dt);
-                    System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(argsBytes[12..16], 0);
-                    pb.AddCustomOp("mx.primitive.broadcast_add_ch", [Arg("x"), Arg("bias"), Arg("y")], argsBytes, seg);
+                    pb.AddBroadcastAddCh(Arg("x"), Arg("bias"), Arg("y"), channels, hw, dt, seg);
                     break;
                 }
                 // --- P3-2: In-Graph Dtype Cast (keeps entire UNet/DiT inside ONE single CUDA Graph!) ---
-                case "cast_f32_to_bf16":
+                                case "cast_f32_to_bf16":
                 case "cast":
                 {
                     long count = AttrLong("count");
                     GpuDType inDt = opLower == "cast_f32_to_bf16" ? GpuDType.F32 : AttrDType("in_dtype", GpuDType.F32);
                     GpuDType outDt = opLower == "cast_f32_to_bf16" ? GpuDType.Bf16 : AttrDType("out_dtype", GpuDType.Bf16);
-                    Span<byte> argsBytes = stackalloc byte[16];
-                    System.Buffers.Binary.BinaryPrimitives.WriteInt64LittleEndian(argsBytes[0..8], count);
-                    System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(argsBytes[8..12], (int)inDt);
-                    System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(argsBytes[12..16], (int)outDt);
-                    pb.AddCustomOp("mx.primitive.cast", [Arg("src"), Arg("dst")], argsBytes, seg);
+                    pb.AddCast(Arg("src"), Arg("dst"), count, inDt, outDt, seg);
                     break;
                 }
                 // --- P2-2: Generic Broadcast Elementwise Binary Primitive (add/sub/mul/div) ---
-                case "elem_binary_bc":
+                                case "elem_binary_bc":
                 {
                     int rows = AttrInt("rows");
                     int cols = AttrInt("cols");
@@ -507,17 +491,10 @@ public static class MxGraphPlanCompiler
                         "scalar" => 3,
                         string other => throw new NotSupportedException($"Unsupported elem_binary_bc broadcast '{other}'."),
                     };
-                    Span<byte> argsBytes = stackalloc byte[24];
-                    System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(argsBytes[0..4], rows);
-                    System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(argsBytes[4..8], cols);
-                    System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(argsBytes[8..12], (int)dt);
-                    System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(argsBytes[12..16], opCode);
-                    System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(argsBytes[16..20], bcMode);
-                    System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(argsBytes[20..24], 0);
-                    pb.AddCustomOp("mx.primitive.elem_binary_bc", [Arg("a"), Arg("b"), Arg("y")], argsBytes, seg);
+                    pb.AddElemBinaryBc(Arg("a"), Arg("b"), Arg("y"), rows, cols, opCode, bcMode, dt, seg);
                     break;
                 }
-                case "copy":
+                                case "copy":
                 case "copy_d2d":
                 {
                     // P1-1 / P3-2: True native device-to-device copy inside CUDA Graph (eliminates residual-add-zero hack & stage flush!)
@@ -534,25 +511,19 @@ public static class MxGraphPlanCompiler
                         GpuDType dt = AttrDType("dtype", GpuDType.Bf16);
                         copyBytes = checked((ulong)count * DTypeBytes(dt));
                     }
-                    Span<byte> argsBytes = stackalloc byte[8];
-                    System.Buffers.Binary.BinaryPrimitives.WriteUInt64LittleEndian(argsBytes, copyBytes);
-                    pb.AddCustomOp("mx.primitive.copy", [srcBuf, dstBuf], argsBytes, seg);
+                    pb.AddCopy(srcBuf, dstBuf, copyBytes, seg);
                     break;
                 }
                 // --- Audit P1-4: General N-D primitives for exported DiT / MoE / multimodal graphs ---
-                case "softmax":
+                                case "softmax":
                 {
                     int rows = AttrInt("rows");
                     int cols = AttrInt("cols");
                     GpuDType dt = AttrDType("dtype", GpuDType.F32);
-                    Span<byte> argsBytes = stackalloc byte[16];
-                    System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(argsBytes[0..4], rows);
-                    System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(argsBytes[4..8], cols);
-                    System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(argsBytes[8..12], (int)dt);
-                    pb.AddCustomOp("mx.primitive.softmax", [Arg("x"), Arg("y")], argsBytes, seg);
+                    pb.AddSoftmax(Arg("x"), Arg("y"), rows, cols, dt, seg);
                     break;
                 }
-                case "permute":
+                                case "permute":
                 {
                     int rank = AttrInt("rank", 4);
                     if (rank < 1 || rank > 8) throw new NotSupportedException($"permute rank {rank} outside [1, 8].");
@@ -560,19 +531,10 @@ public static class MxGraphPlanCompiler
                     int[] perm = ReadAttrIntArray(op, "perm", rank, dims);
                     GpuDType inDt = AttrDType("dtype", AttrDType("in_dtype", GpuDType.F32));
                     GpuDType outDt = AttrDType("out_dtype", inDt);
-                    Span<byte> argsBytes = stackalloc byte[80];
-                    System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(argsBytes[0..4], rank);
-                    System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(argsBytes[4..8], (int)inDt);
-                    System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(argsBytes[8..12], (int)outDt);
-                    for (int i = 0; i < rank; i++)
-                    {
-                        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(argsBytes[(16 + i * 4)..(20 + i * 4)], inShape[i]);
-                        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(argsBytes[(48 + i * 4)..(52 + i * 4)], perm[i]);
-                    }
-                    pb.AddCustomOp("mx.primitive.permute", [Arg("x"), Arg("y")], argsBytes, seg);
+                    pb.AddPermute(Arg("x"), Arg("y"), rank, inShape, perm, inDt, outDt, seg);
                     break;
                 }
-                case "slice":
+                                case "slice":
                 {
                     int rank = AttrInt("rank", 4);
                     if (rank < 1 || rank > 8) throw new NotSupportedException($"slice rank {rank} outside [1, 8].");
@@ -596,20 +558,10 @@ public static class MxGraphPlanCompiler
                         }
                     }
                     GpuDType dt = AttrDType("dtype", GpuDType.F32);
-                    Span<byte> argsBytes = stackalloc byte[144];
-                    System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(argsBytes[0..4], rank);
-                    System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(argsBytes[4..8], (int)dt);
-                    for (int i = 0; i < rank; i++)
-                    {
-                        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(argsBytes[(16 + i * 4)..(20 + i * 4)], inShape[i]);
-                        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(argsBytes[(48 + i * 4)..(52 + i * 4)], outShape[i]);
-                        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(argsBytes[(80 + i * 4)..(84 + i * 4)], starts[i]);
-                        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(argsBytes[(112 + i * 4)..(116 + i * 4)], steps[i]);
-                    }
-                    pb.AddCustomOp("mx.primitive.slice", [Arg("x"), Arg("y")], argsBytes, seg);
+                    pb.AddSlice(Arg("x"), Arg("y"), rank, inShape, outShape, starts, steps, dt, seg);
                     break;
                 }
-                case "elem_binary_nd":
+                                case "elem_binary_nd":
                 {
                     int rank = AttrInt("rank", 4);
                     if (rank < 1 || rank > 8) throw new NotSupportedException($"elem_binary_nd rank {rank} outside [1, 8].");
@@ -625,17 +577,7 @@ public static class MxGraphPlanCompiler
                         "div" => 3,
                         string other => throw new NotSupportedException($"Unsupported elem_binary_nd op_kind '{other}'."),
                     };
-                    Span<byte> argsBytes = stackalloc byte[112];
-                    System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(argsBytes[0..4], rank);
-                    System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(argsBytes[4..8], (int)dt);
-                    System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(argsBytes[8..12], opCode);
-                    for (int i = 0; i < rank; i++)
-                    {
-                        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(argsBytes[(16 + i * 4)..(20 + i * 4)], aShape[i]);
-                        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(argsBytes[(48 + i * 4)..(52 + i * 4)], bShape[i]);
-                        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(argsBytes[(80 + i * 4)..(84 + i * 4)], outShape[i]);
-                    }
-                    pb.AddCustomOp("mx.primitive.elem_binary_nd", [Arg("a"), Arg("b"), Arg("y")], argsBytes, seg);
+                    pb.AddElemBinaryNd(Arg("a"), Arg("b"), Arg("y"), rank, aShape, bShape, outShape, opCode, dt, seg);
                     break;
                 }
 
@@ -662,7 +604,7 @@ public static class MxGraphPlanCompiler
                 case "tanh":
                     pb.AddTanh(Arg("x"), Arg("y"), AttrLong("count"), seg);
                     break;
-                case "sincos_embedding":
+                                case "sincos_embedding":
                 {
                     // Audit P0-1: Diffusers Timesteps sinusoidal embedding computed inside the GPU graph
                     // (eliminates host CPU SinusoidalTimestepEmbedding / ADM time_ids tensor math).
@@ -671,25 +613,17 @@ public static class MxGraphPlanCompiler
                     GpuDType dt = AttrDType("dtype", GpuDType.F32);
                     if (dt != GpuDType.F32) throw new NotSupportedException("sincos_embedding supports f32 only.");
                     bool flip = AttrBool("flip_sin_to_cos", true);
-                    Span<byte> argsBytes = stackalloc byte[16];
-                    System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(argsBytes[0..4], count);
-                    System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(argsBytes[4..8], dim);
-                    System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(argsBytes[8..12], (int)dt);
-                    System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(argsBytes[12..16], flip ? 1 : 0);
-                    pb.AddCustomOp("mx.primitive.sincos_embedding", [Arg("x"), Arg("y")], argsBytes, seg);
+                    pb.AddSincosEmbedding(Arg("x"), Arg("y"), count, dim, flip, seg);
                     break;
                 }
-                case "quick_gelu":
+                                case "quick_gelu":
                 {
                     // Audit P0-1: CLIP QuickGELU (x * sigmoid(1.702 * x)) executed inside the GPU graph.
                     int qCount = AttrInt("count");
                     GpuDType qdt = AttrDType("dtype", GpuDType.Bf16);
                     if (qdt != GpuDType.Bf16 && qdt != GpuDType.F32)
                         throw new NotSupportedException("quick_gelu supports bf16 and f32 only.");
-                    Span<byte> qArgs = stackalloc byte[8];
-                    System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(qArgs[0..4], qCount);
-                    System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(qArgs[4..8], (int)qdt);
-                    pb.AddCustomOp("mx.primitive.quick_gelu", [Arg("x"), Arg("y")], qArgs, seg);
+                    pb.AddQuickGelu(Arg("x"), Arg("y"), qCount, qdt, seg);
                     break;
                 }
                 case "swiglu":

@@ -190,6 +190,7 @@ add_library(mxengine_native SHARED
   src/plan/mx_plan_execute.cpp
   src/plan/mx_plan_ops_core.cpp
   src/plan/mx_plan_ops_media.cpp
+  src/plan/mx_plan_abi_v2.cpp
   src/plan/mx_plan_extensions.cpp
   src/platform/mx_platform.cpp
   src/kernels/norm/rmsnorm.cu
@@ -266,6 +267,13 @@ add_executable(mxengine_dit_block_test
 )
 target_link_libraries(mxengine_dit_block_test PRIVATE mxengine_native)
 add_test(NAME mxengine_dit_block_test COMMAND mxengine_dit_block_test)
+
+# Audit P1-2: L0 C ABI v2 typed op-family dispatch + negative-path contract test
+add_executable(mxengine_abi_v2_test
+  tests/abi_v2_test.cpp
+)
+target_link_libraries(mxengine_abi_v2_test PRIVATE mxengine_native)
+add_test(NAME mxengine_abi_v2_test COMMAND mxengine_abi_v2_test)
 
 # Audit P1-1: Reproducible FP8/W8A16 GEMM throughput & M=1 decode bandwidth benchmark
 add_executable(mxengine_gemm_bench

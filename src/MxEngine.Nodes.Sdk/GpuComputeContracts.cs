@@ -453,6 +453,41 @@ public interface IGpuPlanBuilder : IDisposable
     /// <summary>Splits a fused <c>[rows, 3 * hiddenDim]</c> BF16 QKV tensor into contiguous Q, K, and V buffers.</summary>
     void AddSplitQkv(IGpuBuffer qkv, IGpuBuffer q, IGpuBuffer k, IGpuBuffer v, int rows, int hiddenDim, int segmentId = 0);
 
+    // --- General Tensor Primitives (typed ABI v2 families; Audit P1-2) ---
+
+    /// <summary>Appends a tiled shared-memory 2D transpose op (<c>y[cols, rows] = x[rows, cols]^T</c>).</summary>
+    void AddTranspose2d(IGpuBuffer x, IGpuBuffer y, int rows, int cols, GpuDType dtype = GpuDType.Bf16, GpuDType? outDtype = null, int segmentId = 0);
+
+    /// <summary>Appends a channel-broadcast add op (<c>y[c, hw] = x[c, hw] + bias[c]</c>).</summary>
+    void AddBroadcastAddCh(IGpuBuffer x, IGpuBuffer bias, IGpuBuffer y, int channels, int hw, GpuDType dtype = GpuDType.F32, int segmentId = 0);
+
+    /// <summary>Appends an in-graph dtype cast op over <paramref name="count"/> elements.</summary>
+    void AddCast(IGpuBuffer src, IGpuBuffer dst, long count, GpuDType inDtype, GpuDType outDtype, int segmentId = 0);
+
+    /// <summary>Appends a 2D broadcast elementwise binary op (<paramref name="opCode"/>: 0=add, 1=sub, 2=mul, 3=div; <paramref name="bcMode"/>: 0=same, 1=row, 2=col, 3=scalar).</summary>
+    void AddElemBinaryBc(IGpuBuffer a, IGpuBuffer b, IGpuBuffer y, int rows, int cols, int opCode, int bcMode, GpuDType dtype = GpuDType.F32, int segmentId = 0);
+
+    /// <summary>Appends a device-to-device byte copy op captured inside the CUDA Graph.</summary>
+    void AddCopy(IGpuBuffer src, IGpuBuffer dst, ulong bytes, int segmentId = 0);
+
+    /// <summary>Appends a row-wise softmax op over a <c>[rows, cols]</c> matrix.</summary>
+    void AddSoftmax(IGpuBuffer x, IGpuBuffer y, int rows, int cols, GpuDType dtype = GpuDType.F32, int segmentId = 0);
+
+    /// <summary>Appends a general N-D permute op (rank 1..8).</summary>
+    void AddPermute(IGpuBuffer x, IGpuBuffer y, int rank, ReadOnlySpan<int> inShape, ReadOnlySpan<int> perm, GpuDType inDtype, GpuDType outDtype, int segmentId = 0);
+
+    /// <summary>Appends a general N-D strided slice op (rank 1..8).</summary>
+    void AddSlice(IGpuBuffer x, IGpuBuffer y, int rank, ReadOnlySpan<int> inShape, ReadOnlySpan<int> outShape, ReadOnlySpan<int> starts, ReadOnlySpan<int> steps, GpuDType dtype, int segmentId = 0);
+
+    /// <summary>Appends a general N-D broadcast elementwise binary op (rank 1..8; <paramref name="opCode"/>: 0=add, 1=sub, 2=mul, 3=div).</summary>
+    void AddElemBinaryNd(IGpuBuffer a, IGpuBuffer b, IGpuBuffer y, int rank, ReadOnlySpan<int> aShape, ReadOnlySpan<int> bShape, ReadOnlySpan<int> outShape, int opCode, GpuDType dtype = GpuDType.F32, int segmentId = 0);
+
+    /// <summary>Appends an FP32 sinusoidal timestep embedding op.</summary>
+    void AddSincosEmbedding(IGpuBuffer positionsF32, IGpuBuffer outF32, int count, int embeddingDim, bool flipSinToCos = true, int segmentId = 0);
+
+    /// <summary>Appends a QuickGELU activation op (<c>x * sigmoid(1.702 * x)</c>; BF16 or F32 only).</summary>
+    void AddQuickGelu(IGpuBuffer x, IGpuBuffer y, long count, GpuDType dtype = GpuDType.Bf16, int segmentId = 0);
+
     // --- Embeddings, RoPE, Attention & KV-Cache ---
 
     /// <summary>Appends a BF16 token embedding table lookup.</summary>

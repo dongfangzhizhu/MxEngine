@@ -540,10 +540,9 @@ public sealed partial class CudaGpuComputeService
             int segmentId = 0)
         {
             ArgumentException.ThrowIfNullOrWhiteSpace(opName);
-            // P2-2 / P3-2: Audited built-in host primitives (`mx.primitive.*`) are safe for all plugins;
-            // third-party native custom ops continue to require explicit `native.ops` permission (Audit E01).
-            bool isBuiltInPrimitive = opName.StartsWith("mx.primitive.", StringComparison.Ordinal);
-            if (!_allowNativeOps && !isBuiltInPrimitive)
+            // Audit P1-2: built-in tensor primitives are now typed ABI v2 families (AddTranspose2d/AddSoftmax/...);
+            // CustomOpRegistry is reserved for third-party native custom ops requiring explicit `native.ops` (Audit E01).
+            if (!_allowNativeOps)
             {
                 throw new UnauthorizedAccessException(
                     $"Scope '{_scopeId}' is not permitted to invoke native custom op '{opName}' (requires 'native.ops' permission, Audit E01).");
