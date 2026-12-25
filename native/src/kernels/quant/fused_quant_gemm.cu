@@ -18,15 +18,20 @@ namespace mx::kernels {
 namespace {
 
 // ============================================================================
-// Audit I01, J05 & P1-2: SM80+ CuTe Tensor Core Quantized GEMM Stack
+// Audit I01, J05 & P1-1: SM80+ CuTe Tensor Core Quantized GEMM Stack
 //   - Vectorized uint4 (128-bit coalesced) warp-per-row W8A16 FP8 Decode GEMV
 //     for M <= 4 (>= 75% VRAM bandwidth utilization on RTX 4090 / sm_89).
 //   - Small-M 4-way Warp Split-K SM80 CuTe-atom kernel (5 <= M <= 32).
-//   - Large-M 2-Stage cp.async + XOR-Swizzled SMEM + hardware ldmatrix.x4 (SM75_U32x4_LDSM_N)
-//     for BOTH A and B, with cooperative vectorized FP8/INT4 -> BF16x2 dequant into BF16 SMEM
-//     (ZERO bank conflicts, strict fail-fast on < sm_80).
-//     NOTE (Audit P1-1): B weights are staged as BF16 in SMEM, NOT as compact quantized SMEM;
-//     the 3-stage compact quantized SMEM / in-register dequant rewrite remains a Phase-2 item.
+//   - Large-M (M > 32) 3-Stage cp.async software pipeline with compact
+//     quantized weight SMEM: uint8_t sB[STAGES][BN][BK] (FP8) or
+//     uint32_t sB[STAGES][BN][BK/8] (INT4), A/B both loaded via
+//     cp.async.cg.shared.global. Warps read compact weights with hardware
+//     ldmatrix.x4 into registers and dequantize IN REGISTERS straight into
+//     BF16x2 m16n8k16 fragments (FP8: sm_89 cvt.rn.f16x2.e4m3x2/e5m2x2 vector
+//     conversion; INT4: lop3.b32 nibble extract + Marlin-style float fmaf).
+//     ZERO BF16 SMEM staging for weights; strict fail-fast on < sm_80.
+//     The W8A16, W4A16 and FP8xFP8 fallback kernels all share this 3-stage
+//     pipeline + compact-fragment decode structure.
 // ============================================================================
 
 inline mx_status ensure_sm80_or_higher(const char* op_name) noexcept {
@@ -57,6 +62,7 @@ inline mx_status ensure_sm80_or_higher(const char* op_name) noexcept {
 }
 
 // Branchless, zero-LUT bit-exact FP8 E4M3FN -> BF16 raw uint16 bits in registers (0 spills!)
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ < 890)
 __device__ __forceinline__ uint16_t decode_fp8_e4m3_to_bf16_bits(uint8_t bits) {
     const uint32_t abs_b = bits & 0x7Fu;
     const uint32_t sign16 = static_cast<uint32_t>(bits & 0x80u) << 8;
@@ -96,6 +102,7 @@ __device__ __forceinline__ uint32_t decode_fp8x2_to_bf16x2(uint16_t pair) {
     const uint32_t h1 = IsE5M2 ? decode_fp8_e5m2_to_bf16_bits(b1) : decode_fp8_e4m3_to_bf16_bits(b1);
     return h0 | (h1 << 16);
 }
+#endif
 
 __device__ __forceinline__ uint32_t scale_bf16x2(uint32_t bf2_bits, __nv_bfloat162 sc2) {
     __nv_bfloat162 v = *reinterpret_cast<const __nv_bfloat162*>(&bf2_bits);
@@ -213,53 +220,6 @@ __device__ __forceinline__ void swizzled_tile_coords(int& block_m, int& block_n,
     block_n = bn_idx * BN;
 }
 
-template <int SMEM_STRIDE>
-__device__ __forceinline__ void warp_mma_step_bk32(
-    const __nv_bfloat16 (*sA)[SMEM_STRIDE],
-    const __nv_bfloat16 (*sB)[SMEM_STRIDE],
-    int warp_m_base,
-    int warp_n_base,
-    int lane,
-    float acc[2][8][4])
-{
-    const int g = lane >> 2;
-    const int t = (lane & 3) << 1;
-
-#pragma unroll
-    for (int ks = 0; ks < 2; ++ks) {
-        const int k_off = ks * 16;
-        uint32_t a_frag[2][4];
-#pragma unroll
-        for (int mi = 0; mi < 2; ++mi) {
-            const int r0 = warp_m_base + mi * 16 + g;
-            const int r1 = r0 + 8;
-            a_frag[mi][0] = *reinterpret_cast<const uint32_t*>(&sA[r0][k_off + t]);
-            a_frag[mi][1] = *reinterpret_cast<const uint32_t*>(&sA[r1][k_off + t]);
-            a_frag[mi][2] = *reinterpret_cast<const uint32_t*>(&sA[r0][k_off + t + 8]);
-            a_frag[mi][3] = *reinterpret_cast<const uint32_t*>(&sA[r1][k_off + t + 8]);
-        }
-
-        uint32_t b_frag[8][2];
-#pragma unroll
-        for (int ni = 0; ni < 8; ++ni) {
-            const int rn = warp_n_base + ni * 8 + g;
-            b_frag[ni][0] = *reinterpret_cast<const uint32_t*>(&sB[rn][k_off + t]);
-            b_frag[ni][1] = *reinterpret_cast<const uint32_t*>(&sB[rn][k_off + t + 8]);
-        }
-
-#pragma unroll
-        for (int mi = 0; mi < 2; ++mi) {
-#pragma unroll
-            for (int ni = 0; ni < 8; ++ni) {
-                mma_m16n8k16_bf16_f32(
-                    acc[mi][ni][0], acc[mi][ni][1], acc[mi][ni][2], acc[mi][ni][3],
-                    a_frag[mi][0], a_frag[mi][1], a_frag[mi][2], a_frag[mi][3],
-                    b_frag[ni][0], b_frag[ni][1]);
-            }
-        }
-    }
-}
-
 __device__ __forceinline__ void store_warp_mma_epilogue(
     __nv_bfloat16* __restrict__ C,
     int32_t M,
@@ -310,64 +270,94 @@ __device__ __forceinline__ void store_warp_mma_epilogue(
     }
 }
 
-// Shared Swizzle<2,3,3> hardware ldmatrix.x4 warp MMA step for BOTH A and B (Audit P1-2):
-//   - 2 ldmatrix.x4 loads for A (32x16 per k-step) + 4 ldmatrix.x4 loads for B (64x16 per k-step)
-//   - ZERO scalar LDS.32, ZERO SMEM bank conflicts, 4x fewer SMEM load instructions, ZERO register spills!
-__device__ __forceinline__ void warp_mma_step_ldmatrix_bk32(
-    const __nv_bfloat16 (*sA)[32],
-    const __nv_bfloat16 (*sB)[32],
-    int warp_m_base,
-    int warp_n_base,
-    int lane,
-    float acc[2][8][4])
-{
-    const int a_sub_row = lane & 15;
-    const int a_k_half = lane >> 4;
-    const int b_sub_n = lane >> 4;
-    const int b_k_half = (lane >> 3) & 1;
-    const int b_sub_row = lane & 7;
+// ============================================================================
+// Audit P1-1: Compact Quantized SMEM In-Register Dequant Helpers
+//   - A 32-bit ldmatrix raw fragment holds 4 consecutive k values of one row;
+//     a 4-lane subgroup shuffle + vector unpack yields the exact m16n8k16
+//     fragment layout, dequantized in registers straight into BF16x2.
+// ============================================================================
 
-#pragma unroll
-    for (int ks = 0; ks < 2; ++ks) {
-        uint32_t a_frag[2][4];
-        const int a_col8 = (ks << 1) | a_k_half;
-#pragma unroll
-        for (int mi = 0; mi < 2; ++mi) {
-            const int rm = warp_m_base + mi * 16 + a_sub_row;
-            const int sw_col8 = swizzle_a_col8(rm, a_col8);
-            ldmatrix_x4_a(a_frag[mi][0], a_frag[mi][1], a_frag[mi][2], a_frag[mi][3],
-                          &sA[rm][sw_col8 << 3]);
-        }
-
-        const int b_col8 = (ks << 1) | b_k_half;
-#pragma unroll
-        for (int ni2 = 0; ni2 < 4; ++ni2) {
-            const int rn = warp_n_base + ni2 * 16 + b_sub_n * 8 + b_sub_row;
-            const int sw_col8 = swizzle_a_col8(rn, b_col8);
-            uint32_t b0_even, b1_even, b0_odd, b1_odd;
-            ldmatrix_x4_a(b0_even, b1_even, b0_odd, b1_odd, &sB[rn][sw_col8 << 3]);
-            const int n0 = ni2 * 2;
-            const int n1 = n0 + 1;
-#pragma unroll
-            for (int mi = 0; mi < 2; ++mi) {
-                mma_m16n8k16_bf16_f32(
-                    acc[mi][n0][0], acc[mi][n0][1], acc[mi][n0][2], acc[mi][n0][3],
-                    a_frag[mi][0], a_frag[mi][1], a_frag[mi][2], a_frag[mi][3],
-                    b0_even, b1_even);
-                mma_m16n8k16_bf16_f32(
-                    acc[mi][n1][0], acc[mi][n1][1], acc[mi][n1][2], acc[mi][n1][3],
-                    a_frag[mi][0], a_frag[mi][1], a_frag[mi][2], a_frag[mi][3],
-                    b0_odd, b1_odd);
-            }
-        }
+// Fast FP8x2 -> BF16x2 in registers. On sm_89+ the vector FP8->F16x2 hardware
+// converter is exact for every FP8 value, and F16 -> F32 -> BF16x2 is exact
+// (FP8 mantissas are <= 3 bits). Non-finite inputs map to 0.0 to preserve the
+// reference semantics; all finite values (incl. subnormals) are bit-exact.
+template <bool IsE5M2>
+__device__ __forceinline__ uint32_t decode_fp8x2_to_bf16x2_fast(uint16_t pair) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
+    uint32_t h2_bits;
+    if constexpr (IsE5M2) {
+        asm("cvt.rn.f16x2.e5m2x2 %0, %1;" : "=r"(h2_bits) : "h"(pair));
+    } else {
+        asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2_bits) : "h"(pair));
     }
+    const __half2 h2 = *reinterpret_cast<const __half2*>(&h2_bits);
+    const float2 f2 = __half22float2(h2);
+    const __nv_bfloat162 b2 = __floats2bfloat162_rn(f2.x, f2.y);
+    const uint32_t u = *reinterpret_cast<const uint32_t*>(&b2);
+    const uint32_t lo_mask = ((u & 0x00007F80u) == 0x00007F80u) ? 0u : 0x0000FFFFu;
+    const uint32_t hi_mask = ((u & 0x7F800000u) == 0x7F800000u) ? 0u : 0xFFFF0000u;
+    return u & (lo_mask | hi_mask);
+#else
+    // Pre-Ada fallback: branchless scalar bit decode.
+    return decode_fp8x2_to_bf16x2<IsE5M2>(pair);
+#endif
+}
+
+// From one ldmatrix raw register, produce the two m16n8k16 B/A fragment
+// registers this lane needs (k=(2p,2p+1) and k=(8+2p,9+2p), p=lane&3).
+// Raw lane t holds bytes [4t..4t+3] of row (lane>>2); fragment lane p pulls
+// low/high 16-bit halves from raw lanes (p>>1) and (2 + (p>>1)) within its
+// 4-lane subgroup (same row).
+template <bool IsE5M2>
+__device__ __forceinline__ void shuffle_decode_fp8_pair(
+    uint32_t raw, int lane, uint32_t& b0, uint32_t& b1)
+{
+    const int p = lane & 3;
+    const int half_shift = (p & 1) << 4;
+    const uint32_t v0 = __shfl_sync(0xFFFFFFFFu, raw, p >> 1, 4);
+    const uint32_t v1 = __shfl_sync(0xFFFFFFFFu, raw, 2 + (p >> 1), 4);
+    const uint16_t pair0 = static_cast<uint16_t>((v0 >> half_shift) & 0xFFFFu);
+    const uint16_t pair1 = static_cast<uint16_t>((v1 >> half_shift) & 0xFFFFu);
+    b0 = decode_fp8x2_to_bf16x2_fast<IsE5M2>(pair0);
+    b1 = decode_fp8x2_to_bf16x2_fast<IsE5M2>(pair1);
+}
+
+// Single-instruction 3-input truth table (a & b) | c via lop3.b32 (LUT 0xEA).
+__device__ __forceinline__ uint32_t lop3_and_or(uint32_t a, uint32_t b, uint32_t c) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    uint32_t d;
+    asm("lop3.b32 %0, %1, %2, %3, 0xEA;" : "=r"(d) : "r"(a), "r"(b), "r"(c));
+    return d;
+#else
+    return (a & b) | c;
+#endif
+}
+
+// Marlin-style nibble -> float without I2F stall: LOP3 masks the nibble and
+// injects the 2^23 exponent, then one FADD removes the bias.
+__device__ __forceinline__ float nibble_to_float_lop3(uint32_t shifted_word) {
+    const uint32_t bits = lop3_and_or(shifted_word, 0xFu, 0x4B000000u);
+    return __uint_as_float(bits) - 8388608.0f;
+}
+
+// Dequantize one packed INT4 nibble pair (k=2p, 2p+1) with FP32 fmaf and pack
+// into BF16x2 (identical rounding to the previous cooperative staging path).
+__device__ __forceinline__ uint32_t decode_int4_pair_to_bf16x2(
+    uint32_t word, uint32_t sh0, uint32_t sh1, float sc, float bias)
+{
+    const float f0 = fmaf(nibble_to_float_lop3(word >> sh0), sc, bias);
+    const float f1 = fmaf(nibble_to_float_lop3(word >> sh1), sc, bias);
+    const __nv_bfloat162 b2 = __floats2bfloat162_rn(f0, f1);
+    return *reinterpret_cast<const uint32_t*>(&b2);
 }
 
 // ============================================================================
-// 1. Double-Buffered cp.async + Swizzle<2,3,3> + Hardware ldmatrix.x4 (A & B)
-//    + Cooperative 1x Branchless Bit-Exact FP8->BF16 Tensor Core W8A16 GEMM (Audit P1-2)
+// 1. Audit P1-1: 3-Stage cp.async + Compact FP8 SMEM + Hardware ldmatrix.x4
+//    + In-Register FP8->BF16x2 Dequant Tensor Core W8A16 GEMM
+//    sA = 3 x 128 x 32 BF16 (24 KB), sB = 3 x 128 x 32 FP8 (12 KB) => 36 KB
+//    SMEM -> 2 CTAs/SM, zero BF16 weight staging, zero bank conflicts.
 // ============================================================================
-template <bool IsE5M2>
+template <bool IsE5M2, bool Blockwise>
 __global__ __launch_bounds__(256, 2) void fused_w8a16_fp8_mma_kernel(
     const __nv_bfloat16* __restrict__ A,
     const uint8_t* __restrict__ B_fp8,
@@ -383,10 +373,10 @@ __global__ __launch_bounds__(256, 2) void fused_w8a16_fp8_mma_kernel(
     constexpr int BM = 128;
     constexpr int BN = 128;
     constexpr int BK = 32;
+    constexpr int STAGES = 3;
 
-    // 2-stage Swizzle<2,3,3> BF16 staging: sA = 16 KB, sB = 16 KB -> 32 KB SMEM (2 CTAs/SM, 0 bank conflicts!)
-    __shared__ __align__(16) __nv_bfloat16 sA[2][BM][BK];
-    __shared__ __align__(16) __nv_bfloat16 sB[2][BN][BK];
+    __shared__ __align__(16) __nv_bfloat16 sA[STAGES][BM][BK]; // 24 KB
+    __shared__ __align__(16) uint8_t sB[STAGES][BN][BK];       // 12 KB compact FP8
 
     int block_m, block_n;
     swizzled_tile_coords(block_m, block_n, BM, BN);
@@ -397,11 +387,9 @@ __global__ __launch_bounds__(256, 2) void fused_w8a16_fp8_mma_kernel(
     const int warp_m_base = (warp_id >> 1) * 32;
     const int warp_n_base = (warp_id & 1) * 64;
 
-    const int32_t col_blocks = (K + 127) >> 7;
     const float scalar_scale = (scale_mode == 1 && scale_f32 != nullptr) ? scale_f32[0] : 1.0f;
-    const bool a_aligned_8 = ((K & 7) == 0);
-    const bool b_aligned_8 = ((K & 7) == 0);
-    const bool is_blockwise = (scale_mode == 3 && scale_f32 != nullptr);
+    const bool a_aligned_8 = ((K & 7) == 0) && ((reinterpret_cast<uintptr_t>(A) & 15u) == 0u);
+    const bool b_aligned_16 = ((K & 15) == 0) && ((reinterpret_cast<uintptr_t>(B_fp8) & 15u) == 0u);
 
     float acc[2][8][4];
 #pragma unroll
@@ -410,8 +398,8 @@ __global__ __launch_bounds__(256, 2) void fused_w8a16_fp8_mma_kernel(
         for (int ni = 0; ni < 8; ++ni)
             acc[mi][ni][0] = acc[mi][ni][1] = acc[mi][ni][2] = acc[mi][ni][3] = 0.0f;
 
-    auto load_tile = [&](int stage, int k0) {
-        // 1. Async 128-bit Global->SMEM load of A into Swizzle<2,3,3>
+    auto load_stage = [&](int stage, int k0) {
+        // A (BF16 activation): 16-byte cp.async into Swizzle<2,3,3>
 #pragma unroll
         for (int v = 0; v < 2; ++v) {
             const int vec_idx = tid + v * 256;
@@ -431,76 +419,96 @@ __global__ __launch_bounds__(256, 2) void fused_w8a16_fp8_mma_kernel(
                 *reinterpret_cast<uint4*>(&sA[stage][rm][sw_col8 << 3]) = *reinterpret_cast<const uint4*>(tmp);
             }
         }
-        cp_async_commit();
-
-        // 2. Cooperative 1x vectorized 64-bit load + branchless bit-exact FP8->BF16x2 + __hmul2 into Swizzle<2,3,3> sB
-        // (Zero redundant 4x warp dequantization, overlapped with A cp.async DMA!)
-        const __nv_bfloat162 bsc2_blk = is_blockwise
-            ? __float2bfloat162_rn(scale_f32[(block_n >> 7) * col_blocks + (k0 >> 7)])
-            : __float2bfloat162_rn(1.0f);
-
-#pragma unroll
-        for (int v = 0; v < 2; ++v) {
-            const int vec_idx = tid + v * 256;
-            const int rn = vec_idx >> 2;
-            const int col8 = vec_idx & 3;
-            const int sw_col8 = swizzle_a_col8(rn, col8);
+        // B (compact FP8): one 16-byte chunk per thread, XOR-swizzled 16B chunk index
+        {
+            const int rn = tid >> 1;
+            const int chunk = tid & 1;
+            const int sw_chunk = chunk ^ ((rn >> 2) & 1);
+            uint8_t* dst = &sB[stage][rn][sw_chunk << 4];
             const int gn = block_n + rn;
-            const int gk = k0 + (col8 << 3);
-
-            if (b_aligned_8 && gn < N && gk + 8 <= K) {
-                const uint2 raw8 = __ldg(reinterpret_cast<const uint2*>(&B_fp8[static_cast<int64_t>(gn) * K + gk]));
-                uint4 out4;
-                out4.x = decode_fp8x2_to_bf16x2<IsE5M2>(static_cast<uint16_t>(raw8.x & 0xFFFFu));
-                out4.y = decode_fp8x2_to_bf16x2<IsE5M2>(static_cast<uint16_t>(raw8.x >> 16));
-                out4.z = decode_fp8x2_to_bf16x2<IsE5M2>(static_cast<uint16_t>(raw8.y & 0xFFFFu));
-                out4.w = decode_fp8x2_to_bf16x2<IsE5M2>(static_cast<uint16_t>(raw8.y >> 16));
-                if (is_blockwise) {
-                    out4.x = scale_bf16x2(out4.x, bsc2_blk);
-                    out4.y = scale_bf16x2(out4.y, bsc2_blk);
-                    out4.z = scale_bf16x2(out4.z, bsc2_blk);
-                    out4.w = scale_bf16x2(out4.w, bsc2_blk);
-                }
-                *reinterpret_cast<uint4*>(&sB[stage][rn][sw_col8 << 3]) = out4;
+            const int gk = k0 + (chunk << 4);
+            if (b_aligned_16 && gn < N && gk + 16 <= K) {
+                cp_async_cg_16(dst, &B_fp8[static_cast<int64_t>(gn) * K + gk]);
             } else {
-                uint16_t tmp[8];
+                uint8_t tmp[16];
 #pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                    if (gn < N && gk + j < K) {
-                        const uint8_t bits = B_fp8[static_cast<int64_t>(gn) * K + gk + j];
-                        uint16_t bf = IsE5M2 ? decode_fp8_e5m2_to_bf16_bits(bits) : decode_fp8_e4m3_to_bf16_bits(bits);
-                        if (is_blockwise) {
-                            float sv = scale_f32[(gn >> 7) * col_blocks + ((gk + j) >> 7)];
-                            __nv_bfloat16 bv = *reinterpret_cast<const __nv_bfloat16*>(&bf);
-                            bv = __float2bfloat16_rn(__bfloat162float(bv) * sv);
-                            bf = *reinterpret_cast<const uint16_t*>(&bv);
-                        }
-                        tmp[j] = bf;
-                    } else {
-                        tmp[j] = 0u;
+                for (int j = 0; j < 16; ++j) {
+                    tmp[j] = (gn < N && gk + j < K) ? B_fp8[static_cast<int64_t>(gn) * K + gk + j] : 0u;
+                }
+                *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(tmp);
+            }
+        }
+    };
+
+    auto compute_tile = [&](int stage, int k0) {
+        __nv_bfloat162 bsc2 = __float2bfloat162_rn(1.0f);
+        if constexpr (Blockwise) {
+            const int32_t col_blocks = (K + 127) >> 7;
+            const float sv = scale_f32[static_cast<int64_t>(block_n >> 7) * col_blocks + (k0 >> 7)];
+            bsc2 = __float2bfloat162_rn(sv);
+        }
+
+#pragma unroll
+        for (int ks = 0; ks < 2; ++ks) {
+            // A fragments (both m16 tiles) via hardware ldmatrix.x4 (2 instructions)
+            uint32_t a_frag[2][4];
+            const int a_sub_row = lane & 15;
+            const int a_k_half = lane >> 4;
+            const int a_col8 = (ks << 1) | a_k_half;
+#pragma unroll
+            for (int mi = 0; mi < 2; ++mi) {
+                const int rm = warp_m_base + mi * 16 + a_sub_row;
+                const int sw_col8 = swizzle_a_col8(rm, a_col8);
+                ldmatrix_x4_a(a_frag[mi][0], a_frag[mi][1], a_frag[mi][2], a_frag[mi][3],
+                              &sA[stage][rm][sw_col8 << 3]);
+            }
+
+            // Compact FP8 B fragments: 2 ldmatrix.x4 cover all 8 n-tiles (64 rows x 16 k)
+            const int sw_chunk = ks ^ ((lane >> 2) & 1);
+#pragma unroll
+            for (int grp = 0; grp < 2; ++grp) {
+                const int row = warp_n_base + grp * 32 + lane;
+                uint32_t r0, r1, r2, r3;
+                ldmatrix_x4_a(r0, r1, r2, r3, &sB[stage][row][sw_chunk << 4]);
+                const uint32_t raws[4] = {r0, r1, r2, r3};
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    uint32_t b0, b1;
+                    shuffle_decode_fp8_pair<IsE5M2>(raws[j], lane, b0, b1);
+                    if constexpr (Blockwise) {
+                        b0 = scale_bf16x2(b0, bsc2);
+                        b1 = scale_bf16x2(b1, bsc2);
+                    }
+                    const int ni = grp * 4 + j;
+#pragma unroll
+                    for (int mi = 0; mi < 2; ++mi) {
+                        mma_m16n8k16_bf16_f32(
+                            acc[mi][ni][0], acc[mi][ni][1], acc[mi][ni][2], acc[mi][ni][3],
+                            a_frag[mi][0], a_frag[mi][1], a_frag[mi][2], a_frag[mi][3],
+                            b0, b1);
                     }
                 }
-                *reinterpret_cast<uint4*>(&sB[stage][rn][sw_col8 << 3]) = *reinterpret_cast<const uint4*>(tmp);
             }
         }
     };
 
     const int num_tiles = (K + BK - 1) / BK;
-    load_tile(0, 0);
-    cp_async_wait<0>();
-    __syncthreads();
+    auto issue_stage = [&](int stage, int tile_idx) {
+        if (tile_idx < num_tiles) {
+            load_stage(stage, tile_idx * BK);
+        }
+        cp_async_commit();
+    };
 
+    // 3-stage software pipeline (2-stage prologue)
+    issue_stage(0, 0);
+    issue_stage(1, 1);
     for (int tile = 0; tile < num_tiles; ++tile) {
-        const int cur = tile & 1;
-        const int nxt = cur ^ 1;
-        if (tile + 1 < num_tiles) {
-            load_tile(nxt, (tile + 1) * BK);
-        }
-        warp_mma_step_ldmatrix_bk32(sA[cur], sB[cur], warp_m_base, warp_n_base, lane, acc);
-        if (tile + 1 < num_tiles) {
-            cp_async_wait<0>();
-            __syncthreads();
-        }
+        issue_stage((tile + STAGES - 1) % STAGES, tile + STAGES - 1);
+        cp_async_wait<STAGES - 1>();
+        __syncthreads();
+        compute_tile(tile % STAGES, tile * BK);
+        __syncthreads();
     }
 
     // Apply per-row scale once in epilogue (zero inner-loop multiply overhead!)
@@ -527,9 +535,9 @@ __global__ __launch_bounds__(256, 2) void fused_w8a16_fp8_mma_kernel(
 
 // ============================================================================
 // 2. Tensor Core Fused FP8 x FP8 Fallback GEMM (for < sm_89 or non-16-aligned shapes)
-//    Audit P1-1: Unified with the W8A16 main-loop template — 2-stage cp.async +
-//    Swizzle<2,3,3> + hardware ldmatrix.x4 (A & B) + vectorized uint2 FP8 -> BF16x2 decode.
-//    SMEM still stages BF16 (32 KB total); compact quantized SMEM is a Phase-2 roadmap item.
+//    Audit P1-1: unified with the W8A16 main-loop template — 3-stage cp.async,
+//    compact FP8 SMEM for BOTH A and B (24 KB total), hardware ldmatrix.x4 +
+//    in-register FP8->BF16x2 dequant, zero BF16 SMEM staging.
 // ============================================================================
 template <bool AIsE5M2, bool BIsE5M2>
 __global__ __launch_bounds__(256, 2) void fused_fp8_fp8_fallback_mma_kernel(
@@ -547,9 +555,10 @@ __global__ __launch_bounds__(256, 2) void fused_fp8_fp8_fallback_mma_kernel(
     constexpr int BM = 128;
     constexpr int BN = 128;
     constexpr int BK = 32;
+    constexpr int STAGES = 3;
 
-    __shared__ __align__(16) __nv_bfloat16 sA[2][BM][BK];
-    __shared__ __align__(16) __nv_bfloat16 sB[2][BN][BK];
+    __shared__ __align__(16) uint8_t sA[STAGES][BM][BK]; // 12 KB compact FP8
+    __shared__ __align__(16) uint8_t sB[STAGES][BN][BK]; // 12 KB compact FP8
 
     int block_m, block_n;
     swizzled_tile_coords(block_m, block_n, BM, BN);
@@ -563,7 +572,9 @@ __global__ __launch_bounds__(256, 2) void fused_fp8_fp8_fallback_mma_kernel(
     const float sa = (a_scale != nullptr) ? a_scale[0] : 1.0f;
     const float sb = (b_scale != nullptr) ? b_scale[0] : 1.0f;
     const float eff_alpha = alpha * sa * sb;
-    const bool aligned_8 = ((K & 7) == 0);
+    const bool aligned_16 = ((K & 15) == 0) &&
+                            ((reinterpret_cast<uintptr_t>(A_fp8) & 15u) == 0u) &&
+                            ((reinterpret_cast<uintptr_t>(B_fp8) & 15u) == 0u);
 
     float acc[2][8][4];
 #pragma unroll
@@ -572,83 +583,112 @@ __global__ __launch_bounds__(256, 2) void fused_fp8_fp8_fallback_mma_kernel(
         for (int ni = 0; ni < 8; ++ni)
             acc[mi][ni][0] = acc[mi][ni][1] = acc[mi][ni][2] = acc[mi][ni][3] = 0.0f;
 
-    auto load_tile = [&](int stage, int k0) {
-#pragma unroll
-        for (int v = 0; v < 2; ++v) {
-            const int vec_idx = tid + v * 256;
-            const int rm = vec_idx >> 2;
-            const int col8 = vec_idx & 3;
-            const int sw_col8 = swizzle_a_col8(rm, col8);
+    auto load_stage = [&](int stage, int k0) {
+        // A compact FP8 (128 rows x 32 B = 256 16-byte chunks, one per thread)
+        {
+            const int rm = tid >> 1;
+            const int chunk = tid & 1;
+            const int sw_chunk = chunk ^ ((rm >> 2) & 1);
+            uint8_t* dst = &sA[stage][rm][sw_chunk << 4];
             const int gm = block_m + rm;
-            const int gk = k0 + (col8 << 3);
-            if (aligned_8 && gm < M && gk + 8 <= K) {
-                cp_async_cg_16(&sA[stage][rm][sw_col8 << 3], &A_fp8[static_cast<int64_t>(gm) * K + gk]);
+            const int gk = k0 + (chunk << 4);
+            if (aligned_16 && gm < M && gk + 16 <= K) {
+                cp_async_cg_16(dst, &A_fp8[static_cast<int64_t>(gm) * K + gk]);
             } else {
-                uint16_t tmp[8];
+                uint8_t tmp[16];
 #pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                    tmp[j] = (gm < M && gk + j < K)
-                        ? (AIsE5M2 ? decode_fp8_e5m2_to_bf16_bits(A_fp8[static_cast<int64_t>(gm) * K + gk + j])
-                                   : decode_fp8_e4m3_to_bf16_bits(A_fp8[static_cast<int64_t>(gm) * K + gk + j]))
-                        : 0u;
+                for (int j = 0; j < 16; ++j) {
+                    tmp[j] = (gm < M && gk + j < K) ? A_fp8[static_cast<int64_t>(gm) * K + gk + j] : 0u;
                 }
-                *reinterpret_cast<uint4*>(&sA[stage][rm][sw_col8 << 3]) = *reinterpret_cast<const uint4*>(tmp);
+                *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(tmp);
             }
         }
-        cp_async_commit();
-
-#pragma unroll
-        for (int v = 0; v < 2; ++v) {
-            const int vec_idx = tid + v * 256;
-            const int rn = vec_idx >> 2;
-            const int col8 = vec_idx & 3;
-            const int sw_col8 = swizzle_a_col8(rn, col8);
+        // B compact FP8
+        {
+            const int rn = tid >> 1;
+            const int chunk = tid & 1;
+            const int sw_chunk = chunk ^ ((rn >> 2) & 1);
+            uint8_t* dst = &sB[stage][rn][sw_chunk << 4];
             const int gn = block_n + rn;
-            const int gk = k0 + (col8 << 3);
-            if (aligned_8 && gn < N && gk + 8 <= K) {
-                const uint2 raw8 = __ldg(reinterpret_cast<const uint2*>(&B_fp8[static_cast<int64_t>(gn) * K + gk]));
-                uint4 out4;
-                out4.x = decode_fp8x2_to_bf16x2<BIsE5M2>(static_cast<uint16_t>(raw8.x & 0xFFFFu));
-                out4.y = decode_fp8x2_to_bf16x2<BIsE5M2>(static_cast<uint16_t>(raw8.x >> 16));
-                out4.z = decode_fp8x2_to_bf16x2<BIsE5M2>(static_cast<uint16_t>(raw8.y & 0xFFFFu));
-                out4.w = decode_fp8x2_to_bf16x2<BIsE5M2>(static_cast<uint16_t>(raw8.y >> 16));
-                *reinterpret_cast<uint4*>(&sB[stage][rn][sw_col8 << 3]) = out4;
+            const int gk = k0 + (chunk << 4);
+            if (aligned_16 && gn < N && gk + 16 <= K) {
+                cp_async_cg_16(dst, &B_fp8[static_cast<int64_t>(gn) * K + gk]);
             } else {
-                uint16_t tmp[8];
+                uint8_t tmp[16];
 #pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                    tmp[j] = (gn < N && gk + j < K)
-                        ? (BIsE5M2 ? decode_fp8_e5m2_to_bf16_bits(B_fp8[static_cast<int64_t>(gn) * K + gk + j])
-                                   : decode_fp8_e4m3_to_bf16_bits(B_fp8[static_cast<int64_t>(gn) * K + gk + j]))
-                        : 0u;
+                for (int j = 0; j < 16; ++j) {
+                    tmp[j] = (gn < N && gk + j < K) ? B_fp8[static_cast<int64_t>(gn) * K + gk + j] : 0u;
                 }
-                *reinterpret_cast<uint4*>(&sB[stage][rn][sw_col8 << 3]) = *reinterpret_cast<const uint4*>(tmp);
+                *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(tmp);
+            }
+        }
+    };
+
+    auto compute_tile = [&](int stage, int k0) {
+        (void)k0;
+#pragma unroll
+        for (int ks = 0; ks < 2; ++ks) {
+            const int sw_a = ks ^ ((lane >> 2) & 1);
+            uint32_t ar0, ar1, ar2, ar3;
+            {
+                const int row = warp_m_base + lane;
+                ldmatrix_x4_a(ar0, ar1, ar2, ar3, &sA[stage][row][sw_a << 4]);
+            }
+            uint32_t a_frag[2][4];
+            shuffle_decode_fp8_pair<AIsE5M2>(ar0, lane, a_frag[0][0], a_frag[0][2]);
+            shuffle_decode_fp8_pair<AIsE5M2>(ar1, lane, a_frag[0][1], a_frag[0][3]);
+            shuffle_decode_fp8_pair<AIsE5M2>(ar2, lane, a_frag[1][0], a_frag[1][2]);
+            shuffle_decode_fp8_pair<AIsE5M2>(ar3, lane, a_frag[1][1], a_frag[1][3]);
+
+            const int sw_b = ks ^ ((lane >> 2) & 1);
+#pragma unroll
+            for (int grp = 0; grp < 2; ++grp) {
+                const int row = warp_n_base + grp * 32 + lane;
+                uint32_t r0, r1, r2, r3;
+                ldmatrix_x4_a(r0, r1, r2, r3, &sB[stage][row][sw_b << 4]);
+                const uint32_t raws[4] = {r0, r1, r2, r3};
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    uint32_t b0, b1;
+                    shuffle_decode_fp8_pair<BIsE5M2>(raws[j], lane, b0, b1);
+                    const int ni = grp * 4 + j;
+#pragma unroll
+                    for (int mi = 0; mi < 2; ++mi) {
+                        mma_m16n8k16_bf16_f32(
+                            acc[mi][ni][0], acc[mi][ni][1], acc[mi][ni][2], acc[mi][ni][3],
+                            a_frag[mi][0], a_frag[mi][1], a_frag[mi][2], a_frag[mi][3],
+                            b0, b1);
+                    }
+                }
             }
         }
     };
 
     const int num_tiles = (K + BK - 1) / BK;
-    load_tile(0, 0);
-    cp_async_wait<0>();
-    __syncthreads();
-
-    for (int tile = 0; tile < num_tiles; ++tile) {
-        const int cur = tile & 1;
-        const int nxt = cur ^ 1;
-        if (tile + 1 < num_tiles) load_tile(nxt, (tile + 1) * BK);
-        warp_mma_step_ldmatrix_bk32(sA[cur], sB[cur], warp_m_base, warp_n_base, lane, acc);
-        if (tile + 1 < num_tiles) {
-            cp_async_wait<0>();
-            __syncthreads();
+    auto issue_stage = [&](int stage, int tile_idx) {
+        if (tile_idx < num_tiles) {
+            load_stage(stage, tile_idx * BK);
         }
+        cp_async_commit();
+    };
+
+    issue_stage(0, 0);
+    issue_stage(1, 1);
+    for (int tile = 0; tile < num_tiles; ++tile) {
+        issue_stage((tile + STAGES - 1) % STAGES, tile + STAGES - 1);
+        cp_async_wait<STAGES - 1>();
+        __syncthreads();
+        compute_tile(tile % STAGES, tile * BK);
+        __syncthreads();
     }
 
     store_warp_mma_epilogue(C, M, N, block_m, block_n, warp_m_base, warp_n_base, lane, eff_alpha, beta, acc);
 }
 
 // ============================================================================
-// 3. 2-Stage cp.async + XOR-Swizzled ldmatrix.x4 + Cooperative AWQ/GPTQ INT4 -> BF16
-//    SMEM Staging Tensor Core W4A16 GEMM (Audit P1-1/P1-2: comments match implementation)
+// 3. Audit P1-1: 3-Stage cp.async + Compact INT4 SMEM + Hardware ldmatrix.x4
+//    + lop3.b32 In-Register AWQ/GPTQ Dequant Tensor Core W4A16 GEMM
+//    sA = 3 x 128 x 32 BF16 (24 KB), sB = 3 x 128 x 4 u32 (6 KB compact INT4)
 // ============================================================================
 // Pure bit-op AWQ/GPTQ nibble unpacker (ZERO local-memory LUT, ZERO register spills!)
 __device__ __forceinline__ uint32_t unpack_nibble_u32(uint32_t word, int32_t lane, int32_t format) {
@@ -659,11 +699,6 @@ __device__ __forceinline__ uint32_t unpack_nibble_u32(uint32_t word, int32_t lan
 
 __device__ __forceinline__ int32_t unpack_nibble_fast(uint32_t word, int32_t lane, int32_t format) {
     return static_cast<int32_t>(unpack_nibble_u32(word, lane, format));
-}
-
-__device__ __forceinline__ float nibble_to_float_fast(uint32_t nibble) {
-    // Classic Marlin IEEE-754 integer-bit trick: exact 2^23 + nibble - 2^23 (zero I2F stall)
-    return __uint_as_float(0x4B000000u | (nibble & 0xFu)) - 8388608.0f;
 }
 
 __global__ __launch_bounds__(256, 2) void fused_w4a16_awq_gptq_mma_kernel(
@@ -681,10 +716,10 @@ __global__ __launch_bounds__(256, 2) void fused_w4a16_awq_gptq_mma_kernel(
     constexpr int BM = 128;
     constexpr int BN = 128;
     constexpr int BK = 32;
+    constexpr int STAGES = 3;
 
-    // 2-stage Swizzle<2,3,3> BF16 staging: sA = 16 KB, sB = 16 KB -> 32 KB SMEM (2 CTAs/SM, 0 bank conflicts!)
-    __shared__ __align__(16) __nv_bfloat16 sA[2][BM][BK];
-    __shared__ __align__(16) __nv_bfloat16 sB[2][BN][BK];
+    __shared__ __align__(16) __nv_bfloat16 sA[STAGES][BM][BK]; // 24 KB
+    __shared__ __align__(16) uint32_t sB[STAGES][BN][BK / 8];  // 6 KB compact INT4 (4 u32/row)
 
     int block_m, block_n;
     swizzled_tile_coords(block_m, block_n, BM, BN);
@@ -698,7 +733,13 @@ __global__ __launch_bounds__(256, 2) void fused_w4a16_awq_gptq_mma_kernel(
     const int32_t k_words = K >> 3;
     const int32_t num_groups = (K + group_size - 1) / group_size;
     const int32_t z_words = (num_groups + 7) >> 3;
-    const bool a_aligned_8 = ((K & 7) == 0);
+    const bool a_aligned_8 = ((K & 7) == 0) && ((reinterpret_cast<uintptr_t>(A) & 15u) == 0u);
+    const bool b_aligned_16 = ((K & 31) == 0) && ((reinterpret_cast<uintptr_t>(qweight_u32) & 15u) == 0u);
+    const bool fast_group = (group_size >= BK) && ((group_size % BK) == 0);
+
+    const int p_lane = lane & 3;
+    const int sh0 = (format == 0) ? (4 * p_lane) : (8 * p_lane);
+    const int sh1 = (format == 0) ? (16 + 4 * p_lane) : (8 * p_lane + 4);
 
     float acc[2][8][4];
 #pragma unroll
@@ -707,7 +748,8 @@ __global__ __launch_bounds__(256, 2) void fused_w4a16_awq_gptq_mma_kernel(
         for (int ni = 0; ni < 8; ++ni)
             acc[mi][ni][0] = acc[mi][ni][1] = acc[mi][ni][2] = acc[mi][ni][3] = 0.0f;
 
-    auto load_tile = [&](int stage, int k0) {
+    auto load_stage = [&](int stage, int k0) {
+        // A (BF16 activation): 16-byte cp.async into Swizzle<2,3,3>
 #pragma unroll
         for (int v = 0; v < 2; ++v) {
             const int vec_idx = tid + v * 256;
@@ -727,58 +769,121 @@ __global__ __launch_bounds__(256, 2) void fused_w4a16_awq_gptq_mma_kernel(
                 *reinterpret_cast<uint4*>(&sA[stage][rm][sw_col8 << 3]) = *reinterpret_cast<const uint4*>(tmp);
             }
         }
-        cp_async_commit();
-
-        // Cooperative 1x pure bit-op Marlin-style INT4->BF16 dequant directly into Swizzle<2,3,3> sB!
-#pragma unroll
-        for (int v = 0; v < 2; ++v) {
-            const int word_idx = tid + v * 256;
-            const int rn = word_idx >> 2;
-            const int col8 = word_idx & 3;
-            const int sw_col8 = swizzle_a_col8(rn, col8);
+        // B (compact INT4): 128 rows x 16 bytes (4 packed uint32 words per row)
+        if (tid < 128) {
+            const int rn = tid;
             const int gn = block_n + rn;
-            const int gk = k0 + (col8 << 3);
-
-            if (gn < N && gk + 8 <= K) {
-                const uint32_t qw = __ldg(&qweight_u32[static_cast<int64_t>(gn) * k_words + (gk >> 3)]);
-                const int32_t gidx = gk / group_size;
-                const float sc = __bfloat162float(__ldg(&scales[static_cast<int64_t>(gn) * num_groups + gidx]));
-                float zp = 8.0f;
-                if (qzeros_u32 != nullptr) {
-                    const uint32_t zw = __ldg(&qzeros_u32[static_cast<int64_t>(gn) * z_words + (gidx >> 3)]);
-                    int32_t z = unpack_nibble_fast(zw, gidx & 7, format);
-                    if (format == 1) z += 1;
-                    zp = static_cast<float>(z);
-                }
-                const float bias = -zp * sc;
-                __nv_bfloat16 unpacked[8];
-#pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                    unpacked[j] = __float2bfloat16_rn(fmaf(nibble_to_float_fast(unpack_nibble_u32(qw, j, format)), sc, bias));
-                }
-                *reinterpret_cast<uint4*>(&sB[stage][rn][sw_col8 << 3]) = *reinterpret_cast<const uint4*>(unpacked);
+            const int w0 = k0 >> 3;
+            if (b_aligned_16 && gn < N && k0 + BK <= K) {
+                cp_async_cg_16(&sB[stage][rn][0], &qweight_u32[static_cast<int64_t>(gn) * k_words + w0]);
             } else {
-                *reinterpret_cast<uint4*>(&sB[stage][rn][sw_col8 << 3]) = make_uint4(0u, 0u, 0u, 0u);
+                uint32_t tmp[4];
+#pragma unroll
+                for (int w = 0; w < 4; ++w) {
+                    tmp[w] = (gn < N && (w0 + w) < k_words)
+                        ? qweight_u32[static_cast<int64_t>(gn) * k_words + w0 + w]
+                        : 0u;
+                }
+                *reinterpret_cast<uint4*>(&sB[stage][rn][0]) = *reinterpret_cast<const uint4*>(tmp);
+            }
+        }
+    };
+
+    auto load_scale_bias = [&](int gn, int gidx, float& sc, float& bias) {
+        sc = __bfloat162float(__ldg(&scales[static_cast<int64_t>(gn) * num_groups + gidx]));
+        float zp = 8.0f;
+        if (qzeros_u32 != nullptr) {
+            const uint32_t zw = __ldg(&qzeros_u32[static_cast<int64_t>(gn) * z_words + (gidx >> 3)]);
+            int32_t z = unpack_nibble_fast(zw, gidx & 7, format);
+            if (format == 1) z += 1;
+            zp = static_cast<float>(z);
+        }
+        bias = -zp * sc;
+    };
+
+    auto compute_tile = [&](int stage, int k0) {
+        const int gidx_fast = fast_group ? (k0 / group_size) : 0;
+        const bool full_k = (k0 + BK <= K);
+#pragma unroll
+        for (int ks = 0; ks < 2; ++ks) {
+            // A fragments (both m16 tiles) via hardware ldmatrix.x4 (2 instructions)
+            uint32_t a_frag[2][4];
+            const int a_sub_row = lane & 15;
+            const int a_k_half = lane >> 4;
+            const int a_col8 = (ks << 1) | a_k_half;
+#pragma unroll
+            for (int mi = 0; mi < 2; ++mi) {
+                const int rm = warp_m_base + mi * 16 + a_sub_row;
+                const int sw_col8 = swizzle_a_col8(rm, a_col8);
+                ldmatrix_x4_a(a_frag[mi][0], a_frag[mi][1], a_frag[mi][2], a_frag[mi][3],
+                              &sA[stage][rm][sw_col8 << 3]);
+            }
+
+            const int kk_b0 = k0 + ks * 16 + 2 * p_lane; // k of the b0 pair's first element
+#pragma unroll
+            for (int grp = 0; grp < 2; ++grp) {
+                const int row = warp_n_base + grp * 32 + lane;
+                uint32_t r0, r1, r2, r3;
+                ldmatrix_x4_a(r0, r1, r2, r3, &sB[stage][row][0]);
+                const uint32_t raws[4] = {r0, r1, r2, r3};
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const int ni = grp * 4 + j;
+                    const int gn = block_n + warp_n_base + ni * 8 + (lane >> 2);
+                    const int gn_safe = (gn < N) ? gn : (N - 1);
+                    const uint32_t w_b0 = __shfl_sync(0xFFFFFFFFu, raws[j], 2 * ks, 4);
+                    const uint32_t w_b1 = __shfl_sync(0xFFFFFFFFu, raws[j], 2 * ks + 1, 4);
+                    uint32_t b0, b1;
+                    if (fast_group) {
+                        float sc, bias;
+                        load_scale_bias(gn_safe, gidx_fast, sc, bias);
+                        b0 = decode_int4_pair_to_bf16x2(w_b0, sh0, sh1, sc, bias);
+                        b1 = decode_int4_pair_to_bf16x2(w_b1, sh0, sh1, sc, bias);
+                    } else {
+                        float sc0 = 0.0f, bias0 = 0.0f, sc1 = 0.0f, bias1 = 0.0f;
+                        if (kk_b0 < K) {
+                            const int g0 = min(kk_b0 / group_size, num_groups - 1);
+                            load_scale_bias(gn_safe, g0, sc0, bias0);
+                        }
+                        if (kk_b0 + 8 < K) {
+                            const int g1 = min((kk_b0 + 8) / group_size, num_groups - 1);
+                            load_scale_bias(gn_safe, g1, sc1, bias1);
+                        }
+                        b0 = decode_int4_pair_to_bf16x2(w_b0, sh0, sh1, sc0, bias0);
+                        b1 = decode_int4_pair_to_bf16x2(w_b1, sh0, sh1, sc1, bias1);
+                    }
+                    if (!full_k) {
+                        if (kk_b0 >= K) b0 = 0u;
+                        if (kk_b0 + 8 >= K) b1 = 0u;
+                    }
+#pragma unroll
+                    for (int mi = 0; mi < 2; ++mi) {
+                        mma_m16n8k16_bf16_f32(
+                            acc[mi][ni][0], acc[mi][ni][1], acc[mi][ni][2], acc[mi][ni][3],
+                            a_frag[mi][0], a_frag[mi][1], a_frag[mi][2], a_frag[mi][3],
+                            b0, b1);
+                    }
+                }
             }
         }
     };
 
     const int num_tiles = (K + BK - 1) / BK;
-    load_tile(0, 0);
-    cp_async_wait<0>();
-    __syncthreads();
+    auto issue_stage = [&](int stage, int tile_idx) {
+        if (tile_idx < num_tiles) {
+            load_stage(stage, tile_idx * BK);
+        }
+        cp_async_commit();
+    };
 
+    issue_stage(0, 0);
+    issue_stage(1, 1);
     for (int tile = 0; tile < num_tiles; ++tile) {
-        const int cur = tile & 1;
-        const int nxt = cur ^ 1;
-        if (tile + 1 < num_tiles) {
-            load_tile(nxt, (tile + 1) * BK);
-        }
-        warp_mma_step_ldmatrix_bk32(sA[cur], sB[cur], warp_m_base, warp_n_base, lane, acc);
-        if (tile + 1 < num_tiles) {
-            cp_async_wait<0>();
-            __syncthreads();
-        }
+        issue_stage((tile + STAGES - 1) % STAGES, tile + STAGES - 1);
+        cp_async_wait<STAGES - 1>();
+        __syncthreads();
+        compute_tile(tile % STAGES, tile * BK);
+        __syncthreads();
     }
 
     store_warp_mma_epilogue(C, M, N, block_m, block_n, warp_m_base, warp_n_base, lane, 1.0f, 0.0f, acc);
@@ -1078,20 +1183,39 @@ mx_status launch_fused_w8a16_fp8_gemm(
         }
     } else {
         dim3 grid((n + 127) / 128, (m + 127) / 128);
+        const bool is_blockwise = (scale_mode == 3 && b_scale_f32 != nullptr);
         if (fp8_dtype == MX_DTYPE_FP8_E5M2) {
-            fused_w8a16_fp8_mma_kernel<true><<<grid, block, 0, stream>>>(
-                static_cast<const __nv_bfloat16*>(a_bf16),
-                static_cast<const uint8_t*>(b_fp8),
-                b_scale_f32,
-                static_cast<__nv_bfloat16*>(c_bf16),
-                m, n, k, scale_mode, alpha, beta);
+            if (is_blockwise) {
+                fused_w8a16_fp8_mma_kernel<true, true><<<grid, block, 0, stream>>>(
+                    static_cast<const __nv_bfloat16*>(a_bf16),
+                    static_cast<const uint8_t*>(b_fp8),
+                    b_scale_f32,
+                    static_cast<__nv_bfloat16*>(c_bf16),
+                    m, n, k, scale_mode, alpha, beta);
+            } else {
+                fused_w8a16_fp8_mma_kernel<true, false><<<grid, block, 0, stream>>>(
+                    static_cast<const __nv_bfloat16*>(a_bf16),
+                    static_cast<const uint8_t*>(b_fp8),
+                    b_scale_f32,
+                    static_cast<__nv_bfloat16*>(c_bf16),
+                    m, n, k, scale_mode, alpha, beta);
+            }
         } else {
-            fused_w8a16_fp8_mma_kernel<false><<<grid, block, 0, stream>>>(
-                static_cast<const __nv_bfloat16*>(a_bf16),
-                static_cast<const uint8_t*>(b_fp8),
-                b_scale_f32,
-                static_cast<__nv_bfloat16*>(c_bf16),
-                m, n, k, scale_mode, alpha, beta);
+            if (is_blockwise) {
+                fused_w8a16_fp8_mma_kernel<false, true><<<grid, block, 0, stream>>>(
+                    static_cast<const __nv_bfloat16*>(a_bf16),
+                    static_cast<const uint8_t*>(b_fp8),
+                    b_scale_f32,
+                    static_cast<__nv_bfloat16*>(c_bf16),
+                    m, n, k, scale_mode, alpha, beta);
+            } else {
+                fused_w8a16_fp8_mma_kernel<false, false><<<grid, block, 0, stream>>>(
+                    static_cast<const __nv_bfloat16*>(a_bf16),
+                    static_cast<const uint8_t*>(b_fp8),
+                    b_scale_f32,
+                    static_cast<__nv_bfloat16*>(c_bf16),
+                    m, n, k, scale_mode, alpha, beta);
+            }
         }
     }
     nvtxRangePop();

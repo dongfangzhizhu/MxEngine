@@ -197,8 +197,8 @@ public sealed class ArchitectureRulesTests
             Assert.DoesNotContain("override IReadOnlyList<PortDescriptor> Outputs", content, StringComparison.Ordinal);
             Assert.DoesNotContain("override IReadOnlyList<NodeWidgetSpec> Widgets", content, StringComparison.Ordinal);
 
-            int declared = Regex.Matches(content, @"public sealed partial class \w+ : NodeBase").Count;
-            int attributed = Regex.Matches(content, @"\[MxNode\(").Count;
+            int declared = Regex.Count(content, @"public sealed partial class \w+ : NodeBase");
+            int attributed = Regex.Count(content, @"\[MxNode\(");
             Assert.True(declared > 0, $"Node file '{file}' must declare 'public sealed partial class ... : NodeBase' for the A-47 generator.");
             Assert.Equal(declared, attributed);
             nodeClassCount += declared;

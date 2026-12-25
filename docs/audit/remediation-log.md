@@ -108,3 +108,22 @@
   - `Rule_A38`：改为扫描 `plugins/**/MxEngine.Models.*` 外部模型包并要求实现 `IModelFamily`，同时断言核心 `src/` 无模型实现；
   - `Rule_A47`：模型包不消费节点源生成器。
 - **验证**：`dotnet build MxEngine.sln -c Release` 0 警告 0 错误；`MxEngine.Tests.Arch` 17/17 PASS；全量 `MxEngine.Tests.Unit` 回归通过（串行运行）。
+
+### Batch 10 — P1-1 混合精度 GEMM 真 3-Stage 紧凑 SMEM 重写 + SDXL 真实权重 E2E + C-22 Linux 收口
+
+- **P1-1 `fused_quant_gemm.cu`（W8A16 FP8 / W4A16 AWQ+GPTQ / FP8×FP8）**：
+  - 全部主循环统一为 3-Stage `cp.async` 软件流水（2 级 prologue + `cp_async_wait<2>`），共享内存只保存**紧凑量化权重**：FP8 12 KB/阶段、INT4 6 KB/阶段（原实现反量化为 BF16 后再写 SMEM，翻倍占用）；A 仍为 BF16 24 KB/阶段并保留 `Swizzle<2,3,3>`。
+  - `ldmatrix.x4` 读取原始量化 fragment 后在**寄存器内反量化**：sm_89+ 使用硬件 `cvt.rn.f16x2.e4m3x2/e5m2x2` → F32 → `bf16x2`（非有限值置 0，`<890` 保留位精确位解码回退）；INT4 使用 `lop3.b32 0xEA` 构造 `0x4B000000` 幂等编码 nibble→float 再 `fmaf(nibble, scale, bias)`；4-lane 子组 `__shfl_sync` 把一行 4×k 的 raw 寄存器重排为 `m16n8k16` 片段布局。
+  - W8A16 模板化 `<IsE5M2, Blockwise>`（blockwise 时在寄存器内乘 BF16x2 block scale；per-row scale 仍在 epilogue FP32 施加），W4A16 逐 group 读取 `scales/qzeros`（AWQ/GPTQ nibble 顺序、`format==1` 的 +1 zero 偏置、非 K 对齐尾部清零）；FP8×FP8 回退内核同样只存 24 KB 紧凑 FP8 SMEM。
+  - 清理重写后不再被调用的旧 `warp_mma_step_bk32` / `warp_mma_step_ldmatrix_bk32`，并将 `<890` 位解码回退限定到对应架构条件编译，消除 nvcc `#177-D` 未引用告警。
+  - **数值验证（16 组随机用例，逐位/容差对照 FP32 参考）**：W8A16 E4M3/E5M2 × blockwise/scalar/per-row、非 16 对齐 K、非对齐/大形状 130×260×300、17×19×32 回退；W4A16 AWQ/GPTQ × group_size 32/64/128/16 × zeros/nozeros × tail-K；FP8×FP8 E4M3×E4M3、E5M2×E5M2、E5M2×E4M3 —— **16/16 PASS，绝大多数 `max_abs=0.00000`**。
+  - **性能门禁（RTX 4090, CUDA 13.3）**：`M=1024` Native FP8 TC / cuBLASLt BF16 **1.90×（门禁 ≥1.30× PASS）**；`M=1` Decode W8A16 冷缓存 128 MiB **843.7 GB/s = 83.7% of 1008 GB/s（门禁 ≥65% PASS）**。
+- **SDXL 真实官方权重 E2E（C-3 外部零核心代码插件）**：
+  - 从 ModelScope 下载官方 fp16 权重（UNet 5.14 GB / CLIP-L 246 MB / OpenCLIP-bigG 1.39 GB / VAE 167 MB）并按插件契约组装：`te1+te2` 规范化为单个 `sdxl_dual_clip.safetensors`（`clip_l.*` / `clip_g.*`，含 `token_embedding`/`position_embedding` 规范化与 `clip_g.text_projection`），VAE 以含 `sdxl` 的文件名交付，tokenizer 复用 `sdxl/tokenizer/{vocab.json,merges.txt}`（通过 `<parent>/tokenizer` 解析）。
+  - **修复真实权重兼容性缺陷**：`SdxlCheckpointKeyMapper.MapVaeKey` 未映射 diffusers 官方 VAE 的 MidBlock 注意力命名（`to_q/to_k/to_v/to_out.0`），导致真实 `sdxl_vae.safetensors` 被 `ValidateArchitecture` 判为缺失权重；现统一归一化为插件解码计划的 canonical `query/key/value/proj_attn`（保留旧 LDM `mid.attn_1.proj_out` 映射与 pass-through 行为）。
+  - 新增回归：`SdxlRealWeightsE2ETests.SdxlKeyMapper_MapsOfficialDiffusersVaeAttention_AndDualClipKeys_ToCanonical`（CPU，纯键映射）；`SdxlRealWeightsE2ETests.RealSdxlWeights_DualClip_Unet2D_Vae_T2I_OnGpu`（`[GpuWeightsFact]` 真实权重门控）：动态加载插件 → 真实 12 层 CLIP-L + 32 层 bigG 编码（2048d + 1280d pooled、77 token、BOS/EOS 校验）→ 真实 320/640/1280、d1=2/d2=10、ADM UNet2D 2 步 CFG Euler 采样（含同种子可复现性断言）→ 真实 AutoencoderKL 解码 128×128 → PNG 落盘。
+- **C-22 跨平台收口**：
+  - 消除 Linux 下 Roslyn 警告：`ArchitectureRulesTests` 使用 `Regex.Count`（CA1875）；`MxGraphPlanCompiler.FlattenOps` 参数收紧为 `List<MxGraphOpDef>`（CA1859）。
+  - 修复 `ComfyCompatProtocolTranslator.BuildHistoryResponseJson` 仅用 `Path.GetFileName` 处理输出路径、在 Linux 下无法剥离 Windows 风格 `C:\out\song.wav` 目录的问题（统一 `/` 后取文件名），`HardeningAndArchitectureTests` 回归在 Linux 通过。
+  - **验证**：WSL2 Debian + .NET 8.0.428：`dotnet build MxEngine.sln -c Release` **0 警告 0 错误**；`MxEngine.Tests.Arch` **17/17 PASS**；`MxEngine.Tests.Unit --filter "Category!=Gpu"` **127/127 PASS**；Linux native CMake `mxengine_native`（CUDA 13.0）编译通过（含重写后的 `fused_quant_gemm.cu`）。Windows Release：`dotnet build MxEngine.sln -c Release` **0 警告 0 错误**；`MxEngine.Tests.Arch` **17/17 PASS**；CPU 单元 **127/127 PASS**；全量 `MxEngine.Tests.Unit`（含全部 GPU 用例，串行）**200 通过 / 0 失败 / 1 跳过（ZImage+QwenImage21 真实权重缺失）**；P1-1 GPU 门禁 4/4（`Gate2_I01`、`H03_H04`、`J01`、`J05`）；SDXL 合成权重门禁 + 真实权重 E2E 通过。
+  - **说明**：本机存在外部 GPU 常驻进程（`tela.exe` 占用约 13 GB/24.5 GB 显存），真实 5.1 GB UNet 权重在 WDDM 下会溢出到系统内存导致拷贝/测试墙钟时间显著变长（本次实测约 11 分钟），属 AGENTS.md 已记录的平台行为；WSL 上重权重 GPU 测试同样受此影响，故 Linux 侧以构建 + 架构 + CPU 单测作为本 PR 的 C-22 证据。

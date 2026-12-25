@@ -76,11 +76,14 @@ internal static partial class SdxlCheckpointKeyMapper
         if (k.StartsWith("post_quant_conv.", StringComparison.Ordinal) ||
             k.StartsWith("decoder.conv_in.", StringComparison.Ordinal) ||
             k.StartsWith("decoder.conv_out.", StringComparison.Ordinal) ||
-            k.StartsWith("decoder.conv_norm_out.", StringComparison.Ordinal) ||
-            k.StartsWith("decoder.mid_block.", StringComparison.Ordinal) ||
-            k.StartsWith("decoder.up_blocks.", StringComparison.Ordinal))
+            k.StartsWith("decoder.conv_norm_out.", StringComparison.Ordinal))
         {
             return k;
+        }
+        if (k.StartsWith("decoder.mid_block.", StringComparison.Ordinal) ||
+            k.StartsWith("decoder.up_blocks.", StringComparison.Ordinal))
+        {
+            return NormalizeDecoderAttention(k);
         }
         if (k.StartsWith("decoder.norm_out.", StringComparison.Ordinal))
             return "decoder.conv_norm_out." + k["decoder.norm_out.".Length..];
@@ -113,6 +116,27 @@ internal static partial class SdxlCheckpointKeyMapper
         s.StartsWith("nin_shortcut.", StringComparison.Ordinal)
             ? "conv_shortcut." + s["nin_shortcut.".Length..]
             : s;
+
+    /// <summary>
+    /// Diffusers' <c>AutoencoderKL</c> decoder stores the MidBlock self-attention as <c>to_q/to_k/to_v/to_out.0</c>
+    /// while this plugin's decoder plan consumes canonical <c>query/key/value/proj_attn</c> names. Pass other
+    /// decoder tensors through untouched.
+    /// </summary>
+    private static string NormalizeDecoderAttention(string k)
+    {
+        const string marker = ".attentions.";
+        int idx = k.IndexOf(marker, StringComparison.Ordinal);
+        if (idx < 0) return k;
+        int dot = k.IndexOf('.', idx + marker.Length);
+        if (dot < 0) return k;
+        string head = k[..(dot + 1)];
+        string tail = k[(dot + 1)..];
+        if (tail.StartsWith("to_q.", StringComparison.Ordinal)) return head + "query." + tail["to_q.".Length..];
+        if (tail.StartsWith("to_k.", StringComparison.Ordinal)) return head + "key." + tail["to_k.".Length..];
+        if (tail.StartsWith("to_v.", StringComparison.Ordinal)) return head + "value." + tail["to_v.".Length..];
+        if (tail.StartsWith("to_out.0.", StringComparison.Ordinal)) return head + "proj_attn." + tail["to_out.0.".Length..];
+        return k;
+    }
 
     private static string MapAttnSuffix(string s)
     {

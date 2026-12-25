@@ -71,7 +71,9 @@ public static class ComfyCompatProtocolTranslator
         var outputsObj = new JsonObject();
         if (!string.IsNullOrWhiteSpace(response.OutputPath))
         {
-            string filename = Path.GetFileName(response.OutputPath);
+            // Normalize both Windows and POSIX separators so Windows-style OutputPaths (C:\out\x.png)
+            // still yield the bare filename when the server runs on Linux/macOS.
+            string filename = Path.GetFileName(response.OutputPath.Replace('\\', '/'));
             string mediaBucket = ClassifyMediaBucket(filename);
             var item = new JsonObject
             {

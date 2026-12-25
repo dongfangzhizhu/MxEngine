@@ -170,7 +170,7 @@ public static class MxGraphPlanCompiler
     /// </summary>
     private static List<FlatOp> FlattenOps(
         MxGraphDocument document,
-        IReadOnlyList<MxGraphOpDef> ops,
+        List<MxGraphOpDef> ops,
         Dictionary<string, int> dims,
         IReadOnlyDictionary<string, string>? stringTemplates,
         IGpuWeightStore? weights,
