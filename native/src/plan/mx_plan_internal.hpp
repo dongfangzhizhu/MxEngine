@@ -223,11 +223,22 @@ struct CompiledPlanOp {
     }
 };
 
+// AGENTS.md A-27: Contiguous execution segment supporting per-segment CUDA Graph capture & eager fallback
+struct PlanSegment {
+    int32_t segment_id = 0;
+    size_t op_begin = 0;
+    size_t op_end = 0;
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t graph_exec = nullptr;
+    bool using_cuda_graph = false;
+};
+
 } // namespace mx::plan
 
 struct mx_plan_t {
     mx_ctx_t* ctx = nullptr;
     std::vector<mx::plan::CompiledPlanOp> ops;
+    std::vector<mx::plan::PlanSegment> segments;
     bool compiled = false;
     bool using_cuda_graph = false;
     uint32_t segment_count = 0;
@@ -241,6 +252,17 @@ struct mx_plan_t {
     cudaGraphExec_t graph_exec = nullptr;
 
     ~mx_plan_t() {
+        for (auto& seg : segments) {
+            if (seg.graph_exec != nullptr) {
+                cudaGraphExecDestroy(seg.graph_exec);
+                seg.graph_exec = nullptr;
+            }
+            if (seg.graph != nullptr) {
+                cudaGraphDestroy(seg.graph);
+                seg.graph = nullptr;
+            }
+        }
+        segments.clear();
         if (graph_exec != nullptr) {
             cudaGraphExecDestroy(graph_exec);
             graph_exec = nullptr;
@@ -265,6 +287,55 @@ struct mx_plan_t {
 
 namespace mx::plan {
 
+inline size_t dtype_elem_size(int32_t dt) noexcept {
+    switch (dt) {
+        case MX_DTYPE_I8:
+        case MX_DTYPE_U8:
+        case MX_DTYPE_FP8_E4M3:
+        case MX_DTYPE_FP8_E5M2: return 1;
+        case MX_DTYPE_F16:
+        case MX_DTYPE_BF16:     return 2;
+        case MX_DTYPE_F32:
+        case MX_DTYPE_I32:      return 4;
+        case MX_DTYPE_I64:      return 8;
+        default:                return 0;
+    }
+}
+
+inline bool mul_i64_safe(int64_t a, int64_t b, int64_t* out) noexcept {
+    if (a <= 0 || b <= 0) return false;
+    if (static_cast<uint64_t>(a) > static_cast<uint64_t>(INT64_MAX) / static_cast<uint64_t>(b)) return false;
+    *out = a * b;
+    return true;
+}
+
+inline bool mul3_i64_safe(int64_t a, int64_t b, int64_t c, int64_t* out) noexcept {
+    int64_t ab = 0;
+    return mul_i64_safe(a, b, &ab) && mul_i64_safe(ab, c, out);
+}
+
+inline bool mul4_i64_safe(int64_t a, int64_t b, int64_t c, int64_t d, int64_t* out) noexcept {
+    int64_t abc = 0;
+    return mul3_i64_safe(a, b, c, &abc) && mul_i64_safe(abc, d, out);
+}
+
+/// P0-2: Overflow-safe device buffer bounds check using division against exact requested_bytes (never 256B padded tail).
+inline bool buf_fits(mx_ctx ctx, mx_buf b, int64_t elems, size_t elem_size) noexcept {
+    if (!b || !b->ptr || elems <= 0 || elem_size == 0) return false;
+    if (ctx != nullptr && b->owner != ctx) return false;
+    if (b->pool == MX_POOL_PINNED_STAGING) return false;
+    const uint64_t logical_bytes = b->requested_bytes > 0 ? b->requested_bytes : b->size_bytes;
+    return static_cast<uint64_t>(elems) <= logical_bytes / elem_size;
+}
+
+inline bool buf_fits_bytes(mx_ctx ctx, mx_buf b, uint64_t bytes) noexcept {
+    if (!b || !b->ptr || bytes == 0) return false;
+    if (ctx != nullptr && b->owner != ctx) return false;
+    if (b->pool == MX_POOL_PINNED_STAGING) return false;
+    const uint64_t logical_bytes = b->requested_bytes > 0 ? b->requested_bytes : b->size_bytes;
+    return bytes <= logical_bytes;
+}
+
 template <typename TDesc>
 mx_status validate_plan_add(mx_plan plan, const TDesc* desc, const char* name) noexcept {
     mx::detail::set_last_error("");
@@ -284,6 +355,7 @@ mx_status validate_plan_add(mx_plan plan, const TDesc* desc, const char* name) n
 }
 
 
+mx_status execute_ops_range(mx_plan_t* plan, size_t op_begin, size_t op_end) noexcept;
 mx_status execute_ops_eager(mx_plan_t* plan) noexcept;
 
 } // namespace mx::plan

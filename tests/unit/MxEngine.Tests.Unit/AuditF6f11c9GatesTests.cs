@@ -857,7 +857,7 @@ public sealed class AuditF6f11c9GatesTests
     /// Strict resource-counting &amp; single-stream-consistency mock <see cref="IGpuComputeService"/>
     /// verifying P0-3 zero-leak and single-context ownership invariants on CPU.
     /// </summary>
-    private sealed class StrictCountingMockGpuComputeService : IGpuComputeService, IDisposable
+    internal sealed class StrictCountingMockGpuComputeService : IGpuComputeService, IDisposable
     {
         private readonly int _deviceCount;
         private readonly bool _sd15Mode;

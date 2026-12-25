@@ -1,13 +1,228 @@
 #include "plan/mx_plan_internal.hpp"
 
+#include <cstring>
+
 using mx::plan::CompiledPlanOp;
 using mx::plan::PlanOpKind;
+using mx::plan::buf_fits;
+using mx::plan::dtype_elem_size;
+using mx::plan::mul_i64_safe;
 using mx::plan::validate_plan_add;
+
+namespace {
+
+// P2-2 / P3-2: Built-in audited primitive ops registered in the generic op registry (zero mx_abi.h breakage).
+// User-data binary payloads use explicit fixed-width little-endian int32/int64 fields.
+struct Transpose2dArgs {
+    int32_t rows;
+    int32_t cols;
+    int32_t in_dtype;
+    int32_t out_dtype;
+};
+
+struct BroadcastAddChArgs {
+    int32_t channels;
+    int32_t hw;
+    int32_t dtype;
+    int32_t reserved;
+};
+
+struct ElemCastArgs {
+    int64_t count;
+    int32_t in_dtype;
+    int32_t out_dtype;
+};
+
+struct ElemBinaryBcArgs {
+    int32_t rows;
+    int32_t cols;
+    int32_t dtype;
+    int32_t op_code; // 0=add, 1=sub, 2=mul, 3=div
+    int32_t bc_mode; // 0=same, 1=row(C), 2=col(R), 3=scalar(1)
+    int32_t reserved;
+};
+
+struct CopyBytesArgs {
+    uint64_t bytes;
+};
+
+mx_status exec_builtin_copy_bytes(
+    void* cuda_stream, const void* user_data, uint32_t num_buffers, void* const* device_ptrs) {
+    if (num_buffers != 2 || !device_ptrs || !user_data) {
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    CopyBytesArgs a{};
+    std::memcpy(&a, user_data, sizeof(a));
+    return mx::kernels::launch_copy_bytes(
+        static_cast<cudaStream_t>(cuda_stream), device_ptrs[0], device_ptrs[1], a.bytes);
+}
+
+mx_status exec_builtin_transpose_2d(
+    void* cuda_stream, const void* user_data, uint32_t num_buffers, void* const* device_ptrs) {
+    if (num_buffers != 2 || !device_ptrs || !user_data) {
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    Transpose2dArgs a{};
+    std::memcpy(&a, user_data, sizeof(a));
+    return mx::kernels::launch_transpose_2d(
+        static_cast<cudaStream_t>(cuda_stream), a.in_dtype, a.out_dtype, device_ptrs[0], device_ptrs[1], a.rows, a.cols);
+}
+
+mx_status exec_builtin_broadcast_add_ch(
+    void* cuda_stream, const void* user_data, uint32_t num_buffers, void* const* device_ptrs) {
+    if (num_buffers != 3 || !device_ptrs || !user_data) {
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    BroadcastAddChArgs a{};
+    std::memcpy(&a, user_data, sizeof(a));
+    return mx::kernels::launch_broadcast_add_ch(
+        static_cast<cudaStream_t>(cuda_stream), a.dtype, device_ptrs[0], device_ptrs[1], device_ptrs[2], a.channels, a.hw);
+}
+
+mx_status exec_builtin_cast(
+    void* cuda_stream, const void* user_data, uint32_t num_buffers, void* const* device_ptrs) {
+    if (num_buffers != 2 || !device_ptrs || !user_data) {
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    ElemCastArgs a{};
+    std::memcpy(&a, user_data, sizeof(a));
+    return mx::kernels::launch_elem_cast(
+        static_cast<cudaStream_t>(cuda_stream), a.in_dtype, a.out_dtype, device_ptrs[0], device_ptrs[1], a.count);
+}
+
+mx_status exec_builtin_elem_binary_bc(
+    void* cuda_stream, const void* user_data, uint32_t num_buffers, void* const* device_ptrs) {
+    if (num_buffers != 3 || !device_ptrs || !user_data) {
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    ElemBinaryBcArgs a{};
+    std::memcpy(&a, user_data, sizeof(a));
+    return mx::kernels::launch_elem_binary_bc(
+        static_cast<cudaStream_t>(cuda_stream), a.dtype, device_ptrs[0], device_ptrs[1], device_ptrs[2],
+        a.rows, a.cols, a.op_code, a.bc_mode);
+}
+
+void ensure_builtin_primitives_registered() noexcept {
+    static std::once_flag s_once;
+    std::call_once(s_once, []() {
+        auto& reg = mx::plan::CustomOpRegistry::instance();
+        reg.register_op("mx.primitive.transpose_2d", &exec_builtin_transpose_2d);
+        reg.register_op("mx.primitive.broadcast_add_ch", &exec_builtin_broadcast_add_ch);
+        reg.register_op("mx.primitive.cast", &exec_builtin_cast);
+        reg.register_op("mx.primitive.elem_binary_bc", &exec_builtin_elem_binary_bc);
+        reg.register_op("mx.primitive.copy", &exec_builtin_copy_bytes);
+    });
+}
+
+mx_status validate_builtin_primitive_bounds(mx_ctx ctx, const mx_custom_op_desc* desc) noexcept {
+    const std::string_view name(desc->op_name);
+    if (name == "mx.primitive.transpose_2d") {
+        if (desc->num_buffers != 2 || !desc->user_data || desc->user_data_size < sizeof(Transpose2dArgs)) {
+            mx::detail::set_last_error("mx.primitive.transpose_2d requires 2 buffers and Transpose2dArgs");
+            return MX_ERR_INVALID_ARGUMENT;
+        }
+        Transpose2dArgs a{};
+        std::memcpy(&a, desc->user_data, sizeof(a));
+        int64_t total = 0;
+        const size_t in_es = dtype_elem_size(a.in_dtype);
+        const size_t out_es = dtype_elem_size(a.out_dtype);
+        if (!mul_i64_safe(a.rows, a.cols, &total) || in_es == 0 || out_es == 0 ||
+            !buf_fits(ctx, desc->buffers[0], total, in_es) ||
+            !buf_fits(ctx, desc->buffers[1], total, out_es)) {
+            mx::detail::set_last_error("mx.primitive.transpose_2d buffer bounds exceeded");
+            return MX_ERR_INVALID_ARGUMENT;
+        }
+        return MX_STATUS_OK;
+    }
+    if (name == "mx.primitive.broadcast_add_ch") {
+        if (desc->num_buffers != 3 || !desc->user_data || desc->user_data_size < sizeof(BroadcastAddChArgs)) {
+            mx::detail::set_last_error("mx.primitive.broadcast_add_ch requires 3 buffers and BroadcastAddChArgs");
+            return MX_ERR_INVALID_ARGUMENT;
+        }
+        BroadcastAddChArgs a{};
+        std::memcpy(&a, desc->user_data, sizeof(a));
+        int64_t total = 0;
+        const size_t es = dtype_elem_size(a.dtype);
+        if (!mul_i64_safe(a.channels, a.hw, &total) || es == 0 ||
+            !buf_fits(ctx, desc->buffers[0], total, es) ||
+            !buf_fits(ctx, desc->buffers[1], a.channels, es) ||
+            !buf_fits(ctx, desc->buffers[2], total, es)) {
+            mx::detail::set_last_error("mx.primitive.broadcast_add_ch buffer bounds exceeded");
+            return MX_ERR_INVALID_ARGUMENT;
+        }
+        return MX_STATUS_OK;
+    }
+    if (name == "mx.primitive.cast") {
+        if (desc->num_buffers != 2 || !desc->user_data || desc->user_data_size < sizeof(ElemCastArgs)) {
+            mx::detail::set_last_error("mx.primitive.cast requires 2 buffers and ElemCastArgs");
+            return MX_ERR_INVALID_ARGUMENT;
+        }
+        ElemCastArgs a{};
+        std::memcpy(&a, desc->user_data, sizeof(a));
+        const size_t in_es = dtype_elem_size(a.in_dtype);
+        const size_t out_es = dtype_elem_size(a.out_dtype);
+        if (a.count <= 0 || in_es == 0 || out_es == 0 ||
+            !buf_fits(ctx, desc->buffers[0], a.count, in_es) ||
+            !buf_fits(ctx, desc->buffers[1], a.count, out_es)) {
+            mx::detail::set_last_error("mx.primitive.cast buffer bounds exceeded");
+            return MX_ERR_INVALID_ARGUMENT;
+        }
+        return MX_STATUS_OK;
+    }
+    if (name == "mx.primitive.elem_binary_bc") {
+        if (desc->num_buffers != 3 || !desc->user_data || desc->user_data_size < sizeof(ElemBinaryBcArgs)) {
+            mx::detail::set_last_error("mx.primitive.elem_binary_bc requires 3 buffers and ElemBinaryBcArgs");
+            return MX_ERR_INVALID_ARGUMENT;
+        }
+        ElemBinaryBcArgs a{};
+        std::memcpy(&a, desc->user_data, sizeof(a));
+        int64_t total = 0;
+        const size_t es = dtype_elem_size(a.dtype);
+        if (!mul_i64_safe(a.rows, a.cols, &total) || es == 0 || a.op_code < 0 || a.op_code > 3 || a.bc_mode < 0 || a.bc_mode > 3) {
+            mx::detail::set_last_error("mx.primitive.elem_binary_bc invalid args");
+            return MX_ERR_INVALID_ARGUMENT;
+        }
+        int64_t b_elems = total;
+        if (a.bc_mode == 1) b_elems = a.cols;
+        else if (a.bc_mode == 2) b_elems = a.rows;
+        else if (a.bc_mode == 3) b_elems = 1;
+        if (!buf_fits(ctx, desc->buffers[0], total, es) ||
+            !buf_fits(ctx, desc->buffers[1], b_elems, es) ||
+            !buf_fits(ctx, desc->buffers[2], total, es)) {
+            mx::detail::set_last_error("mx.primitive.elem_binary_bc buffer bounds exceeded");
+            return MX_ERR_INVALID_ARGUMENT;
+        }
+        return MX_STATUS_OK;
+    }
+    if (name == "mx.primitive.copy") {
+        if (desc->num_buffers != 2 || !desc->user_data || desc->user_data_size < sizeof(CopyBytesArgs)) {
+            mx::detail::set_last_error("mx.primitive.copy requires 2 buffers and CopyBytesArgs");
+            return MX_ERR_INVALID_ARGUMENT;
+        }
+        CopyBytesArgs a{};
+        std::memcpy(&a, desc->user_data, sizeof(a));
+        if (a.bytes == 0 ||
+            !mx::plan::buf_fits_bytes(ctx, desc->buffers[0], a.bytes) ||
+            !mx::plan::buf_fits_bytes(ctx, desc->buffers[1], a.bytes)) {
+            mx::detail::set_last_error("mx.primitive.copy buffer bounds exceeded");
+            return MX_ERR_INVALID_ARGUMENT;
+        }
+        return MX_STATUS_OK;
+    }
+    return MX_STATUS_OK;
+}
+
+} // namespace
 
 extern "C" {
 
 MX_API mx_status mx_register_custom_op(const char* op_name, mx_custom_op_fn fn) {
     mx::detail::set_last_error("");
+    ensure_builtin_primitives_registered();
+    if (op_name != nullptr && std::strncmp(op_name, "mx.primitive.", 13) == 0) {
+        mx::detail::set_last_error("cannot overwrite reserved built-in mx.primitive.* operator");
+        return MX_ERR_INVALID_ARGUMENT;
+    }
     mx_status st = mx::plan::CustomOpRegistry::instance().register_op(op_name, fn);
     if (st != MX_STATUS_OK) {
         mx::detail::set_last_error("mx_register_custom_op failed: invalid op_name or callback");
@@ -22,10 +237,15 @@ MX_API mx_status mx_plan_add_custom_op(mx_plan plan, const mx_custom_op_desc* de
         mx::detail::set_last_error("invalid custom_op_desc op_name or num_buffers > 16");
         return MX_ERR_INVALID_ARGUMENT;
     }
+    ensure_builtin_primitives_registered();
     mx_custom_op_fn fn = mx::plan::CustomOpRegistry::instance().lookup(desc->op_name);
     if (fn == nullptr) {
         mx::detail::set_last_error("custom op is not registered");
         return MX_ERR_UNSUPPORTED;
+    }
+    if (std::strncmp(desc->op_name, "mx.primitive.", 13) == 0) {
+        st = validate_builtin_primitive_bounds(plan->ctx, desc);
+        if (st != MX_STATUS_OK) return st;
     }
     CompiledPlanOp op{};
     op.kind = PlanOpKind::CustomOp;

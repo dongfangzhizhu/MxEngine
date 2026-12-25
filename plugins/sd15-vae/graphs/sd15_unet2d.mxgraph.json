@@ -22,14 +22,6 @@
     { "name": "time_emb",   "dtype": "f32",  "shape": ["time_emb_dim"] },
     { "name": "time_proj",  "dtype": "f32",  "shape": ["time_emb_dim"] },
     { "name": "context",    "dtype": "bf16", "shape": ["ctx_len", "ctx_dim"] },
-    { "name": "ones",       "dtype": "f32",  "shape": ["hw0"], "init": "ones" },
-    { "name": "zero_f32",   "dtype": "f32",  "shape": ["max_conv_elems"], "init": "zeros" },
-    { "name": "eye_f32_320",  "dtype": "f32",  "shape": ["320", "320"], "init": "eye" },
-    { "name": "eye_f32_640",  "dtype": "f32",  "shape": ["640", "640"], "init": "eye" },
-    { "name": "eye_f32_1280", "dtype": "f32",  "shape": ["1280", "1280"], "init": "eye" },
-    { "name": "eye_bf16_320",  "dtype": "bf16", "shape": ["320", "320"], "init": "eye" },
-    { "name": "eye_bf16_640",  "dtype": "bf16", "shape": ["640", "640"], "init": "eye" },
-    { "name": "eye_bf16_1280", "dtype": "bf16", "shape": ["1280", "1280"], "init": "eye" },
     { "name": "cur",        "dtype": "f32",  "shape": ["max_conv_elems"] },
     { "name": "tmp1",       "dtype": "f32",  "shape": ["max_conv_elems"] },
     { "name": "tmp2",       "dtype": "f32",  "shape": ["max_conv_elems"] },
@@ -72,7 +64,7 @@
         { "op": "conv2d", "segment": "seg", "args": { "x": "tmp1", "weight": "w:{p}.conv1.weight", "bias": "w:{p}.conv1.bias", "y": "tmp2" }, "attrs": { "c_in": "ci", "c_out": "co", "h": "h", "w": "w", "k_size": 3, "pad": 1 } },
         { "op": "gemm", "segment": "seg", "args": { "a": "time_emb", "b": "w:{p}.time_emb_proj.weight", "c": "time_proj" }, "attrs": { "m": 1, "n": "co", "k": "time_emb_dim", "dt_a": "f32", "dt_b": "f32", "dt_c": "f32", "trans_a": false, "trans_b": true, "alpha": 1.0, "beta": 0.0 } },
         { "op": "residual", "segment": "seg", "args": { "a": "time_proj", "b": "w:{p}.time_emb_proj.bias", "y": "time_proj" }, "attrs": { "count": "co", "dtype": "f32" } },
-        { "op": "gemm", "segment": "seg", "args": { "a": "time_proj", "b": "ones", "c": "tmp2" }, "attrs": { "m": "co", "n": "hw", "k": 1, "dt_a": "f32", "dt_b": "f32", "dt_c": "f32", "trans_a": false, "trans_b": false, "alpha": 1.0, "beta": 1.0 } },
+        { "op": "broadcast_add_ch", "segment": "seg", "args": { "x": "tmp2", "bias": "time_proj", "y": "tmp2" }, "attrs": { "channels": "co", "hw": "hw", "dtype": "f32" } },
         { "op": "groupnorm", "segment": "seg", "args": { "x": "tmp2", "weight": "w:{p}.norm2.weight", "bias": "w:{p}.norm2.bias", "y": "tmp1" }, "attrs": { "c": "co", "h": "h", "w": "w", "num_groups": 32, "apply_silu": true, "eps": 1e-5 } },
         { "op": "conv2d", "segment": "seg", "args": { "x": "tmp1", "weight": "w:{p}.conv2.weight", "bias": "w:{p}.conv2.bias", "y": "tmp2" }, "attrs": { "c_in": "co", "c_out": "co", "h": "h", "w": "w", "k_size": 3, "pad": 1 } },
         { "op": "conv2d", "when": "has_shortcut", "segment": "seg", "args": { "x": "x_in", "weight": "w:{p}.conv_shortcut.weight", "bias": "w:{p}.conv_shortcut.bias", "y": "short" }, "attrs": { "c_in": "ci", "c_out": "co", "h": "h", "w": "w", "k_size": 1, "pad": 0 } },
@@ -86,8 +78,7 @@
       "ops": [
         { "op": "groupnorm", "segment": "seg", "args": { "x": "cur", "weight": "w:{p}.norm.weight", "bias": "w:{p}.norm.bias", "y": "tmp1" }, "attrs": { "c": "c", "h": "h", "w": "w", "num_groups": 32, "apply_silu": false, "eps": 1e-6 } },
         { "op": "conv2d", "segment": "seg", "args": { "x": "tmp1", "weight": "w:{p}.proj_in.weight", "bias": "w:{p}.proj_in.bias", "y": "tmp2" }, "attrs": { "c_in": "c", "c_out": "c", "h": "h", "w": "w", "k_size": 1, "pad": 0 } },
-        { "op": "gemm", "segment": "seg", "args": { "a": "tmp2", "b": "eye_f32_{c}", "c": "hw_f32" }, "attrs": { "m": "hw", "n": "c", "k": "c", "dt_a": "f32", "dt_b": "f32", "dt_c": "f32", "trans_a": true, "trans_b": false, "alpha": 1.0, "beta": 0.0 } },
-        { "op": "cast_f32_to_bf16", "args": { "src": "hw_f32", "dst": "hw_bf16" }, "attrs": { "count": "hw * c" } },
+        { "op": "transpose_2d", "segment": "seg", "args": { "x": "tmp2", "y": "hw_bf16" }, "attrs": { "rows": "c", "cols": "hw", "dtype": "f32", "out_dtype": "bf16" } },
         { "op": "layernorm", "segment": "seg", "args": { "x": "hw_bf16", "y": "norm_bf16", "weight": "w:{p}.transformer_blocks.0.norm1.weight", "bias": "w:{p}.transformer_blocks.0.norm1.bias" }, "attrs": { "rows": "hw", "dim": "c", "eps": 1e-5 } },
         { "op": "gemm", "segment": "seg", "args": { "a": "norm_bf16", "b": "w:{p}.transformer_blocks.0.attn1.to_q.weight", "c": "q" }, "attrs": { "m": "hw", "n": "c", "k": "c" } },
         { "op": "lora_bypass", "when": "has_lora", "segment": "seg", "args": { "x": "norm_bf16", "y": "q", "mid": "lora_mid" }, "attrs": { "key": "{p}.transformer_blocks.0.attn1.to_q", "rows": "hw" } },
@@ -123,7 +114,7 @@
         { "op": "lora_bypass", "when": "has_lora", "segment": "seg", "args": { "x": "ff_mid", "y": "proj_bf16", "mid": "lora_mid" }, "attrs": { "key": "{p}.transformer_blocks.0.ff.net.2", "rows": "hw" } },
         { "op": "add_bias", "segment": "seg", "args": { "x": "proj_bf16", "bias": "w:{p}.transformer_blocks.0.ff.net.2.bias", "y": "proj_bf16" }, "attrs": { "rows": "hw", "cols": "c" } },
         { "op": "residual", "segment": "seg", "args": { "a": "hw_bf16", "b": "proj_bf16", "y": "hw_bf16" }, "attrs": { "count": "hw * c" } },
-        { "op": "gemm", "segment": "seg", "args": { "a": "eye_bf16_{c}", "b": "hw_bf16", "c": "tmp1" }, "attrs": { "m": "c", "n": "hw", "k": "c", "dt_a": "bf16", "dt_b": "bf16", "dt_c": "f32", "trans_a": false, "trans_b": true, "alpha": 1.0, "beta": 0.0 } },
+        { "op": "transpose_2d", "segment": "seg", "args": { "x": "hw_bf16", "y": "tmp1" }, "attrs": { "rows": "hw", "cols": "c", "dtype": "bf16", "out_dtype": "f32" } },
         { "op": "conv2d", "segment": "seg", "args": { "x": "tmp1", "weight": "w:{p}.proj_out.weight", "bias": "w:{p}.proj_out.bias", "y": "tmp2" }, "attrs": { "c_in": "c", "c_out": "c", "h": "h", "w": "w", "k_size": 1, "pad": 0 } },
         { "op": "residual", "segment": "seg", "args": { "a": "cur", "b": "tmp2", "y": "cur" }, "attrs": { "count": "hw * c", "dtype": "f32" } }
       ]
@@ -133,7 +124,7 @@
       "name": "sd15_downsample",
       "ops": [
         { "op": "conv2d_s2", "segment": "seg", "args": { "x": "cur", "weight": "w:{p}.weight", "bias": "w:{p}.bias", "y": "tmp1" }, "attrs": { "c_in": "c", "c_out": "c", "h": "h", "w": "w", "pad": 1 } },
-        { "op": "residual", "segment": "seg", "args": { "a": "tmp1", "b": "zero_f32", "y": "cur" }, "attrs": { "count": "c * hw_next", "dtype": "f32" } }
+        { "op": "copy", "segment": "seg", "args": { "src": "tmp1", "dst": "cur" }, "attrs": { "count": "c * hw_next", "dtype": "f32" } }
       ]
     },
     "upsample": {
@@ -147,39 +138,39 @@
   },
   "ops": [
     { "op": "conv2d", "segment": "0", "args": { "x": "lat_in", "weight": "w:conv_in.weight", "bias": "w:conv_in.bias", "y": "cur" }, "attrs": { "c_in": 4, "c_out": 320, "h": "h0", "w": "w0", "k_size": 3, "pad": 1 } },
-    { "op": "residual", "segment": "0", "args": { "a": "cur", "b": "zero_f32", "y": "skip0" }, "attrs": { "count": "320 * hw0", "dtype": "f32" } },
+    { "op": "copy", "segment": "0", "args": { "src": "cur", "dst": "skip0" }, "attrs": { "count": "320 * hw0", "dtype": "f32" } },
 
     { "op": "call", "target": "resblock", "args": { "x_in": "cur" }, "templates": { "p": "down_blocks.0.resnets.0" }, "attrs": { "ci": 320, "co": 320, "h": "h0", "w": "w0", "hw": "hw0", "has_shortcut": 0, "seg": 1 } },
     { "op": "call", "target": "spatial_transformer", "templates": { "p": "down_blocks.0.attentions.0" }, "attrs": { "c": 320, "h": "h0", "w": "w0", "hw": "hw0", "seg": 2 } },
-    { "op": "residual", "segment": "2", "args": { "a": "cur", "b": "zero_f32", "y": "skip1" }, "attrs": { "count": "320 * hw0", "dtype": "f32" } },
+    { "op": "copy", "segment": "2", "args": { "src": "cur", "dst": "skip1" }, "attrs": { "count": "320 * hw0", "dtype": "f32" } },
     { "op": "call", "target": "resblock", "args": { "x_in": "cur" }, "templates": { "p": "down_blocks.0.resnets.1" }, "attrs": { "ci": 320, "co": 320, "h": "h0", "w": "w0", "hw": "hw0", "has_shortcut": 0, "seg": 3 } },
     { "op": "call", "target": "spatial_transformer", "templates": { "p": "down_blocks.0.attentions.1" }, "attrs": { "c": 320, "h": "h0", "w": "w0", "hw": "hw0", "seg": 4 } },
-    { "op": "residual", "segment": "4", "args": { "a": "cur", "b": "zero_f32", "y": "skip2" }, "attrs": { "count": "320 * hw0", "dtype": "f32" } },
+    { "op": "copy", "segment": "4", "args": { "src": "cur", "dst": "skip2" }, "attrs": { "count": "320 * hw0", "dtype": "f32" } },
     { "op": "call", "target": "downsample", "templates": { "p": "down_blocks.0.downsamplers.0.conv" }, "attrs": { "c": 320, "h": "h0", "w": "w0", "hw_next": "hw1", "seg": 5 } },
-    { "op": "residual", "segment": "5", "args": { "a": "cur", "b": "zero_f32", "y": "skip3" }, "attrs": { "count": "320 * hw1", "dtype": "f32" } },
+    { "op": "copy", "segment": "5", "args": { "src": "cur", "dst": "skip3" }, "attrs": { "count": "320 * hw1", "dtype": "f32" } },
 
     { "op": "call", "target": "resblock", "args": { "x_in": "cur" }, "templates": { "p": "down_blocks.1.resnets.0" }, "attrs": { "ci": 320, "co": 640, "h": "h1", "w": "w1", "hw": "hw1", "has_shortcut": 1, "seg": 6 } },
     { "op": "call", "target": "spatial_transformer", "templates": { "p": "down_blocks.1.attentions.0" }, "attrs": { "c": 640, "h": "h1", "w": "w1", "hw": "hw1", "seg": 7 } },
-    { "op": "residual", "segment": "7", "args": { "a": "cur", "b": "zero_f32", "y": "skip4" }, "attrs": { "count": "640 * hw1", "dtype": "f32" } },
+    { "op": "copy", "segment": "7", "args": { "src": "cur", "dst": "skip4" }, "attrs": { "count": "640 * hw1", "dtype": "f32" } },
     { "op": "call", "target": "resblock", "args": { "x_in": "cur" }, "templates": { "p": "down_blocks.1.resnets.1" }, "attrs": { "ci": 640, "co": 640, "h": "h1", "w": "w1", "hw": "hw1", "has_shortcut": 0, "seg": 8 } },
     { "op": "call", "target": "spatial_transformer", "templates": { "p": "down_blocks.1.attentions.1" }, "attrs": { "c": 640, "h": "h1", "w": "w1", "hw": "hw1", "seg": 9 } },
-    { "op": "residual", "segment": "9", "args": { "a": "cur", "b": "zero_f32", "y": "skip5" }, "attrs": { "count": "640 * hw1", "dtype": "f32" } },
+    { "op": "copy", "segment": "9", "args": { "src": "cur", "dst": "skip5" }, "attrs": { "count": "640 * hw1", "dtype": "f32" } },
     { "op": "call", "target": "downsample", "templates": { "p": "down_blocks.1.downsamplers.0.conv" }, "attrs": { "c": 640, "h": "h1", "w": "w1", "hw_next": "hw2", "seg": 10 } },
-    { "op": "residual", "segment": "10", "args": { "a": "cur", "b": "zero_f32", "y": "skip6" }, "attrs": { "count": "640 * hw2", "dtype": "f32" } },
+    { "op": "copy", "segment": "10", "args": { "src": "cur", "dst": "skip6" }, "attrs": { "count": "640 * hw2", "dtype": "f32" } },
 
     { "op": "call", "target": "resblock", "args": { "x_in": "cur" }, "templates": { "p": "down_blocks.2.resnets.0" }, "attrs": { "ci": 640, "co": 1280, "h": "h2", "w": "w2", "hw": "hw2", "has_shortcut": 1, "seg": 11 } },
     { "op": "call", "target": "spatial_transformer", "templates": { "p": "down_blocks.2.attentions.0" }, "attrs": { "c": 1280, "h": "h2", "w": "w2", "hw": "hw2", "seg": 12 } },
-    { "op": "residual", "segment": "12", "args": { "a": "cur", "b": "zero_f32", "y": "skip7" }, "attrs": { "count": "1280 * hw2", "dtype": "f32" } },
+    { "op": "copy", "segment": "12", "args": { "src": "cur", "dst": "skip7" }, "attrs": { "count": "1280 * hw2", "dtype": "f32" } },
     { "op": "call", "target": "resblock", "args": { "x_in": "cur" }, "templates": { "p": "down_blocks.2.resnets.1" }, "attrs": { "ci": 1280, "co": 1280, "h": "h2", "w": "w2", "hw": "hw2", "has_shortcut": 0, "seg": 13 } },
     { "op": "call", "target": "spatial_transformer", "templates": { "p": "down_blocks.2.attentions.1" }, "attrs": { "c": 1280, "h": "h2", "w": "w2", "hw": "hw2", "seg": 14 } },
-    { "op": "residual", "segment": "14", "args": { "a": "cur", "b": "zero_f32", "y": "skip8" }, "attrs": { "count": "1280 * hw2", "dtype": "f32" } },
+    { "op": "copy", "segment": "14", "args": { "src": "cur", "dst": "skip8" }, "attrs": { "count": "1280 * hw2", "dtype": "f32" } },
     { "op": "call", "target": "downsample", "templates": { "p": "down_blocks.2.downsamplers.0.conv" }, "attrs": { "c": 1280, "h": "h2", "w": "w2", "hw_next": "hw3", "seg": 15 } },
-    { "op": "residual", "segment": "15", "args": { "a": "cur", "b": "zero_f32", "y": "skip9" }, "attrs": { "count": "1280 * hw3", "dtype": "f32" } },
+    { "op": "copy", "segment": "15", "args": { "src": "cur", "dst": "skip9" }, "attrs": { "count": "1280 * hw3", "dtype": "f32" } },
 
     { "op": "call", "target": "resblock", "args": { "x_in": "cur" }, "templates": { "p": "down_blocks.3.resnets.0" }, "attrs": { "ci": 1280, "co": 1280, "h": "h3", "w": "w3", "hw": "hw3", "has_shortcut": 0, "seg": 16 } },
-    { "op": "residual", "segment": "16", "args": { "a": "cur", "b": "zero_f32", "y": "skip10" }, "attrs": { "count": "1280 * hw3", "dtype": "f32" } },
+    { "op": "copy", "segment": "16", "args": { "src": "cur", "dst": "skip10" }, "attrs": { "count": "1280 * hw3", "dtype": "f32" } },
     { "op": "call", "target": "resblock", "args": { "x_in": "cur" }, "templates": { "p": "down_blocks.3.resnets.1" }, "attrs": { "ci": 1280, "co": 1280, "h": "h3", "w": "w3", "hw": "hw3", "has_shortcut": 0, "seg": 17 } },
-    { "op": "residual", "segment": "17", "args": { "a": "cur", "b": "zero_f32", "y": "skip11" }, "attrs": { "count": "1280 * hw3", "dtype": "f32" } },
+    { "op": "copy", "segment": "17", "args": { "src": "cur", "dst": "skip11" }, "attrs": { "count": "1280 * hw3", "dtype": "f32" } },
 
     { "op": "call", "target": "resblock", "args": { "x_in": "cur" }, "templates": { "p": "mid_block.resnets.0" }, "attrs": { "ci": 1280, "co": 1280, "h": "h3", "w": "w3", "hw": "hw3", "has_shortcut": 0, "seg": 18 } },
     { "op": "call", "target": "spatial_transformer", "templates": { "p": "mid_block.attentions.0" }, "attrs": { "c": 1280, "h": "h3", "w": "w3", "hw": "hw3", "seg": 19 } },

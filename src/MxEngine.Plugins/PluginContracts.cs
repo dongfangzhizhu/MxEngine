@@ -237,6 +237,7 @@ public sealed class PluginLoadOptions
 /// <param name="MaxWeightStores">Maximum open weight stores this plugin may hold simultaneously.</param>
 /// <param name="EnforceAssetRootWhitelist">Defaults to <c>true</c> (fail-closed): rejects all file-loading RPCs outside <paramref name="AllowedAssetRoots"/>.</param>
 /// <param name="AllowZeroFileAccess">Explicitly declares that a sandboxed plugin has zero filesystem asset read permissions (allows empty <paramref name="AllowedAssetRoots"/> in <see cref="PluginLoadOptions.CreateHardened"/>).</param>
+/// <param name="AllowedDeviceIndices">Physical GPU device indices this sandboxed plugin is allowed to access (mapped to virtual indices <c>0..K-1</c>). Defaults to single primary host device only (Audit P0-2).</param>
 public sealed record SandboxResourceQuota(
     IReadOnlyList<string>? AllowedAssetRoots = null,
     ulong MaxVramBytes = 16UL * 1024 * 1024 * 1024,
@@ -244,7 +245,8 @@ public sealed record SandboxResourceQuota(
     int MaxCompiledPlans = 256,
     int MaxWeightStores = 32,
     bool EnforceAssetRootWhitelist = true,
-    bool AllowZeroFileAccess = false)
+    bool AllowZeroFileAccess = false,
+    IReadOnlyList<int>? AllowedDeviceIndices = null)
 {
     /// <summary>Default fail-closed per-plugin resource quota (16 GiB VRAM, 4096 buffers, 256 plans, 32 weight stores, whitelist enforced with empty roots = deny-all).</summary>
     public static SandboxResourceQuota Default { get; } = new();

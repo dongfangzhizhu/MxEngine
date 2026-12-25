@@ -615,12 +615,14 @@ def export_torch_module_to_mxgraph(
             if a_sh == b_sh:
                 ops.append({"op": "residual", "segment": str(seg_idx), "args": {"a": resolve_ref(a_arg), "b": resolve_ref(b_arg), "y": out_name}, "attrs": {"count": _numel(out_shape), "dtype": out_dt}})
             elif len(a_sh) == 4 and len(b_sh) == 4 and a_sh[1] == b_sh[1] and b_sh[2] == 1 and b_sh[3] == 1 and out_dt in ("f32", "bf16"):
-                # Broadcast [1, C, 1, 1] bias/time_emb onto [1, C, H, W] -> copy a then GEMM outer product with ones!
+                # P3-2: Broadcast [1, C, 1, 1] bias/time_emb onto [1, C, H, W] via native O(C*HW) broadcast_add_ch kernel!
                 c_dim, hw_dim = int(a_sh[1]), int(a_sh[2] * a_sh[3])
-                ones_buf = f"_ones_{out_dt}_{hw_dim}"
-                ensure_buf(ones_buf, [hw_dim], out_dt, init="ones")
-                ops.append({"op": "copy", "segment": str(seg_idx), "args": {"x": resolve_ref(a_arg), "y": out_name}, "attrs": {"count": c_dim * hw_dim, "dtype": out_dt}})
-                ops.append({"op": "gemm", "segment": str(seg_idx), "args": {"a": resolve_ref(b_arg), "b": ones_buf, "c": out_name}, "attrs": {"m": c_dim, "n": hw_dim, "k": 1, "dt_a": out_dt, "dt_b": out_dt, "dt_c": out_dt, "trans_a": False, "trans_b": False, "alpha": 1.0, "beta": 1.0}})
+                ops.append({"op": "broadcast_add_ch", "segment": str(seg_idx), "args": {"x": resolve_ref(a_arg), "bias": resolve_ref(b_arg), "y": out_name}, "attrs": {"channels": c_dim, "hw": hw_dim, "dtype": out_dt}})
+            elif out_dt in ("f32", "bf16") and _numel(b_sh) in (1, int(out_shape[-1])):
+                cols = int(out_shape[-1])
+                rows = max(1, _numel(out_shape) // cols)
+                bc_mode = "scalar" if _numel(b_sh) == 1 else "row"
+                ops.append({"op": "elem_binary_bc", "segment": str(seg_idx), "args": {"a": resolve_ref(a_arg), "b": resolve_ref(b_arg), "y": out_name}, "attrs": {"rows": rows, "cols": cols, "dtype": out_dt, "op_kind": "add", "broadcast": bc_mode}})
             else:
                 raise NotImplementedError(f"Unsupported broadcast shape in aten.add: {a_sh} + {b_sh}")
             continue
@@ -629,15 +631,13 @@ def export_torch_module_to_mxgraph(
             a_arg, b_arg = fx_node.args[0], fx_node.args[1]
             if not isinstance(a_arg, torch.fx.Node) or not isinstance(b_arg, torch.fx.Node):
                 raise NotImplementedError(f"Scalar aten.sub not yet supported: {fx_node.args}")
+            a_sh, b_sh = node_shape[a_arg.name], node_shape[b_arg.name]
             ensure_buf(out_name, out_shape, out_dt)
             node_ref[out_name] = out_name
-            if out_dt == "f32":
-                ops.append({"op": "linear_combine_f32", "args": {"dst": out_name, "a": resolve_ref(a_arg), "b": resolve_ref(b_arg)}, "attrs": {"wa": 1.0, "wb": -1.0, "count": _numel(out_shape)}})
-            else:
-                neg_buf = f"{out_name}_neg"
-                ensure_buf(neg_buf, out_shape, out_dt)
-                ops.append({"op": "scale_bf16", "args": {"src": resolve_ref(b_arg), "dst": neg_buf}, "attrs": {"scale": -1.0, "count": _numel(out_shape)}})
-                ops.append({"op": "residual", "segment": str(seg_idx), "args": {"a": resolve_ref(a_arg), "b": neg_buf, "y": out_name}, "attrs": {"count": _numel(out_shape), "dtype": out_dt}})
+            cols = int(out_shape[-1])
+            rows = max(1, _numel(out_shape) // cols)
+            bc_mode = "same" if a_sh == b_sh else ("scalar" if _numel(b_sh) == 1 else ("row" if _numel(b_sh) == cols else "col"))
+            ops.append({"op": "elem_binary_bc", "segment": str(seg_idx), "args": {"a": resolve_ref(a_arg), "b": resolve_ref(b_arg), "y": out_name}, "attrs": {"rows": rows, "cols": cols, "dtype": out_dt, "op_kind": "sub", "broadcast": bc_mode}})
             continue
 
         if "aten.mul." in target_name or "aten.div." in target_name:
@@ -697,6 +697,25 @@ def export_torch_module_to_mxgraph(
                     node_ref[out_name] = out_name
                     ops.append({"op": "geglu", "segment": str(seg_idx), "args": {"a": gate_ref, "b": resolve_ref(a_arg), "y": out_name}, "attrs": {"count": _numel(out_shape)}})
                     continue
+            # Audit P1-3: General tensor-tensor mul / div lowered directly to native elem_binary_bc!
+            if isinstance(a_arg, torch.fx.Node) and isinstance(b_arg, torch.fx.Node) and out_dt in ("f32", "bf16"):
+                a_sh, b_sh = node_shape[a_arg.name], node_shape[b_arg.name]
+                cols = int(out_shape[-1])
+                rows = max(1, _numel(out_shape) // cols)
+                if a_sh == b_sh:
+                    bc_mode = "same"
+                elif _numel(b_sh) == 1:
+                    bc_mode = "scalar"
+                elif _numel(b_sh) == cols:
+                    bc_mode = "row"
+                elif _numel(b_sh) == rows:
+                    bc_mode = "col"
+                else:
+                    raise NotImplementedError(f"Unsupported broadcast shape in {target_name}: {a_sh} vs {b_sh}")
+                ensure_buf(out_name, out_shape, out_dt)
+                node_ref[out_name] = out_name
+                ops.append({"op": "elem_binary_bc", "segment": str(seg_idx), "args": {"a": resolve_ref(a_arg), "b": resolve_ref(b_arg), "y": out_name}, "attrs": {"rows": rows, "cols": cols, "dtype": out_dt, "op_kind": "div" if is_div else "mul", "broadcast": bc_mode}})
+                continue
             raise NotImplementedError(f"Unsupported elementwise {target_name} on args {fx_node.args}")
 
         # --- Chunk / Split along last dim -> copy_submatrix ---
@@ -954,10 +973,58 @@ def export_onnx_to_mxgraph(onnx_path: Path, name: str) -> dict[str, Any]:
             ops.append({"op": op_type.lower(), "segment": str(idx), "args": {"x": ref(x), "y": out_name}, "attrs": {"count": _numel(sh)}})
         elif op_type == "Add":
             a, b = node.input[0], node.input[1]
-            sh = shapes[a]
+            sh_a, sh_b = shapes[a], shapes[b]
+            if sh_a != sh_b:
+                raise NotImplementedError(f"Unsupported ONNX Add broadcast shapes: {sh_a} + {sh_b} (P0-3).")
+            shapes[out_name] = sh_a
+            add_buf(out_name, sh_a)
+            ops.append({"op": "residual", "segment": str(idx), "args": {"a": ref(a), "b": ref(b), "y": out_name}, "attrs": {"count": _numel(sh_a)}})
+        elif op_type == "LayerNormalization":
+            x = node.input[0]
+            sh = shapes[x]
+            dim = int(sh[-1])
+            rows = _numel(sh) // dim
+            eps = 1e-5
+            for attr in node.attribute:
+                if attr.name == "epsilon":
+                    eps = float(attr.f)
             shapes[out_name] = sh
             add_buf(out_name, sh)
-            ops.append({"op": "residual", "segment": str(idx), "args": {"a": ref(a), "b": ref(b), "y": out_name}, "attrs": {"count": _numel(sh)}})
+            ln_args: dict[str, str] = {"x": ref(x), "y": out_name}
+            if len(node.input) > 1 and node.input[1]:
+                ln_args["weight"] = ref(node.input[1])
+            if len(node.input) > 2 and node.input[2]:
+                ln_args["bias"] = ref(node.input[2])
+            ops.append({"op": "layernorm", "segment": str(idx), "args": ln_args, "attrs": {"rows": rows, "dim": dim, "eps": eps}})
+        elif op_type == "Conv":
+            x, w = node.input[0], node.input[1]
+            x_sh, w_sh = shapes[x], shapes[w]
+            if len(x_sh) != 4 or len(w_sh) != 4:
+                raise NotImplementedError(f"Unsupported ONNX Conv rank: x={x_sh}, w={w_sh}.")
+            strides = [1, 1]
+            pads = [0, 0, 0, 0]
+            for attr in node.attribute:
+                if attr.name == "strides":
+                    strides = list(attr.ints)
+                elif attr.name == "pads":
+                    pads = list(attr.ints)
+            c_out, k_h, k_w = int(w_sh[0]), int(w_sh[2]), int(w_sh[3])
+            if k_h != k_w or strides[0] != strides[1] or pads[0] != pads[1]:
+                raise NotImplementedError(f"Unsupported asymmetric ONNX Conv: k=({k_h},{k_w}), strides={strides}, pads={pads}.")
+            h_out = (int(x_sh[2]) + 2 * int(pads[0]) - k_h) // int(strides[0]) + 1
+            w_out = (int(x_sh[3]) + 2 * int(pads[1]) - k_w) // int(strides[1]) + 1
+            out_sh = [int(x_sh[0]), c_out, h_out, w_out]
+            shapes[out_name] = out_sh
+            add_buf(out_name, out_sh, dt="f32")
+            c_args: dict[str, str] = {"x": ref(x), "weight": ref(w), "y": out_name}
+            if len(node.input) > 2 and node.input[2]:
+                c_args["bias"] = ref(node.input[2])
+            if int(strides[0]) == 2:
+                ops.append({"op": "conv2d_s2", "segment": str(idx), "args": c_args, "attrs": {"c_in": int(x_sh[1]), "c_out": c_out, "h": int(x_sh[2]), "w": int(x_sh[3]), "pad": int(pads[0])}})
+            elif int(strides[0]) == 1:
+                ops.append({"op": "conv2d", "segment": str(idx), "args": c_args, "attrs": {"c_in": int(x_sh[1]), "c_out": c_out, "h": int(x_sh[2]), "w": int(x_sh[3]), "k_size": k_h, "pad": int(pads[0])}})
+            else:
+                raise NotImplementedError(f"Unsupported ONNX Conv stride={strides}.")
         elif op_type == "Transpose":
             x = node.input[0]
             sh = shapes[x]

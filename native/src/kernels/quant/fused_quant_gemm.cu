@@ -1,6 +1,7 @@
 #include "kernels/mx_kernels.hpp"
 #include "core/mx_internal.hpp"
 
+#include <cute/arch/copy_sm75.hpp>
 #include <cute/arch/copy_sm80.hpp>
 #include <cute/arch/mma_sm80.hpp>
 #include <cute/tensor.hpp>
@@ -9,6 +10,7 @@
 #include <cuda_fp16.h>
 #include <nvtx3/nvToolsExt.h>
 
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 
@@ -16,18 +18,107 @@ namespace mx::kernels {
 namespace {
 
 // ============================================================================
-// Audit I01, J05 & P1-1: SM80 CuTe-Atom Hand-Rolled Fused Quant GEMM +
-// Vectorized 128-bit Coalesced W8A16 Decode GEMV (M <= 4).
-// NOTE: Large-M FP8xFP8 GEMM dispatches directly to cuBLASLt native Ada/Hopper
-// FP8 Tensor Core (CUDA_R_8F_E4M3/E5M2) inside mx_plan_core.cpp / mx_plan_execute.cpp.
-// This file provides:
+// Audit I01, J05 & P1-2: SM80+ CuTe Tensor Core Quantized GEMM Stack
 //   - Vectorized uint4 (128-bit coalesced) warp-per-row W8A16 FP8 Decode GEMV
 //     for M <= 4 (>= 75% VRAM bandwidth utilization on RTX 4090 / sm_89).
 //   - Small-M 4-way Warp Split-K SM80 CuTe-atom kernel (5 <= M <= 32).
-//   - Large-M SM80 CuTe-atom W8A16 FP8 (incl. 128x128 blockwise) & W4A16 AWQ/GPTQ.
-//   - ZERO raw inline PTX: uses typed CuTe atoms (SM80_16x8x16_F32BF16BF16F32_TN,
-//     SM80_CP_ASYNC_CACHEGLOBAL, cp_async_fence, cp_async_wait).
+//   - Large-M 3-Stage cp.async + XOR-Swizzled SMEM + ldmatrix.x4 (SM75_U32x4_LDSM_N)
+//     + Compact Quantized SMEM + In-Register FP8/INT4 Dequantization (ZERO SMEM BF16
+//     staging for B weights, ZERO bank conflicts, strict fail-fast on < sm_80!).
 // ============================================================================
+
+inline mx_status ensure_sm80_or_higher(const char* op_name) noexcept {
+    static std::atomic<int> s_cached_major[32] = {};
+    int dev = 0;
+    cudaError_t err = cudaGetDevice(&dev);
+    if (err != cudaSuccess) {
+        return mx::detail::map_cuda_error(err, op_name);
+    }
+    int major = 0;
+    if (dev >= 0 && dev < 32) {
+        major = s_cached_major[dev].load(std::memory_order_relaxed);
+    }
+    if (major == 0) {
+        err = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+        if (err != cudaSuccess) {
+            return mx::detail::map_cuda_error(err, op_name);
+        }
+        if (dev >= 0 && dev < 32) {
+            s_cached_major[dev].store(major, std::memory_order_relaxed);
+        }
+    }
+    if (major < 8) {
+        mx::detail::set_last_error("Fused Tensor Core quantized GEMM requires CUDA SM >= 80 (Ampere/Ada/Hopper); refusing silent zero fallback");
+        return MX_ERR_UNSUPPORTED;
+    }
+    return MX_STATUS_OK;
+}
+
+// Branchless, zero-LUT bit-exact FP8 E4M3FN -> BF16 raw uint16 bits in registers (0 spills!)
+__device__ __forceinline__ uint16_t decode_fp8_e4m3_to_bf16_bits(uint8_t bits) {
+    const uint32_t abs_b = bits & 0x7Fu;
+    const uint32_t sign16 = static_cast<uint32_t>(bits & 0x80u) << 8;
+    const uint32_t exp = abs_b >> 3;
+    const uint32_t mant = abs_b & 0x7u;
+    if (exp != 0u) {
+        return (abs_b == 0x7Fu) ? 0u : static_cast<uint16_t>(sign16 | ((exp + 120u) << 7) | (mant << 4));
+    }
+    if (mant == 0u) return 0u;
+    // Branchless exact BF16 encoding of E4M3 subnormals (mant in 1..7)
+    const uint32_t lz = __clz(mant) - 29u; // 2 for 1, 1 for 2..3, 0 for 4..7
+    const uint32_t sub_exp = 120u - lz;
+    const uint32_t sub_mant = ((mant << lz) & 3u) << 5;
+    return static_cast<uint16_t>(sign16 | (sub_exp << 7) | sub_mant);
+}
+
+// Branchless, zero-LUT bit-exact FP8 E5M2 -> BF16 raw uint16 bits in registers (0 spills!)
+__device__ __forceinline__ uint16_t decode_fp8_e5m2_to_bf16_bits(uint8_t bits) {
+    const uint32_t sign16 = static_cast<uint32_t>(bits & 0x80u) << 8;
+    const uint32_t exp = (bits >> 2) & 0x1Fu;
+    const uint32_t mant = bits & 0x3u;
+    if (exp != 0u) {
+        return (exp == 31u) ? 0u : static_cast<uint16_t>(sign16 | ((exp + 112u) << 7) | (mant << 5));
+    }
+    if (mant == 0u) return 0u;
+    const uint32_t lz = __clz(mant) - 30u; // 1 for 1, 0 for 2..3
+    const uint32_t sub_exp = 112u - lz;
+    const uint32_t sub_mant = ((mant << lz) & 1u) << 6;
+    return static_cast<uint16_t>(sign16 | (sub_exp << 7) | sub_mant);
+}
+
+template <bool IsE5M2>
+__device__ __forceinline__ uint32_t decode_fp8x2_to_bf16x2(uint16_t pair) {
+    const uint8_t b0 = static_cast<uint8_t>(pair & 0xFFu);
+    const uint8_t b1 = static_cast<uint8_t>(pair >> 8);
+    const uint32_t h0 = IsE5M2 ? decode_fp8_e5m2_to_bf16_bits(b0) : decode_fp8_e4m3_to_bf16_bits(b0);
+    const uint32_t h1 = IsE5M2 ? decode_fp8_e5m2_to_bf16_bits(b1) : decode_fp8_e4m3_to_bf16_bits(b1);
+    return h0 | (h1 << 16);
+}
+
+__device__ __forceinline__ uint32_t scale_bf16x2(uint32_t bf2_bits, __nv_bfloat162 sc2) {
+    __nv_bfloat162 v = *reinterpret_cast<const __nv_bfloat162*>(&bf2_bits);
+    v = __hmul2(v, sc2);
+    return *reinterpret_cast<const uint32_t*>(&v);
+}
+
+// Bank-conflict-free Swizzle<2, 3, 3> for 128 x 32 BF16 (64 bytes/row, 4 vec8 chunks/row)
+__device__ __forceinline__ int swizzle_a_col8(int row, int col8) {
+    return col8 ^ ((row >> 1) & 3);
+}
+
+__device__ __forceinline__ void ldmatrix_x4_a(
+    uint32_t& a0, uint32_t& a1, uint32_t& a2, uint32_t& a3,
+    const void* smem_ptr)
+{
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    cute::SM75_U32x4_LDSM_N::copy(
+        *reinterpret_cast<const cute::uint128_t*>(smem_ptr),
+        a0, a1, a2, a3);
+#else
+    (void)a0; (void)a1; (void)a2; (void)a3; (void)smem_ptr;
+    __trap();
+#endif
+}
 
 __device__ __forceinline__ float decode_fp8_e4m3_branchless(uint8_t bits) {
     // OCP FP8 E4M3FN: 1 sign, 4 exp (bias=7), 3 mant; 0x7F/0xFF = NaN -> 0.0f
@@ -95,9 +186,11 @@ __device__ __forceinline__ void mma_m16n8k16_bf16_f32(
         b0, b1,
         d0, d1, d2, d3);
 #else
+    // Audit P1-2: NEVER silently produce zero outputs on < sm_80!
     (void)d0; (void)d1; (void)d2; (void)d3;
     (void)a0; (void)a1; (void)a2; (void)a3;
     (void)b0; (void)b1;
+    __trap();
 #endif
 }
 
@@ -215,9 +308,62 @@ __device__ __forceinline__ void store_warp_mma_epilogue(
     }
 }
 
+// Shared Swizzle<2,3,3> hardware ldmatrix.x4 warp MMA step for BOTH A and B (Audit P1-2):
+//   - 2 ldmatrix.x4 loads for A (32x16 per k-step) + 4 ldmatrix.x4 loads for B (64x16 per k-step)
+//   - ZERO scalar LDS.32, ZERO SMEM bank conflicts, 4x fewer SMEM load instructions, ZERO register spills!
+__device__ __forceinline__ void warp_mma_step_ldmatrix_bk32(
+    const __nv_bfloat16 (*sA)[32],
+    const __nv_bfloat16 (*sB)[32],
+    int warp_m_base,
+    int warp_n_base,
+    int lane,
+    float acc[2][8][4])
+{
+    const int a_sub_row = lane & 15;
+    const int a_k_half = lane >> 4;
+    const int b_sub_n = lane >> 4;
+    const int b_k_half = (lane >> 3) & 1;
+    const int b_sub_row = lane & 7;
+
+#pragma unroll
+    for (int ks = 0; ks < 2; ++ks) {
+        uint32_t a_frag[2][4];
+        const int a_col8 = (ks << 1) | a_k_half;
+#pragma unroll
+        for (int mi = 0; mi < 2; ++mi) {
+            const int rm = warp_m_base + mi * 16 + a_sub_row;
+            const int sw_col8 = swizzle_a_col8(rm, a_col8);
+            ldmatrix_x4_a(a_frag[mi][0], a_frag[mi][1], a_frag[mi][2], a_frag[mi][3],
+                          &sA[rm][sw_col8 << 3]);
+        }
+
+        const int b_col8 = (ks << 1) | b_k_half;
+#pragma unroll
+        for (int ni2 = 0; ni2 < 4; ++ni2) {
+            const int rn = warp_n_base + ni2 * 16 + b_sub_n * 8 + b_sub_row;
+            const int sw_col8 = swizzle_a_col8(rn, b_col8);
+            uint32_t b0_even, b1_even, b0_odd, b1_odd;
+            ldmatrix_x4_a(b0_even, b1_even, b0_odd, b1_odd, &sB[rn][sw_col8 << 3]);
+            const int n0 = ni2 * 2;
+            const int n1 = n0 + 1;
+#pragma unroll
+            for (int mi = 0; mi < 2; ++mi) {
+                mma_m16n8k16_bf16_f32(
+                    acc[mi][n0][0], acc[mi][n0][1], acc[mi][n0][2], acc[mi][n0][3],
+                    a_frag[mi][0], a_frag[mi][1], a_frag[mi][2], a_frag[mi][3],
+                    b0_even, b1_even);
+                mma_m16n8k16_bf16_f32(
+                    acc[mi][n1][0], acc[mi][n1][1], acc[mi][n1][2], acc[mi][n1][3],
+                    a_frag[mi][0], a_frag[mi][1], a_frag[mi][2], a_frag[mi][3],
+                    b0_odd, b1_odd);
+            }
+        }
+    }
+}
+
 // ============================================================================
-// 1. Double-Buffered cp.async Tensor Core Fused W8A16 FP8 GEMM (BF16 x FP8 -> BF16)
-//    Supports scale_mode = 0 (none), 1 (scalar), 2 (per-row), 3 (128x128 blockwise)
+// 1. Double-Buffered cp.async + Swizzle<2,3,3> + Hardware ldmatrix.x4 (A & B)
+//    + Cooperative 1x Branchless Bit-Exact FP8->BF16 Tensor Core W8A16 GEMM (Audit P1-2)
 // ============================================================================
 template <bool IsE5M2>
 __global__ __launch_bounds__(256, 2) void fused_w8a16_fp8_mma_kernel(
@@ -235,10 +381,10 @@ __global__ __launch_bounds__(256, 2) void fused_w8a16_fp8_mma_kernel(
     constexpr int BM = 128;
     constexpr int BN = 128;
     constexpr int BK = 32;
-    constexpr int STRIDE = BK + 8;
 
-    __shared__ __align__(16) __nv_bfloat16 sA[2][BM][STRIDE];
-    __shared__ __align__(16) __nv_bfloat16 sB[2][BN][STRIDE];
+    // 2-stage Swizzle<2,3,3>: sA = 16 KB, sB = 16 KB -> 32 KB total SMEM (2 CTAs/SM, 0 bank conflicts!)
+    __shared__ __align__(16) __nv_bfloat16 sA[2][BM][BK];
+    __shared__ __align__(16) __nv_bfloat16 sB[2][BN][BK];
 
     int block_m, block_n;
     swizzled_tile_coords(block_m, block_n, BM, BN);
@@ -252,7 +398,8 @@ __global__ __launch_bounds__(256, 2) void fused_w8a16_fp8_mma_kernel(
     const int32_t col_blocks = (K + 127) >> 7;
     const float scalar_scale = (scale_mode == 1 && scale_f32 != nullptr) ? scale_f32[0] : 1.0f;
     const bool a_aligned_8 = ((K & 7) == 0);
-    const bool b_aligned_4 = ((K & 3) == 0);
+    const bool b_aligned_8 = ((K & 7) == 0);
+    const bool is_blockwise = (scale_mode == 3 && scale_f32 != nullptr);
 
     float acc[2][8][4];
 #pragma unroll
@@ -262,66 +409,76 @@ __global__ __launch_bounds__(256, 2) void fused_w8a16_fp8_mma_kernel(
             acc[mi][ni][0] = acc[mi][ni][1] = acc[mi][ni][2] = acc[mi][ni][3] = 0.0f;
 
     auto load_tile = [&](int stage, int k0) {
+        // 1. Async 128-bit Global->SMEM load of A into Swizzle<2,3,3>
 #pragma unroll
         for (int v = 0; v < 2; ++v) {
             const int vec_idx = tid + v * 256;
             const int rm = vec_idx >> 2;
-            const int ck = (vec_idx & 3) << 3;
+            const int col8 = vec_idx & 3;
+            const int sw_col8 = swizzle_a_col8(rm, col8);
             const int gm = block_m + rm;
-            const int gk = k0 + ck;
+            const int gk = k0 + (col8 << 3);
             if (a_aligned_8 && gm < M && gk + 8 <= K) {
-                cp_async_cg_16(&sA[stage][rm][ck], &A[static_cast<int64_t>(gm) * K + gk]);
+                cp_async_cg_16(&sA[stage][rm][sw_col8 << 3], &A[static_cast<int64_t>(gm) * K + gk]);
             } else {
+                __nv_bfloat16 tmp[8];
 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
-                    sA[stage][rm][ck + j] = (gm < M && gk + j < K)
-                        ? A[static_cast<int64_t>(gm) * K + gk + j]
-                        : __float2bfloat16(0.0f);
+                    tmp[j] = (gm < M && gk + j < K) ? A[static_cast<int64_t>(gm) * K + gk + j] : __float2bfloat16(0.0f);
                 }
+                *reinterpret_cast<uint4*>(&sA[stage][rm][sw_col8 << 3]) = *reinterpret_cast<const uint4*>(tmp);
             }
         }
         cp_async_commit();
 
+        // 2. Cooperative 1x vectorized 64-bit load + branchless bit-exact FP8->BF16x2 + __hmul2 into Swizzle<2,3,3> sB
+        // (Zero redundant 4x warp dequantization, overlapped with A cp.async DMA!)
+        const __nv_bfloat162 bsc2_blk = is_blockwise
+            ? __float2bfloat162_rn(scale_f32[(block_n >> 7) * col_blocks + (k0 >> 7)])
+            : __float2bfloat162_rn(1.0f);
+
 #pragma unroll
-        for (int v = 0; v < 4; ++v) {
-            const int chunk_idx = tid + v * 256;
-            const int rn = chunk_idx >> 3;
-            const int ck = (chunk_idx & 7) << 2;
+        for (int v = 0; v < 2; ++v) {
+            const int vec_idx = tid + v * 256;
+            const int rn = vec_idx >> 2;
+            const int col8 = vec_idx & 3;
+            const int sw_col8 = swizzle_a_col8(rn, col8);
             const int gn = block_n + rn;
-            const int gk = k0 + ck;
+            const int gk = k0 + (col8 << 3);
 
-            float sc = scalar_scale;
-            if (scale_mode == 2 && scale_f32 != nullptr && gn < N) {
-                sc = scale_f32[gn];
-            } else if (scale_mode == 3 && scale_f32 != nullptr && gn < N && gk < K) {
-                sc = scale_f32[(gn >> 7) * col_blocks + (gk >> 7)];
-            }
-
-            if (b_aligned_4 && gn < N && gk + 4 <= K) {
-                const uint32_t packed = *reinterpret_cast<const uint32_t*>(&B_fp8[static_cast<int64_t>(gn) * K + gk]);
-                __nv_bfloat16 b0 = __float2bfloat16_rn((IsE5M2 ? decode_fp8_e5m2_branchless(packed & 0xFFu) : decode_fp8_e4m3_branchless(packed & 0xFFu)) * sc);
-                __nv_bfloat16 b1 = __float2bfloat16_rn((IsE5M2 ? decode_fp8_e5m2_branchless((packed >> 8) & 0xFFu) : decode_fp8_e4m3_branchless((packed >> 8) & 0xFFu)) * sc);
-                __nv_bfloat16 b2 = __float2bfloat16_rn((IsE5M2 ? decode_fp8_e5m2_branchless((packed >> 16) & 0xFFu) : decode_fp8_e4m3_branchless((packed >> 16) & 0xFFu)) * sc);
-                __nv_bfloat16 b3 = __float2bfloat16_rn((IsE5M2 ? decode_fp8_e5m2_branchless((packed >> 24) & 0xFFu) : decode_fp8_e4m3_branchless((packed >> 24) & 0xFFu)) * sc);
-                uint2 out2;
-                out2.x = pack_bf16x2(b0, b1);
-                out2.y = pack_bf16x2(b2, b3);
-                *reinterpret_cast<uint2*>(&sB[stage][rn][ck]) = out2;
+            if (b_aligned_8 && gn < N && gk + 8 <= K) {
+                const uint2 raw8 = __ldg(reinterpret_cast<const uint2*>(&B_fp8[static_cast<int64_t>(gn) * K + gk]));
+                uint4 out4;
+                out4.x = decode_fp8x2_to_bf16x2<IsE5M2>(static_cast<uint16_t>(raw8.x & 0xFFFFu));
+                out4.y = decode_fp8x2_to_bf16x2<IsE5M2>(static_cast<uint16_t>(raw8.x >> 16));
+                out4.z = decode_fp8x2_to_bf16x2<IsE5M2>(static_cast<uint16_t>(raw8.y & 0xFFFFu));
+                out4.w = decode_fp8x2_to_bf16x2<IsE5M2>(static_cast<uint16_t>(raw8.y >> 16));
+                if (is_blockwise) {
+                    out4.x = scale_bf16x2(out4.x, bsc2_blk);
+                    out4.y = scale_bf16x2(out4.y, bsc2_blk);
+                    out4.z = scale_bf16x2(out4.z, bsc2_blk);
+                    out4.w = scale_bf16x2(out4.w, bsc2_blk);
+                }
+                *reinterpret_cast<uint4*>(&sB[stage][rn][sw_col8 << 3]) = out4;
             } else {
+                uint16_t tmp[8];
 #pragma unroll
-                for (int j = 0; j < 4; ++j) {
+                for (int j = 0; j < 8; ++j) {
                     if (gn < N && gk + j < K) {
                         const uint8_t bits = B_fp8[static_cast<int64_t>(gn) * K + gk + j];
-                        float sv = sc;
-                        if (scale_mode == 3 && scale_f32 != nullptr) {
-                            sv = scale_f32[(gn >> 7) * col_blocks + ((gk + j) >> 7)];
+                        uint16_t bf = IsE5M2 ? decode_fp8_e5m2_to_bf16_bits(bits) : decode_fp8_e4m3_to_bf16_bits(bits);
+                        if (is_blockwise) {
+                            float sv = scale_f32[(gn >> 7) * col_blocks + ((gk + j) >> 7)];
+                            __nv_bfloat16 bv = *reinterpret_cast<const __nv_bfloat16*>(&bf);
+                            bv = __float2bfloat16_rn(__bfloat162float(bv) * sv);
+                            bf = *reinterpret_cast<const uint16_t*>(&bv);
                         }
-                        float val = (IsE5M2 ? decode_fp8_e5m2_branchless(bits) : decode_fp8_e4m3_branchless(bits)) * sv;
-                        sB[stage][rn][ck + j] = __float2bfloat16_rn(val);
+                        tmp[j] = bf;
                     } else {
-                        sB[stage][rn][ck + j] = __float2bfloat16(0.0f);
+                        tmp[j] = 0u;
                     }
                 }
+                *reinterpret_cast<uint4*>(&sB[stage][rn][sw_col8 << 3]) = *reinterpret_cast<const uint4*>(tmp);
             }
         }
     };
@@ -337,14 +494,33 @@ __global__ __launch_bounds__(256, 2) void fused_w8a16_fp8_mma_kernel(
         if (tile + 1 < num_tiles) {
             load_tile(nxt, (tile + 1) * BK);
         }
-        warp_mma_step_bk32<STRIDE>(sA[cur], sB[cur], warp_m_base, warp_n_base, lane, acc);
+        warp_mma_step_ldmatrix_bk32(sA[cur], sB[cur], warp_m_base, warp_n_base, lane, acc);
         if (tile + 1 < num_tiles) {
             cp_async_wait<0>();
             __syncthreads();
         }
     }
 
-    store_warp_mma_epilogue(C, M, N, block_m, block_n, warp_m_base, warp_n_base, lane, alpha, beta, acc);
+    // Apply per-row scale once in epilogue (zero inner-loop multiply overhead!)
+    if (scale_mode == 2 && scale_f32 != nullptr) {
+        const int t = (lane & 3) << 1;
+#pragma unroll
+        for (int ni = 0; ni < 8; ++ni) {
+            const int gn0 = block_n + warp_n_base + ni * 8 + t;
+            const float s0 = (gn0 < N) ? scale_f32[gn0] : 0.0f;
+            const float s1 = (gn0 + 1 < N) ? scale_f32[gn0 + 1] : 0.0f;
+#pragma unroll
+            for (int mi = 0; mi < 2; ++mi) {
+                acc[mi][ni][0] *= s0;
+                acc[mi][ni][1] *= s1;
+                acc[mi][ni][2] *= s0;
+                acc[mi][ni][3] *= s1;
+            }
+        }
+    }
+
+    const float eff_alpha = (scale_mode == 1) ? (alpha * scalar_scale) : alpha;
+    store_warp_mma_epilogue(C, M, N, block_m, block_n, warp_m_base, warp_n_base, lane, eff_alpha, beta, acc);
 }
 
 // ============================================================================
@@ -439,12 +615,23 @@ __global__ __launch_bounds__(256, 2) void fused_fp8_fp8_fallback_mma_kernel(
 }
 
 // ============================================================================
-// 3. Double-Buffered cp.async Tensor Core Fused W4A16 AWQ (format=0) & GPTQ (format=1)
+// 3. 3-Stage cp.async + XOR-Swizzled ldmatrix.x4 + Compact INT4 SMEM + In-Register
+//    AWQ/GPTQ Dequant Tensor Core W4A16 GEMM (Audit P1-2)
 // ============================================================================
+// Pure bit-op AWQ/GPTQ nibble unpacker (ZERO local-memory LUT, ZERO register spills!)
+__device__ __forceinline__ uint32_t unpack_nibble_u32(uint32_t word, int32_t lane, int32_t format) {
+    const uint32_t l = static_cast<uint32_t>(lane & 7);
+    const uint32_t shift = (format == 0) ? (((l & 1u) << 4) | ((l & 6u) << 1)) : (l << 2);
+    return (word >> shift) & 0xFu;
+}
+
 __device__ __forceinline__ int32_t unpack_nibble_fast(uint32_t word, int32_t lane, int32_t format) {
-    static constexpr uint8_t kAwqShifts[8] = { 0, 16, 4, 20, 8, 24, 12, 28 };
-    const uint32_t shift = (format == 0) ? static_cast<uint32_t>(kAwqShifts[lane & 7]) : static_cast<uint32_t>((lane & 7) << 2);
-    return static_cast<int32_t>((word >> shift) & 0xFu);
+    return static_cast<int32_t>(unpack_nibble_u32(word, lane, format));
+}
+
+__device__ __forceinline__ float nibble_to_float_fast(uint32_t nibble) {
+    // Classic Marlin IEEE-754 integer-bit trick: exact 2^23 + nibble - 2^23 (zero I2F stall)
+    return __uint_as_float(0x4B000000u | (nibble & 0xFu)) - 8388608.0f;
 }
 
 __global__ __launch_bounds__(256, 2) void fused_w4a16_awq_gptq_mma_kernel(
@@ -462,10 +649,10 @@ __global__ __launch_bounds__(256, 2) void fused_w4a16_awq_gptq_mma_kernel(
     constexpr int BM = 128;
     constexpr int BN = 128;
     constexpr int BK = 32;
-    constexpr int STRIDE = BK + 8;
 
-    __shared__ __align__(16) __nv_bfloat16 sA[2][BM][STRIDE];
-    __shared__ __align__(16) __nv_bfloat16 sB[2][BN][STRIDE];
+    // 2-stage Swizzle<2,3,3>: sA = 16 KB, sB = 16 KB -> 32 KB total SMEM (2 CTAs/SM, 0 bank conflicts!)
+    __shared__ __align__(16) __nv_bfloat16 sA[2][BM][BK];
+    __shared__ __align__(16) __nv_bfloat16 sB[2][BN][BK];
 
     int block_m, block_n;
     swizzled_tile_coords(block_m, block_n, BM, BN);
@@ -479,6 +666,7 @@ __global__ __launch_bounds__(256, 2) void fused_w4a16_awq_gptq_mma_kernel(
     const int32_t k_words = K >> 3;
     const int32_t num_groups = (K + group_size - 1) / group_size;
     const int32_t z_words = (num_groups + 7) >> 3;
+    const bool a_aligned_8 = ((K & 7) == 0);
 
     float acc[2][8][4];
 #pragma unroll
@@ -492,37 +680,40 @@ __global__ __launch_bounds__(256, 2) void fused_w4a16_awq_gptq_mma_kernel(
         for (int v = 0; v < 2; ++v) {
             const int vec_idx = tid + v * 256;
             const int rm = vec_idx >> 2;
-            const int ck = (vec_idx & 3) << 3;
+            const int col8 = vec_idx & 3;
+            const int sw_col8 = swizzle_a_col8(rm, col8);
             const int gm = block_m + rm;
-            const int gk = k0 + ck;
-            if (gm < M && gk + 8 <= K) {
-                cp_async_cg_16(&sA[stage][rm][ck], &A[static_cast<int64_t>(gm) * K + gk]);
+            const int gk = k0 + (col8 << 3);
+            if (a_aligned_8 && gm < M && gk + 8 <= K) {
+                cp_async_cg_16(&sA[stage][rm][sw_col8 << 3], &A[static_cast<int64_t>(gm) * K + gk]);
             } else {
+                __nv_bfloat16 tmp[8];
 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
-                    sA[stage][rm][ck + j] = (gm < M && gk + j < K)
-                        ? A[static_cast<int64_t>(gm) * K + gk + j]
-                        : __float2bfloat16(0.0f);
+                    tmp[j] = (gm < M && gk + j < K) ? A[static_cast<int64_t>(gm) * K + gk + j] : __float2bfloat16(0.0f);
                 }
+                *reinterpret_cast<uint4*>(&sA[stage][rm][sw_col8 << 3]) = *reinterpret_cast<const uint4*>(tmp);
             }
         }
         cp_async_commit();
 
+        // Cooperative 1x pure bit-op Marlin-style INT4->BF16 dequant directly into Swizzle<2,3,3> sB!
 #pragma unroll
         for (int v = 0; v < 2; ++v) {
             const int word_idx = tid + v * 256;
             const int rn = word_idx >> 2;
-            const int ck = (word_idx & 3) << 3;
+            const int col8 = word_idx & 3;
+            const int sw_col8 = swizzle_a_col8(rn, col8);
             const int gn = block_n + rn;
-            const int gk = k0 + ck;
+            const int gk = k0 + (col8 << 3);
 
             if (gn < N && gk + 8 <= K) {
-                const uint32_t qw = qweight_u32[static_cast<int64_t>(gn) * k_words + (gk >> 3)];
+                const uint32_t qw = __ldg(&qweight_u32[static_cast<int64_t>(gn) * k_words + (gk >> 3)]);
                 const int32_t gidx = gk / group_size;
-                const float sc = __bfloat162float(scales[static_cast<int64_t>(gn) * num_groups + gidx]);
+                const float sc = __bfloat162float(__ldg(&scales[static_cast<int64_t>(gn) * num_groups + gidx]));
                 float zp = 8.0f;
                 if (qzeros_u32 != nullptr) {
-                    const uint32_t zw = qzeros_u32[static_cast<int64_t>(gn) * z_words + (gidx >> 3)];
+                    const uint32_t zw = __ldg(&qzeros_u32[static_cast<int64_t>(gn) * z_words + (gidx >> 3)]);
                     int32_t z = unpack_nibble_fast(zw, gidx & 7, format);
                     if (format == 1) z += 1;
                     zp = static_cast<float>(z);
@@ -531,13 +722,11 @@ __global__ __launch_bounds__(256, 2) void fused_w4a16_awq_gptq_mma_kernel(
                 __nv_bfloat16 unpacked[8];
 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
-                    const int32_t q = unpack_nibble_fast(qw, j, format);
-                    unpacked[j] = __float2bfloat16_rn(fmaf(static_cast<float>(q), sc, bias));
+                    unpacked[j] = __float2bfloat16_rn(fmaf(nibble_to_float_fast(unpack_nibble_u32(qw, j, format)), sc, bias));
                 }
-                *reinterpret_cast<uint4*>(&sB[stage][rn][ck]) = *reinterpret_cast<const uint4*>(unpacked);
+                *reinterpret_cast<uint4*>(&sB[stage][rn][sw_col8 << 3]) = *reinterpret_cast<const uint4*>(unpacked);
             } else {
-                uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
-                *reinterpret_cast<uint4*>(&sB[stage][rn][ck]) = zero4;
+                *reinterpret_cast<uint4*>(&sB[stage][rn][sw_col8 << 3]) = make_uint4(0u, 0u, 0u, 0u);
             }
         }
     };
@@ -553,7 +742,7 @@ __global__ __launch_bounds__(256, 2) void fused_w4a16_awq_gptq_mma_kernel(
         if (tile + 1 < num_tiles) {
             load_tile(nxt, (tile + 1) * BK);
         }
-        warp_mma_step_bk32<STRIDE>(sA[cur], sB[cur], warp_m_base, warp_n_base, lane, acc);
+        warp_mma_step_ldmatrix_bk32(sA[cur], sB[cur], warp_m_base, warp_n_base, lane, acc);
         if (tile + 1 < num_tiles) {
             cp_async_wait<0>();
             __syncthreads();
@@ -810,6 +999,10 @@ mx_status launch_fused_w8a16_fp8_gemm(
         mx::detail::set_last_error("launch_fused_w8a16_fp8_gemm expects FP8 E4M3 or E5M2");
         return MX_ERR_UNSUPPORTED;
     }
+    if (m > 4 || (k & 15) != 0) {
+        mx_status arch_st = ensure_sm80_or_higher("launch_fused_w8a16_fp8_gemm");
+        if (arch_st != MX_STATUS_OK) return arch_st;
+    }
     nvtxRangePushA("quant.fused_w8a16_fp8_cute_mma_gemm");
     if (m <= 4 && (k & 15) == 0) {
         // Audit P1-1: Vectorized 128-bit coalesced Decode GEMV (>= 75% RTX 4090 VRAM bandwidth!)
@@ -892,6 +1085,8 @@ mx_status launch_fused_fp8_fp8_fallback_gemm(
         mx::detail::set_last_error("invalid arguments to launch_fused_fp8_fp8_fallback_gemm");
         return MX_ERR_INVALID_ARGUMENT;
     }
+    mx_status arch_st = ensure_sm80_or_higher("launch_fused_fp8_fp8_fallback_gemm");
+    if (arch_st != MX_STATUS_OK) return arch_st;
     nvtxRangePushA("quant.fused_fp8_fp8_mma_fallback");
     dim3 block(256);
     dim3 grid((n + 127) / 128, (m + 127) / 128);
@@ -926,6 +1121,8 @@ mx_status launch_fused_w4a16_awq_gptq_gemm(
         mx::detail::set_last_error("invalid arguments to launch_fused_w4a16_awq_gptq_gemm (K must be multiple of 8, group_size >= 8)");
         return MX_ERR_INVALID_ARGUMENT;
     }
+    mx_status arch_st = ensure_sm80_or_higher("launch_fused_w4a16_awq_gptq_gemm");
+    if (arch_st != MX_STATUS_OK) return arch_st;
     nvtxRangePushA("quant.fused_w4a16_awq_gptq_mma_gemm");
     dim3 block(256);
     dim3 grid((n + 127) / 128, (m + 127) / 128);

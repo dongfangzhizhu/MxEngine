@@ -265,6 +265,10 @@ public sealed class SaveImageNode : NodeBase
     {
         ImagePayload image = context.GetInput<ImagePayload>("image");
         string outputPath = context.GetInput<string>("output_path");
+        if (context.TryGetService<IOutputPathGuard>(out IOutputPathGuard? guard) && guard is not null)
+        {
+            outputPath = guard.ResolveSafeOutputPath(outputPath);
+        }
         WritePng(image, outputPath);
         return new Dictionary<string, object?>(StringComparer.Ordinal) { ["saved_path"] = outputPath };
     }

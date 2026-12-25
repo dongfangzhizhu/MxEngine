@@ -11,6 +11,8 @@ namespace MxEngine.Server.ComfyCompat;
 /// </summary>
 public static class ComfyCompatProtocolTranslator
 {
+    private static readonly JsonSerializerOptions CompactJson = new() { WriteIndented = false };
+
     /// <summary>
     /// Generates an <c>/object_info</c> JSON catalog directly from registered <see cref="NodeDescriptor"/> metadata.
     /// </summary>
@@ -53,16 +55,36 @@ public static class ComfyCompatProtocolTranslator
             };
         }
 
-        return root.ToJsonString(new JsonSerializerOptions { WriteIndented = false });
+        return root.ToJsonString(CompactJson);
     }
 
     /// <summary>
-    /// Builds a <c>/history/{prompt_id}</c> JSON status response from a <see cref="WorkerIpcResponse"/>.
+    /// Builds a <c>/history/{prompt_id}</c> JSON status response from a <see cref="WorkerIpcResponse"/> with
+    /// multi-modal output routing (<c>images</c>, <c>audio</c>, <c>videos</c>, <c>files</c>) instead of hardcoded save/images (Audit P2-1).
     /// </summary>
-    public static string BuildHistoryResponseJson(string promptId, WorkerIpcResponse response)
+    public static string BuildHistoryResponseJson(string promptId, WorkerIpcResponse response, string? outputNodeId = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(promptId);
         ArgumentNullException.ThrowIfNull(response);
+
+        string nodeKey = string.IsNullOrWhiteSpace(outputNodeId) ? "save" : outputNodeId;
+        var outputsObj = new JsonObject();
+        if (!string.IsNullOrWhiteSpace(response.OutputPath))
+        {
+            string filename = Path.GetFileName(response.OutputPath);
+            string mediaBucket = ClassifyMediaBucket(filename);
+            var item = new JsonObject
+            {
+                ["filename"] = filename,
+                ["subfolder"] = string.Empty,
+                ["type"] = "output",
+                ["full_path"] = response.OutputPath,
+            };
+            outputsObj[nodeKey] = new JsonObject
+            {
+                [mediaBucket] = new JsonArray(item),
+            };
+        }
 
         var entry = new JsonObject
         {
@@ -73,20 +95,77 @@ public static class ComfyCompatProtocolTranslator
                 ["elapsed_ms"] = response.ElapsedMs,
                 ["error_message"] = response.ErrorMessage,
             },
-            ["outputs"] = new JsonObject
-            {
-                ["save"] = new JsonObject
-                {
-                    ["images"] = new JsonArray(new JsonObject
-                    {
-                        ["filename"] = response.OutputPath is not null ? Path.GetFileName(response.OutputPath) : string.Empty,
-                        ["full_path"] = response.OutputPath ?? string.Empty,
-                    }),
-                },
-            },
+            ["outputs"] = outputsObj,
         };
 
         var root = new JsonObject { [promptId] = entry };
-        return root.ToJsonString(new JsonSerializerOptions { WriteIndented = false });
+        return root.ToJsonString(CompactJson);
     }
+
+    /// <summary>
+    /// Translates a ComfyUI <c>/prompt</c> node-map DAG JSON payload into a topologically validated list of
+    /// MxEngine workflow nodes and edges using a registered node class-type map (Audit P2-1).
+    /// </summary>
+    public static JsonObject TranslateComfyPromptDag(JsonObject comfyPrompt, IReadOnlyDictionary<string, string>? classTypeAliases = null)
+    {
+        ArgumentNullException.ThrowIfNull(comfyPrompt);
+        var nodes = new JsonArray();
+        var edges = new JsonArray();
+
+        foreach (KeyValuePair<string, JsonNode?> kv in comfyPrompt)
+        {
+            if (kv.Value is not JsonObject nodeObj) continue;
+            string nodeId = kv.Key;
+            string rawClass = nodeObj["class_type"]?.GetValue<string>()
+                ?? throw new InvalidDataException($"Comfy prompt node '{nodeId}' missing 'class_type'.");
+            string mappedType = classTypeAliases is not null && classTypeAliases.TryGetValue(rawClass, out string? alias)
+                ? alias
+                : rawClass;
+
+            var literals = new JsonObject();
+            if (nodeObj["inputs"] is JsonObject inpObj)
+            {
+                foreach (KeyValuePair<string, JsonNode?> inp in inpObj)
+                {
+                    if (inp.Value is JsonArray linkArr && linkArr.Count == 2 && linkArr[0] is not null && linkArr[1] is not null)
+                    {
+                        edges.Add(new JsonObject
+                        {
+                            ["from_node"] = linkArr[0]!.ToString(),
+                            ["from_port_index"] = linkArr[1]!.GetValue<int>(),
+                            ["to_node"] = nodeId,
+                            ["to_port"] = inp.Key,
+                        });
+                    }
+                    else
+                    {
+                        literals[inp.Key] = inp.Value?.DeepClone();
+                    }
+                }
+            }
+
+            nodes.Add(new JsonObject
+            {
+                ["id"] = nodeId,
+                ["type_id"] = mappedType,
+                ["inputs"] = literals,
+            });
+        }
+
+        return new JsonObject
+        {
+            ["schema_version"] = 1,
+            ["nodes"] = nodes,
+            ["edges"] = edges,
+        };
+    }
+
+    private static string ClassifyMediaBucket(string filename) =>
+        Path.GetExtension(filename).ToLowerInvariant() switch
+        {
+            ".wav" or ".mp3" or ".flac" or ".ogg" => "audio",
+            ".mp4" or ".avi" or ".webm" or ".mov" => "videos",
+            ".png" or ".jpg" or ".jpeg" or ".webp" or ".bmp" => "images",
+            _ => "files",
+        };
 }

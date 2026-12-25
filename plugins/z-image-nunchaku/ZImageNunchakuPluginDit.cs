@@ -438,7 +438,7 @@ public sealed class ZImageNunchakuPluginDitHandle : ISampleableModelHandle, IDis
     private static int PadToMultiple(int n, int m) => DiffusionMath.PadToMultiple(n, m);
     private static ushort[] PadCap(ReadOnlySpan<ushort> src, int ori, int pad) { ushort[] d = new ushort[pad * CapFeatDim]; src[..(ori * CapFeatDim)].CopyTo(d); return d; }
     private static float[] BuildAuraFlowSigmas(int steps, float shift) => DiffusionMath.ComputeFlowMatchSigmas(steps, shift);
-    private static float[] GenerateGaussianNoise(int count, long seed) { var r = new Random(unchecked((int)(seed ^ (seed >> 32)))); float[] o = new float[count]; for (int i = 0; i < count; i += 2) { double u1 = Math.Max(1e-12, r.NextDouble()), u2 = r.NextDouble(); double mag = Math.Sqrt(-2.0 * Math.Log(u1)); o[i] = (float)(mag * Math.Cos(2.0 * Math.PI * u2)); if (i + 1 < count) o[i + 1] = (float)(mag * Math.Sin(2.0 * Math.PI * u2)); } return o; }
+    private static float[] GenerateGaussianNoise(int count, long seed, ulong batchIndex = 0) => PhiloxRng.GenerateGaussianNoise(count, seed, batchIndex);
     private static float[] PatchifyToF32(ReadOnlySpan<float> nchw, int latH, int latW) => DiffusionMath.PatchifyToF32(nchw, 16, latH, latW, 2, DiffusionMath.PadToMultiple((latH / 2) * (latW / 2), SeqMultiOf));
     private static float[] UnpatchifyFromF32(ReadOnlySpan<float> p, int latH, int latW) => DiffusionMath.UnpatchifyFromF32(p, 16, latH, latW, 2);
     private static ushort[] BuildSinusoidalTimestepBf16(float t) => DiffusionMath.BuildSinusoidalTimestepBf16(t, 256);

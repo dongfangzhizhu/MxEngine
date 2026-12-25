@@ -20,13 +20,27 @@ mx_status map_cublas_error(cublasStatus_t err, const char* context) noexcept;
 
 } // namespace mx::detail
 
-struct mx_buf_t {
+// P0-3: Intrusive atomic-refcounted backing storage shared by a base mx_buf_t and all mx_buf_slice views.
+// Guarantees zero GPU Use-After-Free even if a parent buffer is freed before its child slices.
+struct mx_storage_t {
     mx_ctx_t* owner = nullptr;
     int32_t pool = MX_POOL_ACTIVATION;
-    uint64_t size_bytes = 0;
-    void* ptr = nullptr; // device ptr for WEIGHT/ACTIVATION, pinned host ptr for PINNED_STAGING
-    bool is_view = false; // true for zero-copy slices created by mx_buf_slice (A-19)
-    bool is_ipc_import = false; // true for CUDA IPC imported device views (H02)
+    uint64_t aligned_bytes = 0;
+    void* base_ptr = nullptr;
+    bool from_mempool = false;
+    bool is_ipc_import = false;
+    std::atomic<uint32_t> refcount{1};
+};
+
+struct mx_buf_t {
+    mx_ctx_t* owner = nullptr;
+    mx_storage_t* storage = nullptr; // P0-3: refcounted backing storage (shared across parent and all slices)
+    int32_t pool = MX_POOL_ACTIVATION;
+    uint64_t size_bytes = 0;      // 256-byte aligned physical allocation size (or slice byte size)
+    uint64_t requested_bytes = 0; // P0-2: exact caller-requested logical byte size for strict bounds validation
+    void* ptr = nullptr;          // device ptr for WEIGHT/ACTIVATION, pinned host ptr for PINNED_STAGING
+    bool is_view = false;         // true for zero-copy slices created by mx_buf_slice (A-19)
+    bool is_ipc_import = false;   // true for CUDA IPC imported device views (H02)
 };
 
 struct mx_ctx_t {
@@ -36,6 +50,8 @@ struct mx_ctx_t {
     uint64_t vram_budget_bytes = 0;
     cudaStream_t compute_stream = nullptr;
     cudaStream_t h2d_copy_stream = nullptr; // Dedicated async offload H2D stream (Audit H03)
+    cudaMemPool_t activation_mempool = nullptr; // P0-3: Per-context stream-ordered async memory pool (zero hot-path cudaMalloc sync!)
+    bool has_mempool = false;
     cudaEvent_t h2d_done_event = nullptr;
     cudaEvent_t compute_done_event = nullptr;
     void* h2d_pinned_ring[2] = { nullptr, nullptr }; // Double-buffered non-pageable pinned ring slots (H03)
@@ -92,6 +108,14 @@ struct mx_ctx_t {
         if (compute_done_event != nullptr) {
             cudaEventDestroy(compute_done_event);
             compute_done_event = nullptr;
+        }
+        if (compute_stream != nullptr) {
+            cudaStreamSynchronize(compute_stream);
+        }
+        if (activation_mempool != nullptr) {
+            cudaMemPoolDestroy(activation_mempool);
+            activation_mempool = nullptr;
+            has_mempool = false;
         }
         if (h2d_copy_stream != nullptr) {
             cudaStreamDestroy(h2d_copy_stream);

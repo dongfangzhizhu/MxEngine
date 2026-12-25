@@ -130,7 +130,7 @@ public sealed class Sd15UNet2DHandle : ISampleableModelHandle, ILoraCapableModel
             {
                 int hw0 = h0 * w0, hw1 = (h0 / 2) * (w0 / 2), hw2 = (h0 / 4) * (w0 / 4), hw3 = (h0 / 8) * (w0 / 8);
                 dims["max_conv_elems"] = Math.Max(Math.Max(960 * hw0, 1920 * hw1), Math.Max(2560 * hw2, 2560 * hw3));
-                dims["max_attn_elems"] = Math.Max(Math.Max(320 * hw0, 640 * hw1), 1280 * hw2);
+                dims["max_attn_elems"] = Math.Max(Math.Max(320 * hw0, 640 * hw1), 1280 * Math.Max(Math.Max(hw2, hw3), ctxLen));
                 dims["max_ff_mid"] = Math.Max(Math.Max(4 * 320 * hw0, 4 * 640 * hw1), 4 * 1280 * hw2);
                 dims["max_lora_rows"] = Math.Max(hw0, ctxLen);
             },

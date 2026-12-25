@@ -51,6 +51,10 @@ public sealed class SaveAudioNode : NodeBase
     {
         AudioPayload audio = context.GetInput<AudioPayload>("audio");
         string outputPath = context.GetInput<string>("output_path");
+        if (context.TryGetService<IOutputPathGuard>(out IOutputPathGuard? guard) && guard is not null)
+        {
+            outputPath = guard.ResolveSafeOutputPath(outputPath);
+        }
         IMediaCodecService codec = context.GetRequiredService<IMediaCodecService>();
         string saved = codec.WriteWav(audio, outputPath);
         return new Dictionary<string, object?>(StringComparer.Ordinal) { ["saved_path"] = saved };
@@ -269,6 +273,10 @@ public sealed class SaveVideoNode : NodeBase
     {
         VideoPayload video = context.GetInput<VideoPayload>("video");
         string outputPath = context.GetInput<string>("output_path");
+        if (context.TryGetService<IOutputPathGuard>(out IOutputPathGuard? guard) && guard is not null)
+        {
+            outputPath = guard.ResolveSafeOutputPath(outputPath);
+        }
         bool preferMp4 = !context.TryGetInput("prefer_mp4", out bool p) || p;
         IMediaCodecService codec = context.GetRequiredService<IMediaCodecService>();
         string saved = codec.WriteVideo(video, outputPath, preferMp4);

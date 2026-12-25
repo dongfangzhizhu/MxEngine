@@ -158,6 +158,18 @@ public interface IGpuCompiledMxGraph : IDisposable
     /// <summary>Gets whether CUDA Graph capture is active.</summary>
     bool UsingCudaGraph { get; }
 
+    /// <summary>Gets the number of compiled execution stages (1 indicates a single unified CUDA Graph with zero stage flushes).</summary>
+    int StageCount => 1;
+
+    /// <summary>Gets the sum of unaliased activation buffer sizes in bytes before Static Liveness Activation Arena packing (Audit P1-3).</summary>
+    ulong UnaliasedActivationBytes => 0UL;
+
+    /// <summary>Gets the actual device activation bytes allocated after Static Liveness Activation Arena packing (Audit P1-3).</summary>
+    ulong PlannedActivationArenaBytes => 0UL;
+
+    /// <summary>Gets the number of dead pure ops eliminated by the compiler DCE pass (Audit P1-3).</summary>
+    int EliminatedDeadOpsCount => 0;
+
     /// <summary>Gets the resolved concrete symbolic dimensions used to compile this graph.</summary>
     IReadOnlyDictionary<string, int> ResolvedDims { get; }
 

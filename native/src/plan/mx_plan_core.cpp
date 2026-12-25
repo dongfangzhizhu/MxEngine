@@ -2,7 +2,9 @@
 
 using mx::plan::CompiledPlanOp;
 using mx::plan::PlanOpKind;
+using mx::plan::PlanSegment;
 using mx::plan::execute_ops_eager;
+using mx::plan::execute_ops_range;
 using mx::plan::map_cuda_dtype;
 
 extern "C" {
@@ -450,34 +452,80 @@ MX_API mx_status mx_plan_compile(mx_plan plan, int32_t enable_cuda_graph) {
         op.has_algo = true;
     }
 
+    // AGENTS.md A-27: Partition plan ops into contiguous execution segments by segment_id!
+    plan->segments.clear();
+    for (size_t i = 0; i < plan->ops.size(); ) {
+        const int32_t seg_id = plan->ops[i].segment_id;
+        size_t j = i + 1;
+        while (j < plan->ops.size() && plan->ops[j].segment_id == seg_id) {
+            ++j;
+        }
+        PlanSegment seg{};
+        seg.segment_id = seg_id;
+        seg.op_begin = i;
+        seg.op_end = j;
+        plan->segments.push_back(seg);
+        i = j;
+    }
+
     plan->segment_count = static_cast<uint32_t>(segments.size());
     plan->using_cuda_graph = false;
 
     if (enable_cuda_graph != 0 && !plan->ops.empty()) {
+        // Warm up kernels & cuBLASLt handles once before stream capture
         st = execute_ops_eager(plan);
         if (st != MX_STATUS_OK) return st;
         st = mx::detail::map_cuda_error(cudaStreamSynchronize(plan->ctx->compute_stream), "pre-capture sync");
         if (st != MX_STATUS_OK) return st;
-        cudaError_t cap_err = cudaStreamBeginCapture(plan->ctx->compute_stream, cudaStreamCaptureModeThreadLocal);
-        if (cap_err != cudaSuccess) {
-            return mx::detail::map_cuda_error(cap_err, "cudaStreamBeginCapture");
+
+        // Fast path: capture all static segments into ONE unified cudaGraphExec_t (1 instantiate, 1 launch per step!)
+        bool whole_captured = false;
+        if (cudaStreamBeginCapture(plan->ctx->compute_stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+            mx_status exec_st = execute_ops_eager(plan);
+            cudaError_t end_err = cudaStreamEndCapture(plan->ctx->compute_stream, &plan->graph);
+            if (exec_st == MX_STATUS_OK && end_err == cudaSuccess && plan->graph != nullptr) {
+                if (cudaGraphInstantiate(&plan->graph_exec, plan->graph, 0) == cudaSuccess && plan->graph_exec != nullptr) {
+                    whole_captured = true;
+                    plan->using_cuda_graph = true;
+                } else {
+                    cudaGraphDestroy(plan->graph);
+                    plan->graph = nullptr;
+                    plan->graph_exec = nullptr;
+                }
+            } else if (plan->graph != nullptr) {
+                cudaGraphDestroy(plan->graph);
+                plan->graph = nullptr;
+            }
         }
-        mx_status exec_st = execute_ops_eager(plan);
-        cudaError_t end_err = cudaStreamEndCapture(plan->ctx->compute_stream, &plan->graph);
-        if (exec_st != MX_STATUS_OK) return exec_st;
-        if (end_err != cudaSuccess) return mx::detail::map_cuda_error(end_err, "cudaStreamEndCapture");
-        if (plan->graph == nullptr) {
-            mx::detail::set_last_error("cudaStreamEndCapture produced a null graph");
-            return MX_ERR_INTERNAL_BUG;
+
+        // A-27 Fallback: if whole-plan capture fails (e.g. a dynamic segment), capture each PlanSegment independently
+        // so static segments still run as CUDA Graphs while dynamic segments cleanly run eager!
+        if (!whole_captured) {
+            bool any_captured = false;
+            for (auto& seg : plan->segments) {
+                cudaError_t cap_err = cudaStreamBeginCapture(plan->ctx->compute_stream, cudaStreamCaptureModeThreadLocal);
+                if (cap_err != cudaSuccess) continue;
+                mx_status exec_st = execute_ops_range(plan, seg.op_begin, seg.op_end);
+                cudaError_t end_err = cudaStreamEndCapture(plan->ctx->compute_stream, &seg.graph);
+                if (exec_st != MX_STATUS_OK || end_err != cudaSuccess || seg.graph == nullptr) {
+                    if (seg.graph != nullptr) {
+                        cudaGraphDestroy(seg.graph);
+                        seg.graph = nullptr;
+                    }
+                    continue;
+                }
+                cudaError_t inst_err = cudaGraphInstantiate(&seg.graph_exec, seg.graph, 0);
+                if (inst_err != cudaSuccess || seg.graph_exec == nullptr) {
+                    cudaGraphDestroy(seg.graph);
+                    seg.graph = nullptr;
+                    seg.graph_exec = nullptr;
+                    continue;
+                }
+                seg.using_cuda_graph = true;
+                any_captured = true;
+            }
+            plan->using_cuda_graph = any_captured;
         }
-        cudaError_t inst_err = cudaGraphInstantiate(&plan->graph_exec, plan->graph, 0);
-        if (inst_err != cudaSuccess || plan->graph_exec == nullptr) {
-            cudaGraphDestroy(plan->graph);
-            plan->graph = nullptr;
-            return mx::detail::map_cuda_error(inst_err != cudaSuccess ? inst_err : cudaErrorInvalidValue,
-                "cudaGraphInstantiate");
-        }
-        plan->using_cuda_graph = true;
     }
 
     plan->compiled = true;
@@ -507,11 +555,32 @@ MX_API mx_status mx_plan_run(mx_plan plan) {
         mx::detail::set_last_error("plan is null or not compiled");
         return MX_ERR_INVALID_ARGUMENT;
     }
+    cudaStream_t stream = plan->ctx->compute_stream;
+    // Unified whole-plan CUDA Graph fast path (1 single cudaGraphLaunch per forward pass!)
     if (plan->using_cuda_graph && plan->graph_exec != nullptr) {
         nvtxRangePushA("plan.run.cuda_graph");
-        cudaError_t err = cudaGraphLaunch(plan->graph_exec, plan->ctx->compute_stream);
+        cudaError_t err = cudaGraphLaunch(plan->graph_exec, stream);
         nvtxRangePop();
         return mx::detail::map_cuda_error(err, "cudaGraphLaunch");
+    }
+    // A-27 per-segment execution (mixed segment CUDA Graphs + eager segments)
+    if (!plan->segments.empty()) {
+        for (const auto& seg : plan->segments) {
+            if (seg.using_cuda_graph && seg.graph_exec != nullptr) {
+                nvtxRangePushA("plan.segment.cuda_graph");
+                cudaError_t err = cudaGraphLaunch(seg.graph_exec, stream);
+                nvtxRangePop();
+                if (err != cudaSuccess) {
+                    return mx::detail::map_cuda_error(err, "cudaGraphLaunch(segment)");
+                }
+            } else {
+                nvtxRangePushA("plan.segment.eager");
+                mx_status st = execute_ops_range(plan, seg.op_begin, seg.op_end);
+                nvtxRangePop();
+                if (st != MX_STATUS_OK) return st;
+            }
+        }
+        return MX_STATUS_OK;
     }
     return execute_ops_eager(plan);
 }

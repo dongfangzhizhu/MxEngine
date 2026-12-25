@@ -58,6 +58,43 @@ mx_status launch_silu(
     void* out,
     int64_t count) noexcept;
 
+mx_status launch_transpose_2d(
+    cudaStream_t stream,
+    int32_t in_dtype,
+    int32_t out_dtype,
+    const void* x,
+    void* y,
+    int32_t rows,
+    int32_t cols) noexcept;
+
+mx_status launch_broadcast_add_ch(
+    cudaStream_t stream,
+    int32_t dtype,
+    const void* x,
+    const void* bias,
+    void* y,
+    int32_t channels,
+    int32_t hw) noexcept;
+
+mx_status launch_elem_cast(
+    cudaStream_t stream,
+    int32_t in_dtype,
+    int32_t out_dtype,
+    const void* src,
+    void* dst,
+    int64_t count) noexcept;
+
+mx_status launch_elem_binary_bc(
+    cudaStream_t stream,
+    int32_t dtype,
+    const void* a,
+    const void* b,
+    void* y,
+    int32_t rows,
+    int32_t cols,
+    int32_t op_code,
+    int32_t bc_mode) noexcept;
+
 mx_status launch_add_bias(
     cudaStream_t stream,
     int32_t dtype,
@@ -721,6 +758,12 @@ mx_status launch_add_inplace_f32(
     float* dst,
     const float* src,
     int64_t count) noexcept;
+
+mx_status launch_copy_bytes(
+    cudaStream_t stream,
+    const void* src,
+    void* dst,
+    uint64_t bytes) noexcept;
 
 mx_status launch_sampler_linear_combine_f32(
     cudaStream_t stream,

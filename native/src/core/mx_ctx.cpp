@@ -223,6 +223,23 @@ MX_API mx_status mx_ctx_create(const mx_ctx_options* options, mx_ctx* out_ctx) {
         return mx::detail::map_cublas_error(cst, "cublasLtCreate");
     }
 
+    // P0-3: Create a per-context CUDA stream-ordered memory pool for MX_POOL_ACTIVATION (zero global state, A-10).
+    // Setting release threshold to UINT64_MAX keeps freed blocks cached for sub-microsecond async reuse without OS sync.
+    int mempool_supported = 0;
+    if (cudaDeviceGetAttribute(&mempool_supported, cudaDevAttrMemoryPoolsSupported, options->device_index) == cudaSuccess &&
+        mempool_supported != 0) {
+        cudaMemPoolProps pool_props{};
+        pool_props.allocType = cudaMemAllocationTypePinned;
+        pool_props.handleTypes = cudaMemHandleTypeNone;
+        pool_props.location.type = cudaMemLocationTypeDevice;
+        pool_props.location.id = options->device_index;
+        if (cudaMemPoolCreate(&ctx->activation_mempool, &pool_props) == cudaSuccess && ctx->activation_mempool != nullptr) {
+            uint64_t threshold = UINT64_MAX;
+            (void)cudaMemPoolSetAttribute(ctx->activation_mempool, cudaMemPoolAttrReleaseThreshold, &threshold);
+            ctx->has_mempool = true;
+        }
+    }
+
     *out_ctx = ctx;
     return MX_STATUS_OK;
 }

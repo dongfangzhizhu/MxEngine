@@ -103,6 +103,7 @@ public sealed class Sd15ClipTextEncoderHandle : ITextEncoderHandle, IDisposable
     private IGpuWeightStore? _rawWeights;
     private readonly Dictionary<string, IGpuBuffer> _bf16Weights = new(StringComparer.Ordinal);
     private IGpuCompiledMxGraph? _compiledGraph;
+    private ushort[]? _cachedEmptyChunkBf16;
     private bool _disposed;
 
     /// <summary>Creates a standalone SD 1.5 CLIP ViT-L/14 text encoder handle.</summary>
@@ -154,9 +155,29 @@ public sealed class Sd15ClipTextEncoderHandle : ITextEncoderHandle, IDisposable
             Array.Copy(chunkHidden, 0, allHidden, c * SeqLen * HiddenDim, SeqLen * HiddenDim);
         }
 
+        // P0-4: cache canonical empty-prompt 77-token chunk so unequal positive/negative prompts can pad with
+        // real CLIP empty-chunk embeddings rather than zero vectors or truncated/corrupted buffers.
+        if (string.IsNullOrEmpty(prompt) && chunks.Count == 1)
+        {
+            _cachedEmptyChunkBf16 ??= (ushort[])allHidden.Clone();
+        }
+        else if (_cachedEmptyChunkBf16 is null)
+        {
+            List<(int[] TokenIds, float[] TokenWeights)> emptyChunks = _tokenizer.EncodeWeightedChunks(string.Empty, SeqLen);
+            _gpu.CopyH2D<int>(dTokenIds, emptyChunks[0].TokenIds);
+            graph.Run();
+            ushort[] emptyBuf = new ushort[SeqLen * HiddenDim];
+            _gpu.CopyD2H<ushort>(emptyBuf, dOut);
+            _cachedEmptyChunkBf16 = emptyBuf;
+        }
+
         byte[] mask = new byte[totalSeq];
         Array.Fill(mask, (byte)1);
-        return new ConditioningPayload(totalSeq, HiddenDim, allHidden, mask);
+        return new ConditioningPayload(totalSeq, HiddenDim, allHidden, mask, new Dictionary<string, object?>(StringComparer.Ordinal)
+        {
+            ["empty_chunk_bf16"] = _cachedEmptyChunkBf16,
+            ["chunk_tokens"] = SeqLen,
+        });
     }
 
     private static void ApplyMeanPreservingWeights(ushort[] hiddenBf16, float[] weights)

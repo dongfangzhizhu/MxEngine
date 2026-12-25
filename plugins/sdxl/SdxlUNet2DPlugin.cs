@@ -112,11 +112,52 @@ public sealed class SdxlUNet2DHandle : ISampleableModelHandle, ILoraCapableModel
                 dims["heads1"] = heads1; dims["heads2"] = heads2;
                 dims["num_groups"] = ng;
                 dims["max_conv_elems"] = Math.Max(Math.Max(c0 * 3 * hw0, (c2 + c1) * hw1), c2 * 2 * hw2);
-                dims["max_attn_elems"] = Math.Max(c1 * hw1, c2 * hw2);
+                dims["max_attn_elems"] = Math.Max(c1 * hw1, c2 * Math.Max(hw2, ctxLen));
                 dims["max_ff_mid"] = Math.Max(4 * c1 * hw1, 4 * c2 * hw2);
                 dims["max_lora_rows"] = Math.Max(Math.Max(hw1, hw2), ctxLen);
             },
-            encryptionKey32: encryptionKey32);
+            encryptionKey32: encryptionKey32,
+            extraTimeEmbContributor: ComputeSdxlAdmAdditiveEmbedding);
+    }
+
+    private static float[] ComputeSdxlAdmAdditiveEmbedding(
+        int timestep, ConditioningPayload? cond, int imgH, int imgW, IReadOnlyDictionary<string, float[]> hostF32)
+    {
+        _ = timestep;
+        const int addDim = 2816, timeDim = 1280;
+        if (!hostF32.TryGetValue("add_embedding.linear_1.weight", out float[]? aw1) ||
+            !hostF32.TryGetValue("add_embedding.linear_1.bias", out float[]? ab1) ||
+            !hostF32.TryGetValue("add_embedding.linear_2.weight", out float[]? aw2) ||
+            !hostF32.TryGetValue("add_embedding.linear_2.bias", out float[]? ab2)) return [];
+        float[] addIn = new float[addDim], ah1 = new float[timeDim], outEmb = new float[timeDim];
+        int pooledLen = (cond?.Metadata is not null && cond.Metadata.TryGetValue("pooled_embeds", out object? peObj) && peObj is float[] pe)
+            ? Math.Min(pe.Length, addDim) : 0;
+        if (pooledLen > 0) Array.Copy((float[])cond!.Metadata!["pooled_embeds"]!, 0, addIn, 0, pooledLen);
+        if (addDim - pooledLen >= 6 * 256)
+        {
+            double logMax = Math.Log(10000.0);
+            ReadOnlySpan<float> timeIds = [imgH, imgW, 0f, 0f, imgH, imgW];
+            for (int ti = 0, off = pooledLen; ti < 6; ti++, off += 256)
+                for (int i = 0; i < 128; i++)
+                {
+                    double ang = timeIds[ti] * Math.Exp(-logMax * i / 128.0);
+                    addIn[off + i] = (float)Math.Cos(ang);
+                    addIn[off + 128 + i] = (float)Math.Sin(ang);
+                }
+        }
+        for (int o = 0; o < timeDim; o++)
+        {
+            float acc = ab1[o]; int row = o * addDim;
+            for (int k = 0; k < addDim; k++) acc += aw1[row + k] * addIn[k];
+            ah1[o] = acc / (1.0f + MathF.Exp(-acc));
+        }
+        for (int o = 0; o < timeDim; o++)
+        {
+            float acc = ab2[o]; int row = o * timeDim;
+            for (int k = 0; k < timeDim; k++) acc += aw2[row + k] * ah1[k];
+            outEmb[o] = acc;
+        }
+        return outEmb;
     }
 
     /// <inheritdoc />

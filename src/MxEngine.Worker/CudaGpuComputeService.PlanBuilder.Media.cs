@@ -539,7 +539,11 @@ public sealed partial class CudaGpuComputeService
             ReadOnlySpan<byte> userData = default,
             int segmentId = 0)
         {
-            if (!_allowNativeOps)
+            ArgumentException.ThrowIfNullOrWhiteSpace(opName);
+            // P2-2 / P3-2: Audited built-in host primitives (`mx.primitive.*`) are safe for all plugins;
+            // third-party native custom ops continue to require explicit `native.ops` permission (Audit E01).
+            bool isBuiltInPrimitive = opName.StartsWith("mx.primitive.", StringComparison.Ordinal);
+            if (!_allowNativeOps && !isBuiltInPrimitive)
             {
                 throw new UnauthorizedAccessException(
                     $"Scope '{_scopeId}' is not permitted to invoke native custom op '{opName}' (requires 'native.ops' permission, Audit E01).");

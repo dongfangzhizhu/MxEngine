@@ -41,7 +41,6 @@ public sealed class MossImageHostServices
     private readonly AceMusicHostService _aceMusic;
     private readonly CudaGpuComputeService _gpuCompute;
     private readonly PluginHost? _pluginHost;
-    private readonly PluginHost? _ownedAutoPluginHost;
     private readonly IGpuComputeService _defaultScopedGpuCompute;
     // Audit P0-05: bounded fingerprint-keyed LRU caches replace the unbounded _ownedResources list
     // so switching checkpoints deterministically evicts & disposes prior VRAM handles before loading new ones.
@@ -122,40 +121,6 @@ public sealed class MossImageHostServices
             _pluginHost.AttachHostGpu(_defaultScopedGpuCompute);
             _registry.RegisterRange(_pluginHost.ModelFamilyProviders);
         }
-        else
-        {
-            // Audit H05 (Single Source of Truth): auto-discover official plugins/ so SSOT plugin families
-            // (Z-Image, Z-Image-Nunchaku, Qwen-Image 2.1 VAE, SD 1.5) work seamlessly without core duplicates!
-            string? officialPluginsDir = TryFindOfficialPluginsDir();
-            if (officialPluginsDir is not null)
-            {
-                try
-                {
-                    _ownedAutoPluginHost = PluginHost.LoadFromDirectories([officialPluginsDir]);
-                    _pluginHost = _ownedAutoPluginHost;
-                    _registry.RegisterRange(_ownedAutoPluginHost.ModelFamilyProviders);
-                }
-                catch
-                {
-                    // Optional auto-discovery must never fail host startup when plugins are not built yet.
-                }
-            }
-        }
-    }
-
-    private static string? TryFindOfficialPluginsDir()
-    {
-        string? cur = AppContext.BaseDirectory;
-        for (int i = 0; i < 8 && !string.IsNullOrEmpty(cur); i++)
-        {
-            string candidate = Path.Combine(cur, "plugins");
-            if (Directory.Exists(candidate) && File.Exists(Path.Combine(cur, "MxEngine.sln")))
-            {
-                return candidate;
-            }
-            cur = Directory.GetParent(cur)?.FullName;
-        }
-        return null;
     }
 
     /// <summary>Gets the model family registry (built-in providers plus any registered plugin providers, E-06).</summary>
@@ -850,24 +815,8 @@ public sealed class MossImageHostServices
         return new LatentPayload(fmt, initialLatent.BatchSize, latH, latW, new float[initialLatent.BatchSize * targetChannels * latH * latW]);
     }
 
-    private static float[] GenerateGaussianNoise(int count, long seed)
-    {
-        var rng = new Random(unchecked((int)(seed ^ (seed >> 32))));
-        float[] result = new float[count];
-        for (int i = 0; i < count; i += 2)
-        {
-            double u1 = Math.Max(1e-12, rng.NextDouble());
-            double u2 = rng.NextDouble();
-            double r = Math.Sqrt(-2.0 * Math.Log(u1));
-            double theta = 2.0 * Math.PI * u2;
-            result[i] = (float)(r * Math.Cos(theta));
-            if (i + 1 < count)
-            {
-                result[i + 1] = (float)(r * Math.Sin(theta));
-            }
-        }
-        return result;
-    }
+    private static float[] GenerateGaussianNoise(int count, long seed, ulong batchIndex = 0) =>
+        PhiloxRng.GenerateGaussianNoise(count, seed, batchIndex);
 
     /// <summary>Parses a comma-separated layer index list (e.g. <c>"20,21,22"</c>) into a set (Audit P1-05).</summary>
     public static HashSet<int>? ParseSkipLayers(string? spec)
@@ -897,7 +846,6 @@ public sealed class MossImageHostServices
         _vaeCache.Dispose();
         _textEncoderCache.Dispose();
         _audioEncoderCache.Dispose();
-        _ownedAutoPluginHost?.Dispose();
     }
 
     private sealed class MossImageDitModelHandle : IModelHandle, IDisposable

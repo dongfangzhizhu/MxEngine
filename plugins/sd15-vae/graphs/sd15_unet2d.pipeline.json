@@ -16,6 +16,8 @@
   "beta_end": 0.012,
   "estimated_vram_mb": 3600,
   "offload_prefixes": ["conv_", "time_embedding.", "down_blocks.", "mid_block.", "up_blocks."],
+  "supported_samplers": ["ddim", "euler"],
+  "supported_schedulers": ["normal", "simple", "ddim_uniform"],
   "supports_batch_gt1": true,
   "buffers": {
     "latent_in": "lat_in",

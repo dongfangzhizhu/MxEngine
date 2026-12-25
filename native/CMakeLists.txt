@@ -31,6 +31,48 @@ endif()
 
 include(FetchContent)
 
+# Audit P1-3 / AGENTS.md C-06: Offline-first dependency resolution.
+# Automatically resolves pre-cached local source directories from MXENGINE_DEPS_CACHE_DIR (CMake var or env)
+# or existing _deps caches before ever touching the network; MX_OFFLINE_BUILD=ON enforces strict zero-network configure.
+option(MX_OFFLINE_BUILD "Disallow network downloads during CMake FetchContent (AGENTS.md C-06)" OFF)
+set(MXENGINE_DEPS_CACHE_DIR "" CACHE PATH "Optional local cache directory containing pre-fetched libsodium/ and cutlass/ source trees")
+if(NOT MXENGINE_DEPS_CACHE_DIR AND DEFINED ENV{MXENGINE_DEPS_CACHE_DIR})
+  set(MXENGINE_DEPS_CACHE_DIR "$ENV{MXENGINE_DEPS_CACHE_DIR}")
+endif()
+if(DEFINED ENV{MXENGINE_OFFLINE} AND "$ENV{MXENGINE_OFFLINE}" STREQUAL "1")
+  set(MX_OFFLINE_BUILD ON)
+endif()
+
+macro(mx_try_resolve_offline_dep DEP_NAME UPPER_NAME)
+  if(NOT FETCHCONTENT_SOURCE_DIR_${UPPER_NAME})
+    foreach(_cand
+      "${MXENGINE_DEPS_CACHE_DIR}/${DEP_NAME}"
+      "${MXENGINE_DEPS_CACHE_DIR}/${DEP_NAME}-src"
+      "${CMAKE_BINARY_DIR}/_deps/${DEP_NAME}-src"
+      "${CMAKE_CURRENT_SOURCE_DIR}/third_party/${DEP_NAME}")
+      if(_cand AND EXISTS "${_cand}")
+        set(FETCHCONTENT_SOURCE_DIR_${UPPER_NAME} "${_cand}" CACHE PATH "Offline source dir for ${DEP_NAME}" FORCE)
+        set(FETCHCONTENT_UPDATES_DISCONNECTED_${UPPER_NAME} ON)
+        message(STATUS "[MxEngine Offline Cache] Using local ${DEP_NAME} at ${_cand}")
+        break()
+      endif()
+    endforeach()
+  endif()
+  if(MX_OFFLINE_BUILD AND NOT FETCHCONTENT_SOURCE_DIR_${UPPER_NAME})
+    message(FATAL_ERROR
+      "MX_OFFLINE_BUILD=ON requires local '${DEP_NAME}' source tree. Set -DMXENGINE_DEPS_CACHE_DIR=<dir> or -DFETCHCONTENT_SOURCE_DIR_${UPPER_NAME}=<dir>.")
+  endif()
+endmacro()
+
+if(MX_OFFLINE_BUILD)
+  set(FETCHCONTENT_FULLY_DISCONNECTED ON CACHE BOOL "" FORCE)
+endif()
+
+mx_try_resolve_offline_dep(libsodium LIBSODIUM)
+if(NOT MX_BUILD_LIBSODIUM_ONLY)
+  mx_try_resolve_offline_dep(cutlass CUTLASS)
+endif()
+
 # Audit P1-1: Fetch third-party dependencies via SHA256-pinned FetchContent (ZERO vendored 605K-line source trees in Git).
 # Offline / CI cache builds may pass -DFETCHCONTENT_SOURCE_DIR_LIBSODIUM=<dir> and -DFETCHCONTENT_SOURCE_DIR_CUTLASS=<dir>.
 set(MX_LIBSODIUM_URL "https://github.com/jedisct1/libsodium/releases/download/1.0.20-RELEASE/libsodium-1.0.20.tar.gz" CACHE STRING "libsodium 1.0.20 source archive URL")
@@ -153,6 +195,7 @@ add_library(mxengine_native SHARED
   src/kernels/norm/rmsnorm.cu
   src/kernels/act/situ.cu
   src/kernels/act/elementwise.cu
+  src/kernels/act/primitive_ops.cu
   src/kernels/rope/rope4d.cu
   src/kernels/attn/sdpa.cu
   src/kernels/quant/convrot_int8.cu

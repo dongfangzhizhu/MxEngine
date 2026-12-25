@@ -13,10 +13,11 @@
   "context_dim": 2048,
   "time_dim": 320,
   "time_emb_dim": 1280,
-  "add_emb_dim": 2816,
   "beta_start": 0.00085,
   "beta_end": 0.012,
   "estimated_vram_mb": 5600,
+  "supported_samplers": ["ddim", "euler"],
+  "supported_schedulers": ["normal", "simple", "ddim_uniform"],
   "supports_batch_gt1": true,
   "buffers": {
     "latent_in": "lat_in",

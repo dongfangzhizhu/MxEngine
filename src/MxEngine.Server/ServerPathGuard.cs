@@ -89,13 +89,14 @@ public static class ServerPathGuard
             return false;
         }
 
-        string rootWithSep = NormalizeRootDirectory(allowedOutputsDir);
+        string rootWithSep = NormalizeRootDirectory(ResolveExistingPathTarget(allowedOutputsDir));
         string candidate;
         try
         {
             candidate = Path.IsPathRooted(requestedPath)
                 ? Path.GetFullPath(requestedPath)
                 : Path.GetFullPath(Path.Combine(rootWithSep, requestedPath));
+            candidate = ResolveExistingPathTarget(candidate);
         }
         catch
         {
@@ -115,6 +116,66 @@ public static class ServerPathGuard
 
         canonicalPath = candidate;
         return true;
+    }
+
+    /// <summary>
+    /// Validates and canonicalizes a requested write output path (e.g. <c>/api/v1/t2i</c> or <c>SaveImage</c>)
+    /// strictly inside <paramref name="allowedOutputsDir"/>, resolving symlinks on existing ancestors (P0-6).
+    /// </summary>
+    public static bool TryResolveAllowedWriteOutputPath(string allowedOutputsDir, string? requestedPath, out string canonicalPath) =>
+        TryResolveAllowedPath(allowedOutputsDir, requestedPath, AllowedMediaExtensions, out canonicalPath);
+
+    private static string ResolveExistingPathTarget(string fullPath)
+    {
+        string normalized = Path.GetFullPath(fullPath);
+        if (File.Exists(normalized))
+        {
+            try
+            {
+                FileSystemInfo? target = File.ResolveLinkTarget(normalized, returnFinalTarget: true);
+                if (target is not null) return Path.GetFullPath(target.FullName);
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+            return normalized;
+        }
+        if (Directory.Exists(normalized))
+        {
+            try
+            {
+                FileSystemInfo? target = Directory.ResolveLinkTarget(normalized, returnFinalTarget: true);
+                if (target is not null) return Path.GetFullPath(target.FullName);
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+            return normalized;
+        }
+
+        var suffix = new Stack<string>();
+        string? cur = normalized;
+        while (!string.IsNullOrEmpty(cur) && !Directory.Exists(cur))
+        {
+            string? parent = Path.GetDirectoryName(cur);
+            if (string.IsNullOrEmpty(parent) || string.Equals(parent, cur, PathComparison)) break;
+            suffix.Push(Path.GetFileName(cur));
+            cur = parent;
+        }
+
+        string baseDir = cur ?? normalized;
+        if (Directory.Exists(baseDir))
+        {
+            try
+            {
+                FileSystemInfo? target = Directory.ResolveLinkTarget(baseDir, returnFinalTarget: true);
+                if (target is not null) baseDir = Path.GetFullPath(target.FullName);
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+
+        string rebuilt = baseDir;
+        while (suffix.Count > 0) rebuilt = Path.Combine(rebuilt, suffix.Pop());
+        return Path.GetFullPath(rebuilt);
     }
 
     /// <summary>Maps a media file extension to its HTTP content type.</summary>

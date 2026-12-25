@@ -3,10 +3,16 @@
 namespace mx::plan {
 
 mx_status execute_ops_eager(mx_plan_t* plan) noexcept {
-    nvtxRangePushA("plan.execute_eager");
-    cudaStream_t stream = plan->ctx->compute_stream;
+    return execute_ops_range(plan, 0, plan ? plan->ops.size() : 0);
+}
 
-    for (const auto& op : plan->ops) {
+mx_status execute_ops_range(mx_plan_t* plan, size_t op_begin, size_t op_end) noexcept {
+    nvtxRangePushA("plan.execute_range");
+    cudaStream_t stream = plan->ctx->compute_stream;
+    const size_t limit = op_end < plan->ops.size() ? op_end : plan->ops.size();
+
+    for (size_t op_idx = op_begin; op_idx < limit; ++op_idx) {
+        const auto& op = plan->ops[op_idx];
         mx_status st = MX_STATUS_OK;
         switch (op.kind) {
             case PlanOpKind::Gemm: {

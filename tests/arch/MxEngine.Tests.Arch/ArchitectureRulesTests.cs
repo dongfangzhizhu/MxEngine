@@ -1,3 +1,5 @@
+using System.Reflection.Metadata;
+using System.Reflection.PortableExecutable;
 using System.Xml.Linq;
 using Xunit;
 
@@ -551,6 +553,53 @@ public sealed class ArchitectureRulesTests
                     {
                         Assert.DoesNotContain(token, trimmed, StringComparison.OrdinalIgnoreCase);
                     }
+                }
+            }
+        }
+    }
+
+    [Fact]
+    public void Rule_A05_CompiledAssemblyMetadata_EnforcesDownwardReferencesAndNoSdkModelLeaks()
+    {
+        // Audit P2-1: Inspect actual compiled IL PE/MetadataReader tables (not fragile string contains!)
+        string repoRoot = FindRepoRoot();
+        string config = AppContext.BaseDirectory.Contains("Release", StringComparison.OrdinalIgnoreCase) ? "Release" : "Debug";
+        string sdkDll = Path.Combine(repoRoot, "src", "MxEngine.Nodes.Sdk", "bin", config, "net8.0", "MxEngine.Nodes.Sdk.dll");
+        if (!File.Exists(sdkDll))
+        {
+            sdkDll = Path.Combine(repoRoot, "src", "MxEngine.Nodes.Sdk", "bin", "Release", "net8.0", "MxEngine.Nodes.Sdk.dll");
+        }
+        Assert.True(File.Exists(sdkDll), $"Expected compiled SDK assembly at '{sdkDll}'.");
+
+        using FileStream fs = File.OpenRead(sdkDll);
+        using var pe = new PEReader(fs);
+        MetadataReader mr = pe.GetMetadataReader();
+
+        // 1. AssemblyRef table: MxEngine.Nodes.Sdk MUST NOT reference Interop, Runtime, Engine, Worker, Server, or Models.*
+        foreach (AssemblyReferenceHandle handle in mr.AssemblyReferences)
+        {
+            string refName = mr.GetString(mr.GetAssemblyReference(handle).Name);
+            Assert.False(refName.StartsWith("MxEngine.Models.", StringComparison.Ordinal),
+                $"IL metadata violation: MxEngine.Nodes.Sdk references '{refName}'.");
+            Assert.NotEqual("MxEngine.Interop", refName);
+            Assert.NotEqual("MxEngine.Runtime", refName);
+            Assert.NotEqual("MxEngine.Engine", refName);
+            Assert.NotEqual("MxEngine.Worker", refName);
+            Assert.NotEqual("MxEngine.Server", refName);
+        }
+
+        // 2. TypeDef + Property/Field check: MxPipelineSpec MUST NOT contain hardcoded SDXL ADM fields (Audit P0-1)
+        foreach (TypeDefinitionHandle tHandle in mr.TypeDefinitions)
+        {
+            TypeDefinition td = mr.GetTypeDefinition(tHandle);
+            string typeName = mr.GetString(td.Name);
+            Assert.DoesNotContain("Sdxl", typeName, StringComparison.OrdinalIgnoreCase);
+            if (typeName == "MxPipelineSpec")
+            {
+                foreach (PropertyDefinitionHandle pHandle in td.GetProperties())
+                {
+                    string propName = mr.GetString(mr.GetPropertyDefinition(pHandle).Name);
+                    Assert.NotEqual("AddEmbDim", propName);
                 }
             }
         }

@@ -113,9 +113,16 @@ public sealed class WorkflowVerificationRegressionTests
             Assert.Throws<InvalidDataException>(() => host.LoadDiffusionModel(miniMaxPath));
             Assert.Throws<InvalidDataException>(() => host.LoadDiffusionModel(unknownPath));
 
-            // Audit C-1 & H05: Z-Image & Qwen-Image 2.1 DiTs are owned 100% by official plugins (auto-discovered by host)
-            // while built-in registry without plugins refuses core fallback.
-            IModelHandle qHandle = host.LoadDiffusionModel(qwenDitPath);
+            // Audit C-1, H05, & P0-6: Without explicitly loaded plugins, host MUST NOT silently auto-discover plugins from disk
+            // and MUST reject plugin-owned checkpoints cleanly.
+            var qNoPluginEx = Assert.Throws<InvalidOperationException>(() => host.LoadDiffusionModel(qwenDitPath));
+            Assert.Contains("plugins/qwen-image", qNoPluginEx.Message, StringComparison.Ordinal);
+
+            // When official plugins ARE explicitly loaded via PluginHost, Qwen-Image 2.1 resolves via its plugin provider.
+            string repoRoot = GpuTestSupport.FindRepoRoot()!;
+            using var qwenPlugins = MxEngine.Plugins.PluginHost.LoadFromDirectories([Path.Combine(repoRoot, "plugins", "qwen-image")]);
+            using var hostWithPlugins = new MossImageHostServices(new MxContextHandle(), pluginHost: qwenPlugins);
+            IModelHandle qHandle = hostWithPlugins.LoadDiffusionModel(qwenDitPath);
             Assert.Equal("qwen_image_2_1", qHandle.ArchitectureId);
             Assert.IsAssignableFrom<ISampleableModelHandle>(qHandle);
             Assert.IsAssignableFrom<ILoraCapableModelHandle>(qHandle);

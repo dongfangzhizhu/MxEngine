@@ -4,7 +4,7 @@
 
 一个**完全零 Python**、基于 **.NET 8 LTS + 自研 C++/CUDA 原生运行时**的高性能多模态推理引擎与类 ComfyUI 可视化节点工作流工作室。
 
-- **5 个生产级端到端模型家族**：**MOSS-Image (V3)**、**ACE-Music-V1-Flash**、**Z-Image（V6 / ControlNet / Nunchaku）**、**Qwen-Image 2.1** 与 **Stable Diffusion 1.5 *（零核心代码纯插件）*** — 完整文本/音频条件编码、扩散采样与 VAE 解码均已在真实权重上端到端验证通过（其中 **Z-Image**、**Qwen-Image 2.1** 与 **SD 1.5** 100% 归属 `plugins/` 插件）。
+- **5 个生产级真实权重端到端模型家族**：**MOSS-Image (V3)**、**ACE-Music-V1-Flash**、**Z-Image（V6 / ControlNet / Nunchaku）**、**Qwen-Image 2.1** 与 **Stable Diffusion 1.5 *（零核心代码纯插件）*** — 完整文本/音频条件编码、扩散采样与 VAE 解码均已在真实权重上端到端验证通过（其中 **Z-Image**、**Qwen-Image 2.1** 与 **SD 1.5** 100% 归属 `plugins/` 插件）。另附 **SDXL 外部插件预览（`plugins/sdxl/`，合成权重验证，待真实权重 Dual-CLIP + 完整 AutoencoderKL Golden 对齐）**。
 - **实验性原型已与生产主线隔离**：未完工的 `KernelVerifiedOnly` 早期原型（**LongCat-Video-Avatar**、**MiniMax-H3-V8**、**YuE2**）已全部移出 `src/` 隔离至 `experimental/` 与 `plugins-experimental/`，不参与默认 CLI 与 WebUI 生产列表。
 - **跨平台离线部署**：完整支持 **Windows 与 Linux**（CMake 原生编译验证多架构 `sm_80;86;89;90`，在 **NVIDIA RTX 4090 / `sm_89`** 上深度调优并完成双系统实测）。
 
@@ -21,7 +21,7 @@
     - **单一真值源（`H05` CI 门禁守护）**：官方插件（含声明式 `z_image_dit_block.mxgraph.json` 的 `plugins/z-image`、`plugins/z-image-controlnet`、`plugins/z-image-nunchaku`、`plugins/qwen-image`、`plugins/sd15-vae`）为唯一生产实现，已彻底删除核心仓 6 个冗余 Plan 副本（`QwenImage21PluginVaeHandle` 实测 `49.14 dB` PSNR）；未完工的实验插件 `yue2` 已隔离至 `plugins-experimental/yue2/`。
 - **双层零信任单 CUDA Context 插件安全沙箱、静态链接 `libsodium` 与商业 `.mxenc` 加密权重**
   - **Tier A（进程内 `AssemblyLoadContext`）**：按插件权限隔离的 `IGpuComputeService` 代理、仅宿主可见的 `IHostNativeExtensionLoader`、整目录递归 SHA-256（`fileHashes`）、**100% 静态链接审计级 `libsodium 1.0.20` RFC-8032 Ed25519 + .NET BCL OS-backed ECDSA P-256/P-384 & RSA-PSS（零手写加密、零外部 OpenSSL DLL 依赖）**、`PluginLoadOptions.DefaultProduction(...)` 商业生产默认安全预设、离线商业许可令牌（`license.json`）、生产级 `.mxenc` 加密权重直入显存（`LoadSafeTensors` / `LoadEncryptedSafeTensors`）及离线 CRL 吊销。
-  - **Tier B（零信任控制面/数据面分离跨进程 OS 沙箱，Audit `I04` & `J02`）**：`IsolatedPluginProcess` 在独立子进程 PID 中运行插件并剥离敏感环境变量，**子进程零本地 CUDA Context（`has_local_cuda_context = false`）** —— 所有显存分配、完整 LoRA 层表同步（`ILoraCapableModelHandle`）、权重加载与批量 `IGpuPlanBuilder` 编译均通过 stdio 反向 RPC + **纯内存共享内存 IPC**（Windows 命名内核区段 / Linux POSIX `/dev/shm` tmpfs）转发至宿主**唯一 CUDA Context 与全局显存仲裁器**执行，并受 **`SandboxResourceQuota`** 强制约束（规范路径 + 符号链接解析 `AllowedAssetRoots` 防路径穿越、每插件显存字节上限、缓冲/Plan/权重池句柄数量上限防 DoS），子进程销毁或崩溃时 100% 自动回收显存（跨进程实测 SD 1.5 VAE 往返 `PSNR = 36.97 dB`，零泄漏）。
+  - **Tier B（控制面/数据面分离跨进程子进程隔离，Audit `I04` & `J02`）**：`IsolatedPluginProcess` 在独立子进程 PID 中运行插件以实现崩溃隔离并剥离敏感环境变量（注：不宣称具备操作系统内核级 MAC / AppContainer / seccomp 沙箱边界，仅提供进程与资源配额隔离），**子进程零本地 CUDA Context（`has_local_cuda_context = false`）** —— 所有显存分配、完整 LoRA 层表同步（`ILoraCapableModelHandle`）、权重加载与批量 `IGpuPlanBuilder` 编译均通过 stdio 反向 RPC + **纯内存共享内存 IPC**（Windows 命名内核区段 / Linux POSIX `/dev/shm` tmpfs）转发至宿主**唯一 CUDA Context 与全局显存仲裁器**执行，并受 **`SandboxResourceQuota`** 强制约束（规范路径 + 符号链接解析 `AllowedAssetRoots` 防路径穿越、每插件显存字节上限、缓冲/Plan/权重池句柄数量上限防 DoS），子进程销毁或崩溃时 100% 自动回收显存（跨进程实测 SD 1.5 VAE 往返 `PSNR = 36.97 dB`，零泄漏）。
 - **生产级 HTTP 服务、抗爆破无状态 `HttpOnly` Cookie 鉴权与 ComfyUI 兼容 API**
   - 独立 `MxEngine.Worker` 通过**全双工多路复用 NDJSON IPC** 通信，支持**协作式任务取消**。
   - 多任务 FIFO 队列、实时 **SSE（`GET /api/v1/events`）+ 标准 ComfyUI WebSocket（`GET /ws`）**、真实 **ComfyUI HTTP API**、仅请求头 `--api-key` 鉴权（`401`）配合 **服务重启不掉线的无状态 HMAC-SHA256 `HttpOnly; SameSite=Strict` 会话 Cookie**、**可信反代 `X-Forwarded-Proto: https` 与 `--cookie-secure=auto|always|never`（`--trusted-proxies`）**、**`POST /api/v1/auth/session` 独立防爆破按 IP 滑动窗口限流与指数退避（`429 Retry-After`）**、**30 秒单次有效 CSPRNG 流票据**、WebUI 内置鉴权弹窗、有界防泄漏按 IP 限流、4 MiB 请求体上限及 HTTP `Range`（`206`）流式媒体传输。
@@ -52,9 +52,9 @@
 
 ## 模型成熟度矩阵
 
-> MxEngine 严格执行诚实成熟度规范（详见 [`docs/audit/golden-acceptance-criteria.md`](docs/audit/golden-acceptance-criteria.md)）。生产构建与默认 WebUI 中列出的全部 **5 个生产级家族**均具备完整端到端可执行能力（`src/` 内零 `KernelVerifiedOnly` 占位）。未完工的实验性原型（**LongCat-Video-Avatar**、**MiniMax-H3-V8**、**YuE2**）已隔离至 `experimental/` 与 `plugins-experimental/` 目录，脱离默认构建与 CLI。
+> MxEngine 严格执行诚实成熟度规范（详见 [`docs/audit/golden-acceptance-criteria.md`](docs/audit/golden-acceptance-criteria.md)）。生产构建与默认 WebUI 中列出的全部 **5 个生产级真实权重家族**均具备完整端到端可执行能力（`src/` 内零 `KernelVerifiedOnly` 占位）。未完工的实验性原型（**LongCat-Video-Avatar**、**MiniMax-H3-V8**、**YuE2**）已隔离至 `experimental/` 与 `plugins-experimental/` 目录，脱离默认构建与 CLI。
 
-### 生产级端到端模型家族（5 个）
+### 生产级真实权重端到端模型家族（5 个）
 
 | 模型家族 | 成熟度等级（`ModelMaturityLevel`） | 端到端可执行 | 宿主与插件形态 | 数值与功能验证范围 |
 |---|---|---|---|---|
@@ -62,7 +62,9 @@
 | **ACE-Music-V1-Flash** | **Tier 1：`ProductionGoldenAligned`** | **是** — 检查点 → FlashLM → 条件编码 → `ab3`/`euler`/`heun`/`dpmpp_2m`（`simple`/`normal`/`sgm_uniform`/`beta`、`denoise`、`batch_size >= 1`）→ 48 kHz 音频 VAE | 独立 `AceMusicHostService` + `plugins/ace-music/`（11 节点，GPU SDK 音频 VAE） | 分层 PyTorch Golden 对齐（分词器、贪心 LM logits、条件编码、24L DiT、`ab3` 轨迹、Worker IPC 产出 48 kHz 立体声 WAV/mp3） |
 | **Z-Image（V6 / ControlNet / Nunchaku）** | **Tier 1：`ProductionGoldenAligned`** | **是** — Qwen3-4B → 34L 声明式 `MxGraph` DiT（Int8-ConvRot / SVDQ INT4，含 `denoise` 与进度）+ 零拷贝 ControlNet Union → FLUX.1 AE | **100% 插件承载（已删除 `src/MxEngine.Models.ZImage`）**：`plugins/z-image`（`<= 200 LOC` C# + `z_image_dit.mxgraph.json`）、`plugins/z-image-controlnet`、`plugins/z-image-nunchaku` | Qwen3-4B（`cos > 0.999`）与 FLUX.1 AE（`cos=0.999805, PSNR=39.37 dB`）Golden 对齐；10B+ 多组件纯 SDK 端到端流水线已在 RTX 4090 验证通过（ControlNet 残差注入 `RMSE=0.54439`） |
 | **Qwen-Image 2.1** | **Tier 2：`RealWeightEndToEnd`** | **是** — Qwen3-VL-8B → 32L 声明式 `MxGraph` DiT（3D mRoPE、Masked FA2、纯 GPU Euler）→ 64ch 16× TF32 VAE（**编码 + 解码**） | **100% 插件承载（已删除 `src/MxEngine.Models.QwenImage`）**：`plugins/qwen-image/`（`<= 200 LOC` C# + `qwen_image_21_dit.mxgraph.json` + GPU SDK VAE） | 真实权重 `256×256` 完整端到端通过（冷态 `19.11 s`，DiT `8.04 s`，VAE `1.46 s`），位精确 Masked FA2（`cos=1.00000000, maxAbsDiff=0.000`），实测 `128×128 → [64, 8, 8] → 128×128` VAE 编码+解码通过 |
-| **Stable Diffusion 1.5 *（零核心代码纯插件）*** | **Tier 2：`RealWeightEndToEnd`** | **是** — 完整文本→CLIP→声明式 `MxGraph` UNet2D CFG→AutoencoderKL 出图（`src/MxEngine.Models.*` 零代码） | **纯外部插件**：`plugins/sd15-vae/`（`<= 200 LOC` UNet C# + `sd15_unet2d.mxgraph.json`、`sd15_clip_vit_l14.mxgraph.json`、`AutoencoderKL`、`.mxenc` 加密权重） | RTX 4090 真实权重 `512×512` 12 步 CFG=7.5 端到端出图通过（冷态 `7.91 s`，`735 KB` PNG；VAE `PSNR = 36.49 dB, cos = 0.999619`） |
+| **Stable Diffusion 1.5 *（零核心代码纯插件）*** | **Tier 2：`RealWeightEndToEnd`** | **是** — 完整文本→CLIP→声明式 `MxGraph` UNet2D CFG→AutoencoderKL 出图（`src/MxEngine.Models.*` 零代码） | **纯外部插件**：`plugins/sd15-vae/`（`<= 200 LOC` UNet C# + `sd15_unet2d.mxgraph.json`、`sd15_clip_vit_l14.mxgraph.json`、`AutoencoderKL`、`.mxenc` 加密权重） | RTX 4090 真实权重 `512×512` 12 步 CFG=7.5 端到端出图通过（冷态 `7.11 s`；VAE `PSNR = 36.49 dB, cos = 0.999619`） |
+
+> **外部插件预览（`plugins/sdxl/`）**：声明式 SDXL UNet2D + LoRA + 插件内隔离 ADM 注入已在合成 GPU 权重上跑通；完整真实权重 Dual-CLIP（12L CLIP-L + 32L OpenCLIP-bigG BPE）与 14-ResBlock AutoencoderKL 的 PyTorch Golden 数值对齐待接入真实 SDXL 权重验证，故不计入上述 5 个生产级真实权重模型家族。
 
 > **隔离实验性原型（`experimental/` 与 `plugins-experimental/`）**：LongCat-Video-Avatar、MiniMax-H3-V8 与 YuE2 的早期核函数验证代码已归档至生产主线之外，不纳入默认解决方案与 CLI，待补齐完整端到端采样后再独立以插件形态发布。
 

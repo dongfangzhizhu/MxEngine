@@ -128,7 +128,18 @@ jobs:
             compute-sanitizer --tool racecheck --error-exitcode 1 ./build/linux-release-multiarch/mxengine_native_smoke
           fi
 
-      - name: Build & Run Physical GPU Regression Suite (Golden Parity, Multi-GPU CFG, VRAM Eviction, Sandbox Crash Zero-Leak; Audit C-6)
+      - name: Build & Run Physical GPU Regression Suite (All Category=Gpu tests with MXENGINE_REQUIRE_GPU_WEIGHTS=1; Guide P1-1)
+        env:
+          MXENGINE_REQUIRE_GPU_WEIGHTS: "1"
         run: |
           dotnet build MxEngine.sln -c Release
-          dotnet test tests/unit/MxEngine.Tests.Unit/MxEngine.Tests.Unit.csproj -c Release --no-build -v normal --filter "Category=Gpu&(FullyQualifiedName~AuditH01ToH08VerificationTests|FullyQualifiedName~AuditI01ToI06GatesTests|FullyQualifiedName~AuditJ01ToJ05VerificationTests|FullyQualifiedName~AuditF6f11c9GatesTests|FullyQualifiedName~ThirdPartyGpuPluginTests|FullyQualifiedName~StrictPerformanceFunctionalityPluginTests)"
+          dotnet test tests/unit/MxEngine.Tests.Unit/MxEngine.Tests.Unit.csproj -c Release --no-build -v normal --filter "Category=Gpu" --logger "trx;LogFileName=gpu-regression.trx"
+          python3 -c "
+          import xml.etree.ElementTree as ET, sys
+          tree = ET.parse('tests/unit/MxEngine.Tests.Unit/TestResults/gpu-regression.trx')
+          ns = {'t': 'http://microsoft.com/schemas/VisualStudio/TeamTest/2010'}
+          c = tree.find('.//t:Counters', ns)
+          executed, passed, failed, skipped = int(c.attrib['executed']), int(c.attrib['passed']), int(c.attrib['failed']), int(c.attrib['total']) - int(c.attrib['executed'])
+          print(f'GPU Regression Summary: executed={executed}, passed={passed}, failed={failed}, skipped={skipped}')
+          if executed == 0 or failed > 0: sys.exit(1)
+          "

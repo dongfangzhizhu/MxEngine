@@ -15,56 +15,36 @@ MX_API mx_status mx_buf_alloc(mx_ctx ctx, int32_t pool, uint64_t bytes, mx_buf* 
         mx::detail::set_last_error("unknown mx_mem_pool");
         return MX_ERR_INVALID_ARGUMENT;
     }
+    if (bytes > UINT64_MAX - 255ULL) {
+        mx::detail::set_last_error("allocation size overflow");
+        return MX_ERR_INVALID_ARGUMENT;
+    }
 
     // Align up to 256 bytes for Tensor Core / cuBLASLt alignment (K-14)
     const uint64_t aligned_bytes = (bytes + 255ULL) & ~255ULL;
+
+    // P0-3: Reservation-First Accounting under alloc_mutex eliminates TOCTOU VRAM budget races completely!
+    auto rollback_reservation = [&]() noexcept {
+        std::lock_guard<std::mutex> lock(ctx->alloc_mutex);
+        if (pool == MX_POOL_WEIGHT) {
+            ctx->weight_current_bytes -= aligned_bytes;
+        } else if (pool == MX_POOL_ACTIVATION) {
+            ctx->activation_current_bytes -= aligned_bytes;
+        } else {
+            ctx->pinned_current_bytes -= aligned_bytes;
+        }
+    };
 
     {
         std::lock_guard<std::mutex> lock(ctx->alloc_mutex);
         if (pool == MX_POOL_WEIGHT || pool == MX_POOL_ACTIVATION) {
             const uint64_t current_vram = ctx->weight_current_bytes + ctx->activation_current_bytes;
-            // Enforce self-managed VRAM budget before cudaMalloc (AGENTS.md A-21, A-23 WDDM guard)
-            if (current_vram + aligned_bytes > ctx->vram_budget_bytes) {
-                mx::detail::set_last_error("VRAM budget exceeded (WDDM-safe pre-check)");
+            // Overflow-safe WDDM budget check BEFORE reserving (AGENTS.md A-21, A-23)
+            if (aligned_bytes > ctx->vram_budget_bytes || current_vram > ctx->vram_budget_bytes - aligned_bytes) {
+                mx::detail::set_last_error("VRAM budget exceeded (WDDM-safe atomic pre-reservation)");
                 return MX_ERR_RESOURCE_EXHAUSTED;
             }
         }
-    }
-
-    mx_status st = mx::detail::map_cuda_error(cudaSetDevice(ctx->device_index), "cudaSetDevice");
-    if (st != MX_STATUS_OK) {
-        return st;
-    }
-
-    void* ptr = nullptr;
-    if (pool == MX_POOL_PINNED_STAGING) {
-        st = mx::detail::map_cuda_error(cudaMallocHost(&ptr, static_cast<size_t>(aligned_bytes)), "cudaMallocHost");
-    } else {
-        st = mx::detail::map_cuda_error(cudaMalloc(&ptr, static_cast<size_t>(aligned_bytes)), "cudaMalloc");
-    }
-    if (st != MX_STATUS_OK) {
-        return st;
-    }
-
-    mx_buf_t* buf = new (std::nothrow) mx_buf_t();
-    if (buf == nullptr) {
-        if (pool == MX_POOL_PINNED_STAGING) {
-            cudaFreeHost(ptr);
-        } else {
-            cudaFree(ptr);
-        }
-        mx::detail::set_last_error("host allocation failed for mx_buf_t");
-        return MX_ERR_RESOURCE_EXHAUSTED;
-    }
-
-    buf->owner = ctx;
-    buf->pool = pool;
-    buf->size_bytes = aligned_bytes;
-    buf->ptr = ptr;
-
-    {
-        std::lock_guard<std::mutex> lock(ctx->alloc_mutex);
-        ctx->total_alloc_calls++;
         if (pool == MX_POOL_WEIGHT) {
             ctx->weight_current_bytes += aligned_bytes;
             if (ctx->weight_current_bytes > ctx->weight_peak_bytes) {
@@ -83,6 +63,85 @@ MX_API mx_status mx_buf_alloc(mx_ctx ctx, int32_t pool, uint64_t bytes, mx_buf* 
         }
     }
 
+    mx_status st = mx::detail::map_cuda_error(cudaSetDevice(ctx->device_index), "cudaSetDevice");
+    if (st != MX_STATUS_OK) {
+        rollback_reservation();
+        return st;
+    }
+
+    void* ptr = nullptr;
+    bool used_mempool = false;
+    if (pool == MX_POOL_PINNED_STAGING) {
+        st = mx::detail::map_cuda_error(cudaMallocHost(&ptr, static_cast<size_t>(aligned_bytes)), "cudaMallocHost");
+    } else if (pool == MX_POOL_ACTIVATION && ctx->has_mempool && ctx->activation_mempool != nullptr) {
+        // P0-3: Stream-ordered async pooled allocation (zero implicit device sync on reuse!)
+        cudaError_t perr = cudaMallocFromPoolAsync(&ptr, static_cast<size_t>(aligned_bytes), ctx->activation_mempool, ctx->compute_stream);
+        if (perr == cudaSuccess) {
+            used_mempool = true;
+            st = MX_STATUS_OK;
+        } else {
+            // Trim idle cached pages and retry once before failing
+            (void)cudaMemPoolTrimTo(ctx->activation_mempool, 0);
+            perr = cudaMallocFromPoolAsync(&ptr, static_cast<size_t>(aligned_bytes), ctx->activation_mempool, ctx->compute_stream);
+            if (perr == cudaSuccess) {
+                used_mempool = true;
+                st = MX_STATUS_OK;
+            } else {
+                st = mx::detail::map_cuda_error(perr, "cudaMallocFromPoolAsync");
+            }
+        }
+    } else {
+        cudaError_t cerr = cudaMalloc(&ptr, static_cast<size_t>(aligned_bytes));
+        if (cerr == cudaErrorMemoryAllocation && ctx->has_mempool && ctx->activation_mempool != nullptr) {
+            // Reclaim idle cached activation pool pages so large Weight arenas succeed without spurious OOM
+            (void)cudaStreamSynchronize(ctx->compute_stream);
+            (void)cudaMemPoolTrimTo(ctx->activation_mempool, 0);
+            cerr = cudaMalloc(&ptr, static_cast<size_t>(aligned_bytes));
+        }
+        st = mx::detail::map_cuda_error(cerr, "cudaMalloc");
+    }
+    if (st != MX_STATUS_OK) {
+        rollback_reservation();
+        return st;
+    }
+
+    mx_storage_t* storage = new (std::nothrow) mx_storage_t();
+    mx_buf_t* buf = new (std::nothrow) mx_buf_t();
+    if (storage == nullptr || buf == nullptr) {
+        delete storage;
+        delete buf;
+        if (pool == MX_POOL_PINNED_STAGING) {
+            cudaFreeHost(ptr);
+        } else if (used_mempool) {
+            cudaFreeAsync(ptr, ctx->compute_stream);
+        } else {
+            cudaFree(ptr);
+        }
+        rollback_reservation();
+        mx::detail::set_last_error("host allocation failed for mx_buf_t / mx_storage_t");
+        return MX_ERR_RESOURCE_EXHAUSTED;
+    }
+
+    storage->owner = ctx;
+    storage->pool = pool;
+    storage->aligned_bytes = aligned_bytes;
+    storage->base_ptr = ptr;
+    storage->from_mempool = used_mempool;
+    storage->is_ipc_import = false;
+    storage->refcount.store(1u, std::memory_order_relaxed);
+
+    buf->owner = ctx;
+    buf->storage = storage;
+    buf->pool = pool;
+    buf->size_bytes = aligned_bytes;
+    buf->requested_bytes = bytes;
+    buf->ptr = ptr;
+
+    {
+        std::lock_guard<std::mutex> lock(ctx->alloc_mutex);
+        ctx->total_alloc_calls++;
+    }
+
     *out_buf = buf;
     return MX_STATUS_OK;
 }
@@ -97,46 +156,54 @@ MX_API mx_status mx_buf_free(mx_ctx ctx, mx_buf buf) {
         return MX_ERR_INVALID_ARGUMENT;
     }
 
-    if (buf->is_ipc_import) {
-        mx_status st = mx::detail::map_cuda_error(cudaSetDevice(ctx->device_index), "cudaSetDevice(ipc_close)");
-        if (st == MX_STATUS_OK && buf->ptr != nullptr) {
-            st = mx::detail::map_cuda_error(cudaIpcCloseMemHandle(buf->ptr), "cudaIpcCloseMemHandle");
+    mx_storage_t* storage = buf->storage;
+    const bool is_ipc = buf->is_ipc_import;
+    void* raw_ptr = buf->ptr;
+    delete buf;
+
+    if (storage == nullptr) {
+        if (is_ipc) {
+            mx_status st = mx::detail::map_cuda_error(cudaSetDevice(ctx->device_index), "cudaSetDevice(ipc_close)");
+            if (st == MX_STATUS_OK && raw_ptr != nullptr) {
+                st = mx::detail::map_cuda_error(cudaIpcCloseMemHandle(raw_ptr), "cudaIpcCloseMemHandle");
+            }
+            return st;
         }
-        delete buf;
-        return st;
+        return MX_STATUS_OK;
     }
 
-    if (buf->is_view) {
-        delete buf;
+    // P0-3: Only free underlying GPU storage when the LAST reference (parent + all slices) is released!
+    const uint32_t prev = storage->refcount.fetch_sub(1u, std::memory_order_acq_rel);
+    if (prev > 1u) {
         return MX_STATUS_OK;
     }
 
     mx_status st = mx::detail::map_cuda_error(cudaSetDevice(ctx->device_index), "cudaSetDevice");
-    if (st != MX_STATUS_OK) {
-        return st;
-    }
-
-    if (buf->ptr != nullptr) {
-        if (buf->pool == MX_POOL_PINNED_STAGING) {
-            st = mx::detail::map_cuda_error(cudaFreeHost(buf->ptr), "cudaFreeHost");
+    if (st == MX_STATUS_OK && storage->base_ptr != nullptr) {
+        if (storage->is_ipc_import) {
+            st = mx::detail::map_cuda_error(cudaIpcCloseMemHandle(storage->base_ptr), "cudaIpcCloseMemHandle");
+        } else if (storage->pool == MX_POOL_PINNED_STAGING) {
+            st = mx::detail::map_cuda_error(cudaFreeHost(storage->base_ptr), "cudaFreeHost");
+        } else if (storage->from_mempool) {
+            st = mx::detail::map_cuda_error(cudaFreeAsync(storage->base_ptr, ctx->compute_stream), "cudaFreeAsync");
         } else {
-            st = mx::detail::map_cuda_error(cudaFree(buf->ptr), "cudaFree");
+            st = mx::detail::map_cuda_error(cudaFree(storage->base_ptr), "cudaFree");
         }
     }
 
-    {
+    if (!storage->is_ipc_import) {
         std::lock_guard<std::mutex> lock(ctx->alloc_mutex);
         ctx->total_free_calls++;
-        if (buf->pool == MX_POOL_WEIGHT) {
-            ctx->weight_current_bytes -= buf->size_bytes;
-        } else if (buf->pool == MX_POOL_ACTIVATION) {
-            ctx->activation_current_bytes -= buf->size_bytes;
+        if (storage->pool == MX_POOL_WEIGHT) {
+            ctx->weight_current_bytes -= storage->aligned_bytes;
+        } else if (storage->pool == MX_POOL_ACTIVATION) {
+            ctx->activation_current_bytes -= storage->aligned_bytes;
         } else {
-            ctx->pinned_current_bytes -= buf->size_bytes;
+            ctx->pinned_current_bytes -= storage->aligned_bytes;
         }
     }
 
-    delete buf;
+    delete storage;
     return st;
 }
 
@@ -165,7 +232,8 @@ MX_API mx_status mx_buf_slice(mx_ctx ctx, mx_buf parent, uint64_t offset_bytes, 
         mx::detail::set_last_error("parent buffer does not belong to context");
         return MX_ERR_INVALID_ARGUMENT;
     }
-    if (offset_bytes + size_bytes > parent->size_bytes) {
+    const uint64_t parent_limit = parent->requested_bytes > 0 ? parent->requested_bytes : parent->size_bytes;
+    if (offset_bytes > parent_limit || size_bytes > parent_limit - offset_bytes) {
         mx::detail::set_last_error("slice exceeds parent buffer bounds");
         return MX_ERR_INVALID_ARGUMENT;
     }
@@ -175,11 +243,18 @@ MX_API mx_status mx_buf_slice(mx_ctx ctx, mx_buf parent, uint64_t offset_bytes, 
         mx::detail::set_last_error("host allocation failed for mx_buf_t view");
         return MX_ERR_RESOURCE_EXHAUSTED;
     }
+    // P0-3: Retain refcount on shared mx_storage_t so freeing parent before child slice NEVER causes GPU UAF!
+    if (parent->storage != nullptr) {
+        parent->storage->refcount.fetch_add(1u, std::memory_order_relaxed);
+    }
     view->owner = ctx;
+    view->storage = parent->storage;
     view->pool = parent->pool;
     view->size_bytes = size_bytes;
+    view->requested_bytes = size_bytes;
     view->ptr = static_cast<uint8_t*>(parent->ptr) + offset_bytes;
     view->is_view = true;
+    view->is_ipc_import = parent->is_ipc_import;
     *out_view = view;
     return MX_STATUS_OK;
 }
@@ -188,8 +263,9 @@ MX_API mx_status mx_buf_slice(mx_ctx ctx, mx_buf parent, uint64_t offset_bytes, 
 MX_API mx_status mx_buf_export_ipc_handle(mx_ctx ctx, mx_buf buf, mx_ipc_mem_handle* out_handle) {
     mx::detail::set_last_error("");
     if (!ctx || !buf || !out_handle) return MX_ERR_INVALID_ARGUMENT;
-    if (buf->owner != ctx || buf->pool == MX_POOL_PINNED_STAGING || buf->is_view || !buf->ptr) {
-        mx::detail::set_last_error("mx_buf_export_ipc_handle requires a base device buffer belonging to ctx");
+    if (buf->owner != ctx || buf->pool == MX_POOL_PINNED_STAGING || buf->is_view || !buf->ptr ||
+        (buf->storage != nullptr && buf->storage->from_mempool)) {
+        mx::detail::set_last_error("mx_buf_export_ipc_handle requires a non-mempool base device buffer belonging to ctx");
         return MX_ERR_INVALID_ARGUMENT;
     }
     mx_status st = mx::detail::map_cuda_error(cudaSetDevice(ctx->device_index), "cudaSetDevice(ipc_export)");
@@ -215,14 +291,25 @@ MX_API mx_status mx_buf_import_ipc_handle(mx_ctx ctx, const mx_ipc_mem_handle* h
         cudaIpcOpenMemHandle(&dev_ptr, raw, cudaIpcMemLazyEnablePeerAccess),
         "cudaIpcOpenMemHandle");
     if (st != MX_STATUS_OK) return st;
+    mx_storage_t* storage = new (std::nothrow) mx_storage_t();
     mx_buf_t* view = new (std::nothrow) mx_buf_t();
-    if (!view) {
+    if (!storage || !view) {
+        delete storage;
+        delete view;
         cudaIpcCloseMemHandle(dev_ptr);
         return MX_ERR_RESOURCE_EXHAUSTED;
     }
+    storage->owner = ctx;
+    storage->pool = MX_POOL_ACTIVATION;
+    storage->aligned_bytes = size_bytes;
+    storage->base_ptr = dev_ptr;
+    storage->is_ipc_import = true;
+    storage->refcount.store(1u, std::memory_order_relaxed);
     view->owner = ctx;
+    view->storage = storage;
     view->pool = MX_POOL_ACTIVATION;
     view->size_bytes = size_bytes;
+    view->requested_bytes = size_bytes;
     view->ptr = dev_ptr;
     view->is_view = true;
     view->is_ipc_import = true;
@@ -245,7 +332,7 @@ MX_API mx_status mx_buf_copy_h2d_async(
         mx::detail::set_last_error("dst_device must be a device buffer belonging to ctx");
         return MX_ERR_INVALID_ARGUMENT;
     }
-    if (dst_offset + bytes > dst_device->size_bytes) {
+    if (dst_offset > dst_device->size_bytes || bytes > dst_device->size_bytes - dst_offset) {
         mx::detail::set_last_error("H2D copy exceeds destination buffer size");
         return MX_ERR_INVALID_ARGUMENT;
     }

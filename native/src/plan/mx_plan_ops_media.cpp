@@ -2,6 +2,11 @@
 
 using mx::plan::CompiledPlanOp;
 using mx::plan::PlanOpKind;
+using mx::plan::buf_fits;
+using mx::plan::dtype_elem_size;
+using mx::plan::mul_i64_safe;
+using mx::plan::mul3_i64_safe;
+using mx::plan::mul4_i64_safe;
 using mx::plan::validate_plan_add;
 
 extern "C" {
@@ -21,8 +26,16 @@ MX_API mx_status mx_plan_add_vae_unpatchify(mx_plan plan, const mx_vae_unpatch_d
 MX_API mx_status mx_plan_add_groupnorm(mx_plan plan, const mx_groupnorm_desc* desc) {
     mx_status st = validate_plan_add(plan, desc, "mx_groupnorm_desc ABI mismatch");
     if (st != MX_STATUS_OK) return st;
-    if (desc->c <= 0 || desc->h <= 0 || desc->w <= 0 || desc->num_groups < 0 || !desc->x || !desc->weight || !desc->bias || !desc->y) return MX_ERR_INVALID_ARGUMENT;
-    if (desc->num_groups > 0 && (desc->c % desc->num_groups) != 0) return MX_ERR_INVALID_ARGUMENT;
+    int64_t total = 0;
+    if (desc->num_groups < 0 || (desc->num_groups > 0 && (desc->c % desc->num_groups) != 0) ||
+        !mul3_i64_safe(desc->c, desc->h, desc->w, &total) ||
+        !buf_fits(plan->ctx, desc->x, total, sizeof(float)) ||
+        !buf_fits(plan->ctx, desc->weight, desc->c, sizeof(float)) ||
+        !buf_fits(plan->ctx, desc->bias, desc->c, sizeof(float)) ||
+        !buf_fits(plan->ctx, desc->y, total, sizeof(float))) {
+        mx::detail::set_last_error("invalid groupnorm args or buffer bounds exceeded");
+        return MX_ERR_INVALID_ARGUMENT;
+    }
     CompiledPlanOp op{};
     op.kind = PlanOpKind::GroupNorm;
     op.segment_id = desc->segment_id;
@@ -34,7 +47,19 @@ MX_API mx_status mx_plan_add_groupnorm(mx_plan plan, const mx_groupnorm_desc* de
 MX_API mx_status mx_plan_add_conv2d(mx_plan plan, const mx_conv2d_desc* desc) {
     mx_status st = validate_plan_add(plan, desc, "mx_conv2d_desc ABI mismatch");
     if (st != MX_STATUS_OK) return st;
-    if (desc->c_in <= 0 || desc->c_out <= 0 || desc->h <= 0 || desc->w <= 0 || !desc->x || !desc->weight || !desc->y) return MX_ERR_INVALID_ARGUMENT;
+    int64_t x_n = 0, y_n = 0, kk = 0, w_n = 0;
+    const int32_t k = desc->ksize > 0 ? desc->ksize : 3;
+    if (!mul3_i64_safe(desc->c_in, desc->h, desc->w, &x_n) ||
+        !mul3_i64_safe(desc->c_out, desc->h, desc->w, &y_n) ||
+        !mul_i64_safe(k, k, &kk) ||
+        !mul3_i64_safe(desc->c_out, desc->c_in, kk, &w_n) ||
+        !buf_fits(plan->ctx, desc->x, x_n, sizeof(float)) ||
+        !buf_fits(plan->ctx, desc->weight, w_n, sizeof(float)) ||
+        !buf_fits(plan->ctx, desc->y, y_n, sizeof(float)) ||
+        (desc->bias && !buf_fits(plan->ctx, desc->bias, desc->c_out, sizeof(float)))) {
+        mx::detail::set_last_error("invalid conv2d args or buffer bounds exceeded");
+        return MX_ERR_INVALID_ARGUMENT;
+    }
     CompiledPlanOp op{};
     op.kind = PlanOpKind::Conv2d;
     op.segment_id = desc->segment_id;
@@ -46,7 +71,14 @@ MX_API mx_status mx_plan_add_conv2d(mx_plan plan, const mx_conv2d_desc* desc) {
 MX_API mx_status mx_plan_add_upsample2x(mx_plan plan, const mx_upsample2x_desc* desc) {
     mx_status st = validate_plan_add(plan, desc, "mx_upsample2x_desc ABI mismatch");
     if (st != MX_STATUS_OK) return st;
-    if (desc->c <= 0 || desc->h <= 0 || desc->w <= 0 || !desc->x || !desc->y) return MX_ERR_INVALID_ARGUMENT;
+    int64_t in_n = 0, out_n = 0;
+    if (!mul3_i64_safe(desc->c, desc->h, desc->w, &in_n) ||
+        !mul_i64_safe(in_n, 4, &out_n) ||
+        !buf_fits(plan->ctx, desc->x, in_n, sizeof(float)) ||
+        !buf_fits(plan->ctx, desc->y, out_n, sizeof(float))) {
+        mx::detail::set_last_error("invalid upsample2x args or buffer bounds exceeded");
+        return MX_ERR_INVALID_ARGUMENT;
+    }
     CompiledPlanOp op{};
     op.kind = PlanOpKind::Upsample2x;
     op.segment_id = desc->segment_id;
@@ -58,7 +90,15 @@ MX_API mx_status mx_plan_add_upsample2x(mx_plan plan, const mx_upsample2x_desc* 
 MX_API mx_status mx_plan_add_vae_attn(mx_plan plan, const mx_vae_attn_desc* desc) {
     mx_status st = validate_plan_add(plan, desc, "mx_vae_attn_desc ABI mismatch");
     if (st != MX_STATUS_OK) return st;
-    if (desc->c <= 0 || desc->spatial_len <= 0 || !desc->q || !desc->k || !desc->v || !desc->out) return MX_ERR_INVALID_ARGUMENT;
+    int64_t total = 0;
+    if (!mul_i64_safe(desc->c, desc->spatial_len, &total) ||
+        !buf_fits(plan->ctx, desc->q, total, sizeof(float)) ||
+        !buf_fits(plan->ctx, desc->k, total, sizeof(float)) ||
+        !buf_fits(plan->ctx, desc->v, total, sizeof(float)) ||
+        !buf_fits(plan->ctx, desc->out, total, sizeof(float))) {
+        mx::detail::set_last_error("invalid vae_attn args or buffer bounds exceeded");
+        return MX_ERR_INVALID_ARGUMENT;
+    }
     CompiledPlanOp op{};
     op.kind = PlanOpKind::VaeAttn;
     op.segment_id = desc->segment_id;
@@ -70,7 +110,13 @@ MX_API mx_status mx_plan_add_vae_attn(mx_plan plan, const mx_vae_attn_desc* desc
 MX_API mx_status mx_plan_add_nchw_to_nhwc(mx_plan plan, const mx_nchw_to_nhwc_desc* desc) {
     mx_status st = validate_plan_add(plan, desc, "mx_nchw_to_nhwc_desc ABI mismatch");
     if (st != MX_STATUS_OK) return st;
-    if (desc->h <= 0 || desc->w <= 0 || !desc->x_nchw || !desc->y_nhwc) return MX_ERR_INVALID_ARGUMENT;
+    int64_t total = 0;
+    if (!mul3_i64_safe(3, desc->h, desc->w, &total) ||
+        !buf_fits(plan->ctx, desc->x_nchw, total, sizeof(float)) ||
+        !buf_fits(plan->ctx, desc->y_nhwc, total, sizeof(float))) {
+        mx::detail::set_last_error("invalid nchw_to_nhwc args or buffer bounds exceeded");
+        return MX_ERR_INVALID_ARGUMENT;
+    }
     CompiledPlanOp op{};
     op.kind = PlanOpKind::NchwToNhwc;
     op.segment_id = desc->segment_id;
@@ -322,8 +368,18 @@ MX_API mx_status mx_plan_add_upsample_nearest(mx_plan plan, const mx_upsample_ne
 MX_API mx_status mx_plan_add_copy_submatrix(mx_plan plan, const mx_copy_submatrix_desc* desc) {
     mx_status st = validate_plan_add(plan, desc, "mx_copy_submatrix_desc ABI mismatch");
     if (st != MX_STATUS_OK) return st;
+    int64_t dst_n = 0, src_min = 0, last_row = 0;
+    const size_t es = sizeof(uint16_t);
     if (desc->rows <= 0 || desc->cols <= 0 || desc->src_stride_cols < desc->cols ||
-        desc->src_row_offset < 0 || desc->src_col_offset < 0 || !desc->src || !desc->out) {
+        desc->src_row_offset < 0 || desc->src_col_offset < 0 ||
+        !mul_i64_safe(desc->rows, desc->cols, &dst_n) ||
+        desc->src_row_offset > INT64_MAX - desc->rows ||
+        !mul_i64_safe(static_cast<int64_t>(desc->src_row_offset) + desc->rows - 1, desc->src_stride_cols, &last_row) ||
+        last_row > INT64_MAX - (static_cast<int64_t>(desc->src_col_offset) + desc->cols) ||
+        (src_min = last_row + static_cast<int64_t>(desc->src_col_offset) + desc->cols, false) ||
+        !buf_fits(plan->ctx, desc->src, src_min, es) ||
+        !buf_fits(plan->ctx, desc->out, dst_n, es)) {
+        mx::detail::set_last_error("invalid copy_submatrix args or buffer bounds exceeded");
         return MX_ERR_INVALID_ARGUMENT;
     }
     CompiledPlanOp op{};
@@ -423,8 +479,16 @@ MX_API mx_status mx_plan_add_conv1d(mx_plan plan, const mx_conv1d_desc* desc) {
 MX_API mx_status mx_plan_add_cross_attn(mx_plan plan, const mx_cross_attn_desc* desc) {
     mx_status st = validate_plan_add(plan, desc, "mx_cross_attn_desc abi mismatch");
     if (st != MX_STATUS_OK) return st;
-    if (!desc->q || !desc->k || !desc->v || !desc->out || desc->seq_q <= 0 || desc->seq_kv <= 0 || desc->num_heads <= 0 || desc->head_dim <= 0)
+    int64_t q_n = 0, kv_n = 0;
+    if (!mul3_i64_safe(desc->seq_q, desc->num_heads, desc->head_dim, &q_n) ||
+        !mul3_i64_safe(desc->seq_kv, desc->num_heads, desc->head_dim, &kv_n) ||
+        !buf_fits(plan->ctx, desc->q, q_n, sizeof(uint16_t)) ||
+        !buf_fits(plan->ctx, desc->k, kv_n, sizeof(uint16_t)) ||
+        !buf_fits(plan->ctx, desc->v, kv_n, sizeof(uint16_t)) ||
+        !buf_fits(plan->ctx, desc->out, q_n, sizeof(uint16_t))) {
+        mx::detail::set_last_error("invalid cross_attn args or buffer bounds exceeded");
         return MX_ERR_INVALID_ARGUMENT;
+    }
     CompiledPlanOp op{};
     op.kind = PlanOpKind::CrossAttn;
     op.segment_id = desc->segment_id;
@@ -475,11 +539,15 @@ MX_API mx_status mx_plan_add_time_unshuffle_2x(mx_plan plan, const mx_time_unshu
 MX_API mx_status mx_plan_add_fp8_gemm(mx_plan plan, const mx_fp8_gemm_desc* desc) {
     mx_status st = validate_plan_add(plan, desc, "mx_fp8_gemm_desc abi mismatch");
     if (st != MX_STATUS_OK) return st;
-    if (!desc->a || !desc->b || !desc->c || desc->m <= 0 || desc->n <= 0 || desc->k <= 0)
-        return MX_ERR_INVALID_ARGUMENT;
+    int64_t mk = 0, kn = 0, mn = 0;
+    const size_t sc = dtype_elem_size(desc->dtype_c);
     if ((desc->dtype_a != MX_DTYPE_FP8_E4M3 && desc->dtype_a != MX_DTYPE_FP8_E5M2) ||
-        (desc->dtype_b != MX_DTYPE_FP8_E4M3 && desc->dtype_b != MX_DTYPE_FP8_E5M2)) {
-        mx::detail::set_last_error("mx_plan_add_fp8_gemm requires FP8_E4M3 or FP8_E5M2 inputs");
+        (desc->dtype_b != MX_DTYPE_FP8_E4M3 && desc->dtype_b != MX_DTYPE_FP8_E5M2) ||
+        sc == 0 || !mul_i64_safe(desc->m, desc->k, &mk) || !mul_i64_safe(desc->k, desc->n, &kn) || !mul_i64_safe(desc->m, desc->n, &mn) ||
+        !buf_fits(plan->ctx, desc->a, mk, 1) ||
+        !buf_fits(plan->ctx, desc->b, kn, 1) ||
+        !buf_fits(plan->ctx, desc->c, mn, sc)) {
+        mx::detail::set_last_error("invalid fp8_gemm args or buffer bounds exceeded");
         return MX_ERR_INVALID_ARGUMENT;
     }
     CompiledPlanOp op{};
@@ -493,8 +561,14 @@ MX_API mx_status mx_plan_add_fp8_gemm(mx_plan plan, const mx_fp8_gemm_desc* desc
 MX_API mx_status mx_plan_add_quant_fp8(mx_plan plan, const mx_quant_fp8_desc* desc) {
     mx_status st = validate_plan_add(plan, desc, "mx_quant_fp8_desc abi mismatch");
     if (st != MX_STATUS_OK) return st;
-    if (!desc->src_bf16 || !desc->out_fp8 || !desc->out_scale_f32 || desc->rows <= 0 || desc->cols <= 0)
+    int64_t total = 0;
+    if (!mul_i64_safe(desc->rows, desc->cols, &total) ||
+        !buf_fits(plan->ctx, desc->src_bf16, total, sizeof(uint16_t)) ||
+        !buf_fits(plan->ctx, desc->out_fp8, total, sizeof(uint8_t)) ||
+        !buf_fits(plan->ctx, desc->out_scale_f32, 1, sizeof(float))) {
+        mx::detail::set_last_error("invalid quant_fp8 args or buffer bounds exceeded");
         return MX_ERR_INVALID_ARGUMENT;
+    }
     CompiledPlanOp op{};
     op.kind = PlanOpKind::QuantFp8;
     op.segment_id = desc->segment_id;
@@ -521,10 +595,16 @@ MX_API mx_status mx_plan_add_vae_res_shortcut(mx_plan plan, const mx_vae_res_sho
 MX_API mx_status mx_plan_add_fused_w8a16_fp8_gemm(mx_plan plan, const mx_fused_w8a16_fp8_gemm_desc* desc) {
     mx_status st = validate_plan_add(plan, desc, "mx_fused_w8a16_fp8_gemm_desc abi mismatch");
     if (st != MX_STATUS_OK) return st;
-    if (!desc->a_bf16 || !desc->b_fp8 || !desc->c_bf16 || desc->m <= 0 || desc->n <= 0 || desc->k <= 0 ||
-        (desc->fp8_dtype != MX_DTYPE_FP8_E4M3 && desc->fp8_dtype != MX_DTYPE_FP8_E5M2) ||
-        desc->scale_mode < 0 || desc->scale_mode > 3 || (desc->scale_mode > 0 && !desc->b_scale_f32))
+    int64_t mk = 0, kn = 0, mn = 0;
+    if ((desc->fp8_dtype != MX_DTYPE_FP8_E4M3 && desc->fp8_dtype != MX_DTYPE_FP8_E5M2) ||
+        desc->scale_mode < 0 || desc->scale_mode > 3 || (desc->scale_mode > 0 && !desc->b_scale_f32) ||
+        !mul_i64_safe(desc->m, desc->k, &mk) || !mul_i64_safe(desc->k, desc->n, &kn) || !mul_i64_safe(desc->m, desc->n, &mn) ||
+        !buf_fits(plan->ctx, desc->a_bf16, mk, sizeof(uint16_t)) ||
+        !buf_fits(plan->ctx, desc->b_fp8, kn, sizeof(uint8_t)) ||
+        !buf_fits(plan->ctx, desc->c_bf16, mn, sizeof(uint16_t))) {
+        mx::detail::set_last_error("invalid fused_w8a16_fp8_gemm args or buffer bounds exceeded");
         return MX_ERR_INVALID_ARGUMENT;
+    }
     CompiledPlanOp op{};
     op.kind = PlanOpKind::FusedW8A16Fp8Gemm;
     op.segment_id = desc->segment_id;
@@ -536,10 +616,17 @@ MX_API mx_status mx_plan_add_fused_w8a16_fp8_gemm(mx_plan plan, const mx_fused_w
 MX_API mx_status mx_plan_add_w4a16_gemm(mx_plan plan, const mx_w4a16_gemm_desc* desc) {
     mx_status st = validate_plan_add(plan, desc, "mx_w4a16_gemm_desc abi mismatch");
     if (st != MX_STATUS_OK) return st;
-    if (!desc->a_bf16 || !desc->qweight_u32 || !desc->scales_bf16 || !desc->c_bf16 ||
-        desc->m <= 0 || desc->n <= 0 || desc->k <= 0 || (desc->k % 8) != 0 ||
-        desc->group_size <= 0 || (desc->format != 0 && desc->format != 1))
+    int64_t mk = 0, mn = 0, qw_u32 = 0;
+    if ((desc->k % 8) != 0 || desc->group_size <= 0 || (desc->format != 0 && desc->format != 1) ||
+        !mul_i64_safe(desc->m, desc->k, &mk) || !mul_i64_safe(desc->m, desc->n, &mn) ||
+        !mul_i64_safe(desc->n, desc->k / 8, &qw_u32) ||
+        !buf_fits(plan->ctx, desc->a_bf16, mk, sizeof(uint16_t)) ||
+        !buf_fits(plan->ctx, desc->qweight_u32, qw_u32, sizeof(uint32_t)) ||
+        !desc->scales_bf16 ||
+        !buf_fits(plan->ctx, desc->c_bf16, mn, sizeof(uint16_t))) {
+        mx::detail::set_last_error("invalid w4a16_gemm args or buffer bounds exceeded");
         return MX_ERR_INVALID_ARGUMENT;
+    }
     CompiledPlanOp op{};
     op.kind = PlanOpKind::W4A16Gemm;
     op.segment_id = desc->segment_id;
@@ -560,7 +647,14 @@ MX_API mx_status mx_sampler_linear_combine_f32(
     int64_t count)
 {
     mx::detail::set_last_error("");
-    if (!ctx || !dst_f32 || !a_f32 || count <= 0) return MX_ERR_INVALID_ARGUMENT;
+    if (!ctx || count <= 0 ||
+        !buf_fits(ctx, dst_f32, count, sizeof(float)) ||
+        !buf_fits(ctx, a_f32, count, sizeof(float)) ||
+        (b_f32 && !buf_fits(ctx, b_f32, count, sizeof(float))) ||
+        (c_f32 && !buf_fits(ctx, c_f32, count, sizeof(float)))) {
+        mx::detail::set_last_error("invalid mx_sampler_linear_combine_f32 args or buffer bounds exceeded");
+        return MX_ERR_INVALID_ARGUMENT;
+    }
     return mx::kernels::launch_sampler_linear_combine_f32(
         ctx->compute_stream,
         static_cast<float*>(dst_f32->ptr),

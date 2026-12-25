@@ -18,6 +18,8 @@ internal sealed class HostGpuRpcDispatcher : IDisposable
     private readonly string _pluginId;
     private readonly SandboxResourceQuota _quota;
     private readonly string[] _normalizedAllowedRoots;
+    private readonly int[] _allowedPhysicalDevices;
+    private readonly Dictionary<int, IGpuComputeService> _deviceServices = new();
     private readonly Dictionary<string, IGpuBuffer> _buffers = new(StringComparer.Ordinal);
     private readonly Dictionary<string, ulong> _ownedBufferSizes = new(StringComparer.Ordinal);
     private readonly Dictionary<string, IGpuWeightStore> _stores = new(StringComparer.Ordinal);
@@ -38,6 +40,19 @@ internal sealed class HostGpuRpcDispatcher : IDisposable
         _pluginId = string.IsNullOrWhiteSpace(pluginId) ? "plugin" : pluginId;
         _quota = quota ?? SandboxResourceQuota.Default;
         _normalizedAllowedRoots = NormalizeRoots(_quota.AllowedAssetRoots);
+        _allowedPhysicalDevices = NormalizeAllowedDevices(_quota.AllowedDeviceIndices, _hostGpu.DeviceIndex);
+        _deviceServices[_hostGpu.DeviceIndex] = _hostGpu;
+    }
+
+    private static int[] NormalizeAllowedDevices(IReadOnlyList<int>? allowed, int defaultDevice)
+    {
+        if (allowed is null || allowed.Count == 0) return [defaultDevice];
+        var list = new List<int>(allowed.Count);
+        foreach (int dev in allowed)
+        {
+            if (dev >= 0 && !list.Contains(dev)) list.Add(dev);
+        }
+        return list.Count > 0 ? list.ToArray() : [defaultDevice];
     }
 
     public long CallsExecuted => Volatile.Read(ref _callsExecuted);
@@ -136,8 +151,21 @@ internal sealed class HostGpuRpcDispatcher : IDisposable
 
     private IGpuComputeService ResolveGpu(JsonObject req)
     {
-        int dev = req["device_index"]?.GetValue<int>() ?? 0;
-        return dev == _hostGpu.DeviceIndex ? _hostGpu : _hostGpu.CreateForDevice(dev);
+        // Audit P0-2: Capability-based virtual-to-physical device remapping & whitelist enforcement.
+        // Never blindly trust untrusted child RPC device_index or allow cross-GPU privilege escalation!
+        int virtualDev = req["device_index"]?.GetValue<int>() ?? 0;
+        if (virtualDev < 0 || virtualDev >= _allowedPhysicalDevices.Length)
+        {
+            throw new UnauthorizedAccessException(
+                $"[{_pluginId}] PermissionDenied: device_index {virtualDev} is outside allowed sandbox devices [0..{_allowedPhysicalDevices.Length - 1}].");
+        }
+        int physicalDev = _allowedPhysicalDevices[virtualDev];
+        if (!_deviceServices.TryGetValue(physicalDev, out IGpuComputeService? svc))
+        {
+            svc = _hostGpu.CreateForDevice(physicalDev);
+            _deviceServices[physicalDev] = svc;
+        }
+        return svc;
     }
 
     private IGpuBuffer GetBuf(JsonObject req, string field)
@@ -426,17 +454,27 @@ internal sealed class HostGpuRpcDispatcher : IDisposable
                 case "get_devices":
                 {
                     var arr = new JsonArray();
-                    foreach (GpuDeviceInfo d in gpu.GetAvailableDevices())
+                    IReadOnlyList<GpuDeviceInfo> allDevs = _hostGpu.GetAvailableDevices();
+                    for (int vIdx = 0; vIdx < _allowedPhysicalDevices.Length; vIdx++)
                     {
-                        arr.Add(new JsonObject
+                        int physIdx = _allowedPhysicalDevices[vIdx];
+                        GpuDeviceInfo? match = null;
+                        foreach (GpuDeviceInfo d in allDevs)
                         {
-                            ["index"] = d.DeviceIndex,
-                            ["name"] = d.Name,
-                            ["major"] = d.ComputeMajor,
-                            ["minor"] = d.ComputeMinor,
-                            ["total"] = d.TotalVramBytes,
-                            ["free"] = d.FreeVramBytes,
-                        });
+                            if (d.DeviceIndex == physIdx) { match = d; break; }
+                        }
+                        if (match is not null)
+                        {
+                            arr.Add(new JsonObject
+                            {
+                                ["index"] = vIdx,
+                                ["name"] = match.Name,
+                                ["major"] = match.ComputeMajor,
+                                ["minor"] = match.ComputeMinor,
+                                ["total"] = match.TotalVramBytes,
+                                ["free"] = match.FreeVramBytes,
+                            });
+                        }
                     }
                     resp["devices"] = arr;
                     break;
@@ -617,6 +655,14 @@ internal sealed class HostGpuRpcDispatcher : IDisposable
         _storeSizes.Clear();
         foreach (ITokenizerService tk in _tokenizers.Values) { if (tk is IDisposable td) { try { td.Dispose(); } catch { } } }
         _tokenizers.Clear();
+        foreach (KeyValuePair<int, IGpuComputeService> kv in _deviceServices)
+        {
+            if (!ReferenceEquals(kv.Value, _hostGpu) && kv.Value is IDisposable dispGpu)
+            {
+                try { dispGpu.Dispose(); } catch { }
+            }
+        }
+        _deviceServices.Clear();
         _trackedVramBytes = 0;
     }
 }

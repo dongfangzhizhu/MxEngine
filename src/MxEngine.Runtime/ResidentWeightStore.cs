@@ -1,3 +1,4 @@
+using System.IO.MemoryMappedFiles;
 using System.Security.Cryptography;
 using System.Text;
 using MxEngine.Formats;
@@ -6,12 +7,15 @@ using MxEngine.Interop;
 namespace MxEngine.Runtime;
 
 /// <summary>
-/// Immutable resident GPU weight store backed by <see cref="MxMemPool.Weight"/> (AGENTS.md A-32, A-33, A-35).
-/// Loads tensors via streaming pinned staging without buffering the full checkpoint in managed memory.
+/// Immutable resident GPU weight store backed by a single contiguous <see cref="MxMemPool.Weight"/> arena
+/// sliced via <c>mx_buf_slice</c> and uploaded via memory-mapped double-buffered async H2D ring transfers
+/// (AGENTS.md A-18, A-32, A-33, A-35; Guide P3-6).
 /// </summary>
 public sealed class ResidentWeightStore : IWeightProvider, IDisposable
 {
+    private const ulong AlignmentBytes = 256UL;
     private readonly MxContextHandle _ctx;
+    private readonly IntPtr _arenaBuf;
     private readonly Dictionary<string, IntPtr> _deviceBuffers = new(StringComparer.Ordinal);
     private readonly Dictionary<string, byte[]> _smallMetadataTensors = new(StringComparer.Ordinal);
     private bool _disposed;
@@ -25,8 +29,12 @@ public sealed class ResidentWeightStore : IWeightProvider, IDisposable
     /// <summary>Gets the total bytes uploaded to <see cref="MxMemPool.Weight"/>.</summary>
     public ulong TotalUploadedBytes { get; }
 
+    /// <summary>Gets the number of physical GPU Weight-pool allocations used by this store (1 contiguous arena when non-empty).</summary>
+    public int PhysicalAllocationCount => _arenaBuf != IntPtr.Zero ? 1 : 0;
+
     private ResidentWeightStore(
         MxContextHandle ctx,
+        IntPtr arenaBuf,
         SafeTensorsHeader header,
         string fingerprint,
         Dictionary<string, IntPtr> deviceBuffers,
@@ -34,6 +42,7 @@ public sealed class ResidentWeightStore : IWeightProvider, IDisposable
         ulong totalUploadedBytes)
     {
         _ctx = ctx;
+        _arenaBuf = arenaBuf;
         Header = header;
         ModelFingerprint = fingerprint;
         _deviceBuffers = deviceBuffers;
@@ -42,7 +51,9 @@ public sealed class ResidentWeightStore : IWeightProvider, IDisposable
     }
 
     /// <summary>
-    /// Streams a <c>.safetensors</c> checkpoint into GPU <see cref="MxMemPool.Weight"/> via a reusable pinned staging buffer (A-35).
+    /// Streams a <c>.safetensors</c> checkpoint into a single contiguous GPU <see cref="MxMemPool.Weight"/> arena
+    /// via OS <c>mmap</c> + dual-stream double-buffered pinned ring async H2D transfers (zero per-tensor cudaMalloc
+    /// and zero per-chunk full-stream sync stalls; AGENTS.md A-35, Guide P3-6).
     /// Tensors ending in <c>.comfy_quant</c> are kept on host for metadata parsing (A-36).
     /// </summary>
     public static ResidentWeightStore LoadFromSafeTensors(
@@ -53,6 +64,7 @@ public sealed class ResidentWeightStore : IWeightProvider, IDisposable
     {
         ArgumentNullException.ThrowIfNull(ctx);
         ArgumentException.ThrowIfNullOrWhiteSpace(filePath);
+        _ = stagingBytes;
 
         SafeTensorsHeader header = SafeTensorsReader.ReadHeader(filePath);
         var deviceBuffers = new Dictionary<string, IntPtr>(header.Tensors.Count, StringComparer.Ordinal);
@@ -67,92 +79,111 @@ public sealed class ResidentWeightStore : IWeightProvider, IDisposable
         }
         string fingerprint = Convert.ToHexString(sha.GetHashAndReset());
 
-        MxStatus st = MxNativeMethods.BufAlloc(ctx, MxMemPool.PinnedStaging, stagingBytes, out IntPtr stagingBuf);
-        if (st != MxStatus.Ok)
+        // Pass 1: Partition selected tensors into host metadata vs GPU weights and compute 256-byte-aligned arena layout
+        var orderedEntries = header.Tensors.Values
+            .Where(e => tensorFilter is null || tensorFilter(e.Name))
+            .OrderBy(static e => e.DataOffsetStart)
+            .ToList();
+
+        var gpuPlan = new List<(SafeTensorEntry Entry, ulong ArenaOffset)>(orderedEntries.Count);
+        ulong arenaCursor = 0;
+        ulong totalUploaded = 0;
+        foreach (SafeTensorEntry entry in orderedEntries)
         {
-            throw new InvalidOperationException($"Failed to allocate pinned staging buffer: {st} ({MxNativeMethods.GetLastError()})");
+            if (entry.Name.EndsWith(".comfy_quant", StringComparison.Ordinal)) continue;
+            if (entry.ByteLength <= 0) continue;
+            ulong len = checked((ulong)entry.ByteLength);
+            gpuPlan.Add((entry, arenaCursor));
+            arenaCursor = checked(arenaCursor + AlignUp(len, AlignmentBytes));
+            totalUploaded = checked(totalUploaded + len);
         }
 
-        ulong totalUploaded = 0;
+        IntPtr arenaBuf = IntPtr.Zero;
+        if (arenaCursor > 0)
+        {
+            MxStatus allocSt = MxNativeMethods.BufAlloc(ctx, MxMemPool.Weight, arenaCursor, out arenaBuf);
+            if (allocSt != MxStatus.Ok)
+            {
+                throw new InvalidOperationException(
+                    $"Failed to allocate contiguous {arenaCursor} B Weight arena for '{Path.GetFileName(filePath)}': {allocSt} ({MxNativeMethods.GetLastError()})");
+            }
+        }
+
         try
         {
-            st = MxNativeMethods.BufHostPtr(stagingBuf, out IntPtr stagingHostPtr);
-            if (st != MxStatus.Ok)
+            long fileLength = new FileInfo(filePath).Length;
+            using var mmf = MemoryMappedFile.CreateFromFile(
+                filePath, FileMode.Open, mapName: null, capacity: fileLength, MemoryMappedFileAccess.Read);
+            using MemoryMappedViewAccessor view = mmf.CreateViewAccessor(0, fileLength, MemoryMappedFileAccess.Read);
+
+            // Read small .comfy_quant metadata tensors directly from the mapped view
+            foreach (SafeTensorEntry entry in orderedEntries)
             {
-                throw new InvalidOperationException($"Failed to get pinned host pointer: {st}");
+                if (!entry.Name.EndsWith(".comfy_quant", StringComparison.Ordinal)) continue;
+                byte[] raw = new byte[entry.ByteLength];
+                if (raw.Length > 0)
+                {
+                    view.ReadArray(checked(header.DataBaseOffset + entry.DataOffsetStart), raw, 0, raw.Length);
+                }
+                metadataTensors[entry.Name] = raw;
             }
 
-            using FileStream fs = new(filePath, FileMode.Open, FileAccess.Read, FileShare.Read, bufferSize: 1024 * 1024, FileOptions.SequentialScan);
-            // Sort by file offset for optimal sequential disk I/O
-            foreach (SafeTensorEntry entry in header.Tensors.Values.OrderBy(static e => e.DataOffsetStart))
+            // Slice each weight tensor from the single Weight arena and enqueue double-buffered async H2D transfers
+            // on the dedicated h2d_copy_stream (overlapping mmap page faults / memcpy with PCIe DMA!).
+            foreach ((SafeTensorEntry entry, ulong arenaOffset) in gpuPlan)
             {
-                if (tensorFilter is not null && !tensorFilter(entry.Name))
-                {
-                    continue;
-                }
-
-                fs.Seek(header.DataBaseOffset + entry.DataOffsetStart, SeekOrigin.Begin);
-
-                if (entry.Name.EndsWith(".comfy_quant", StringComparison.Ordinal))
-                {
-                    byte[] raw = new byte[entry.ByteLength];
-                    fs.ReadExactly(raw);
-                    metadataTensors[entry.Name] = raw;
-                    continue;
-                }
-
-                if (entry.ByteLength == 0)
-                {
-                    continue;
-                }
-
-                st = MxNativeMethods.BufAlloc(ctx, MxMemPool.Weight, (ulong)entry.ByteLength, out IntPtr dBuf);
-                if (st != MxStatus.Ok)
+                ulong len = checked((ulong)entry.ByteLength);
+                MxStatus sliceSt = MxNativeMethods.BufSlice(ctx, arenaBuf, arenaOffset, len, out IntPtr sliceBuf);
+                if (sliceSt != MxStatus.Ok)
                 {
                     throw new InvalidOperationException(
-                        $"Failed to allocate {entry.ByteLength} B in Weight pool for '{entry.Name}': {st} ({MxNativeMethods.GetLastError()})");
+                        $"Failed to slice {len} B at offset {arenaOffset} for '{entry.Name}': {sliceSt} ({MxNativeMethods.GetLastError()})");
                 }
-                deviceBuffers[entry.Name] = dBuf;
+                deviceBuffers[entry.Name] = sliceBuf;
 
-                long remaining = entry.ByteLength;
-                ulong dstOffset = 0;
-                while (remaining > 0)
+                long fileOffset = checked(header.DataBaseOffset + entry.DataOffsetStart);
+                MxStatus h2dSt = MxNativeMethods.CtxPrefetchFromMappedViewAsync(
+                    ctx, sliceBuf, view.SafeMemoryMappedViewHandle, fileOffset, len);
+                if (h2dSt != MxStatus.Ok)
                 {
-                    long chunk = Math.Min(remaining, (long)stagingBytes);
-                    MxNativeMethods.CopyStreamToPinned(fs, stagingHostPtr, chunk);
-                    st = MxNativeMethods.BufCopyH2DAsync(ctx, dBuf, stagingHostPtr, (ulong)chunk, dstOffset);
-                    if (st != MxStatus.Ok)
-                    {
-                        throw new InvalidOperationException($"H2D copy failed for '{entry.Name}': {st} ({MxNativeMethods.GetLastError()})");
-                    }
-                    // Sync chunk before reusing staging buffer
-                    st = MxNativeMethods.ContextSync(ctx);
-                    if (st != MxStatus.Ok)
-                    {
-                        throw new InvalidOperationException($"Stream sync failed during upload of '{entry.Name}': {st}");
-                    }
-                    remaining -= chunk;
-                    dstOffset += (ulong)chunk;
+                    throw new InvalidOperationException(
+                        $"Async ring H2D upload failed for '{entry.Name}': {h2dSt} ({MxNativeMethods.GetLastError()})");
                 }
+            }
 
-                totalUploaded += (ulong)entry.ByteLength;
+            // Issue ONE single event join + compute stream sync after all tensors have been enqueued!
+            if (gpuPlan.Count > 0)
+            {
+                MxStatus waitSt = MxNativeMethods.CtxComputeWaitH2D(ctx);
+                if (waitSt != MxStatus.Ok)
+                {
+                    throw new InvalidOperationException($"CtxComputeWaitH2D failed: {waitSt} ({MxNativeMethods.GetLastError()})");
+                }
+                MxStatus syncSt = MxNativeMethods.ContextSync(ctx);
+                if (syncSt != MxStatus.Ok)
+                {
+                    throw new InvalidOperationException($"Final weight upload sync failed: {syncSt} ({MxNativeMethods.GetLastError()})");
+                }
             }
         }
         catch
         {
-            foreach (IntPtr b in deviceBuffers.Values)
+            foreach (IntPtr viewBuf in deviceBuffers.Values)
             {
-                _ = MxNativeMethods.BufFree(ctx, b);
+                _ = MxNativeMethods.BufFree(ctx, viewBuf);
+            }
+            if (arenaBuf != IntPtr.Zero)
+            {
+                _ = MxNativeMethods.BufFree(ctx, arenaBuf);
             }
             throw;
         }
-        finally
-        {
-            _ = MxNativeMethods.BufFree(ctx, stagingBuf);
-        }
 
-        return new ResidentWeightStore(ctx, header, fingerprint, deviceBuffers, metadataTensors, totalUploaded);
+        return new ResidentWeightStore(ctx, arenaBuf, header, fingerprint, deviceBuffers, metadataTensors, totalUploaded);
     }
+
+    private static ulong AlignUp(ulong value, ulong alignment) =>
+        (value + (alignment - 1UL)) & ~(alignment - 1UL);
 
     /// <summary>Checks whether a weight tensor was loaded into GPU memory.</summary>
     public bool HasWeight(string name)
@@ -189,5 +220,9 @@ public sealed class ResidentWeightStore : IWeightProvider, IDisposable
             _ = MxNativeMethods.BufFree(_ctx, buf);
         }
         _deviceBuffers.Clear();
+        if (_arenaBuf != IntPtr.Zero)
+        {
+            _ = MxNativeMethods.BufFree(_ctx, _arenaBuf);
+        }
     }
 }

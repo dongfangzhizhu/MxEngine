@@ -202,17 +202,21 @@ public sealed class ModelFamilyRegistry
         }
     }
 
-    /// <summary>Detects the diffusion model provider for <paramref name="probe"/>, or <c>null</c> when unknown.</summary>
-    public IDiffusionModelFamilyProvider? DetectDiffusionModel(CheckpointProbe probe) => Select(_diffusion, probe);
+    /// <summary>Detects the diffusion model provider for <paramref name="probe"/>, optionally disambiguated by <paramref name="preferredFamilyId"/>.</summary>
+    public IDiffusionModelFamilyProvider? DetectDiffusionModel(CheckpointProbe probe, string? preferredFamilyId = null) =>
+        Select(_diffusion, probe, preferredFamilyId);
 
-    /// <summary>Detects the VAE provider for <paramref name="probe"/>, or <c>null</c> when unknown.</summary>
-    public IVaeFamilyProvider? DetectVae(CheckpointProbe probe) => Select(_vae, probe);
+    /// <summary>Detects the VAE provider for <paramref name="probe"/>, optionally disambiguated by <paramref name="preferredFamilyId"/>.</summary>
+    public IVaeFamilyProvider? DetectVae(CheckpointProbe probe, string? preferredFamilyId = null) =>
+        Select(_vae, probe, preferredFamilyId);
 
-    /// <summary>Detects the text encoder provider for <paramref name="probe"/>, or <c>null</c> when unknown.</summary>
-    public ITextEncoderFamilyProvider? DetectTextEncoder(CheckpointProbe probe) => Select(_textEncoder, probe);
+    /// <summary>Detects the text encoder provider for <paramref name="probe"/>, optionally disambiguated by <paramref name="preferredFamilyId"/>.</summary>
+    public ITextEncoderFamilyProvider? DetectTextEncoder(CheckpointProbe probe, string? preferredFamilyId = null) =>
+        Select(_textEncoder, probe, preferredFamilyId);
 
-    /// <summary>Detects the audio encoder provider for <paramref name="probe"/>, or <c>null</c> when unknown.</summary>
-    public IAudioEncoderFamilyProvider? DetectAudioEncoder(CheckpointProbe probe) => Select(_audioEncoder, probe);
+    /// <summary>Detects the audio encoder provider for <paramref name="probe"/>, optionally disambiguated by <paramref name="preferredFamilyId"/>.</summary>
+    public IAudioEncoderFamilyProvider? DetectAudioEncoder(CheckpointProbe probe, string? preferredFamilyId = null) =>
+        Select(_audioEncoder, probe, preferredFamilyId);
 
     /// <summary>Gets all registered providers with their component bucket, in registration order.</summary>
     public IReadOnlyList<ModelFamilyProviderInfo> Providers
@@ -271,23 +275,51 @@ public sealed class ModelFamilyRegistry
         }
     }
 
-    private static T? Select<T>(List<T> providers, CheckpointProbe probe)
+    private static T? Select<T>(List<T> providers, CheckpointProbe probe, string? preferredFamilyId = null)
         where T : class, IModelFamilyProvider
     {
         ArgumentNullException.ThrowIfNull(probe);
-        T? best = null;
+        if (!string.IsNullOrWhiteSpace(preferredFamilyId))
+        {
+            foreach (T provider in providers)
+            {
+                if (string.Equals(provider.FamilyId, preferredFamilyId, StringComparison.Ordinal))
+                {
+                    return provider;
+                }
+            }
+            throw new KeyNotFoundException($"Preferred model family provider '{preferredFamilyId}' is not registered.");
+        }
+
+        List<T>? bestMatches = null;
         int bestPriority = int.MinValue;
         foreach (T provider in providers)
         {
             int priority = provider.DetectionPriority;
-            if (priority <= bestPriority && best is not null) continue;
-            if (provider.TryDetect(probe))
+            if (bestMatches is not null && priority < bestPriority) continue;
+            if (!provider.TryDetect(probe)) continue;
+
+            if (bestMatches is null || priority > bestPriority)
             {
-                best = provider;
                 bestPriority = priority;
+                bestMatches = [provider];
+            }
+            else
+            {
+                bestMatches.Add(provider);
             }
         }
-        return best;
+
+        if (bestMatches is null || bestMatches.Count == 0) return null;
+        if (bestMatches.Count > 1)
+        {
+            // P2-5: Never silently pick by registration order when multiple providers match at equal priority!
+            string ids = string.Join(", ", bestMatches.Select(static m => m.FamilyId).OrderBy(static s => s, StringComparer.Ordinal));
+            throw new InvalidOperationException(
+                $"Ambiguous checkpoint '{probe.FileName}': multiple providers matched at priority {bestPriority} ([{ids}]). " +
+                "Specify an explicit family/provider ID or use a model-specific loader node.");
+        }
+        return bestMatches[0];
     }
 }
 

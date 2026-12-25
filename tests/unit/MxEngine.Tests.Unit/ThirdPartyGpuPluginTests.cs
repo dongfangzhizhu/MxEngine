@@ -487,7 +487,12 @@ public sealed class ThirdPartyGpuPluginTests
             string dummyLora = WriteFloatSafetensors(Path.Combine(tmp, "dummy_lora.safetensors"),
                 new() { ["lora.alpha"] = ([1], [1.0f]) });
 
-            using var host = new MossImageHostServices(new MxContextHandle());
+            string repoRoot = GpuTestSupport.FindRepoRoot()!;
+            using PluginHost pluginHost = PluginHost.LoadFromDirectories([
+                Path.Combine(repoRoot, "plugins", "z-image"),
+                Path.Combine(repoRoot, "plugins", "qwen-image"),
+            ]);
+            using var host = new MossImageHostServices(new MxContextHandle(), pluginHost: pluginHost);
             IModelHandle zHandle = host.LoadDiffusionModel(zCkpt);
             IModelHandle qHandle = host.LoadDiffusionModel(qCkpt);
 
