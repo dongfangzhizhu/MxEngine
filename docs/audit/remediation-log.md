@@ -246,3 +246,24 @@
   - `mx_buf_record_stream` 外部调用方自管流若在缓冲区释放前被销毁，Windows 依赖 `cudaErrorInvalidResourceHandle` 兜底；Linux CUDA 13 无运行时校验会崩溃，已在公开 ABI 注释中明确调用方必须保持流存活至释放。运行期自管 comm 流已用生命周期令牌闭环。
   - GPU 全量串行中观察到加载大权重 safetensors 的 mmap 预取受本机磁盘冷读影响偶发极慢（同一用例单跑通过，非死锁/代码回归）；跳过项 `ZImage_QwenImage21_PluginModels_RealWeights_GpuVerified` 仍缺外部真实权重。
 
+### Batch 17 — P1-4 导出器残余全量收口：标量乘除/批量常量权重/任意秩 ONNX MatMul/SDPA additive `attn_mask`、CPU 解释器与 GPU 编译验证
+
+- **标量乘/除迁移（`tools/export_mxgraph.py`）**：`aten.mul/aten.div` 张量×Python 标量统一降为 `elem_binary_bc(broadcast=scalar)` + `fill:` 常量（除改为乘倒数），不再产出 `scale_bf16/linear_combine_f32`；缩放系数为 1 时解析为零拷贝别名。
+- **批量 matmul 常量权重操作数**：删除 `consume_batched_operand` 对 `w:` 的拒绝；批量展开时为常量权重生成 `alias_of: "w:<tensor>"` 零拷贝切片（如 A `[2,8,16]`×W `[2,16,4]` 生成 `w:w` 偏移 0/64 的两个 `[16,4]` 视图）。
+- **ONNX 任意秩 MatMul**：支持 rank≥1 与 NumPy 批量广播（A 批量积为 1 时直接复用，否则按 batch 生成 `_a{bi}`；B 同理；输出按 batch 生成 `_o{bi}` `alias_of` 输出缓冲并逐 batch `gemm`）；向量×矩阵 `[K]×[K,N]→[N]`（m=1）、矩阵×向量 `[M,K]×[K]→[M]`（n=1）；向量×向量（rank-0 输出）显式 `NotImplementedError`。
+- **SDPA 非空 additive `attn_mask`**：BF16 输入要求 `num_q_heads==num_kv_heads==num_v_heads`；f32/bf16 additive mask 归一为 `[H,Sq,Skv]`（去除多余前导 1、2-D 补头维），bf16 先显式 `cast` 到 f32；形状完全匹配直接作 `cross_attn.attn_bias`，否则以 `elem_binary_nd(add)` 与 `zeros` 常量按广播补齐；`attn_bias` 为 F32 `[H,Sq,Skv]`，scale 缺省 `1/sqrt(head_dim)`；`attn_mask`+`is_causal` 组合与 `torch.bool` mask 显式 `NotImplementedError`（不静默丢弃）。
+- **SDK 编译/解释执行（`MxGraphPlanCompiler.cs`、`MxGraphCpuInterpreter.cs`）**：
+  - `alias_of: "w:<tensor>"` 在 `AllocateActivationBuffersWithLivenessArena` 中经 `weightOverrides` 优先、`IGpuWeightStore.HasWeight/GetWeight` 兜底解析权重；校验 `offset_elems >= 0` 且 `offset_bytes + size_bytes <= parent.SizeBytes`（缺失抛 `KeyNotFoundException`、越界抛 `InvalidDataException`）；全量范围直接复用父缓冲，其余 `gpu.Slice` 零拷贝视图并纳入 `ownedBuffers`。
+  - `cross_attn` 发射前校验 `attn_bias` 缓冲字节数 ≥ `num_heads*seq_q*seq_kv*4`，防止原生 kernel 越界读取。
+  - CPU 解释器：新增 `elem_binary_nd`（rank 1..8、形状兼容/目的长度/`checked` 校验、stride 广播 add/sub/mul/div）；`cross_attn` 打分累加 `attn_bias[h*seq_q*seq_kv + iq*seq_kv + ik]`；缓冲声明的 `w:` 别名切出权重偏移只读视图（缺失/越界显式异常）。
+- **测试**：
+  - `tools/test_export_mxgraph_ops.py`：校验器放行 `w:` 权重父别名并校验 `offset_elems >= 0`；新增标量 mul/div（断言仅 `elem_binary_bc(mul,scalar)` + `fill:2.5/0.25` 且无 `scale_bf16/linear_combine_f32`）、批量 matmul 常量权重（`w:w` 偏移 `[0,64]`）、SDPA additive mask（f32 广播 `elem_binary_nd`、f32 全头直通、bf16 `cast`、bool 显式拒绝）、ONNX 任意秩 MatMul（batch 常量权重、batch 广播 A 复用、vec×mat、mat×vec、vec×vec 拒绝）；实跑 **10/10 `[PASS]`**、`ALL EXPORTER REGRESSION TESTS PASSED`（torch 2.9.1 + onnx 1.17.0）。
+  - 新增 `tests/unit/MxEngine.Tests.Unit/MxGraphP1ResidualTests.cs`（5 CPU + 2 GPU）：CPU `elem_binary_nd` 广播乘与越界拒绝、`cross_attn + attn_bias` 手算 softmax 对拍、CPU `w:` 别名偏移切片/缺失/越界；Mock 编译缺失权重、`exceeds parent 'w:w'` 越界切片与过小 `attn_bias` 拒绝；真实 GPU `cross_attn + attn_bias` 与 CPU 解释器参考对拍、真实 GPU 批量常量权重 GEMM（`weights` 存储 + 3 族别名视图）与手算参考对拍。
+- **验证**：
+  - Windows：Release `dotnet build MxEngine.sln -c Release --no-restore` **0 警告 0 错误**；`MxEngine.Tests.Arch` **18/18 PASS**；CPU 单测（`Category!=Gpu`）**181/181 PASS**；**GPU 全量（`Category=Gpu`）83 总数 → 82 通过 / 1 跳过（缺 Z-Image/Qwen-Image 真实权重）/ 0 失败，7.71 分钟**；导出器回归 **10/10 PASS**。
+  - WSL2 Debian（SDK 8.0.428，`--artifacts-path native/build/linux-managed`）：restore `--locked-mode` 通过；Release build **0 警告 0 错误**；Arch **18/18 PASS**；CPU **181/181 PASS**（本轮未改原生代码，原生套件沿用 Batch 16 结果）。
+- **如实残留**：
+  - `torch.bool` `attn_mask` 未下沉（需比较/select 原语）；`attn_mask` 路径受 `cross_attn` 约束仅支持 BF16 输入与 `hq==hk==hv`（GQA 掩码仍拒绝）；`attn_bias` 仅接受 F32 `[H,Sq,Skv]` 已展开缓冲。
+  - 标量除法以乘倒数实现（如 `/3` 存在约 1 ULP 差异）；ONNX `vector×vector` 未支持；权重别名 `offset_elems` 未校验内核字节对齐（按原生 GEMM 对齐要求由导出器/调用方保证）。
+  - CPU 解释器对非 `w:` 激活别名仍忽略 `offset_elems`（沿用既有共享父数组语义，未建模非零偏移切片；本轮 GPU 批量别名测试以手算参考对拍，不依赖该路径）。
+
