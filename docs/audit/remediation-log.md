@@ -261,9 +261,12 @@
   - 新增 `tests/unit/MxEngine.Tests.Unit/MxGraphP1ResidualTests.cs`（5 CPU + 2 GPU）：CPU `elem_binary_nd` 广播乘与越界拒绝、`cross_attn + attn_bias` 手算 softmax 对拍、CPU `w:` 别名偏移切片/缺失/越界；Mock 编译缺失权重、`exceeds parent 'w:w'` 越界切片与过小 `attn_bias` 拒绝；真实 GPU `cross_attn + attn_bias` 与 CPU 解释器参考对拍、真实 GPU 批量常量权重 GEMM（`weights` 存储 + 3 族别名视图）与手算参考对拍。
 - **验证**：
   - Windows：Release `dotnet build MxEngine.sln -c Release --no-restore` **0 警告 0 错误**；`MxEngine.Tests.Arch` **18/18 PASS**；CPU 单测（`Category!=Gpu`）**181/181 PASS**；**GPU 全量（`Category=Gpu`）83 总数 → 82 通过 / 1 跳过（缺 Z-Image/Qwen-Image 真实权重）/ 0 失败，7.71 分钟**；导出器回归 **10/10 PASS**。
-  - WSL2 Debian（SDK 8.0.428，`--artifacts-path native/build/linux-managed`）：restore `--locked-mode` 通过；Release build **0 警告 0 错误**；Arch **18/18 PASS**；CPU **181/181 PASS**（本轮未改原生代码，原生套件沿用 Batch 16 结果）。
+  - Windows 原生（`native/build/build_win.cmd` 重建 `mxengine_native` 及 4 个测试目标，产物时间 18:49，`BUILD_EXIT=0`）：`mxengine_native_smoke` **EXIT=0**（Tiled CrossAttn BF16 `max_abs=1.176e-04`、Spatial-Tiled Causal Conv3d、P0-3a/b/c/d/e/f、H03、A-11 全 PASSED）；`mxengine_abi_v2_test` **ALL PASSED**（EXIT=0）；`mxengine_dit_block_test` **EXIT=0**（L-block DiT `cosine=1.00000000`，ConvRot/W8A8 cos≥0.999998，FA2 cos=0.999981）；`mxengine_quant_gemm_accuracy_test` **17/17 PASSED**（EXIT=0）。
+  - WSL2 Debian（SDK 8.0.428，`--artifacts-path native/build/linux-managed`）：restore `--locked-mode` 通过；Release build **0 警告 0 错误**；Arch **18/18 PASS**；CPU **181/181 PASS**；新增 GPU 定向 2 用例 **2/2 PASS**（`PlanCompiler_CrossAttnWithAttnBias_MatchesCpuReferenceOnRealGpu`、`PlanCompiler_WeightAliasBatchedGemm_MatchesManualReferenceOnRealGpu`，1.66 s）。
+  - WSL2 原生（`cmake --build build/linux-release` 重建 5 目标，产物时间 18:49，`BUILD_EXIT=0`）：`mxengine_native_smoke` **EXIT=0**（同套全节 PASSED，CUDA runtime=13000）；`mxengine_abi_v2_test` **ALL PASSED**（EXIT=0）；`mxengine_dit_block_test` **EXIT=0**（L-block DiT `cosine=1.00000000`、`rel_l2=7.785e-07`）；`mxengine_quant_gemm_accuracy_test` **17/17 PASSED**（EXIT=0）。
 - **如实残留**：
   - `torch.bool` `attn_mask` 未下沉（需比较/select 原语）；`attn_mask` 路径受 `cross_attn` 约束仅支持 BF16 输入与 `hq==hk==hv`（GQA 掩码仍拒绝）；`attn_bias` 仅接受 F32 `[H,Sq,Skv]` 已展开缓冲。
   - 标量除法以乘倒数实现（如 `/3` 存在约 1 ULP 差异）；ONNX `vector×vector` 未支持；权重别名 `offset_elems` 未校验内核字节对齐（按原生 GEMM 对齐要求由导出器/调用方保证）。
   - CPU 解释器对非 `w:` 激活别名仍忽略 `offset_elems`（沿用既有共享父数组语义，未建模非零偏移切片；本轮 GPU 批量别名测试以手算参考对拍，不依赖该路径）。
+  - WSL2 GPU 全量 83 用例未重跑（仅定向复跑 Batch 17 新增 2 个 GPU 用例 2/2 PASS）；Windows 全量 GPU 82 通过/1 跳过/0 失败已覆盖。
 
