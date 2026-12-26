@@ -332,6 +332,32 @@ public static class MxGraphPlanCompiler
                 break;
             }
             default:
+                // Audit P1-4: `fill:<float>` scalar/constant buffer initialization (invariant culture).
+                if (init.Trim().StartsWith("fill:", StringComparison.OrdinalIgnoreCase))
+                {
+                    string rawValue = init.Trim()["fill:".Length..].Trim();
+                    if (!float.TryParse(rawValue, NumberStyles.Float, CultureInfo.InvariantCulture, out float fillValue))
+                    {
+                        throw new InvalidDataException($"Invalid MxGraph buffer init '{init}' (expected fill:<float>).");
+                    }
+                    if (dt == GpuDType.F32)
+                    {
+                        float[] arr = new float[elems];
+                        Array.Fill(arr, fillValue);
+                        gpu.CopyH2D<float>(buf, arr);
+                    }
+                    else if (dt == GpuDType.Bf16)
+                    {
+                        ushort[] arr = new ushort[elems];
+                        Array.Fill(arr, DiffusionMath.FloatToBf16(fillValue));
+                        gpu.CopyH2D<ushort>(buf, arr);
+                    }
+                    else
+                    {
+                        throw new NotSupportedException($"MxGraph buffer init 'fill:' is unsupported for dtype {dt}.");
+                    }
+                    break;
+                }
                 throw new NotSupportedException($"Unsupported MxGraph buffer init '{init}'.");
         }
     }

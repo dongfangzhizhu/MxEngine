@@ -64,6 +64,15 @@ public static class MxGraphCpuInterpreter
                     int n = (int)firstDim;
                     for (int i = 0; i < n && i * n + i < arr.Length; i++) arr[i * n + i] = 1.0f;
                 }
+                else if (bdef.Init is not null && bdef.Init.Trim().StartsWith("fill:", StringComparison.OrdinalIgnoreCase))
+                {
+                    string rawValue = bdef.Init.Trim()["fill:".Length..].Trim();
+                    if (!float.TryParse(rawValue, NumberStyles.Float, CultureInfo.InvariantCulture, out float fillValue))
+                    {
+                        throw new InvalidDataException($"Invalid MxGraph buffer init '{bdef.Init}' (expected fill:<float>).");
+                    }
+                    Array.Fill(arr, fillValue);
+                }
                 buffers[bdef.Name] = arr;
             }
         }

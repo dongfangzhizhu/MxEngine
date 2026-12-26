@@ -1,21 +1,26 @@
 #!/usr/bin/env python3
 """
 Dev-only regression test for Audit P1-4 exporter coverage.
-Verifies that torch.export and ONNX graphs containing generic softmax, slice,
-N-D permute/transpose and broadcast binary ops lower to explicit MxGraph v1
-primitives (softmax / slice / permute / elem_binary_nd) without silent drops.
+Verifies that torch.export and ONNX graphs lower to explicit MxGraph v1
+primitives without silent drops:
+  - generic softmax / slice / N-D permute / broadcast binary ops
+  - SwiGLU pattern fusion, GQA causal SDPA
+  - Conv2d + GroupNorm(+fused SiLU) + residual + Upsample2x
+  - scalar arithmetic (aten.add / aten.sub / aten.rsub) via `fill:` constant buffers
+  - batched matmul (B > 1, incl. transposed operand) via zero-copy `alias_of` slices
+  - ONNX Gemm (transA/transB/alpha/beta/C), MatMul and generic ops
 
 Run with: python tools/test_export_mxgraph_ops.py
 """
 from __future__ import annotations
 
-import json
 import sys
 import tempfile
 from pathlib import Path
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 try:
     import onnx
@@ -29,6 +34,57 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from export_mxgraph import export_onnx_to_mxgraph, export_torch_module_to_mxgraph  # noqa: E402
 
 
+def _numel(shape) -> int:
+    n = 1
+    for d in shape:
+        n *= int(d)
+    return n
+
+
+def _validate_graph_structure(graph: dict) -> None:
+    """Structural sanity: unique buffers, valid alias views, no dangling activation references."""
+    assert graph["schema_version"] == 1, "schema_version must be 1"
+    by_name: dict[str, dict] = {}
+    for b in graph["buffers"]:
+        name = b["name"]
+        assert name not in by_name, f"duplicate buffer '{name}'"
+        by_name[name] = b
+    for b in graph["buffers"]:
+        if "alias_of" in b:
+            parent_name = b["alias_of"]
+            assert parent_name in by_name, f"alias '{b['name']}' parent '{parent_name}' not declared before it"
+            assert parent_name in by_name and "alias_of" not in by_name[parent_name], "chained alias not expected"
+            off = int(b.get("offset_elems", "0"))
+            need = off + _numel(b["shape"])
+            avail = _numel(by_name[parent_name]["shape"])
+            assert need <= avail, f"alias '{b['name']}' range [{off},{need}) exceeds parent '{parent_name}' elems {avail}"
+        init = b.get("init")
+        if init is not None:
+            assert init in ("zeros", "ones", "eye") or init.startswith("fill:"), f"unexpected init '{init}' on '{b['name']}'"
+    declared = set(by_name)
+    external = set(graph["inputs"]) | set(graph["outputs"])
+    for name in external:
+        assert name in declared, f"boundary buffer '{name}' not declared"
+    written: set[str] = set()
+    read: set[str] = set()
+    for op in graph["ops"]:
+        args = op.get("args") or {}
+        for key, val in args.items():
+            if not isinstance(val, str) or val.startswith("w:"):
+                continue
+            assert val in declared, f"op '{op['op']}' arg '{key}' references undeclared buffer '{val}'"
+            if key in ("y", "c", "dst"):
+                written.add(val)
+            else:
+                read.add(val)
+    for out in graph["outputs"]:
+        written_parents = {by_name[w]["alias_of"] for w in written if "alias_of" in by_name[w]}
+        assert (
+            out in written or out in written_parents or out in read
+            or by_name[out].get("alias_of") or by_name[out].get("init") is not None
+        ), f"output '{out}' is never produced"
+
+
 class _GenericOpsModule(nn.Module):
     def forward(self, x: torch.Tensor, bias: torch.Tensor) -> torch.Tensor:
         # Non-trivial N-D permute (rank 4, not 2D transpose equivalent)
@@ -40,17 +96,176 @@ class _GenericOpsModule(nn.Module):
         return sm_axis + bias
 
 
+class _SwiGluModule(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.w1 = nn.Linear(64, 128)
+        self.w2 = nn.Linear(64, 128)
+        self.w3 = nn.Linear(128, 64)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.w3(F.silu(self.w1(x)) * self.w2(x))
+
+
+class _GqaCausalModule(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.q = nn.Linear(64, 128)
+        self.k = nn.Linear(64, 64)
+        self.v = nn.Linear(64, 64)
+        self.o = nn.Linear(128, 64)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        b, s, _ = x.shape
+        q = self.q(x).view(b, s, 4, 32).transpose(1, 2)
+        k = self.k(x).view(b, s, 2, 32).transpose(1, 2)
+        v = self.v(x).view(b, s, 2, 32).transpose(1, 2)
+        a = F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=True)
+        a = a.transpose(1, 2).contiguous().view(b, s, 128)
+        return self.o(a)
+
+
+class _ConvBlock(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.c1 = nn.Conv2d(16, 32, 3, padding=1)
+        self.gn = nn.GroupNorm(4, 32)
+        self.c2 = nn.Conv2d(32, 32, 3, padding=1)
+        self.up = nn.Upsample(scale_factor=2, mode="nearest")
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = F.silu(self.gn(self.c1(x)))
+        h = self.c2(h) + h
+        return self.up(h)
+
+
+class _ScalarAdd(nn.Module):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x + 1.5
+
+
+class _ScalarSub(nn.Module):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x - 0.5
+
+
+class _ScalarRsub(nn.Module):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return 1.5 - x
+
+
+class _BatchedMatmul(nn.Module):
+    def forward(self, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+        return torch.matmul(a, b)
+
+
+class _BatchedMatmulTransB(nn.Module):
+    def forward(self, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+        return torch.matmul(a, b.transpose(1, 2))
+
+
 def test_torch_export() -> None:
     mod = _GenericOpsModule().eval()
     x = torch.randn(1, 4, 8, 4)
     bias = torch.randn(1, 4, 1, 4)
     graph = export_torch_module_to_mxgraph(mod, (x, bias), "generic_ops")
+    _validate_graph_structure(graph)
     ops = [op["op"] for op in graph["ops"]]
     for expected in ("permute", "slice", "softmax"):
         assert expected in ops, f"Missing expected '{expected}' op; got {ops}"
     assert "elem_binary_nd" in ops or "elem_binary_bc" in ops, f"Missing broadcast add; got {ops}"
-    assert graph["schema_version"] == 1
     print(f"[PASS] torch.export generic ops: {ops}")
+
+
+def test_swiglu_fusion() -> None:
+    graph = export_torch_module_to_mxgraph(_SwiGluModule().eval(), (torch.randn(1, 16, 64),), "swiglu")
+    _validate_graph_structure(graph)
+    ops = [op["op"] for op in graph["ops"]]
+    assert "swiglu" in ops, f"SwiGLU pattern must fuse to native 'swiglu'; got {ops}"
+    assert ops.count("silu") == 0, f"silu should be fused away; got {ops}"
+    print(f"[PASS] torch.export SwiGLU fusion: {ops}")
+
+
+def test_gqa_causal() -> None:
+    graph = export_torch_module_to_mxgraph(_GqaCausalModule().eval(), (torch.randn(1, 16, 64),), "gqa_causal")
+    _validate_graph_structure(graph)
+    gqa = [op for op in graph["ops"] if op["op"] == "gqa_sdpa"]
+    assert len(gqa) == 1, f"expected one gqa_sdpa op; got {[o['op'] for o in graph['ops']]}"
+    attrs = gqa[0]["attrs"]
+    assert attrs["num_q_heads"] == 4 and attrs["num_kv_heads"] == 2 and attrs["is_causal"] is True, attrs
+    print(f"[PASS] torch.export GQA causal: {attrs}")
+
+
+def test_conv_groupnorm_upsample() -> None:
+    graph = export_torch_module_to_mxgraph(_ConvBlock().eval(), (torch.randn(1, 16, 8, 8),), "conv_block")
+    _validate_graph_structure(graph)
+    ops = [op["op"] for op in graph["ops"]]
+    for expected in ("conv2d", "groupnorm", "residual", "upsample2x"):
+        assert expected in ops, f"Missing '{expected}' in {ops}"
+    gn = [op for op in graph["ops"] if op["op"] == "groupnorm"]
+    assert len(gn) == 1 and gn[0]["attrs"]["apply_silu"] is True, f"GroupNorm+SiLU fusion missing: {gn}"
+    print(f"[PASS] torch.export Conv+GroupNorm+Upsample: {ops}")
+
+
+def _assert_scalar_fill(graph: dict, expected_add: float | None, expected_mul: float | None) -> None:
+    ops = [op for op in graph["ops"] if op["op"] == "elem_binary_bc"]
+    by_name = {b["name"]: b for b in graph["buffers"]}
+    fills = sorted(float(b["init"][len("fill:"):]) for b in graph["buffers"] if str(b.get("init", "")).startswith("fill:"))
+    if expected_add is not None:
+        assert any(op["attrs"]["op_kind"] == "add" and op["attrs"]["broadcast"] == "scalar" for op in ops), f"no scalar add: {ops}"
+        assert any(abs(v - expected_add) < 1e-6 for v in fills), f"missing fill {expected_add}: {fills}"
+    if expected_mul is not None:
+        assert any(op["attrs"]["op_kind"] == "mul" and op["attrs"]["broadcast"] == "scalar" for op in ops), f"no scalar mul: {ops}"
+        assert any(abs(v - expected_mul) < 1e-6 for v in fills), f"missing fill {expected_mul}: {fills}"
+    for op in ops:
+        bdef = by_name[op["args"]["b"]]
+        assert bdef["shape"] == ["1"], f"scalar operand buffer must have shape ['1']; got {bdef}"
+
+
+def test_scalar_arithmetic() -> None:
+    x = torch.randn(1, 8, 16)
+    g_add = export_torch_module_to_mxgraph(_ScalarAdd().eval(), (x,), "scalar_add")
+    _validate_graph_structure(g_add)
+    _assert_scalar_fill(g_add, expected_add=1.5, expected_mul=None)
+
+    g_sub = export_torch_module_to_mxgraph(_ScalarSub().eval(), (x,), "scalar_sub")
+    _validate_graph_structure(g_sub)
+    _assert_scalar_fill(g_sub, expected_add=-0.5, expected_mul=None)
+
+    g_rsub = export_torch_module_to_mxgraph(_ScalarRsub().eval(), (x,), "scalar_rsub")
+    _validate_graph_structure(g_rsub)
+    _assert_scalar_fill(g_rsub, expected_add=1.5, expected_mul=-1.0)
+    assert [op["op"] for op in g_rsub["ops"]] == ["elem_binary_bc", "elem_binary_bc"], g_rsub["ops"]
+    print("[PASS] torch.export scalar arithmetic (add/sub/rsub -> elem_binary_bc + fill: consts)")
+
+
+def test_batched_matmul() -> None:
+    a = torch.randn(2, 8, 16)
+    b = torch.randn(2, 16, 4)
+    graph = export_torch_module_to_mxgraph(_BatchedMatmul().eval(), (a, b), "bmm_b2")
+    _validate_graph_structure(graph)
+    gemms = [op for op in graph["ops"] if op["op"] == "gemm"]
+    assert len(gemms) == 2, f"expected 2 per-batch gemms; got {[o['op'] for o in graph['ops']]}"
+    for g in gemms:
+        assert g["attrs"]["m"] == 8 and g["attrs"]["k"] == 16 and g["attrs"]["n"] == 4, g["attrs"]
+        assert g["attrs"]["trans_a"] is False and g["attrs"]["trans_b"] is False, g["attrs"]
+    aliases = [bdef for bdef in graph["buffers"] if "alias_of" in bdef]
+    assert len(aliases) == 6, f"expected 3 aliases x 2 batches; got {aliases}"
+    offsets = sorted(int(bdef["offset_elems"]) for bdef in aliases if bdef["alias_of"] == "b")
+    assert offsets == [0, 64], f"B batch offsets must be [0, 64]; got {offsets}"
+
+    # Batched matmul with transposed B operand (b stored [B, N, K]) -> trans_b=True without materializing a permute.
+    bt = torch.randn(2, 4, 16)
+    graph_t = export_torch_module_to_mxgraph(_BatchedMatmulTransB().eval(), (a, bt), "bmm_trans_b")
+    _validate_graph_structure(graph_t)
+    gemms_t = [op for op in graph_t["ops"] if op["op"] == "gemm"]
+    assert len(gemms_t) == 2, f"expected 2 gemms; got {[o['op'] for o in graph_t['ops']]}"
+    for g in gemms_t:
+        assert g["attrs"]["trans_b"] is True and g["attrs"]["trans_a"] is False, g["attrs"]
+    assert all(op["op"] != "permute" for op in graph_t["ops"]), "transposed B must not materialize a permute"
+    b_aliases = [bdef for bdef in graph_t["buffers"] if bdef.get("alias_of") == "b"]
+    assert len(b_aliases) == 2 and all(bdef["shape"] == ["4", "16"] for bdef in b_aliases), b_aliases
+    print(f"[PASS] torch.export batched matmul B=2 (plain + trans_b) ops={[op['op'] for op in graph['ops']]}")
 
 
 def test_onnx_export() -> None:
@@ -71,6 +286,7 @@ def test_onnx_export() -> None:
         path = Path(td) / "generic.onnx"
         onnx.save(model, str(path))
         graph = export_onnx_to_mxgraph(path, "generic_onnx")
+    _validate_graph_structure(graph)
     ops = [op["op"] for op in graph["ops"]]
     assert "permute" in ops, f"Missing permute; got {ops}"
     assert "softmax" in ops, f"Missing softmax; got {ops}"
@@ -78,6 +294,74 @@ def test_onnx_export() -> None:
     print(f"[PASS] ONNX generic ops: {ops}")
 
 
+def _run_onnx(nodes, inputs, outputs, initializers, name: str) -> dict:
+    assert onnx is not None and helper is not None and TensorProto is not None
+    graph_proto = helper.make_graph(nodes, name, inputs, outputs, initializer=initializers)
+    model = helper.make_model(graph_proto)
+    onnx.checker.check_model(model)
+    with tempfile.TemporaryDirectory() as td:
+        path = Path(td) / f"{name}.onnx"
+        onnx.save(model, str(path))
+        graph = export_onnx_to_mxgraph(path, name)
+    _validate_graph_structure(graph)
+    return graph
+
+
+def test_onnx_gemm_and_matmul() -> None:
+    if onnx is None or helper is None or TensorProto is None:
+        print("[SKIP] ONNX Gemm/MatMul: 'onnx' package not installed")
+        return
+    # Case 1: Gemm transB=1, B stored [N,K], alpha=1, C=[N] bias (beta default 1)
+    a1 = helper.make_tensor_value_info("a", TensorProto.FLOAT, [4, 8])
+    y1 = helper.make_tensor_value_info("y", TensorProto.FLOAT, [4, 16])
+    w1 = helper.make_tensor("w", TensorProto.FLOAT, [16, 8], [0.0] * (16 * 8))
+    c1 = helper.make_tensor("c", TensorProto.FLOAT, [16], [0.0] * 16)
+    g1 = _run_onnx(
+        [helper.make_node("Gemm", ["a", "w", "c"], ["y"], transB=1)],
+        [a1], [y1], [w1, c1], "gemm_transb",
+    )
+    gemm1 = next(op for op in g1["ops"] if op["op"] == "gemm")
+    assert gemm1["attrs"]["trans_b"] is True and gemm1["attrs"]["trans_a"] is False, gemm1
+    assert gemm1["attrs"]["m"] == 4 and gemm1["attrs"]["n"] == 16 and gemm1["attrs"]["k"] == 8, gemm1["attrs"]
+    assert [op["op"] for op in g1["ops"]] == ["gemm", "add_bias"], g1["ops"]
+
+    # Case 2: Gemm transB=0 (ONNX default!), B stored [K,N], alpha=0.5, beta=0.25, C=[N] bias
+    a2 = helper.make_tensor_value_info("a", TensorProto.FLOAT, [4, 8])
+    y2 = helper.make_tensor_value_info("y", TensorProto.FLOAT, [4, 16])
+    w2 = helper.make_tensor("w", TensorProto.FLOAT, [8, 16], [0.0] * (8 * 16))
+    c2 = helper.make_tensor("c", TensorProto.FLOAT, [16], [0.0] * 16)
+    g2 = _run_onnx(
+        [helper.make_node("Gemm", ["a", "w", "c"], ["y"], alpha=0.5, beta=0.25)],
+        [a2], [y2], [w2, c2], "gemm_alpha_beta",
+    )
+    gemm2 = next(op for op in g2["ops"] if op["op"] == "gemm")
+    assert gemm2["attrs"]["trans_b"] is False, gemm2
+    assert abs(gemm2["attrs"]["alpha"] - 0.5) < 1e-6, gemm2["attrs"]
+    ops2 = [op["op"] for op in g2["ops"]]
+    assert ops2 == ["gemm", "elem_binary_bc", "add_bias"], ops2
+    beta_op = g2["ops"][1]
+    assert beta_op["attrs"]["op_kind"] == "mul" and beta_op["attrs"]["broadcast"] == "scalar", beta_op
+    fills = [b["init"] for b in g2["buffers"] if str(b.get("init", "")).startswith("fill:")]
+    assert any(abs(float(f[len("fill:"):]) - 0.25) < 1e-6 for f in fills), fills
+
+    # Case 3: 2-D MatMul -> gemm with trans_b=False
+    a3 = helper.make_tensor_value_info("a", TensorProto.FLOAT, [4, 8])
+    y3 = helper.make_tensor_value_info("y", TensorProto.FLOAT, [4, 16])
+    w3 = helper.make_tensor("w", TensorProto.FLOAT, [8, 16], [0.0] * (8 * 16))
+    g3 = _run_onnx([helper.make_node("MatMul", ["a", "w"], ["y"])], [a3], [y3], [w3], "matmul2d")
+    gemm3 = next(op for op in g3["ops"] if op["op"] == "gemm")
+    assert gemm3["attrs"]["trans_a"] is False and gemm3["attrs"]["trans_b"] is False, gemm3
+    assert gemm3["attrs"]["m"] == 4 and gemm3["attrs"]["n"] == 16 and gemm3["attrs"]["k"] == 8, gemm3["attrs"]
+    print(f"[PASS] ONNX Gemm(transB/alpha/beta) + MatMul: {ops2}")
+
+
 if __name__ == "__main__":
     test_torch_export()
+    test_swiglu_fusion()
+    test_gqa_causal()
+    test_conv_groupnorm_upsample()
+    test_scalar_arithmetic()
+    test_batched_matmul()
     test_onnx_export()
+    test_onnx_gemm_and_matmul()
+    print("ALL EXPORTER REGRESSION TESTS PASSED")

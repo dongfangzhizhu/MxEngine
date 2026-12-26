@@ -381,6 +381,9 @@ public sealed class AuditP0P1GatesTests
     [Trait("Category", "Gpu")]
     public void QueryDeviceCaps_ExposesHardwareCapabilities_AndPoolControls()
     {
+        // Order-independent native library resolution (filtered single-test runs must not depend on
+        // another GPU test having configured the resolver first).
+        MxNativeMethods.SetNativeLibrarySearchPath(GpuTestSupport.ResolveNativeLib());
         var opts = new MxCtxOptions
         {
             StructSize = (uint)Marshal.SizeOf<MxCtxOptions>(),

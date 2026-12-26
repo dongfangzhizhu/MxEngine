@@ -89,7 +89,7 @@ public sealed class MxGraphBufferDef
     [JsonPropertyName("shape")]
     public List<string> Shape { get; init; } = [];
 
-    /// <summary>Optional static buffer initialization (<c>"zeros"</c>, <c>"ones"</c>, or <c>"eye"</c>; Audit P0-2).</summary>
+    /// <summary>Optional static buffer initialization (<c>"zeros"</c>, <c>"ones"</c>, <c>"eye"</c>, or <c>"fill:&lt;float&gt;"</c>; Audit P0-2/P1-4).</summary>
     [JsonPropertyName("init")]
     public string? Init { get; init; }
 
