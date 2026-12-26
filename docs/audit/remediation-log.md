@@ -294,3 +294,24 @@
   - 导出器 `hq % hk == 0` 守卫为防御性检查（`torch` 的 `enable_gqa=True` 本身要求整除，无法经 `torch.export` 构造非整除输入；非整除几何已在 SDK 编译器/解释器测试拒绝）。
   - 其余 Batch 17 残留不变：标量除仍为乘倒数；ONNX `vector×vector` 未支持；权重别名 `offset_elems` 未校验内核字节对齐；CPU 解释器非 `w:` 激活别名仍沿用共享父数组语义。
 
+
+
+### Batch 19 — P1-4 导出器残余收口：`aten.add/sub` 非单位 `alpha`、标量除法精确 `div`、ONNX `vector×vector` MatMul 与跨平台 GPU 测试库解析修复
+
+- **导出器（`tools/export_mxgraph.py`）**：
+  - `aten.add.Tensor` / `aten.sub.Tensor` 张量-张量非单位 `alpha` 下沉：第二操作数经 `elem_binary_bc(mul, scalar)` + `fill:` 常量缩放为临时缓冲，再走既有 residual / broadcast_add_ch / elem_binary_bc / `elem_binary_nd` 加法路径；`aten.add` 支持标量在前的对称形式；**修复 `aten.sub` 此前静默忽略 `alpha` 的既有数值错误**（`a - alpha*b` 此前按 `a - b` 计算）。标量分支同步乘入 `alpha`。
+  - 标量 `aten.div` 改为 `elem_binary_bc(op_kind="div", broadcast="scalar")` + 精确除数 `fill:`（除数为 1 时零拷贝别名），不再以乘倒数近似（消除如 `/3` 的 ULP 偏差）；标量 `mul` 同理保留 `fill:factor`。
+  - ONNX `MatMul` 支持 `vector × vector`（原 rank-0 输出被显式拒绝）：移除拒绝分支，输出 1 元素缓冲并下沉为 `gemm(m=1, n=1, k=K)`。
+- **测试**：
+  - `tools/test_export_mxgraph_ops.py`：`_assert_scalar_fill` 增加 `expected_div` 校验（`op_kind=div` 与 `fill:4.0`）；新增 `test_tensor_alpha_add_sub`（`[elem_binary_bc, residual]`、fill `2.5`/`-0.5`、操作数接线断言）；ONNX case 5 由“拒绝”改为 `gemm(1,8,1)` + 输出形状 `["1"]` 断言；实跑 **13/13 PASS**。
+  - `tests/unit/MxEngine.Tests.Unit/MxGraphScalarFillInitTests.cs`：新增 3 CPU + 2 GPU 用例——标量 `div` 精确 `/3.0`、`a + 2.5*b`（scale+residual 组合）与 `gemm(1,1,K)` 向量点积；GPU 用例与 CPU 解释器/手算对拍（Windows 与 WSL2 均通过）。
+  - 同时修复该类测试的跨平台原生库加载：`CreateGpuContext` 原按 `File.Exists(win DLL)` / `File.Exists(linux .so)` 顺序探测，WSL2 下 `/mnt/d` 上存在 Windows DLL 被优先选中并报 `invalid ELF header`（4 个 GPU 用例全部失败）；改为 `GpuTestSupport.ResolveNativeLib()` 按平台解析后 WSL2 该类 **9/9 PASS**（修复前 4 GPU 失败、修复后全通过）。
+- **验证**：
+  - Windows：Release `dotnet build MxEngine.sln -c Release --no-restore` **0 警告 0 错误**；`MxEngine.Tests.Arch` **18/18 PASS**；CPU 单测（`Category!=Gpu`）**187/187 PASS**；**GPU 全量（`Category=Gpu`）86 总数 → 85 通过 / 1 跳过（缺 Z-Image/Qwen-Image 真实权重）/ 0 失败，8m49s**；`MxGraphScalarFillInitTests` **9/9 PASS**；导出器回归 **13/13 PASS**（torch 2.9.1 + onnx 1.17.0）。
+  - WSL2 Debian（SDK 8.0.428，`--artifacts-path native/build/linux-managed`）：Release build **0 警告 0 错误**；Arch **18/18 PASS**；CPU **187/187 PASS**；`MxGraphScalarFillInitTests`（含 4 GPU）**9/9 PASS**。未修改原生代码，原生套件不重跑。
+- **如实残留**：
+  - `torch.bool` 比较/`where`/`masked_fill` 等布尔张量生产算子未下沉（仅支持 bool `attn_mask` 输入缓冲）；ONNX `Where`/`Equal`/`Greater`/`Concat`/`Reduce*`/`Reshape`/`Gather`/`Constant` 等仍未支持；`aten.div` 标量/张量形式、`aten.rsub` 张量-张量形式仍显式拒绝。
+  - `aten.add/sub` 非单位 `alpha` 通过额外临时缓冲与标量乘法实现（未生成单融合 kernel）；ONNX `vector×vector` 输出为 1 元素缓冲形状 `["1"]` 而非 rank-0。
+  - CPU 解释器对非 `w:` 激活别名仍沿用共享父数组语义、未建模 `offset_elems`；权重别名 `offset_elems` 字节对齐由导出器/调用方保证。
+  - `MxGraphDiffusionPipeline.TimeEmbedMode` 默认仍为 `"host"`，非 flow-match 且未声明 `time_embed_mode="graph"` 的旧 pipeline 仍走主机 CPU time-MLP 回退（仓内全部真实 pipeline 已为 `"graph"` 或 flow_match；未删除历史兼容路径）。
+  - `HostGpuRpcDispatcher` tokenizer 资源仍为纯 CPU 无设备归属（`dispose` 注释明确）；A-38 `IModelFamily` 仍仅 MOSS-Image/ACE-Music 两个外部模型包实现，Z-Image/Qwen-Image 路由族由插件侧 `IModelFamilyProvider` 负责（现有测试显式断言 `FindByKind` 为 null）。

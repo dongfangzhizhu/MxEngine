@@ -975,6 +975,8 @@ def export_torch_module_to_mxgraph(
             a_arg, b_arg = fx_node.args[0], fx_node.args[1]
             raw_alpha = fx_node.kwargs.get("alpha", 1.0)
             alpha = 1.0 if raw_alpha is None else float(raw_alpha)
+            if isinstance(a_arg, (int, float)) and not isinstance(a_arg, bool) and isinstance(b_arg, torch.fx.Node):
+                a_arg, b_arg = b_arg, a_arg
             if isinstance(a_arg, torch.fx.Node) and isinstance(b_arg, (int, float)) and not isinstance(b_arg, bool):
                 # Audit P1-4: Scalar addend lowered to elem_binary_bc(scalar) + `fill:` constant buffer.
                 emit_scalar_binary(resolve_ref(a_arg), out_name, out_shape, out_dt, alpha * float(b_arg), "add", seg_idx)
@@ -982,37 +984,65 @@ def export_torch_module_to_mxgraph(
                 continue
             if not isinstance(a_arg, torch.fx.Node) or not isinstance(b_arg, torch.fx.Node):
                 raise NotImplementedError(f"Unsupported scalar aten.add form: {fx_node.args}")
-            if abs(alpha - 1.0) > 1e-7:
-                raise NotImplementedError(f"aten.add.Tensor with non-unit alpha={alpha} on tensor operands is not yet lowered.")
             a_sh, b_sh = node_shape[a_arg.name], node_shape[b_arg.name]
+            a_ref = resolve_ref(a_arg)
+            b_ref = resolve_ref(b_arg)
+            if abs(alpha - 1.0) > 1e-7:
+                # Audit P1-4 residual: a + alpha * b -> scale b into a temporary via elem_binary_bc(scalar), then add.
+                scaled_b = f"{out_name}_alpha"
+                emit_scalar_binary(b_ref, scaled_b, b_sh, out_dt, alpha, "mul", seg_idx)
+                seg_idx += 1
+                b_ref = scaled_b
             ensure_buf(out_name, out_shape, out_dt)
             node_ref[out_name] = out_name
             if a_sh == b_sh:
-                ops.append({"op": "residual", "segment": str(seg_idx), "args": {"a": resolve_ref(a_arg), "b": resolve_ref(b_arg), "y": out_name}, "attrs": {"count": _numel(out_shape), "dtype": out_dt}})
+                ops.append({"op": "residual", "segment": str(seg_idx), "args": {"a": a_ref, "b": b_ref, "y": out_name}, "attrs": {"count": _numel(out_shape), "dtype": out_dt}})
             elif len(a_sh) == 4 and len(b_sh) == 4 and a_sh[1] == b_sh[1] and b_sh[2] == 1 and b_sh[3] == 1 and out_dt in ("f32", "bf16"):
                 # P3-2: Broadcast [1, C, 1, 1] bias/time_emb onto [1, C, H, W] via native O(C*HW) broadcast_add_ch kernel!
                 c_dim, hw_dim = int(a_sh[1]), int(a_sh[2] * a_sh[3])
-                ops.append({"op": "broadcast_add_ch", "segment": str(seg_idx), "args": {"x": resolve_ref(a_arg), "bias": resolve_ref(b_arg), "y": out_name}, "attrs": {"channels": c_dim, "hw": hw_dim, "dtype": out_dt}})
+                ops.append({"op": "broadcast_add_ch", "segment": str(seg_idx), "args": {"x": a_ref, "bias": b_ref, "y": out_name}, "attrs": {"channels": c_dim, "hw": hw_dim, "dtype": out_dt}})
             elif out_dt in ("f32", "bf16") and _numel(b_sh) in (1, int(out_shape[-1])):
                 cols = int(out_shape[-1])
                 rows = max(1, _numel(out_shape) // cols)
                 bc_mode = "scalar" if _numel(b_sh) == 1 else "row"
-                ops.append({"op": "elem_binary_bc", "segment": str(seg_idx), "args": {"a": resolve_ref(a_arg), "b": resolve_ref(b_arg), "y": out_name}, "attrs": {"rows": rows, "cols": cols, "dtype": out_dt, "op_kind": "add", "broadcast": bc_mode}})
+                ops.append({"op": "elem_binary_bc", "segment": str(seg_idx), "args": {"a": a_ref, "b": b_ref, "y": out_name}, "attrs": {"rows": rows, "cols": cols, "dtype": out_dt, "op_kind": "add", "broadcast": bc_mode}})
             else:
-                _emit_elem_binary_nd(ops, out_name, resolve_ref(a_arg), resolve_ref(b_arg),
+                _emit_elem_binary_nd(ops, out_name, a_ref, b_ref,
                                      a_sh, b_sh, out_shape, out_dt, "add", seg_idx)
             continue
 
         if "aten.sub." in target_name:
             a_arg, b_arg = fx_node.args[0], fx_node.args[1]
+            raw_alpha = fx_node.kwargs.get("alpha", 1.0)
+            alpha = 1.0 if raw_alpha is None else float(raw_alpha)
             if isinstance(a_arg, torch.fx.Node) and isinstance(b_arg, (int, float)) and not isinstance(b_arg, bool):
-                # Audit P1-4: x - s == x + (-s)
-                emit_scalar_binary(resolve_ref(a_arg), out_name, out_shape, out_dt, -float(b_arg), "add", seg_idx)
+                # Audit P1-4: x - alpha*s == x + (-alpha*s)
+                emit_scalar_binary(resolve_ref(a_arg), out_name, out_shape, out_dt, -alpha * float(b_arg), "add", seg_idx)
                 seg_idx += 1
                 continue
             if not isinstance(a_arg, torch.fx.Node) or not isinstance(b_arg, torch.fx.Node):
                 raise NotImplementedError(f"Unsupported scalar aten.sub form: {fx_node.args}")
             a_sh, b_sh = node_shape[a_arg.name], node_shape[b_arg.name]
+            a_ref = resolve_ref(a_arg)
+            b_ref = resolve_ref(b_arg)
+            if abs(alpha - 1.0) > 1e-7:
+                # Audit P1-4 residual: a - alpha*b == a + (-alpha*b) via scalar-scale + add lowering.
+                scaled_b = f"{out_name}_alpha"
+                emit_scalar_binary(b_ref, scaled_b, b_sh, out_dt, -alpha, "mul", seg_idx)
+                seg_idx += 1
+                b_ref = scaled_b
+                ensure_buf(out_name, out_shape, out_dt)
+                node_ref[out_name] = out_name
+                if a_sh == b_sh:
+                    ops.append({"op": "residual", "segment": str(seg_idx), "args": {"a": a_ref, "b": b_ref, "y": out_name}, "attrs": {"count": _numel(out_shape), "dtype": out_dt}})
+                elif out_dt in ("f32", "bf16") and _numel(b_sh) in (1, int(out_shape[-1])):
+                    cols = int(out_shape[-1])
+                    rows = max(1, _numel(out_shape) // cols)
+                    bc_mode = "scalar" if _numel(b_sh) == 1 else "row"
+                    ops.append({"op": "elem_binary_bc", "segment": str(seg_idx), "args": {"a": a_ref, "b": b_ref, "y": out_name}, "attrs": {"rows": rows, "cols": cols, "dtype": out_dt, "op_kind": "add", "broadcast": bc_mode}})
+                else:
+                    _emit_elem_binary_nd(ops, out_name, a_ref, b_ref, a_sh, b_sh, out_shape, out_dt, "add", seg_idx)
+                continue
             ensure_buf(out_name, out_shape, out_dt)
             node_ref[out_name] = out_name
             cols = int(out_shape[-1])
@@ -1020,9 +1050,9 @@ def export_torch_module_to_mxgraph(
             bc = _broadcast_shapes(a_sh, b_sh)
             if bc is not None and len(bc[0]) <= 8 and (a_sh == b_sh or _numel(b_sh) in (1, cols, rows)):
                 bc_mode = "same" if a_sh == b_sh else ("scalar" if _numel(b_sh) == 1 else ("row" if _numel(b_sh) == cols else "col"))
-                ops.append({"op": "elem_binary_bc", "segment": str(seg_idx), "args": {"a": resolve_ref(a_arg), "b": resolve_ref(b_arg), "y": out_name}, "attrs": {"rows": rows, "cols": cols, "dtype": out_dt, "op_kind": "sub", "broadcast": bc_mode}})
+                ops.append({"op": "elem_binary_bc", "segment": str(seg_idx), "args": {"a": a_ref, "b": b_ref, "y": out_name}, "attrs": {"rows": rows, "cols": cols, "dtype": out_dt, "op_kind": "sub", "broadcast": bc_mode}})
             else:
-                _emit_elem_binary_nd(ops, out_name, resolve_ref(a_arg), resolve_ref(b_arg),
+                _emit_elem_binary_nd(ops, out_name, a_ref, b_ref,
                                      a_sh, b_sh, out_shape, out_dt, "sub", seg_idx)
             continue
 
@@ -1068,11 +1098,18 @@ def export_torch_module_to_mxgraph(
             elif not is_div and isinstance(a_arg, (int, float)) and not isinstance(a_arg, bool) and isinstance(b_arg, torch.fx.Node):
                 scalar_src, scalar_val = b_arg, float(a_arg)
             if scalar_src is not None:
-                scale = (1.0 / scalar_val) if is_div else scalar_val
-                if abs(scale - 1.0) < 1e-7:
+                if is_div:
+                    # Divide by the scalar directly (op_kind=div) to avoid the extra ULP error of multiplying by 1/s.
+                    if abs(scalar_val - 1.0) < 1e-7:
+                        node_ref[out_name] = resolve_ref(scalar_src)
+                        continue
+                    emit_scalar_binary(resolve_ref(scalar_src), out_name, out_shape, out_dt, scalar_val, "div", seg_idx)
+                    seg_idx += 1
+                    continue
+                if abs(scalar_val - 1.0) < 1e-7:
                     node_ref[out_name] = resolve_ref(scalar_src)
                     continue
-                emit_scalar_binary(resolve_ref(scalar_src), out_name, out_shape, out_dt, scale, "mul", seg_idx)
+                emit_scalar_binary(resolve_ref(scalar_src), out_name, out_shape, out_dt, scalar_val, "mul", seg_idx)
                 seg_idx += 1
                 continue
             if not is_div and isinstance(a_arg, torch.fx.Node) and isinstance(b_arg, torch.fx.Node):
@@ -1449,8 +1486,6 @@ def export_onnx_to_mxgraph(onnx_path: Path, name: str) -> dict[str, Any]:
                 raise NotImplementedError(f"Unsupported ONNX MatMul scalar operand: A={a_sh}, B={b_sh}.")
             a_vec = len(a_sh) == 1
             b_vec = len(b_sh) == 1
-            if a_vec and b_vec:
-                raise NotImplementedError(f"Unsupported ONNX MatMul vector x vector (rank-0 output): A={a_sh}, B={b_sh}.")
             a_mat = [1, a_sh[0]] if a_vec else a_sh
             b_mat = [b_sh[0], 1] if b_vec else b_sh
             m_dim, k_dim = int(a_mat[-2]), int(a_mat[-1])

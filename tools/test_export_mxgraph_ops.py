@@ -6,9 +6,10 @@ primitives without silent drops:
   - generic softmax / slice / N-D permute / broadcast binary ops
   - SwiGLU pattern fusion, GQA causal SDPA
   - Conv2d + GroupNorm(+fused SiLU) + residual + Upsample2x
-  - scalar arithmetic (aten.add / aten.sub / aten.rsub / aten.mul / aten.div) via `fill:` constant buffers
+  - scalar arithmetic (aten.add / aten.sub / aten.rsub / aten.mul / aten.div with exact `op_kind=div`) via `fill:` constant buffers
+  - tensor-tensor aten.add / aten.sub with non-unit alpha (scalar-scale temporary + residual)
   - batched matmul (B > 1, incl. transposed operand and constant weight operands) via zero-copy `alias_of` slices
-  - ONNX Gemm (transA/transB/alpha/beta/C), arbitrary-rank MatMul (batch/broadcast/vector) and generic ops
+  - ONNX Gemm (transA/transB/alpha/beta/C), arbitrary-rank MatMul (batch/broadcast/vector, incl. vector x vector scalar) and generic ops
   - SDPA additive attn_mask (f32/bf16, broadcast or per-head) lowered through `cross_attn.attn_bias`;
     GQA masks/cross-attention (`num_kv_heads`) and boolean masks (u8->f32 cast + additive remap)
 
@@ -281,7 +282,12 @@ def test_conv_groupnorm_upsample() -> None:
     print(f"[PASS] torch.export Conv+GroupNorm+Upsample: {ops}")
 
 
-def _assert_scalar_fill(graph: dict, expected_add: float | None, expected_mul: float | None) -> None:
+def _assert_scalar_fill(
+    graph: dict,
+    expected_add: float | None,
+    expected_mul: float | None,
+    expected_div: float | None = None,
+) -> None:
     ops = [op for op in graph["ops"] if op["op"] == "elem_binary_bc"]
     by_name = {b["name"]: b for b in graph["buffers"]}
     fills = sorted(float(b["init"][len("fill:"):]) for b in graph["buffers"] if str(b.get("init", "")).startswith("fill:"))
@@ -291,6 +297,9 @@ def _assert_scalar_fill(graph: dict, expected_add: float | None, expected_mul: f
     if expected_mul is not None:
         assert any(op["attrs"]["op_kind"] == "mul" and op["attrs"]["broadcast"] == "scalar" for op in ops), f"no scalar mul: {ops}"
         assert any(abs(v - expected_mul) < 1e-6 for v in fills), f"missing fill {expected_mul}: {fills}"
+    if expected_div is not None:
+        assert any(op["attrs"]["op_kind"] == "div" and op["attrs"]["broadcast"] == "scalar" for op in ops), f"no scalar div: {ops}"
+        assert any(abs(v - expected_div) < 1e-6 for v in fills), f"missing fill {expected_div}: {fills}"
     for op in ops:
         bdef = by_name[op["args"]["b"]]
         assert bdef["shape"] == ["1"], f"scalar operand buffer must have shape ['1']; got {bdef}"
@@ -319,12 +328,41 @@ def test_scalar_arithmetic() -> None:
 
     g_div = export_torch_module_to_mxgraph(_ScalarDiv().eval(), (x,), "scalar_div")
     _validate_graph_structure(g_div)
-    _assert_scalar_fill(g_div, expected_add=None, expected_mul=0.25)
+    # Exact divisor (4.0) with op_kind=div; no reciprocal multiply, no legacy scale_bf16/linear_combine_f32.
+    _assert_scalar_fill(g_div, expected_add=None, expected_mul=None, expected_div=4.0)
     assert [op["op"] for op in g_div["ops"]] == ["elem_binary_bc"], g_div["ops"]
+    assert g_div["ops"][0]["attrs"]["op_kind"] == "div", g_div["ops"]
     for g in (g_mul, g_div):
         ops_names = {op["op"] for op in g["ops"]}
         assert "scale_bf16" not in ops_names and "linear_combine_f32" not in ops_names, g["ops"]
     print("[PASS] torch.export scalar arithmetic (add/sub/rsub/mul/div -> elem_binary_bc + fill: consts)")
+
+
+class _AlphaAdd(nn.Module):
+    def forward(self, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+        return torch.ops.aten.add.Tensor(a, b, alpha=2.5)
+
+
+class _AlphaSub(nn.Module):
+    def forward(self, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+        return torch.ops.aten.sub.Tensor(a, b, alpha=0.5)
+
+
+def test_tensor_alpha_add_sub() -> None:
+    a = torch.randn(1, 4, 8)
+    b = torch.randn(1, 4, 8)
+    g_add = export_torch_module_to_mxgraph(_AlphaAdd().eval(), (a, b), "alpha_add")
+    _validate_graph_structure(g_add)
+    assert [op["op"] for op in g_add["ops"]] == ["elem_binary_bc", "residual"], g_add["ops"]
+    _assert_scalar_fill(g_add, expected_add=None, expected_mul=2.5)
+    assert g_add["ops"][1]["args"]["a"] == "a" and g_add["ops"][1]["args"]["b"] == "add_alpha", g_add["ops"]
+
+    g_sub = export_torch_module_to_mxgraph(_AlphaSub().eval(), (a, b), "alpha_sub")
+    _validate_graph_structure(g_sub)
+    assert [op["op"] for op in g_sub["ops"]] == ["elem_binary_bc", "residual"], g_sub["ops"]
+    _assert_scalar_fill(g_sub, expected_add=None, expected_mul=-0.5)
+    assert g_sub["ops"][1]["args"]["a"] == "a" and g_sub["ops"][1]["args"]["b"] == "sub_alpha", g_sub["ops"]
+    print("[PASS] torch.export tensor-tensor add/sub with non-unit alpha (scale + residual)")
 
 
 def test_batched_matmul() -> None:
@@ -606,17 +644,16 @@ def test_onnx_matmul_general() -> None:
     assert (gemm4["attrs"]["m"], gemm4["attrs"]["k"], gemm4["attrs"]["n"]) == (4, 8, 1), gemm4
     assert next(b for b in g4["buffers"] if b["name"] == "y")["shape"] == ["4"], g4["buffers"]
 
-    # Case 5: vector x vector has rank-0 output -> explicitly rejected.
+    # Case 5: vector x vector [8] x [8] -> rank-0 scalar, lowered as GEMM [1,8] x [8,1] -> 1 element buffer.
     a5 = helper.make_tensor_value_info("a", TensorProto.FLOAT, [8])
     b5 = helper.make_tensor_value_info("b", TensorProto.FLOAT, [8])
     y5 = helper.make_tensor_value_info("y", TensorProto.FLOAT, [])
-    try:
-        _run_onnx([helper.make_node("MatMul", ["a", "b"], ["y"])], [a5, b5], [y5], [], "mm_vecvec")
-        raise AssertionError("vector x vector MatMul must raise NotImplementedError")
-    except NotImplementedError as exc:
-        assert "vector x vector" in str(exc), str(exc)
+    g5 = _run_onnx([helper.make_node("MatMul", ["a", "b"], ["y"])], [a5, b5], [y5], [], "mm_vecvec")
+    gemm5 = next(op for op in g5["ops"] if op["op"] == "gemm")
+    assert (gemm5["attrs"]["m"], gemm5["attrs"]["k"], gemm5["attrs"]["n"]) == (1, 8, 1), gemm5
+    assert next(b for b in g5["buffers"] if b["name"] == "y")["shape"] == ["1"], g5["buffers"]
     print(
-        f"[PASS] ONNX arbitrary-rank MatMul (batch + broadcast + vec/matvec, vec-vec rejected): "
+        f"[PASS] ONNX arbitrary-rank MatMul (batch + broadcast + vec/matvec + vec-vec scalar): "
         f"{[op['op'] for op in g1['ops']]}"
     )
 
@@ -627,6 +664,7 @@ if __name__ == "__main__":
     test_gqa_causal()
     test_conv_groupnorm_upsample()
     test_scalar_arithmetic()
+    test_tensor_alpha_add_sub()
     test_batched_matmul()
     test_sdpa_additive_attn_mask()
     test_sdpa_gqa_mask_and_cross()
