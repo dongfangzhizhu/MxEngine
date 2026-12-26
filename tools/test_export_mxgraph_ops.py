@@ -6,9 +6,10 @@ primitives without silent drops:
   - generic softmax / slice / N-D permute / broadcast binary ops
   - SwiGLU pattern fusion, GQA causal SDPA
   - Conv2d + GroupNorm(+fused SiLU) + residual + Upsample2x
-  - scalar arithmetic (aten.add / aten.sub / aten.rsub) via `fill:` constant buffers
-  - batched matmul (B > 1, incl. transposed operand) via zero-copy `alias_of` slices
-  - ONNX Gemm (transA/transB/alpha/beta/C), MatMul and generic ops
+  - scalar arithmetic (aten.add / aten.sub / aten.rsub / aten.mul / aten.div) via `fill:` constant buffers
+  - batched matmul (B > 1, incl. transposed operand and constant weight operands) via zero-copy `alias_of` slices
+  - ONNX Gemm (transA/transB/alpha/beta/C), arbitrary-rank MatMul (batch/broadcast/vector) and generic ops
+  - SDPA additive attn_mask (f32/bf16, broadcast or per-head) lowered through `cross_attn.attn_bias`
 
 Run with: python tools/test_export_mxgraph_ops.py
 """
@@ -52,12 +53,14 @@ def _validate_graph_structure(graph: dict) -> None:
     for b in graph["buffers"]:
         if "alias_of" in b:
             parent_name = b["alias_of"]
-            assert parent_name in by_name, f"alias '{b['name']}' parent '{parent_name}' not declared before it"
-            assert parent_name in by_name and "alias_of" not in by_name[parent_name], "chained alias not expected"
             off = int(b.get("offset_elems", "0"))
-            need = off + _numel(b["shape"])
-            avail = _numel(by_name[parent_name]["shape"])
-            assert need <= avail, f"alias '{b['name']}' range [{off},{need}) exceeds parent '{parent_name}' elems {avail}"
+            assert off >= 0, f"alias '{b['name']}' has negative offset_elems {off}"
+            if not parent_name.startswith("w:"):
+                assert parent_name in by_name, f"alias '{b['name']}' parent '{parent_name}' not declared before it"
+                assert "alias_of" not in by_name[parent_name], "chained alias not expected"
+                need = off + _numel(b["shape"])
+                avail = _numel(by_name[parent_name]["shape"])
+                assert need <= avail, f"alias '{b['name']}' range [{off},{need}) exceeds parent '{parent_name}' elems {avail}"
         init = b.get("init")
         if init is not None:
             assert init in ("zeros", "ones", "eye") or init.startswith("fill:"), f"unexpected init '{init}' on '{b['name']}'"
@@ -154,6 +157,43 @@ class _ScalarRsub(nn.Module):
         return 1.5 - x
 
 
+class _ScalarMul(nn.Module):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x * 2.5
+
+
+class _ScalarDiv(nn.Module):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x / 4.0
+
+
+class _BatchedMatmulConstW(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.w = nn.Parameter(torch.randn(2, 16, 4))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return torch.matmul(x, self.w)
+
+
+class _SdpaAdditiveMask(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.q = nn.Linear(64, 128)
+        self.k = nn.Linear(64, 128)
+        self.v = nn.Linear(64, 128)
+        self.o = nn.Linear(128, 64)
+
+    def forward(self, x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        b, s, _ = x.shape
+        q = self.q(x).view(b, s, 2, 64).transpose(1, 2)
+        k = self.k(x).view(b, s, 2, 64).transpose(1, 2)
+        v = self.v(x).view(b, s, 2, 64).transpose(1, 2)
+        a = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+        a = a.transpose(1, 2).contiguous().view(b, s, 128)
+        return self.o(a)
+
+
 class _BatchedMatmul(nn.Module):
     def forward(self, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
         return torch.matmul(a, b)
@@ -236,7 +276,21 @@ def test_scalar_arithmetic() -> None:
     _validate_graph_structure(g_rsub)
     _assert_scalar_fill(g_rsub, expected_add=1.5, expected_mul=-1.0)
     assert [op["op"] for op in g_rsub["ops"]] == ["elem_binary_bc", "elem_binary_bc"], g_rsub["ops"]
-    print("[PASS] torch.export scalar arithmetic (add/sub/rsub -> elem_binary_bc + fill: consts)")
+
+    # Scalar multiply / divide must also lower to elem_binary_bc(scalar) + fill: (no scale_bf16/linear_combine_f32).
+    g_mul = export_torch_module_to_mxgraph(_ScalarMul().eval(), (x,), "scalar_mul")
+    _validate_graph_structure(g_mul)
+    _assert_scalar_fill(g_mul, expected_add=None, expected_mul=2.5)
+    assert [op["op"] for op in g_mul["ops"]] == ["elem_binary_bc"], g_mul["ops"]
+
+    g_div = export_torch_module_to_mxgraph(_ScalarDiv().eval(), (x,), "scalar_div")
+    _validate_graph_structure(g_div)
+    _assert_scalar_fill(g_div, expected_add=None, expected_mul=0.25)
+    assert [op["op"] for op in g_div["ops"]] == ["elem_binary_bc"], g_div["ops"]
+    for g in (g_mul, g_div):
+        ops_names = {op["op"] for op in g["ops"]}
+        assert "scale_bf16" not in ops_names and "linear_combine_f32" not in ops_names, g["ops"]
+    print("[PASS] torch.export scalar arithmetic (add/sub/rsub/mul/div -> elem_binary_bc + fill: consts)")
 
 
 def test_batched_matmul() -> None:
@@ -265,7 +319,72 @@ def test_batched_matmul() -> None:
     assert all(op["op"] != "permute" for op in graph_t["ops"]), "transposed B must not materialize a permute"
     b_aliases = [bdef for bdef in graph_t["buffers"] if bdef.get("alias_of") == "b"]
     assert len(b_aliases) == 2 and all(bdef["shape"] == ["4", "16"] for bdef in b_aliases), b_aliases
-    print(f"[PASS] torch.export batched matmul B=2 (plain + trans_b) ops={[op['op'] for op in graph['ops']]}")
+
+    # Batched matmul with a constant weight operand (`w:`): weight slices alias the weight store (zero-copy).
+    graph_w = export_torch_module_to_mxgraph(_BatchedMatmulConstW().eval(), (torch.randn(2, 8, 16),), "bmm_const_w")
+    _validate_graph_structure(graph_w)
+    gemms_w = [op for op in graph_w["ops"] if op["op"] == "gemm"]
+    assert len(gemms_w) == 2, f"expected 2 gemms for constant-weight BMM; got {[o['op'] for o in graph_w['ops']]}"
+    w_aliases = sorted(
+        (int(b["offset_elems"]), b["shape"]) for b in graph_w["buffers"] if b.get("alias_of") == "w:w"
+    )
+    assert w_aliases == [(0, ["16", "4"]), (64, ["16", "4"])], f"weight alias slices wrong: {w_aliases}"
+    assert all(g["args"]["b"].endswith(f"_b{i}") for i, g in enumerate(gemms_w)), gemms_w
+    print(
+        f"[PASS] torch.export batched matmul B=2 (plain + trans_b + constant weight) "
+        f"ops={[op['op'] for op in graph_w['ops']]}"
+    )
+
+
+def test_sdpa_additive_attn_mask() -> None:
+    # BF16 attention with additive float mask: broadcast mask is expanded to [heads, seq_q, seq_kv]
+    # and passed to `cross_attn` as `attn_bias`; bf16 mask is cast to f32 first; bool mask is rejected.
+    torch.manual_seed(0)
+    mod = _SdpaAdditiveMask().eval().to(torch.bfloat16)
+    x = torch.randn(1, 16, 64, dtype=torch.bfloat16)
+    mask_f32 = torch.randn(1, 1, 16, 16, dtype=torch.float32)
+    g_bc = export_torch_module_to_mxgraph(mod, (x, mask_f32), "sdpa_mask_f32_bcast")
+    _validate_graph_structure(g_bc)
+    ops_bc = [op["op"] for op in g_bc["ops"]]
+    assert "cross_attn" in ops_bc and "gqa_sdpa" not in ops_bc and "sdpa" not in ops_bc, ops_bc
+    nd_bc = [op for op in g_bc["ops"] if op["op"] == "elem_binary_nd"]
+    assert len(nd_bc) == 1, f"expected 1 broadcast expand for mask; got {nd_bc}"
+    assert nd_bc[0]["attrs"]["a_shape"] == [1, 16, 16] and nd_bc[0]["attrs"]["out_shape"] == [2, 16, 16], nd_bc[0]
+    ca_bc = next(op for op in g_bc["ops"] if op["op"] == "cross_attn")
+    assert ca_bc["attrs"]["num_heads"] == 2 and ca_bc["attrs"]["seq_q"] == 16 and ca_bc["attrs"]["seq_kv"] == 16, ca_bc
+    assert abs(ca_bc["attrs"]["scale"] - (1.0 / (64 ** 0.5))) < 1e-6, ca_bc
+    assert ca_bc["args"]["attn_bias"] == nd_bc[0]["args"]["y"], (ca_bc, nd_bc[0])
+
+    # Full per-head f32 mask [1, H, S, S] -> direct attn_bias (no broadcast op).
+    mask_full = torch.randn(1, 2, 16, 16, dtype=torch.float32)
+    g_full = export_torch_module_to_mxgraph(mod, (x, mask_full), "sdpa_mask_f32_full")
+    _validate_graph_structure(g_full)
+    assert all(op["op"] != "elem_binary_nd" for op in g_full["ops"]), [o["op"] for o in g_full["ops"]]
+    ca_full = next(op for op in g_full["ops"] if op["op"] == "cross_attn")
+    assert ca_full["args"]["attn_bias"] == "mask", ca_full
+
+    # BF16 per-head mask -> explicit `cast` bf16->f32 followed by cross_attn.
+    mask_bf16 = torch.randn(1, 2, 16, 16, dtype=torch.bfloat16)
+    g_bf = export_torch_module_to_mxgraph(mod, (x, mask_bf16), "sdpa_mask_bf16")
+    _validate_graph_structure(g_bf)
+    casts = [op for op in g_bf["ops"] if op["op"] == "cast"]
+    assert len(casts) == 1, f"expected bf16->f32 mask cast; got {casts}"
+    assert casts[0]["attrs"]["in_dtype"] == "bf16" and casts[0]["attrs"]["out_dtype"] == "f32", casts[0]
+    assert casts[0]["attrs"]["count"] == 2 * 16 * 16, casts[0]
+    ca_bf = next(op for op in g_bf["ops"] if op["op"] == "cross_attn")
+    assert ca_bf["args"]["attn_bias"] == casts[0]["args"]["dst"], (ca_bf, casts[0])
+
+    # Boolean mask must be explicitly rejected (no silent drop / reinterpretation).
+    mask_bool = torch.zeros(1, 1, 16, 16, dtype=torch.bool)
+    try:
+        export_torch_module_to_mxgraph(mod, (x, mask_bool), "sdpa_mask_bool")
+        raise AssertionError("boolean attn_mask must raise NotImplementedError")
+    except NotImplementedError as exc:
+        assert "Boolean attn_mask" in str(exc), str(exc)
+    print(
+        f"[PASS] torch.export SDPA additive attn_mask (f32/broadcast/bf16 cast -> cross_attn.attn_bias): "
+        f"{ops_bc}"
+    )
 
 
 def test_onnx_export() -> None:
@@ -355,6 +474,68 @@ def test_onnx_gemm_and_matmul() -> None:
     print(f"[PASS] ONNX Gemm(transB/alpha/beta) + MatMul: {ops2}")
 
 
+def test_onnx_matmul_general() -> None:
+    if onnx is None or helper is None or TensorProto is None:
+        print("[SKIP] ONNX arbitrary-rank MatMul: 'onnx' package not installed")
+        return
+    # Case 1: batched MatMul A [2,8,16], constant B [2,16,4] -> two per-batch GEMMs + weight alias slices.
+    a1 = helper.make_tensor_value_info("a", TensorProto.FLOAT, [2, 8, 16])
+    y1 = helper.make_tensor_value_info("y", TensorProto.FLOAT, [2, 8, 4])
+    b1 = helper.make_tensor("b", TensorProto.FLOAT, [2, 16, 4], [0.0] * (2 * 16 * 4))
+    g1 = _run_onnx([helper.make_node("MatMul", ["a", "b"], ["y"])], [a1], [y1], [b1], "mm_batch_const")
+    gemms1 = [op for op in g1["ops"] if op["op"] == "gemm"]
+    assert len(gemms1) == 2, f"expected 2 per-batch gemms; got {[o['op'] for o in g1['ops']]}"
+    assert all(g["attrs"]["m"] == 8 and g["attrs"]["n"] == 4 and g["attrs"]["k"] == 16 for g in gemms1), gemms1
+    b_aliases1 = sorted(
+        (int(b["offset_elems"]), b["shape"]) for b in g1["buffers"] if b.get("alias_of") == "w:b"
+    )
+    assert b_aliases1 == [(0, ["16", "4"]), (64, ["16", "4"])], b_aliases1
+    o_aliases1 = sorted(
+        (int(b["offset_elems"]), b["shape"]) for b in g1["buffers"] if b.get("alias_of") == "y"
+    )
+    assert o_aliases1 == [(0, ["8", "4"]), (32, ["8", "4"])], o_aliases1
+
+    # Case 2: batch broadcast A [1,8,16] x B [2,16,4] -> A reused directly, B sliced, output [2,8,4].
+    a2 = helper.make_tensor_value_info("a", TensorProto.FLOAT, [1, 8, 16])
+    g2 = _run_onnx([helper.make_node("MatMul", ["a", "b"], ["y"])], [a2], [y1], [b1], "mm_batch_bcast")
+    gemms2 = [op for op in g2["ops"] if op["op"] == "gemm"]
+    assert len(gemms2) == 2 and all(g["args"]["a"] == "a" for g in gemms2), gemms2
+    assert all(b.get("alias_of") != "a" for b in g2["buffers"]), g2["buffers"]
+    assert next(b for b in g2["buffers"] if b["name"] == "y")["shape"] == ["2", "8", "4"], g2["buffers"]
+
+    # Case 3: vector x matrix [8] x [8,4] -> GEMM [1,8] x [8,4] -> [4].
+    av = helper.make_tensor_value_info("a", TensorProto.FLOAT, [8])
+    yv = helper.make_tensor_value_info("y", TensorProto.FLOAT, [4])
+    bv = helper.make_tensor("b", TensorProto.FLOAT, [8, 4], [0.0] * (8 * 4))
+    g3 = _run_onnx([helper.make_node("MatMul", ["a", "b"], ["y"])], [av], [yv], [bv], "mm_vec")
+    gemm3 = next(op for op in g3["ops"] if op["op"] == "gemm")
+    assert (gemm3["attrs"]["m"], gemm3["attrs"]["k"], gemm3["attrs"]["n"]) == (1, 8, 4), gemm3
+    assert next(b for b in g3["buffers"] if b["name"] == "y")["shape"] == ["4"], g3["buffers"]
+
+    # Case 4: matrix x vector [4,8] x [8] -> GEMM [4,8] x [8,1] -> [4].
+    am = helper.make_tensor_value_info("a", TensorProto.FLOAT, [4, 8])
+    ym = helper.make_tensor_value_info("y", TensorProto.FLOAT, [4])
+    bvv = helper.make_tensor("b", TensorProto.FLOAT, [8], [0.0] * 8)
+    g4 = _run_onnx([helper.make_node("MatMul", ["a", "b"], ["y"])], [am], [ym], [bvv], "mm_matvec")
+    gemm4 = next(op for op in g4["ops"] if op["op"] == "gemm")
+    assert (gemm4["attrs"]["m"], gemm4["attrs"]["k"], gemm4["attrs"]["n"]) == (4, 8, 1), gemm4
+    assert next(b for b in g4["buffers"] if b["name"] == "y")["shape"] == ["4"], g4["buffers"]
+
+    # Case 5: vector x vector has rank-0 output -> explicitly rejected.
+    a5 = helper.make_tensor_value_info("a", TensorProto.FLOAT, [8])
+    b5 = helper.make_tensor_value_info("b", TensorProto.FLOAT, [8])
+    y5 = helper.make_tensor_value_info("y", TensorProto.FLOAT, [])
+    try:
+        _run_onnx([helper.make_node("MatMul", ["a", "b"], ["y"])], [a5, b5], [y5], [], "mm_vecvec")
+        raise AssertionError("vector x vector MatMul must raise NotImplementedError")
+    except NotImplementedError as exc:
+        assert "vector x vector" in str(exc), str(exc)
+    print(
+        f"[PASS] ONNX arbitrary-rank MatMul (batch + broadcast + vec/matvec, vec-vec rejected): "
+        f"{[op['op'] for op in g1['ops']]}"
+    )
+
+
 if __name__ == "__main__":
     test_torch_export()
     test_swiglu_fusion()
@@ -362,6 +543,8 @@ if __name__ == "__main__":
     test_conv_groupnorm_upsample()
     test_scalar_arithmetic()
     test_batched_matmul()
+    test_sdpa_additive_attn_mask()
     test_onnx_export()
     test_onnx_gemm_and_matmul()
+    test_onnx_matmul_general()
     print("ALL EXPORTER REGRESSION TESTS PASSED")

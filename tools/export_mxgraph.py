@@ -55,6 +55,8 @@ def _dtype_to_mx(dtype: torch.dtype) -> str:
         return "f16"
     if dtype == torch.float32:
         return "f32"
+    if dtype == torch.bool:
+        return "bool"
     if dtype == torch.int32:
         return "i32"
     if dtype == torch.int8:
@@ -281,10 +283,11 @@ def export_torch_module_to_mxgraph(
             buffers.append(entry)
 
     def ensure_alias(alias_name: str, shape: list[int], dtype: str, parent: str, offset_elems: int) -> None:
-        """Declares a zero-copy sub-buffer view (`alias_of` + `offset_elems`, MxGraph v1, Audit P0-2/P1-4)."""
+        """Declares a zero-copy sub-buffer view (`alias_of` + `offset_elems`, MxGraph v1, Audit P0-2/P1-4).
+        `parent` may be an activation buffer or a `w:<tensor>` weight reference (compiled to a GPU slice view)."""
         if alias_name not in declared_bufs:
-            if parent.startswith("w:"):
-                raise NotImplementedError(f"Alias buffer '{alias_name}' cannot slice weight '{parent}'.")
+            if parent.startswith("w:") and len(parent) <= 2:
+                raise NotImplementedError(f"Alias buffer '{alias_name}' has empty weight parent.")
             declared_bufs.add(alias_name)
             buffers.append({
                 "name": alias_name,
@@ -522,8 +525,9 @@ def export_torch_module_to_mxgraph(
             attn_mask = fx_node.args[3] if len(fx_node.args) > 3 else fx_node.kwargs.get("attn_mask")
             is_causal = bool(fx_node.args[5]) if len(fx_node.args) > 5 else bool(fx_node.kwargs.get("is_causal", False))
             scale = fx_node.kwargs.get("scale")
-            if attn_mask is not None:
-                raise NotImplementedError("Arbitrary attn_mask in aten.scaled_dot_product_attention is not yet lowered.")
+            if attn_mask is not None and is_causal:
+                raise NotImplementedError(
+                    "aten.scaled_dot_product_attention with both attn_mask and is_causal is not yet lowered.")
 
             def unwrap_mha(n: torch.fx.Node) -> tuple[str, int, int, int, int]:
                 if n.name in node_layout and node_layout[n.name][0] == "mha_bhsd":
@@ -548,7 +552,67 @@ def export_torch_module_to_mxgraph(
             node_ref[out_name] = out_name
             node_layout[out_name] = ("sdpa_bhsd", out_name, bq, sq, hq, dq)
 
-            if sq == sk and hq == hk and not is_causal and scale is None:
+            if attn_mask is not None:
+                # Audit P1-4 residual: additive float attn_mask lowered through BF16 `cross_attn`
+                # whose `attn_bias` is F32 [num_heads, seq_q, seq_kv]. Broadcast/cast masks with
+                # explicit primitives; boolean masks need comparison/select ops and stay rejected.
+                if out_dt != "bf16":
+                    raise NotImplementedError(
+                        f"attn_mask lowering uses BF16 cross_attn with F32 attn_bias; input dtype {out_dt} unsupported.")
+                if hq != hk or hv != hk:
+                    raise NotImplementedError(
+                        f"attn_mask requires num_q_heads == num_kv_heads == num_v_heads; got q={hq}, k={hk}, v={hv}.")
+                if not isinstance(attn_mask, torch.fx.Node):
+                    raise NotImplementedError(f"Unsupported attn_mask operand type: {type(attn_mask).__name__}.")
+                mask_sh = [int(d) for d in node_shape[attn_mask.name]]
+                mask_dt = node_dtype[attn_mask.name]
+                if mask_dt == "bool":
+                    raise NotImplementedError(
+                        "Boolean attn_mask is not yet lowered; pass an additive float mask (0.0 / -inf).")
+                if mask_dt not in ("f32", "bf16"):
+                    raise NotImplementedError(f"Unsupported attn_mask dtype '{mask_dt}'.")
+                norm = list(mask_sh)
+                while len(norm) > 3 and norm[0] == 1:
+                    norm = norm[1:]
+                if len(norm) == 2:
+                    norm = [1] + norm
+                if len(norm) != 3:
+                    raise NotImplementedError(
+                        f"Unsupported attn_mask shape {mask_sh} for target [{hq}, {sq}, {sk}].")
+                bc = _broadcast_shapes(norm, [hq, sq, sk])
+                if bc is None or bc[2] != [hq, sq, sk]:
+                    raise NotImplementedError(
+                        f"attn_mask shape {mask_sh} is not broadcastable to [heads, seq_q, seq_kv]=[{hq}, {sq}, {sk}].")
+                mask_ref = resolve_ref(attn_mask)
+                if mask_dt == "bf16":
+                    cast_name = f"{out_name}_mask_f32"
+                    ensure_buf(cast_name, norm, "f32")
+                    ops.append({
+                        "op": "cast", "segment": str(seg_idx),
+                        "args": {"src": mask_ref, "dst": cast_name},
+                        "attrs": {"count": _numel(norm), "in_dtype": "bf16", "out_dtype": "f32"},
+                    })
+                    mask_ref = cast_name
+                if norm == [hq, sq, sk]:
+                    bias_ref = mask_ref
+                else:
+                    target_sh = [hq, sq, sk]
+                    bias_name = f"{out_name}_attn_bias"
+                    zero_name = f"{out_name}_bias_zero"
+                    zero_sh = [target_sh[i] if norm[i] == 1 else 1 for i in range(3)]
+                    ensure_buf(bias_name, target_sh, "f32")
+                    ensure_buf(zero_name, zero_sh, "f32", init="zeros")
+                    _emit_elem_binary_nd(ops, bias_name, mask_ref, zero_name, norm, zero_sh, target_sh,
+                                         "f32", "add", seg_idx)
+                    bias_ref = bias_name
+                sc = float(scale) if scale is not None else (1.0 / math.sqrt(dq))
+                ops.append({
+                    "op": "cross_attn",
+                    "segment": str(seg_idx),
+                    "args": {"q": q_ref, "k": k_ref, "v": v_ref, "y": out_name, "attn_bias": bias_ref},
+                    "attrs": {"seq_q": sq, "seq_kv": sk, "num_heads": hq, "head_dim": dq, "scale": sc},
+                })
+            elif sq == sk and hq == hk and not is_causal and scale is None:
                 ops.append({
                     "op": "sdpa",
                     "segment": str(seg_idx),
@@ -645,14 +709,6 @@ def export_torch_module_to_mxgraph(
                 b_count = x_sh[0]
                 a_base, a_trans, ba, a_stored_r, a_stored_c = consume_batched_operand(x_node, "operand A")
                 b_base, b_trans, bb, b_stored_r, b_stored_c = consume_batched_operand(w_node, "operand B")
-                if a_base.startswith("w:"):
-                    raise NotImplementedError(
-                        f"Batched matmul with constant A '{a_base}' requires weight slicing; not yet lowered."
-                    )
-                if b_base.startswith("w:"):
-                    raise NotImplementedError(
-                        f"Batched matmul with constant B '{b_base}' requires weight slicing; not yet lowered."
-                    )
                 if ba != b_count or bb != b_count:
                     raise NotImplementedError(f"Batched matmul batch mismatch: A batch={ba}, B batch={bb}, out batch={b_count}.")
                 m_dim, k_dim = int(x_sh[1]), int(x_sh[2])
@@ -985,18 +1041,21 @@ def export_torch_module_to_mxgraph(
         if "aten.mul." in target_name or "aten.div." in target_name:
             is_div = "aten.div." in target_name
             a_arg, b_arg = fx_node.args[0], fx_node.args[1]
-            # Scalar multiply/divide
-            if isinstance(a_arg, torch.fx.Node) and isinstance(b_arg, (int, float)):
-                scale = (1.0 / float(b_arg)) if is_div else float(b_arg)
+            # Audit P1-4 residual: Scalar multiply/divide lowers to native elem_binary_bc(scalar)
+            # + a `fill:` constant (replaces stage-boundary scale_bf16 / linear_combine_f32).
+            scalar_src: torch.fx.Node | None = None
+            scalar_val = 0.0
+            if isinstance(a_arg, torch.fx.Node) and isinstance(b_arg, (int, float)) and not isinstance(b_arg, bool):
+                scalar_src, scalar_val = a_arg, float(b_arg)
+            elif not is_div and isinstance(a_arg, (int, float)) and not isinstance(a_arg, bool) and isinstance(b_arg, torch.fx.Node):
+                scalar_src, scalar_val = b_arg, float(a_arg)
+            if scalar_src is not None:
+                scale = (1.0 / scalar_val) if is_div else scalar_val
                 if abs(scale - 1.0) < 1e-7:
-                    node_ref[out_name] = resolve_ref(a_arg)
+                    node_ref[out_name] = resolve_ref(scalar_src)
                     continue
-                ensure_buf(out_name, out_shape, out_dt)
-                node_ref[out_name] = out_name
-                if out_dt == "f32":
-                    ops.append({"op": "linear_combine_f32", "args": {"dst": out_name, "a": resolve_ref(a_arg)}, "attrs": {"wa": scale, "count": _numel(out_shape)}})
-                else:
-                    ops.append({"op": "scale_bf16", "args": {"src": resolve_ref(a_arg), "dst": out_name}, "attrs": {"scale": scale, "count": _numel(out_shape)}})
+                emit_scalar_binary(resolve_ref(scalar_src), out_name, out_shape, out_dt, scale, "mul", seg_idx)
+                seg_idx += 1
                 continue
             if not is_div and isinstance(a_arg, torch.fx.Node) and isinstance(b_arg, torch.fx.Node):
                 # Pattern Fusion: SwiGLU = silu(gate) * up -> fused `swiglu` op!
@@ -1363,23 +1422,93 @@ def export_onnx_to_mxgraph(onnx_path: Path, name: str) -> dict[str, Any]:
                 else:
                     raise NotImplementedError(f"Unsupported ONNX Gemm C shape {c_sh} for output [{m}, {n}].")
         elif op_type == "MatMul":
-            # Audit P1-4: 2-D MatMul lowers directly to native GEMM (B stored [K, N], transB=0).
+            # Audit P1-4 residual: ONNX MatMul supports rank>=1 with NumPy-style batch broadcasting
+            # (per-batch GEMMs over zero-copy alias views, including constant weight slices).
             a, b = node.input[0], node.input[1]
-            a_sh, b_sh = shapes[a], shapes[b]
-            if len(a_sh) != 2 or len(b_sh) != 2:
-                raise NotImplementedError(f"Unsupported ONNX MatMul rank: A={a_sh}, B={b_sh} (only 2-D is lowered).")
-            m, k = int(a_sh[0]), int(a_sh[1])
-            k2, n = int(b_sh[0]), int(b_sh[1])
-            if k != k2:
+            a_sh = [int(d) for d in shapes[a]]
+            b_sh = [int(d) for d in shapes[b]]
+            if not a_sh or not b_sh:
+                raise NotImplementedError(f"Unsupported ONNX MatMul scalar operand: A={a_sh}, B={b_sh}.")
+            a_vec = len(a_sh) == 1
+            b_vec = len(b_sh) == 1
+            if a_vec and b_vec:
+                raise NotImplementedError(f"Unsupported ONNX MatMul vector x vector (rank-0 output): A={a_sh}, B={b_sh}.")
+            a_mat = [1, a_sh[0]] if a_vec else a_sh
+            b_mat = [b_sh[0], 1] if b_vec else b_sh
+            m_dim, k_dim = int(a_mat[-2]), int(a_mat[-1])
+            k2, n_dim = int(b_mat[-2]), int(b_mat[-1])
+            if k_dim != k2:
                 raise NotImplementedError(f"ONNX MatMul inner-dim mismatch: A={a_sh}, B={b_sh}.")
-            shapes[out_name] = [m, n]
-            add_buf(out_name, [m, n])
-            ops.append({
-                "op": "gemm",
-                "segment": str(idx),
-                "args": {"a": ref(a), "b": ref(b), "c": out_name},
-                "attrs": {"m": m, "n": n, "k": k, "trans_a": False, "trans_b": False},
-            })
+            a_batch = a_mat[:-2]
+            b_batch = b_mat[:-2]
+            bc = _broadcast_shapes(a_batch, b_batch)
+            if bc is None:
+                raise NotImplementedError(f"Unsupported ONNX MatMul batch broadcast: A={a_sh}, B={b_sh}.")
+            a_batch_pad, b_batch_pad, out_batch = bc
+            out_sh = list(out_batch)
+            if not a_vec:
+                out_sh.append(m_dim)
+            if not b_vec:
+                out_sh.append(n_dim)
+            if not out_sh:
+                out_sh = [1]
+            shapes[out_name] = out_sh
+            add_buf(out_name, out_sh)
+            total_batch = _numel(out_batch)
+            a_ref = ref(a)
+            b_ref = ref(b)
+            a_mat_elems = m_dim * k_dim
+            b_mat_elems = k_dim * n_dim
+            o_mat_elems = m_dim * n_dim
+
+            def add_alias_view(alias_name: str, parent_ref: str, shape: list[int], offset_elems: int) -> str:
+                if alias_name not in declared:
+                    declared.add(alias_name)
+                    buffers.append({
+                        "name": alias_name, "dtype": "bf16",
+                        "shape": [str(max(1, int(d))) for d in shape],
+                        "alias_of": parent_ref,
+                        "offset_elems": str(int(offset_elems)),
+                    })
+                return alias_name
+
+            def batch_flat_index(batch_pad: list[int], out_coords: list[int]) -> int:
+                flat = 0
+                for dim, coord in zip(batch_pad, out_coords):
+                    flat = flat * dim + (0 if dim == 1 else coord)
+                return flat
+
+            if total_batch == 1:
+                ops.append({
+                    "op": "gemm", "segment": str(idx),
+                    "args": {"a": a_ref, "b": b_ref, "c": out_name},
+                    "attrs": {"m": m_dim, "n": n_dim, "k": k_dim, "trans_a": False, "trans_b": False},
+                })
+            else:
+                a_batch_prod = _numel(a_batch)
+                b_batch_prod = _numel(b_batch)
+                for bi in range(total_batch):
+                    rem = bi
+                    out_coords = [0] * len(out_batch)
+                    for d in range(len(out_batch) - 1, -1, -1):
+                        out_coords[d] = rem % out_batch[d]
+                        rem //= out_batch[d]
+                    if a_batch_prod > 1:
+                        ai = batch_flat_index(a_batch_pad, out_coords)
+                        a_arg = add_alias_view(f"{out_name}_a{bi}", a_ref, [m_dim, k_dim], ai * a_mat_elems)
+                    else:
+                        a_arg = a_ref
+                    if b_batch_prod > 1:
+                        bi_idx = batch_flat_index(b_batch_pad, out_coords)
+                        b_arg = add_alias_view(f"{out_name}_b{bi}", b_ref, [k_dim, n_dim], bi_idx * b_mat_elems)
+                    else:
+                        b_arg = b_ref
+                    o_arg = add_alias_view(f"{out_name}_o{bi}", out_name, [m_dim, n_dim], bi * o_mat_elems)
+                    ops.append({
+                        "op": "gemm", "segment": str(idx),
+                        "args": {"a": a_arg, "b": b_arg, "c": o_arg},
+                        "attrs": {"m": m_dim, "n": n_dim, "k": k_dim, "trans_a": False, "trans_b": False},
+                    })
         elif op_type in ("Gelu", "Silu", "Tanh"):
             x = node.input[0]
             sh = shapes[x]
