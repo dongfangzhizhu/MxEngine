@@ -277,7 +277,9 @@ def export_torch_module_to_mxgraph(
     def ensure_buf(buf_name: str, shape: list[int], dtype: str, init: str | None = None) -> None:
         if buf_name not in declared_bufs:
             declared_bufs.add(buf_name)
-            entry: dict[str, Any] = {"name": buf_name, "dtype": dtype, "shape": [str(max(1, int(d))) for d in shape]}
+            # bool tensors are stored as u8 (0/1) buffers; cast u8->f32 + arithmetic lowers masks.
+            decl_dtype = "u8" if dtype == "bool" else dtype
+            entry: dict[str, Any] = {"name": buf_name, "dtype": decl_dtype, "shape": [str(max(1, int(d))) for d in shape]}
             if init is not None:
                 entry["init"] = init
             buffers.append(entry)
@@ -555,21 +557,21 @@ def export_torch_module_to_mxgraph(
             if attn_mask is not None:
                 # Audit P1-4 residual: additive float attn_mask lowered through BF16 `cross_attn`
                 # whose `attn_bias` is F32 [num_heads, seq_q, seq_kv]. Broadcast/cast masks with
-                # explicit primitives; boolean masks need comparison/select ops and stay rejected.
+                # explicit primitives; GQA (num_q_heads % num_kv_heads == 0) is supported via
+                # `cross_attn.num_kv_heads`. Boolean masks (True = attend) are stored as u8 0/1,
+                # cast u8->f32 then mapped to additive (0 for attend, -1e9 for masked).
                 if out_dt != "bf16":
                     raise NotImplementedError(
                         f"attn_mask lowering uses BF16 cross_attn with F32 attn_bias; input dtype {out_dt} unsupported.")
-                if hq != hk or hv != hk:
+                if hk != hv or hq % hk != 0:
                     raise NotImplementedError(
-                        f"attn_mask requires num_q_heads == num_kv_heads == num_v_heads; got q={hq}, k={hk}, v={hv}.")
+                        f"attn_mask requires num_v_heads == num_kv_heads and num_q_heads divisible by "
+                        f"num_kv_heads; got q={hq}, k={hk}, v={hv}.")
                 if not isinstance(attn_mask, torch.fx.Node):
                     raise NotImplementedError(f"Unsupported attn_mask operand type: {type(attn_mask).__name__}.")
                 mask_sh = [int(d) for d in node_shape[attn_mask.name]]
                 mask_dt = node_dtype[attn_mask.name]
-                if mask_dt == "bool":
-                    raise NotImplementedError(
-                        "Boolean attn_mask is not yet lowered; pass an additive float mask (0.0 / -inf).")
-                if mask_dt not in ("f32", "bf16"):
+                if mask_dt not in ("f32", "bf16", "bool"):
                     raise NotImplementedError(f"Unsupported attn_mask dtype '{mask_dt}'.")
                 norm = list(mask_sh)
                 while len(norm) > 3 and norm[0] == 1:
@@ -584,7 +586,21 @@ def export_torch_module_to_mxgraph(
                     raise NotImplementedError(
                         f"attn_mask shape {mask_sh} is not broadcastable to [heads, seq_q, seq_kv]=[{hq}, {sq}, {sk}].")
                 mask_ref = resolve_ref(attn_mask)
-                if mask_dt == "bf16":
+                if mask_dt == "bool":
+                    # u8 0/1 -> f32 -> (m - 1) * 1e9: 1 -> 0.0 (attend), 0 -> -1e9 (masked)
+                    cast_name = f"{out_name}_mask_f32"
+                    ensure_buf(cast_name, norm, "f32")
+                    ops.append({
+                        "op": "cast", "segment": str(seg_idx),
+                        "args": {"src": mask_ref, "dst": cast_name},
+                        "attrs": {"count": _numel(norm), "in_dtype": "u8", "out_dtype": "f32"},
+                    })
+                    m1_name = f"{out_name}_mask_m1"
+                    emit_scalar_binary(cast_name, m1_name, norm, "f32", -1.0, "add", seg_idx)
+                    add_name = f"{out_name}_mask_add"
+                    emit_scalar_binary(m1_name, add_name, norm, "f32", 1e9, "mul", seg_idx)
+                    mask_ref = add_name
+                elif mask_dt == "bf16":
                     cast_name = f"{out_name}_mask_f32"
                     ensure_buf(cast_name, norm, "f32")
                     ops.append({
@@ -610,7 +626,7 @@ def export_torch_module_to_mxgraph(
                     "op": "cross_attn",
                     "segment": str(seg_idx),
                     "args": {"q": q_ref, "k": k_ref, "v": v_ref, "y": out_name, "attn_bias": bias_ref},
-                    "attrs": {"seq_q": sq, "seq_kv": sk, "num_heads": hq, "head_dim": dq, "scale": sc},
+                    "attrs": {"seq_q": sq, "seq_kv": sk, "num_heads": hq, "num_kv_heads": hk, "head_dim": dq, "scale": sc},
                 })
             elif sq == sk and hq == hk and not is_causal and scale is None:
                 ops.append({
@@ -627,14 +643,16 @@ def export_torch_module_to_mxgraph(
                     "attrs": {"seq": sq, "num_q_heads": hq, "num_kv_heads": hk, "head_dim": dq, "is_causal": is_causal},
                 })
             else:
-                if hq != hk or is_causal:
-                    raise NotImplementedError("Cross-attention requires num_q_heads == num_kv_heads and is_causal=False.")
+                if hk != hv or hq % hk != 0 or is_causal:
+                    raise NotImplementedError(
+                        "Cross-attention requires is_causal=False, num_v_heads == num_kv_heads and "
+                        f"num_q_heads divisible by num_kv_heads; got q={hq}, k={hk}, v={hv}, is_causal={is_causal}.")
                 sc = float(scale) if scale is not None else (1.0 / math.sqrt(dq))
                 ops.append({
                     "op": "cross_attn",
                     "segment": str(seg_idx),
                     "args": {"q": q_ref, "k": k_ref, "v": v_ref, "y": out_name},
-                    "attrs": {"seq_q": sq, "seq_kv": sk, "num_heads": hq, "head_dim": dq, "scale": sc},
+                    "attrs": {"seq_q": sq, "seq_kv": sk, "num_heads": hq, "num_kv_heads": hk, "head_dim": dq, "scale": sc},
                 })
             seg_idx += 1
             continue

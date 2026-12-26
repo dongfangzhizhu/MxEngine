@@ -9,7 +9,8 @@ primitives without silent drops:
   - scalar arithmetic (aten.add / aten.sub / aten.rsub / aten.mul / aten.div) via `fill:` constant buffers
   - batched matmul (B > 1, incl. transposed operand and constant weight operands) via zero-copy `alias_of` slices
   - ONNX Gemm (transA/transB/alpha/beta/C), arbitrary-rank MatMul (batch/broadcast/vector) and generic ops
-  - SDPA additive attn_mask (f32/bf16, broadcast or per-head) lowered through `cross_attn.attn_bias`
+  - SDPA additive attn_mask (f32/bf16, broadcast or per-head) lowered through `cross_attn.attn_bias`;
+    GQA masks/cross-attention (`num_kv_heads`) and boolean masks (u8->f32 cast + additive remap)
 
 Run with: python tools/test_export_mxgraph_ops.py
 """
@@ -194,6 +195,39 @@ class _SdpaAdditiveMask(nn.Module):
         return self.o(a)
 
 
+class _SdpaGqaAdditiveMask(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.q = nn.Linear(64, 256)
+        self.k = nn.Linear(64, 128)
+        self.v = nn.Linear(64, 128)
+
+    def forward(self, x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        b, s, _ = x.shape
+        q = self.q(x).view(b, s, 4, 64).transpose(1, 2)
+        k = self.k(x).view(b, s, 2, 64).transpose(1, 2)
+        v = self.v(x).view(b, s, 2, 64).transpose(1, 2)
+        a = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, enable_gqa=True)
+        return a.transpose(1, 2).contiguous().view(b, s, 256)
+
+
+class _SdpaGqaCrossNoMask(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.q = nn.Linear(64, 256)
+        self.k = nn.Linear(64, 128)
+        self.v = nn.Linear(64, 128)
+
+    def forward(self, x: torch.Tensor, ctx: torch.Tensor) -> torch.Tensor:
+        b, sq, _ = x.shape
+        sk = ctx.shape[1]
+        q = self.q(x).view(b, sq, 4, 64).transpose(1, 2)
+        k = self.k(ctx).view(b, sk, 2, 64).transpose(1, 2)
+        v = self.v(ctx).view(b, sk, 2, 64).transpose(1, 2)
+        a = F.scaled_dot_product_attention(q, k, v, enable_gqa=True)
+        return a.transpose(1, 2).contiguous().view(b, sq, 256)
+
+
 class _BatchedMatmul(nn.Module):
     def forward(self, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
         return torch.matmul(a, b)
@@ -374,16 +408,67 @@ def test_sdpa_additive_attn_mask() -> None:
     ca_bf = next(op for op in g_bf["ops"] if op["op"] == "cross_attn")
     assert ca_bf["args"]["attn_bias"] == casts[0]["args"]["dst"], (ca_bf, casts[0])
 
-    # Boolean mask must be explicitly rejected (no silent drop / reinterpretation).
+    # Boolean mask (True = attend): u8 0/1 placeholder -> cast u8->f32 -> (m - 1) * 1e9 ->
+    # broadcast to [heads, seq_q, seq_kv] -> cross_attn.attn_bias (no silent drop).
     mask_bool = torch.zeros(1, 1, 16, 16, dtype=torch.bool)
-    try:
-        export_torch_module_to_mxgraph(mod, (x, mask_bool), "sdpa_mask_bool")
-        raise AssertionError("boolean attn_mask must raise NotImplementedError")
-    except NotImplementedError as exc:
-        assert "Boolean attn_mask" in str(exc), str(exc)
+    mask_bool[:, :, :, 0] = True
+    g_bool = export_torch_module_to_mxgraph(mod, (x, mask_bool), "sdpa_mask_bool")
+    _validate_graph_structure(g_bool)
+    mask_buf = next(b for b in g_bool["buffers"] if b["name"] == "mask")
+    assert mask_buf["dtype"] == "u8", mask_buf
+    casts_bool = [op for op in g_bool["ops"] if op["op"] == "cast"]
+    assert len(casts_bool) == 1, f"expected single u8->f32 mask cast; got {casts_bool}"
+    assert casts_bool[0]["attrs"]["in_dtype"] == "u8" and casts_bool[0]["attrs"]["out_dtype"] == "f32", casts_bool[0]
+    assert casts_bool[0]["attrs"]["count"] == 16 * 16 and casts_bool[0]["args"]["src"] == "mask", casts_bool[0]
+    bc_bool = [op for op in g_bool["ops"] if op["op"] == "elem_binary_bc"]
+    assert [op["attrs"]["op_kind"] for op in bc_bool] == ["add", "mul"], bc_bool
+    assert all(op["attrs"]["dtype"] == "f32" and op["attrs"]["broadcast"] == "scalar" for op in bc_bool), bc_bool
+    assert bc_bool[0]["args"]["a"] == casts_bool[0]["args"]["dst"], bc_bool[0]
+    assert bc_bool[1]["args"]["a"] == bc_bool[0]["args"]["y"], bc_bool[1]
+    fills_bool = sorted(b["init"] for b in g_bool["buffers"] if b.get("init", "").startswith("fill:"))
+    assert fills_bool == ["fill:-1.0", "fill:1000000000.0"], fills_bool
+    nd_bool = [op for op in g_bool["ops"] if op["op"] == "elem_binary_nd"]
+    assert len(nd_bool) == 1 and nd_bool[0]["args"]["a"] == bc_bool[1]["args"]["y"], (nd_bool, bc_bool[1])
+    ca_bool = next(op for op in g_bool["ops"] if op["op"] == "cross_attn")
+    assert ca_bool["args"]["attn_bias"] == nd_bool[0]["args"]["y"], (ca_bool, nd_bool[0])
     print(
-        f"[PASS] torch.export SDPA additive attn_mask (f32/broadcast/bf16 cast -> cross_attn.attn_bias): "
+        f"[PASS] torch.export SDPA additive/boolean attn_mask (f32/bf16/bool -> cross_attn.attn_bias): "
         f"{ops_bc}"
+    )
+
+
+def test_sdpa_gqa_mask_and_cross() -> None:
+    # GQA (4 query heads / 2 KV heads): additive mask + cross-attention without mask lower to
+    # `cross_attn` with `num_kv_heads=2`; F32 attn_bias stays per query head [4, seq_q, seq_kv].
+    torch.manual_seed(0)
+    mod = _SdpaGqaAdditiveMask().eval().to(torch.bfloat16)
+    x = torch.randn(1, 16, 64, dtype=torch.bfloat16)
+    mask = torch.randn(1, 1, 16, 16, dtype=torch.float32)
+    g = export_torch_module_to_mxgraph(mod, (x, mask), "sdpa_gqa_mask")
+    _validate_graph_structure(g)
+    ca = next(op for op in g["ops"] if op["op"] == "cross_attn")
+    assert ca["attrs"]["num_heads"] == 4 and ca["attrs"]["num_kv_heads"] == 2, ca
+    assert ca["attrs"]["seq_q"] == 16 and ca["attrs"]["seq_kv"] == 16, ca
+    kbuf = next(b for b in g["buffers"] if b["name"] == ca["args"]["k"])
+    vbuf = next(b for b in g["buffers"] if b["name"] == ca["args"]["v"])
+    assert _numel(kbuf["shape"]) == 16 * 2 * 64 and _numel(vbuf["shape"]) == 16 * 2 * 64, (kbuf, vbuf)
+    nd = [op for op in g["ops"] if op["op"] == "elem_binary_nd"]
+    assert len(nd) == 1 and nd[0]["attrs"]["a_shape"] == [1, 16, 16] and nd[0]["attrs"]["out_shape"] == [4, 16, 16], nd
+    assert ca["args"]["attn_bias"] == nd[0]["args"]["y"], (ca, nd[0])
+
+    # GQA cross-attention (seq_q != seq_kv), no mask.
+    mod2 = _SdpaGqaCrossNoMask().eval().to(torch.bfloat16)
+    ctx = torch.randn(1, 24, 64, dtype=torch.bfloat16)
+    g2 = export_torch_module_to_mxgraph(mod2, (x, ctx), "sdpa_gqa_cross")
+    _validate_graph_structure(g2)
+    ca2 = next(op for op in g2["ops"] if op["op"] == "cross_attn")
+    assert ca2["attrs"]["num_heads"] == 4 and ca2["attrs"]["num_kv_heads"] == 2, ca2
+    assert ca2["attrs"]["seq_q"] == 16 and ca2["attrs"]["seq_kv"] == 24, ca2
+    assert "attn_bias" not in ca2["args"], ca2
+
+    print(
+        f"[PASS] torch.export SDPA GQA attn_mask/cross_attn (num_kv_heads=2, mask per query head): "
+        f"{[op['op'] for op in g['ops']]}"
     )
 
 
@@ -544,6 +629,7 @@ if __name__ == "__main__":
     test_scalar_arithmetic()
     test_batched_matmul()
     test_sdpa_additive_attn_mask()
+    test_sdpa_gqa_mask_and_cross()
     test_onnx_export()
     test_onnx_gemm_and_matmul()
     test_onnx_matmul_general()
