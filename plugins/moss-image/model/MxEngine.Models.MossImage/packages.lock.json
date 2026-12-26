@@ -17,6 +17,9 @@
           "MxEngine.Runtime": "[0.1.0-dev, )"
         }
       },
+      "mxengine.nodes.sdk": {
+        "type": "Project"
+      },
       "mxengine.platform": {
         "type": "Project"
       },

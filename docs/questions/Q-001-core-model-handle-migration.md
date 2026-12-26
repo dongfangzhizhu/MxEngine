@@ -38,3 +38,13 @@ Batch 9（提交 `9d9a259`）已将 AceMusic/MossImage 的**模型实现**（7,0
 ## 期望的人类决策
 
 请明确选择方案 A / B / C（或给出其他边界），并确认是否批准随之修改 `ArchitectureRulesTests` 及 `AGENTS.md` 对应条款。按 `AGENTS.md` §15.4，本轮不改架构规则、不擅自选择方案；若批准方案 A，将同步补 ADR-0006 并记录 `docs/licenses/ledger.md`（如涉及新依赖）。
+
+## 人类决策结果（2026-12-26，已闭环）
+
+人类回复：「2、可以修改A-03规则，以满足最新的需求」→ 采纳方案 A，批准同步修改 `ArchitectureRulesTests` 与 `AGENTS.md`。
+
+- 决策记录：`docs/adr/0006-a03-model-package-sdk-handles.md`（ADR-0006）；不新增第三方 NuGet 依赖（C-04）。
+- `Rule_A03_ModelPackagesOnlyReferenceAllowedHostLayers` 的 allowed 集合新增公开契约程序集 `MxEngine.Nodes.Sdk`（句柄/负载契约），并显式断言禁引 `Worker`/`Engine`/`Plugins`/`Server` 等内部程序集；`AGENTS.md` A-03 同步增补该边界条款。
+- 6 个家族句柄实现已从 `MossImageHostServices.cs`/`AceMusicHostServices.cs` 删除并迁入两个模型包的 `HostHandles.cs`（`ModelStateMachine` 直接经 `new ModelStateMachine(<Family>.ArchitectureIdValue)` 构造）。
+- 4 个 `moss_image.*` 节点迁入新插件 `plugins/moss-image`（`MxEngine.Plugins.MossImage`），`src/MxEngine.Nodes.MossImage` 已删除；Worker/测试引用该插件并通过插件导出的工厂表桥接默认注册，TypeId 不变。
+- 新增 `Rule_P12a_ModelHandlesAndMossNodesLiveInExternalPlugins_NotInCoreSrc` 门禁；剩余如实保留项为 `ModelFamilyKind.MossImage` 兼容枚举与 Worker 通用组合根（见 ADR-0006 后果节）。

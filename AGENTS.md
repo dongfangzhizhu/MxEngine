@@ -182,7 +182,9 @@
 
 - **A-01**　依赖只能自上而下。`Nodes.*` 不得引用 `Interop`；`Models.*` 不得引用 `Nodes.*`。
 - **A-02**　`Models.MossImage` 的所有模型特有代码（常量、权重名、结构）**不得泄漏**到 `Runtime`、`Models.Abstractions`、`Sampling`、`Engine`。核心层只看见抽象接口。
-- **A-03**　`Nodes.Core`、`Nodes.MossImage` 等**内置节点只能使用公开的 `Nodes.Sdk`**，不得使用任何内部 API。这条用来保证第三方插件将来能做到与内置节点同样的事。
+- **A-03**　`Nodes.Core` 等**内置节点只能使用公开的 `Nodes.Sdk`**，不得使用任何内部 API。这条用来保证第三方插件将来能做到与内置节点同样的事。
+  - 外部模型包（`plugins/<family>/model/` 且 `<MxModelPackage>true</MxModelPackage>`）的依赖边界由 `Rule_A03_ModelPackagesOnlyReferenceAllowedHostLayers` 强制（ADR-0006，人类 2026-12-26 批准）：仅允许引用 `Interop`、`Runtime`、`Models.Abstractions`、`Formats`、`Tokenizers`、`Sampling` 与公开契约程序集 `Nodes.Sdk`（供模型包内实现自身的 GPU 句柄 `IModelHandle`/`IVaeHandle`/`ITextEncoderHandle`/`IAudioVaeHandle` 等），禁止引用 `Worker`、`Engine`、`Plugins`、`Server` 与其它内置 `Nodes.*`。
+  - `moss_image.*` 节点已由核心 `src/MxEngine.Nodes.MossImage` 迁入官方插件 `plugins/moss-image`（`MxEngine.Plugins.MossImage`）；`MOSS-Image`/`ACE-Music` 家族 GPU 句柄实现位于各自模型包的 `HostHandles.cs`，不再内嵌于 `src/MxEngine.Worker`（ADR-0006）。
 - **A-04**　`Server.ComfyCompat` 必须是**可以整个删除而不影响其他项目编译**的独立项目。
 - **A-05**　架构测试放在 `tests/arch/`，检查项目引用图与禁止的命名空间引用。
 

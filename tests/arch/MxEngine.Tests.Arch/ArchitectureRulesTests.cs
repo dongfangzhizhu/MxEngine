@@ -147,7 +147,8 @@ public sealed class ArchitectureRulesTests
             .OrderBy(static k => k, StringComparer.Ordinal)
             .ToList();
 
-        Assert.True(builtInNodeProjects.Count >= 4, $"Expected at least 4 built-in node projects, found {builtInNodeProjects.Count}.");
+        // ADR-0006: moss_image.* nodes moved to plugins/moss-image; core still hosts Core/ZImage/QwenImage node projects.
+        Assert.True(builtInNodeProjects.Count >= 3, $"Expected at least 3 built-in node projects, found {builtInNodeProjects.Count}.");
         foreach (string proj in builtInNodeProjects)
         {
             Assert.True(refs.TryGetValue(proj, out IReadOnlyList<string>? deps), $"Missing project {proj}");
@@ -356,7 +357,7 @@ public sealed class ArchitectureRulesTests
                         !Path.GetFileName(d).EndsWith(".Generators", StringComparison.Ordinal))
             .ToList();
 
-        Assert.True(nodeDirs.Count >= 4, $"Expected at least 4 built-in node directories, found {nodeDirs.Count}.");
+        Assert.True(nodeDirs.Count >= 3, $"Expected at least 3 built-in node directories, found {nodeDirs.Count}.");
 
         int checkedClasses = 0;
         foreach (string dir in nodeDirs)
@@ -472,6 +473,10 @@ public sealed class ArchitectureRulesTests
             "MxEngine.Formats",
             "MxEngine.Tokenizers",
             "MxEngine.Sampling",
+            // ADR-0006 (human-approved Q-001 Option A): model packages own their family GPU handles
+            // (IModelHandle / IVaeHandle / ITextEncoderHandle / IAudioVaeHandle and payload contracts live
+            // in the public Nodes.Sdk contract assembly). Internal host/executor layers remain forbidden below.
+            "MxEngine.Nodes.Sdk",
         };
         int checkedPackages = 0;
 
@@ -488,7 +493,11 @@ public sealed class ArchitectureRulesTests
             {
                 Assert.True(
                     allowed.Contains(dep),
-                    $"External model package '{Path.GetFileName(csproj)}' has forbidden dependency '{dep}' (Audit P1-2).");
+                    $"External model package '{Path.GetFileName(csproj)}' has forbidden dependency '{dep}' (Audit P1-2, ADR-0006).");
+                Assert.False(
+                    dep is "MxEngine.Worker" or "MxEngine.Engine" or "MxEngine.Plugins" or "MxEngine.Server"
+                        or "MxEngine.Server.ComfyCompat" or "MxEngine.Platform" or "MxEngine.Nodes.Core",
+                    $"ADR-0006 violation: model package must not reference internal host/executor assembly '{dep}'.");
             }
 
             checkedPackages++;
@@ -783,5 +792,45 @@ public sealed class ArchitectureRulesTests
                 }
             }
         }
+    }
+
+    [Fact]
+    public void Rule_P12a_ModelHandlesAndMossNodesLiveInExternalPlugins_NotInCoreSrc()
+    {
+        string repoRoot = FindRepoRoot();
+
+        Assert.False(Directory.Exists(Path.Combine(repoRoot, "src", "MxEngine.Nodes.MossImage")),
+            "ADR-0006 violation: moss_image.* built-in node project must live only in plugins/moss-image.");
+        Assert.True(File.Exists(Path.Combine(repoRoot, "plugins", "moss-image", "MxEngine.Plugins.MossImage.csproj")));
+        Assert.True(File.Exists(Path.Combine(repoRoot, "plugins", "moss-image", "plugin.json")));
+
+        string workerDir = Path.Combine(repoRoot, "src", "MxEngine.Worker");
+        string mossHost = File.ReadAllText(Path.Combine(workerDir, "MossImageHostServices.cs"));
+        foreach (string handle in new[] { "MossImageDitModelHandle", "Flux2VaeModelHandle", "Qwen35TextEncoderHandle" })
+        {
+            Assert.DoesNotContain($"class {handle}", mossHost, StringComparison.Ordinal);
+        }
+        string aceHost = File.ReadAllText(Path.Combine(workerDir, "AceMusicHostServices.cs"));
+        foreach (string handle in new[] { "AceMusicDiTHandle", "AceMusicAudioVaeHandle", "AceMusicClipHandle" })
+        {
+            Assert.DoesNotContain($"class {handle}", aceHost, StringComparison.Ordinal);
+        }
+
+        string mossHandles = File.ReadAllText(Path.Combine(
+            repoRoot, "plugins", "moss-image", "model", "MxEngine.Models.MossImage", "HostHandles.cs"));
+        foreach (string handle in new[] { "MossImageDitModelHandle", "Flux2VaeModelHandle", "Qwen35TextEncoderHandle" })
+        {
+            Assert.Contains($"public sealed class {handle}", mossHandles, StringComparison.Ordinal);
+        }
+        string aceHandles = File.ReadAllText(Path.Combine(
+            repoRoot, "plugins", "ace-music", "model", "MxEngine.Models.AceMusic", "HostHandles.cs"));
+        foreach (string handle in new[] { "AceMusicDiTHandle", "AceMusicAudioVaeHandle", "AceMusicClipHandle" })
+        {
+            Assert.Contains($"public sealed class {handle}", aceHandles, StringComparison.Ordinal);
+        }
+
+        string builtinPackages = File.ReadAllText(Path.Combine(workerDir, "BuiltInNodePackages.cs"));
+        Assert.DoesNotContain("new MossImageDitLoaderNode", builtinPackages, StringComparison.Ordinal);
+        Assert.DoesNotContain("MossImageNodePackage", builtinPackages, StringComparison.Ordinal);
     }
 }

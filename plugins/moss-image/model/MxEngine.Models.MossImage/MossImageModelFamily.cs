@@ -26,8 +26,11 @@ public sealed record MossImageDitConfig(
 /// </summary>
 public sealed class MossImageModelFamily : IModelFamily
 {
+    /// <summary>Canonical architecture identifier for the MOSS-Image DiT family (A-38).</summary>
+    public const string ArchitectureIdValue = "moss-image-dit";
+
     /// <inheritdoc />
-    public string ArchitectureId => "moss-image-dit";
+    public string ArchitectureId => ArchitectureIdValue;
 
     /// <summary>Official FLUX.2 128-channel patchified latent format (V-08).</summary>
     public static LatentFormat DefaultLatentFormat { get; } = new(

@@ -3,7 +3,7 @@ using System.Text;
 using System.Text.Json;
 using MxEngine.Interop;
 using MxEngine.Nodes.Core;
-using MxEngine.Nodes.MossImage;
+using MxEngine.Plugins.MossImage;
 using MxEngine.Nodes.Sdk;
 using MxEngine.Worker;
 using Xunit;

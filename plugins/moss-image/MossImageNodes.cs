@@ -2,7 +2,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using MxEngine.Nodes.Sdk;
 
-namespace MxEngine.Nodes.MossImage;
+namespace MxEngine.Plugins.MossImage;
 
 /// <summary>
 /// Reusable node for loading a MOSS-Image DiT checkpoint (BF16 or Int8-ConvRot) via SDK <see cref="IModelAssetLoader"/> (A-03).
@@ -140,4 +140,18 @@ public sealed partial class MossImageLayoutPromptNode : NodeBase
             WriteIndented = false,
         });
     }
+}
+
+/// <summary>Exported node factory table of the official MOSS-Image plugin (single source of truth, ADR-0006).</summary>
+public static class MossImagePluginNodes
+{
+    /// <summary>Gets the <c>moss_image.*</c> node type factories provided by this plugin.</summary>
+    public static IReadOnlyDictionary<string, Func<NodeBase>> NodeFactories { get; } =
+        new Dictionary<string, Func<NodeBase>>(StringComparer.Ordinal)
+        {
+            ["moss_image.dit_loader"] = static () => new MossImageDitLoaderNode(),
+            ["moss_image.vae_loader"] = static () => new MossImageVaeLoaderNode(),
+            ["moss_image.text_encoder_loader"] = static () => new MossImageTextEncoderLoaderNode(),
+            ["moss_image.layout_prompt"] = static () => new MossImageLayoutPromptNode(),
+        };
 }

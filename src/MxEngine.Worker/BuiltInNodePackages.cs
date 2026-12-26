@@ -1,5 +1,5 @@
 using MxEngine.Nodes.Core;
-using MxEngine.Nodes.MossImage;
+using MxEngine.Plugins.MossImage;
 using MxEngine.Nodes.QwenImage;
 using MxEngine.Nodes.Sdk;
 using MxEngine.Nodes.ZImage;
@@ -16,7 +16,7 @@ public static class BuiltInNodePackages
     private static readonly INodePackageRegistrar[] s_packages =
     [
         new CoreNodePackage(),
-        new MossImageNodePackage(),
+        new BundledMossImagePluginBridgePackage(),
         new ZImageCompatNodePackage(),
         new QwenImageCompatNodePackage(),
     ];
@@ -63,15 +63,20 @@ public static class BuiltInNodePackages
         }
     }
 
-    private sealed class MossImageNodePackage : INodePackageRegistrar
+    /// <summary>
+    /// Compatibility bridge delegating to the factory table exported by plugins/moss-image (ADR-0006).
+    /// The node implementations and factory dictionary live solely in the plugin; this bridge keeps the
+    /// WebUI preset/node-catalog parity check on Program.RegisteredNodeFactories satisfied without plugins-dir.
+    /// </summary>
+    private sealed class BundledMossImagePluginBridgePackage : INodePackageRegistrar
     {
-        public string PackageId => "moss_image";
+        public string PackageId => "moss_image_plugin_bridge";
         public void RegisterNodes(IDictionary<string, Func<NodeBase>> r)
         {
-            r["moss_image.text_encoder_loader"] = static () => new MossImageTextEncoderLoaderNode();
-            r["moss_image.dit_loader"] = static () => new MossImageDitLoaderNode();
-            r["moss_image.vae_loader"] = static () => new MossImageVaeLoaderNode();
-            r["moss_image.layout_prompt"] = static () => new MossImageLayoutPromptNode();
+            foreach (KeyValuePair<string, Func<NodeBase>> kv in MossImagePluginNodes.NodeFactories)
+            {
+                r.TryAdd(kv.Key, kv.Value);
+            }
         }
     }
 

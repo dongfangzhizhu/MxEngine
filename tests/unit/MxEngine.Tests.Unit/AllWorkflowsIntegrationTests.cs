@@ -53,10 +53,11 @@ public sealed class AllWorkflowsIntegrationTests
         string expPluginsRoot = Path.Combine(repoRoot, "plugins-experimental");
         Assert.True(Directory.Exists(pluginsRoot), $"Expected plugins dir at {pluginsRoot}");
 
-        // 1. Direct PluginHost load of all 6 production plugins (experimental yue2 quarantined in plugins-experimental/, Audit H06)
+        // 1. Direct PluginHost load of all production plugins (experimental yue2 quarantined in plugins-experimental/, Audit H06)
         using (PluginHost host = PluginHost.LoadFromDirectories([pluginsRoot, expPluginsRoot]))
         {
-            Assert.Equal(8, host.Plugins.Count);
+            // Batch 15 (ADR-0006): moss_image nodes now ship as official plugin plugins/moss-image (8 -> 9 discovered manifests).
+            Assert.Equal(9, host.Plugins.Count);
             Assert.Contains(host.Plugins, p => p.Manifest.Id == "com.mxengine.sdxl");
             Assert.True(host.NodeFactories.Count >= 30, $"Expected >=30 plugin nodes, got {host.NodeFactories.Count}");
             Assert.Contains(host.Plugins, p => p.Manifest.PluginId == "com.mxengine.sd15-vae");

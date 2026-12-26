@@ -7,7 +7,8 @@
     <ProjectReference Include="..\..\plugins\ace-music\model\MxEngine.Models.AceMusic\MxEngine.Models.AceMusic.csproj" />
     <ProjectReference Include="..\..\plugins\moss-image\model\MxEngine.Models.MossImage\MxEngine.Models.MossImage.csproj" />
     <ProjectReference Include="..\MxEngine.Nodes.Core\MxEngine.Nodes.Core.csproj" />
-    <ProjectReference Include="..\MxEngine.Nodes.MossImage\MxEngine.Nodes.MossImage.csproj" />
+    <!-- Batch 15 (Audit P1-2a): moss_image.* nodes moved to plugins/moss-image/MxEngine.Plugins.MossImage. -->
+    <ProjectReference Include="..\..\plugins\moss-image\MxEngine.Plugins.MossImage.csproj" />
     <ProjectReference Include="..\MxEngine.Nodes.QwenImage\MxEngine.Nodes.QwenImage.csproj" />
     <ProjectReference Include="..\MxEngine.Nodes.ZImage\MxEngine.Nodes.ZImage.csproj" />
     <ProjectReference Include="..\MxEngine.Plugins\MxEngine.Plugins.csproj" />

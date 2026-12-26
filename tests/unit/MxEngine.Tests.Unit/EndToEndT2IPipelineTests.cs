@@ -4,7 +4,7 @@ using System.Runtime.InteropServices;
 using MxEngine.Engine;
 using MxEngine.Interop;
 using MxEngine.Nodes.Core;
-using MxEngine.Nodes.MossImage;
+using MxEngine.Plugins.MossImage;
 using MxEngine.Nodes.Sdk;
 using MxEngine.Platform;
 using MxEngine.Tokenizers;

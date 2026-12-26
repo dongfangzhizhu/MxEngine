@@ -1,0 +1,22 @@
+{
+  "manifestVersion": 1,
+  "pluginId": "com.mxengine.moss-image",
+  "version": "0.1.0",
+  "entryAssembly": "bin/Release/net8.0/MxEngine.Plugins.MossImage.dll",
+  "description": "Official MOSS-Image plugin nodes (DiT / FLUX.2 VAE / Qwen3.5 text encoder loaders and layout prompt compiler). Moved out of core src/MxEngine.Nodes.MossImage per Audit P1-2a; model plans stay in ./model/MxEngine.Models.MossImage.",
+  "format_version": 1,
+  "id": "com.mxengine.moss-image",
+  "sdkVersionRange": ">=0.1.0 <1.0.0",
+  "hostVersionRange": ">=0.1.0 <1.0.0",
+  "nodes": [
+    "moss_image.dit_loader",
+    "moss_image.vae_loader",
+    "moss_image.text_encoder_loader",
+    "moss_image.layout_prompt"
+  ],
+  "requiredCapabilities": [
+    "cuda.sm_89",
+    "quant.int8_convrot"
+  ],
+  "license": "Apache-2.0"
+}

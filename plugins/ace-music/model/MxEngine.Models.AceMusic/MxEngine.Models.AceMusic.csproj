@@ -14,5 +14,6 @@
     <ProjectReference Include="..\..\..\..\src\MxEngine.Sampling\MxEngine.Sampling.csproj" />
     <ProjectReference Include="..\..\..\..\src\MxEngine.Formats\MxEngine.Formats.csproj" />
     <ProjectReference Include="..\..\..\..\src\MxEngine.Tokenizers\MxEngine.Tokenizers.csproj" />
+    <ProjectReference Include="..\..\..\..\src\MxEngine.Nodes.Sdk\MxEngine.Nodes.Sdk.csproj" />
   </ItemGroup>
 </Project>

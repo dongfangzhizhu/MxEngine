@@ -3,7 +3,7 @@ using System.Runtime.InteropServices;
 using MxEngine.Interop;
 using MxEngine.Models.MossImage;
 using MxEngine.Nodes.Core;
-using MxEngine.Nodes.MossImage;
+using MxEngine.Plugins.MossImage;
 using MxEngine.Nodes.Sdk;
 using MxEngine.Platform;
 using MxEngine.Runtime;

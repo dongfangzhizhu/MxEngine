@@ -11,7 +11,7 @@
     <ProjectReference Include="..\..\..\plugins\ace-music\model\MxEngine.Models.AceMusic\MxEngine.Models.AceMusic.csproj" />
     <ProjectReference Include="..\..\..\plugins\moss-image\model\MxEngine.Models.MossImage\MxEngine.Models.MossImage.csproj" />
     <ProjectReference Include="..\..\..\src\MxEngine.Nodes.Core\MxEngine.Nodes.Core.csproj" />
-    <ProjectReference Include="..\..\..\src\MxEngine.Nodes.MossImage\MxEngine.Nodes.MossImage.csproj" />
+    <ProjectReference Include="..\..\..\plugins\moss-image\MxEngine.Plugins.MossImage.csproj" />
     <ProjectReference Include="..\..\..\src\MxEngine.Nodes.QwenImage\MxEngine.Nodes.QwenImage.csproj" />
     <ProjectReference Include="..\..\..\src\MxEngine.Nodes.ZImage\MxEngine.Nodes.ZImage.csproj" />
     <ProjectReference Include="..\..\..\src\MxEngine.Nodes.Sdk\MxEngine.Nodes.Sdk.csproj" />
@@ -27,6 +27,9 @@
     <ProjectReference Include="..\..\..\plugins\z-image\MxEngine.Plugins.ZImage.csproj" />
     <ProjectReference Include="..\..\..\plugins\qwen-image\MxEngine.Plugins.QwenImage.csproj" />
     <ProjectReference Include="..\..\..\plugins-experimental\yue2\MxEngine.Plugins.YuE2.csproj" />
+    <!-- Batch 15: experimental YuE2 model plans are quarantined under experimental/ (Audit H06/C-2);
+         the orphaned relative references in that csproj were repaired so the real-weight E2E test can run. -->
+    <ProjectReference Include="..\..\..\experimental\MxEngine.Models.YuE2\MxEngine.Models.YuE2.csproj" />
     <ProjectReference Include="..\..\..\plugins\z-image-controlnet\MxEngine.Plugins.ZImageControlNet.csproj" />
     <ProjectReference Include="..\..\..\plugins\z-image-nunchaku\MxEngine.Plugins.ZImageNunchaku.csproj" />
     <ProjectReference Include="..\..\..\plugins\sd15-vae\MxEngine.Plugins.Sd15Vae.csproj" />
@@ -45,5 +48,10 @@
       <HintPath>$(MSBuildToolsPath)/Roslyn/bincore/Microsoft.CodeAnalysis.CSharp.dll</HintPath>
       <Private>true</Private>
     </Reference>
+  </ItemGroup>
+  <ItemGroup>
+    <!-- Batch 15: experimental/tests was orphaned (no csproj compiled it) since the YuE2 quarantine (e3f016a).
+         Link the real-weight YuE2 end-to-end test into the unit test assembly so it is actually discovered and run. -->
+    <Compile Include="..\..\..\experimental\tests\YuE2EndToEndTests.cs" Link="Experimental\YuE2EndToEndTests.cs" />
   </ItemGroup>
 </Project>

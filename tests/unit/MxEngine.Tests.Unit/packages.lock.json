@@ -136,6 +136,7 @@
           "MxEngine.Formats": "[0.1.0-dev, )",
           "MxEngine.Interop": "[0.1.0-dev, )",
           "MxEngine.Models.Abstractions": "[0.1.0-dev, )",
+          "MxEngine.Nodes.Sdk": "[0.1.0-dev, )",
           "MxEngine.Runtime": "[0.1.0-dev, )",
           "MxEngine.Sampling": "[0.1.0-dev, )",
           "MxEngine.Tokenizers": "[0.1.0-dev, )"
@@ -145,17 +146,24 @@
         "type": "Project",
         "dependencies": {
           "MxEngine.Formats": "[0.1.0-dev, )",
+          "MxEngine.Interop": "[0.1.0-dev, )",
           "MxEngine.Models.Abstractions": "[0.1.0-dev, )",
+          "MxEngine.Nodes.Sdk": "[0.1.0-dev, )",
+          "MxEngine.Runtime": "[0.1.0-dev, )",
           "MxEngine.Tokenizers": "[0.1.0-dev, )"
         }
       },
-      "mxengine.nodes.core": {
+      "mxengine.models.yue2": {
         "type": "Project",
         "dependencies": {
-          "MxEngine.Nodes.Sdk": "[0.1.0-dev, )"
+          "MxEngine.Formats": "[0.1.0-dev, )",
+          "MxEngine.Interop": "[0.1.0-dev, )",
+          "MxEngine.Models.Abstractions": "[0.1.0-dev, )",
+          "MxEngine.Runtime": "[0.1.0-dev, )",
+          "MxEngine.Sampling": "[0.1.0-dev, )"
         }
       },
-      "mxengine.nodes.mossimage": {
+      "mxengine.nodes.core": {
         "type": "Project",
         "dependencies": {
           "MxEngine.Nodes.Sdk": "[0.1.0-dev, )"
@@ -190,6 +198,12 @@
         }
       },
       "mxengine.plugins.acemusic": {
+        "type": "Project",
+        "dependencies": {
+          "MxEngine.Nodes.Sdk": "[0.1.0-dev, )"
+        }
+      },
+      "mxengine.plugins.mossimage": {
         "type": "Project",
         "dependencies": {
           "MxEngine.Nodes.Sdk": "[0.1.0-dev, )"
@@ -268,10 +282,10 @@
           "MxEngine.Models.AceMusic": "[0.1.0-dev, )",
           "MxEngine.Models.MossImage": "[0.1.0-dev, )",
           "MxEngine.Nodes.Core": "[0.1.0-dev, )",
-          "MxEngine.Nodes.MossImage": "[0.1.0-dev, )",
           "MxEngine.Nodes.QwenImage": "[0.1.0-dev, )",
           "MxEngine.Nodes.ZImage": "[0.1.0-dev, )",
           "MxEngine.Plugins": "[0.1.0-dev, )",
+          "MxEngine.Plugins.MossImage": "[0.1.0-dev, )",
           "MxEngine.Sampling": "[0.1.0-dev, )",
           "MxEngine.Tokenizers": "[0.1.0-dev, )"
         }

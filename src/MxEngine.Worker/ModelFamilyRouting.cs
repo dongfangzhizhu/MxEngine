@@ -79,7 +79,7 @@ public static class ModelFamilyCapabilities
         new Dictionary<ModelFamilyKind, ModelFamilyCapability>
         {
             [ModelFamilyKind.MossImage] = new(
-                "moss_image", "moss-image-dit", true,
+                "moss_image", MossImageModelFamily.ArchitectureIdValue, true,
                 "Production end-to-end (Golden-aligned): Qwen3.5 TE + 42L DiT + FLUX.2 VAE + LoRA overlay.",
                 ModelMaturityLevel.ProductionGoldenAligned),
             [ModelFamilyKind.ZImage] = new(
@@ -170,10 +170,10 @@ public static class ModelFamilyDetector
             }
         }
 
-        // Loose MOSS-Image heuristic for partial/synthetic headers: any sentinel declared by the A-38 family
-        // schema (single source of truth, AGENTS.md A-38/A-39) or the fused proj.qkv + q_norm pair alone.
-        if (MossImageModelFamily.RequiredSentinelKeys.Any(keys.Contains) ||
-            (keys.Contains("layers.0.proj.qkv.weight") && keys.Contains("layers.0.q_norm.weight")))
+        // Loose MOSS-Image heuristic for partial/synthetic headers: sentinel keys come exclusively from the
+        // A-38 IModelFamily weight schema (single source of truth; no duplicated tensor key literals here).
+        if (ModelFamilyHostCatalog.TryResolveArchitecture(MossImageModelFamily.ArchitectureIdValue) is { } mossFamily &&
+            mossFamily.Weights.RequiredSentinelKeys.Any(keys.Contains))
         {
             return ModelFamilyKind.MossImage;
         }

@@ -9,7 +9,7 @@ using MxEngine.Engine;
 using MxEngine.Formats;
 using MxEngine.Interop;
 using MxEngine.Nodes.Core;
-using MxEngine.Nodes.MossImage;
+using MxEngine.Plugins.MossImage;
 using MxEngine.Nodes.QwenImage;
 using MxEngine.Nodes.Sdk;
 using MxEngine.Nodes.ZImage;
@@ -480,6 +480,15 @@ public static partial class Program
         {
             if (!merged.TryAdd(typeId, factory))
             {
+                // ADR-0006: moss_image.* are owned by plugins/moss-image; they also exist in s_builtInNodeFactory
+                // via delegates of the plugin's own factory table. When loaded dynamically, prefer the plugin's
+                // (sandboxed) factory instead of treating it as a hostile collision.
+                if (MossImagePluginNodes.NodeFactories.ContainsKey(typeId))
+                {
+                    merged[typeId] = factory;
+                    continue;
+                }
+
                 throw new InvalidDataException($"Plugin node type_id '{typeId}' collides with a built-in node.");
             }
         }

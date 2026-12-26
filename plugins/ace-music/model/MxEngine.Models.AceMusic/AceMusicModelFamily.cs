@@ -5,6 +5,9 @@ namespace MxEngine.Models.AceMusic;
 /// <summary>Model family descriptor for ACE-Music-V1-Flash (AGENTS.md A-38, ADR-0005).</summary>
 public sealed class AceMusicModelFamily : IModelFamily
 {
+    /// <summary>Canonical architecture identifier for the ACE-Music-V1-Flash family (A-38).</summary>
+    public const string ArchitectureIdValue = "ace_music_v1_flash";
+
     /// <summary>Mandatory sentinel tensor keys identifying an ACE-Music-V1-Flash combined checkpoint (A-38).</summary>
     public static IReadOnlyList<string> RequiredSentinelKeys { get; } =
     [
@@ -24,7 +27,7 @@ public sealed class AceMusicModelFamily : IModelFamily
         ShiftFactor: 0.0f);
 
     /// <inheritdoc />
-    public string ArchitectureId => "ace_music_v1_flash";
+    public string ArchitectureId => ArchitectureIdValue;
 
     /// <inheritdoc />
     public ModelWeightSchema Weights { get; } = new(

@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <AssemblyName>MxEngine.Plugins.MossImage</AssemblyName>
+    <RootNamespace>MxEngine.Plugins.MossImage</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- The co-located host-linked model implementation package (Audit P1-2) is a separate project. -->
+    <Compile Remove="model/**/*.cs" />
+    <None Remove="model/**/*" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- A-03: plugins may only reference the public Nodes.Sdk. -->
+    <ProjectReference Include="..\..\src\MxEngine.Nodes.Sdk\MxEngine.Nodes.Sdk.csproj" Private="false" />
+    <!-- A-47: compile-time source generator emits node schema and typed input binding stubs (no runtime reflection). -->
+    <ProjectReference Include="..\..\src\MxEngine.Nodes.Sdk.Generators\MxEngine.Nodes.Sdk.Generators.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
+  </ItemGroup>
+</Project>
