@@ -270,3 +270,27 @@
   - CPU 解释器对非 `w:` 激活别名仍忽略 `offset_elems`（沿用既有共享父数组语义，未建模非零偏移切片；本轮 GPU 批量别名测试以手算参考对拍，不依赖该路径）。
   - WSL2 GPU 全量 83 用例未重跑（仅定向复跑 Batch 17 新增 2 个 GPU 用例 2/2 PASS）；Windows 全量 GPU 82 通过/1 跳过/0 失败已覆盖。
 
+### Batch 18 — 功能补齐：原生 `cross_attn` GQA（`num_kv_heads`）与 `cast U8→F32`、托管全链路透传、导出器 GQA/Bool `attn_mask` 下沉
+
+- **原生 ABI（`native/include/mxengine/mx_abi.h`、`native/src/plan/{mx_plan_ops_media.cpp,mx_plan_execute.cpp}`、`native/src/kernels/{mx_kernels.hpp,media/video_audio_ops.cu,act/primitive_ops.cu}`）**：
+  - `mx_cross_attn_desc.reserved_u32` 改为 `int32_t num_kv_heads`（0/负值回落 `num_heads`；字段偏移与结构体大小不变，ABI v0.10 连接布局兼容）；`add_cross_attn` 校验 `seq_q/seq_kv/num_heads/head_dim` 正值与 `num_kv_heads` 整除关系（`0 < kv_heads <= num_heads` 且 `num_heads % kv_heads == 0`），K/V 按 `seq_kv*kv_heads*head_dim`、`attn_bias` 按 `num_heads*seq_q*seq_kv*4` 字节校验，非法几何/越界返回 `MX_ERR_INVALID_ARGUMENT`（不触碰空缓冲）。
+  - `cross_attn_bf16_tiled_kernel` / `launch_cross_attn_bf16` 增 `num_kv_heads`：K/V 以 `stride_kv = kv_heads*head_dim`、`kv_h = h / (num_heads/kv_heads)` 读取，Q/O 维持 `stride_tok = num_heads*head_dim`，`attn_bias` 仍按 query head `[num_heads,seq_q,seq_kv]` 索引；launcher 同步校验 GQA 整除几何，非法返回 `MX_ERR_UNSUPPORTED`。
+  - `launch_elem_cast` 新增 `MX_DTYPE_U8 → MX_DTYPE_F32` 分支（`to_f32<uint8_t>` 特化 + `elem_cast_kernel<uint8_t,float>`）。
+- **托管契约/ABI/Worker/远程 RPC（`src/MxEngine.Interop/MxMediaDescriptors.cs`、`src/MxEngine.Nodes.Sdk/GpuComputeContracts.cs`、`src/MxEngine.Worker/CudaGpuComputeService.PlanBuilder.Media.cs`、`src/MxEngine.Plugins/{RemoteHostGpuComputeService.cs,HostGpuRpcDispatcher.cs}`、`tests/unit/MxEngine.Tests.Unit/AuditF6f11c9GatesTests.cs`）**：`MxCrossAttnDesc.ReservedU32` → `NumKvHeads`（`int`）；`IGpuPlanBuilder.AddCrossAttn` 增 `int numKvHeads`（位于 `numHeads` 与 `headDim` 之间，0=numHeads）；PlanBuilder 写入 `NumKvHeads`；远程 JSON 增 `"nkv"`（RPC 端缺省 0 兼容旧消息）；`StrictCountingMockGpuComputeService` mock 同步。
+- **SDK 编译器/解释器（`src/MxEngine.Nodes.Sdk/{MxGraphPlanCompiler.cs,MxGraphCpuInterpreter.cs}`）**：`cross_attn` 读取 `num_kv_heads`（缺省/≤0 回落 `num_heads`），编译期校验几何（非法抛 `InvalidDataException`，消息含 `num_kv_heads`）与 K/V 字节数（`seq_kv*kv_heads*hd*2`，消息含 `k/v buffers`）；CPU 解释器采用 GQA 索引（`kvHidden = kv_heads*hd`、`kvOff = (h/group)*hd`，`attn_bias` 仍按 query head），`sdpa` 路径保持 MHA 语义不变。
+- **导出器（`tools/export_mxgraph.py`）**：
+  - SDPA `attn_mask` 分支放宽为 `hv == hk && hq % hk == 0`，输出 `cross_attn` attrs 增 `num_kv_heads: hk`（bias 目标形状仍为 `[hq,sq,skv]`）；无 mask 的非因果 cross-attention（`seq_q != seq_kv`）亦支持 GQA 并写 `num_kv_heads`；`is_causal=True` 仍拒绝。
+  - `torch.bool` `attn_mask` 下沉：布尔缓冲声明为 `u8`（`ensure_buf` 将 `dtype=="bool"` 映射为 `u8` 0/1 字节）；`cast(u8→f32)` → `(m - 1) * 1e9`（`elem_binary_bc(add,scalar)` + `fill:-1.0`，再 `elem_binary_bc(mul,scalar)` + `fill:1000000000.0`）→ 与 `zeros` 做 `elem_binary_nd(add)` 广播到 `[hq,sq,skv]` → `cross_attn.attn_bias`（True→`0.0`，False→`-1e9`）。
+- **测试**：
+  - 原生 `native/tests/smoke_test.cpp` 新增 3b（GQA `heads=4, kv_heads=2, seq_q=5, seq_kv=9, hd=32` + F32 `attn_bias` 对拍 CPU FP32 softmax；双平台 `max_abs_err=4.686e-04` ≤ `2e-2`）与 3c（`num_kv_heads=3, num_heads=4` 拒绝，status=1）。
+  - 托管 `tests/unit/MxEngine.Tests.Unit/MxGraphP1ResidualTests.cs` 新增 3 CPU + 1 GPU：`CpuInterpreter_CrossAttnGqaWithAttnBias_MatchesManualSoftmax`；`PlanCompiler_CrossAttnInvalidGqaGeometryAndUndersizedKv_AreRejected`；`CpuInterpreter_U8MaskCastAndGqaCrossAttn_MatchesManualSoftmax`；`PlanCompiler_BoolMaskGqaCrossAttn_U8Cast_MatchesCpuReferenceOnRealGpu`（u8 mask 缓冲 → GPU `cast u8→f32` → `fill:` 标量算术 → `elem_binary_nd` → GQA `cross_attn`+`attn_bias`，与 CPU 解释器 bf16 舍入参考对拍；Windows 331 ms，WSL 定向 1/1 PASS）。
+  - 导出器 `tools/test_export_mxgraph_ops.py`：原 bool 拒绝断言改为下沉断言（`mask` 声明 `u8`、单次 `cast u8→f32`、`add/mul` 标量顺序、两个 `fill:` 值、`elem_binary_nd` 输出即 `attn_bias`）；新增 `test_sdpa_gqa_mask_and_cross`（4/2 头 GQA additive mask 与无 mask cross-attention：`num_kv_heads=2`、K/V numel=16*2*64、`elem_binary_nd` a/b/out `[1,16,16]/[4,1,1]/[4,16,16]`）。实跑 **11 项 PASS** + `ALL EXPORTER REGRESSION TESTS PASSED`（torch 2.9.1 + onnx 1.17.0）。
+- **验证**：
+  - Windows：Release `dotnet build MxEngine.sln -c Release --no-restore` **0 警告 0 错误**；`MxEngine.Tests.Arch` **18/18 PASS**；CPU 单测（`Category!=Gpu`）**184/184 PASS**；**GPU 全量（`Category=Gpu`）84 总数 → 83 通过 / 1 跳过（缺 Z-Image/Qwen-Image 真实权重）/ 0 失败，8m17s**；原生 4 目标重建（`build_win.cmd`）并运行：`mxengine_native_smoke` EXIT=0（GQA `max_abs=4.686e-04`、非法几何拒绝 status=1）、`mxengine_abi_v2_test` ALL PASSED、`mxengine_dit_block_test` EXIT=0、`mxengine_quant_gemm_accuracy_test` **17/17 PASSED**。
+  - WSL2 Debian + CUDA 13.0（SDK 8.0.428，托管 `--artifacts-path native/build/linux-managed`）：Release build **0 警告 0 错误**；Arch **18/18 PASS**；CPU **184/184 PASS**；新增 GPU 用例定向 **1/1 PASS**；原生 5 目标重建（`cmake --build build/linux-release`，34/34 步）并运行：`mxengine_native_smoke` EXIT=0（GQA `max_abs=4.686e-04`、非法几何 status=1）、`mxengine_abi_v2_test` ALL PASSED、`mxengine_dit_block_test` EXIT=0、`mxengine_quant_gemm_accuracy_test` **17/17 PASSED**。
+- **如实残留**：
+  - WSL2 GPU 全量 84 用例未重跑（仅定向运行新增 GPU 用例 1/1 PASS；Windows 全量 83 通过/1 跳过/0 失败已覆盖）。
+  - 布尔 mask 仅支持作为图输入/已声明 `u8` 0/1 缓冲进入导出器；导出器仍不支持比较/`where`/`masked_fill` 等生成布尔张量的算子；`-1e9` 为 `-inf` 的 fp32 等价近似（`exp` 下溢为 0；整行全屏蔽行为与 PyTorch 相同未定义）。
+  - 导出器 `hq % hk == 0` 守卫为防御性检查（`torch` 的 `enable_gqa=True` 本身要求整除，无法经 `torch.export` 构造非整除输入；非整除几何已在 SDK 编译器/解释器测试拒绝）。
+  - 其余 Batch 17 残留不变：标量除仍为乘倒数；ONNX `vector×vector` 未支持；权重别名 `offset_elems` 未校验内核字节对齐；CPU 解释器非 `w:` 激活别名仍沿用共享父数组语义。
+
