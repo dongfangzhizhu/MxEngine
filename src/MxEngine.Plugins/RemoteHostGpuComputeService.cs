@@ -632,8 +632,8 @@ public sealed class RemoteHostGpuComputeService : IGpuComputeService
         public void AddLogitsGemvBf16(IGpuBuffer xBf16, IGpuBuffer tableBf16, IGpuBuffer outBf16, int rows, int k, int segmentId = 0) =>
             Add("logits_gemv", new JsonObject { ["x"] = RequireBufId(xBf16), ["tbl"] = RequireBufId(tableBf16), ["y"] = RequireBufId(outBf16), ["rows"] = rows, ["k"] = k, ["seg"] = segmentId });
 
-        public void AddCrossAttn(IGpuBuffer q, IGpuBuffer k, IGpuBuffer v, IGpuBuffer y, int seqQ, int seqKv, int numHeads, int headDim, float scale, IGpuBuffer? attnBias = null, int segmentId = 0) =>
-            Add("cross_attn", new JsonObject { ["q"] = RequireBufId(q), ["k"] = RequireBufId(k), ["v"] = RequireBufId(v), ["y"] = RequireBufId(y), ["sq"] = seqQ, ["skv"] = seqKv, ["nh"] = numHeads, ["hd"] = headDim, ["scale"] = scale, ["bias"] = OptionalBufId(attnBias), ["seg"] = segmentId });
+        public void AddCrossAttn(IGpuBuffer q, IGpuBuffer k, IGpuBuffer v, IGpuBuffer y, int seqQ, int seqKv, int numHeads, int numKvHeads, int headDim, float scale, IGpuBuffer? attnBias = null, int segmentId = 0) =>
+            Add("cross_attn", new JsonObject { ["q"] = RequireBufId(q), ["k"] = RequireBufId(k), ["v"] = RequireBufId(v), ["y"] = RequireBufId(y), ["sq"] = seqQ, ["skv"] = seqKv, ["nh"] = numHeads, ["nkv"] = numKvHeads, ["hd"] = headDim, ["scale"] = scale, ["bias"] = OptionalBufId(attnBias), ["seg"] = segmentId });
 
         public void AddGroupNorm(IGpuBuffer x, IGpuBuffer weight, IGpuBuffer bias, IGpuBuffer y, int c, int h, int w, int numGroups = 32, bool applySilu = false, float eps = 1e-6f, int segmentId = 0) =>
             Add("groupnorm", new JsonObject { ["x"] = RequireBufId(x), ["w"] = RequireBufId(weight), ["b"] = RequireBufId(bias), ["y"] = RequireBufId(y), ["c"] = c, ["h"] = h, ["w_dim"] = w, ["g"] = numGroups, ["silu"] = applySilu, ["eps"] = eps, ["seg"] = segmentId });

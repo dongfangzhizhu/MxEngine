@@ -164,7 +164,7 @@ public sealed partial class CudaGpuComputeService
 
         public void AddCrossAttn(
             IGpuBuffer q, IGpuBuffer k, IGpuBuffer v, IGpuBuffer y,
-            int seqQ, int seqKv, int numHeads, int headDim, float scale,
+            int seqQ, int seqKv, int numHeads, int numKvHeads, int headDim, float scale,
             IGpuBuffer? attnBias = null, int segmentId = 0)
         {
             var desc = new MxCrossAttnDesc
@@ -175,6 +175,7 @@ public sealed partial class CudaGpuComputeService
                 SeqQ = seqQ,
                 SeqKv = seqKv,
                 NumHeads = numHeads,
+                NumKvHeads = numKvHeads,
                 HeadDim = headDim,
                 Scale = scale,
                 SegmentId = segmentId,

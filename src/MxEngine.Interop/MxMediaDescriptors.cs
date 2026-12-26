@@ -66,7 +66,7 @@ public struct MxCrossAttnDesc
     public int HeadDim;
     public int SegmentId;
     public float Scale;
-    public uint ReservedU32;
+    public int NumKvHeads;
     public IntPtr Q;
     public IntPtr K;
     public IntPtr V;

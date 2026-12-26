@@ -498,7 +498,7 @@ mx_status launch_conv1d(
 mx_status launch_cross_attn_bf16(
     cudaStream_t stream, const void* q, const void* k, const void* v,
     const float* attn_bias, void* out,
-    int32_t seq_q, int32_t seq_kv, int32_t num_heads, int32_t head_dim, float scale) noexcept;
+    int32_t seq_q, int32_t seq_kv, int32_t num_heads, int32_t num_kv_heads, int32_t head_dim, float scale) noexcept;
 
 mx_status launch_snake_f32(
     cudaStream_t stream, const float* x, const float* alpha, float* y,

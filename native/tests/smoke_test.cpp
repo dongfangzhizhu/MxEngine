@@ -276,6 +276,98 @@ int main() {
         if (max_err > 2e-2f) return fail("tiled cross_attn accuracy", MX_ERR_INTERNAL_BUG);
     }
 
+    // 3b. GQA Cross-Attention BF16 (num_kv_heads < num_heads) + additive F32 attn_bias vs FP32 CPU reference
+    {
+        constexpr int seq_q = 5, seq_kv = 9, heads = 4, kv_heads = 2, hd = 32;
+        const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
+        std::vector<uint16_t> h_q(seq_q * heads * hd), h_k(seq_kv * kv_heads * hd), h_v(seq_kv * kv_heads * hd), h_out(seq_q * heads * hd);
+        std::vector<float> h_bias(heads * seq_q * seq_kv);
+        for (size_t i = 0; i < h_q.size(); ++i) h_q[i] = f32_to_bf16(std::sin(static_cast<float>(i) * 0.07f) * 0.5f);
+        for (size_t i = 0; i < h_k.size(); ++i) h_k[i] = f32_to_bf16(std::cos(static_cast<float>(i) * 0.05f) * 0.5f);
+        for (size_t i = 0; i < h_v.size(); ++i) h_v[i] = f32_to_bf16(std::sin(static_cast<float>(i) * 0.11f) * 0.5f);
+        for (size_t i = 0; i < h_bias.size(); ++i) h_bias[i] = (i % 3 == 0) ? -1.5f : 0.25f * static_cast<float>(i % 5);
+
+        mx_buf dq = nullptr, dk = nullptr, dv = nullptr, dbias = nullptr, dout = nullptr;
+        if ((st = mx_buf_alloc(ctx, MX_POOL_ACTIVATION, h_q.size() * 2, &dq)) != MX_STATUS_OK) return fail("alloc gqa dq", st);
+        if ((st = mx_buf_alloc(ctx, MX_POOL_ACTIVATION, h_k.size() * 2, &dk)) != MX_STATUS_OK) return fail("alloc gqa dk", st);
+        if ((st = mx_buf_alloc(ctx, MX_POOL_ACTIVATION, h_v.size() * 2, &dv)) != MX_STATUS_OK) return fail("alloc gqa dv", st);
+        if ((st = mx_buf_alloc(ctx, MX_POOL_ACTIVATION, h_bias.size() * sizeof(float), &dbias)) != MX_STATUS_OK) return fail("alloc gqa dbias", st);
+        if ((st = mx_buf_alloc(ctx, MX_POOL_ACTIVATION, h_out.size() * 2, &dout)) != MX_STATUS_OK) return fail("alloc gqa dout", st);
+        mx_buf_copy_h2d_async(ctx, dq, h_q.data(), h_q.size() * 2, 0);
+        mx_buf_copy_h2d_async(ctx, dk, h_k.data(), h_k.size() * 2, 0);
+        mx_buf_copy_h2d_async(ctx, dv, h_v.data(), h_v.size() * 2, 0);
+        mx_buf_copy_h2d_async(ctx, dbias, h_bias.data(), h_bias.size() * sizeof(float), 0);
+
+        mx_plan gqa_plan = nullptr;
+        if ((st = mx_plan_create(ctx, &gqa_plan)) != MX_STATUS_OK) return fail("gqa_plan_create", st);
+        mx_cross_attn_desc ca{};
+        ca.struct_size = sizeof(ca);
+        ca.abi_version = MX_ABI_VERSION;
+        ca.dtype = MX_DTYPE_BF16;
+        ca.seq_q = seq_q;
+        ca.seq_kv = seq_kv;
+        ca.num_heads = heads;
+        ca.num_kv_heads = kv_heads;
+        ca.head_dim = hd;
+        ca.scale = scale;
+        ca.attn_bias = dbias;
+        ca.q = dq; ca.k = dk; ca.v = dv; ca.out = dout;
+        if ((st = mx_plan_add_cross_attn(gqa_plan, &ca)) != MX_STATUS_OK) return fail("add_gqa_cross_attn", st);
+        if ((st = mx_plan_compile(gqa_plan, 1)) != MX_STATUS_OK) return fail("compile_gqa_cross_attn", st);
+        if ((st = mx_plan_run(gqa_plan)) != MX_STATUS_OK) return fail("run_gqa_cross_attn", st);
+        mx_buf_copy_d2h_async(ctx, h_out.data(), dout, h_out.size() * 2, 0);
+        mx_ctx_sync(ctx);
+
+        const int group = heads / kv_heads;
+        float max_err = 0.0f;
+        for (int qi = 0; qi < seq_q; ++qi) {
+            for (int h = 0; h < heads; ++h) {
+                const int kh = h / group;
+                std::vector<float> scores(seq_kv, 0.0f);
+                float mx_s = -1e30f;
+                for (int ki = 0; ki < seq_kv; ++ki) {
+                    float dot = 0.0f;
+                    for (int d = 0; d < hd; ++d) {
+                        dot += bf16_to_f32(h_q[(qi * heads + h) * hd + d]) * bf16_to_f32(h_k[(ki * kv_heads + kh) * hd + d]);
+                    }
+                    scores[ki] = dot * scale + h_bias[(h * seq_q + qi) * seq_kv + ki];
+                    if (scores[ki] > mx_s) mx_s = scores[ki];
+                }
+                float sum_e = 0.0f;
+                for (int ki = 0; ki < seq_kv; ++ki) { scores[ki] = std::exp(scores[ki] - mx_s); sum_e += scores[ki]; }
+                for (int d = 0; d < hd; ++d) {
+                    float ref = 0.0f;
+                    for (int ki = 0; ki < seq_kv; ++ki) {
+                        ref += (scores[ki] / sum_e) * bf16_to_f32(h_v[(ki * kv_heads + kh) * hd + d]);
+                    }
+                    float got = bf16_to_f32(h_out[(qi * heads + h) * hd + d]);
+                    float err = std::fabs(got - ref);
+                    if (err > max_err) max_err = err;
+                }
+            }
+        }
+        std::printf("Tiled GQA CrossAttn BF16 + attn_bias: max_abs_err=%.3e (threshold <= 2e-2)\n", max_err);
+        mx_plan_destroy(gqa_plan);
+        mx_buf_free(ctx, dout); mx_buf_free(ctx, dbias); mx_buf_free(ctx, dv); mx_buf_free(ctx, dk); mx_buf_free(ctx, dq);
+        if (max_err > 2e-2f) return fail("tiled GQA cross_attn accuracy", MX_ERR_INTERNAL_BUG);
+    }
+
+    // 3c. GQA geometry validation: num_kv_heads must divide num_heads
+    {
+        mx_plan bad_plan = nullptr;
+        if ((st = mx_plan_create(ctx, &bad_plan)) != MX_STATUS_OK) return fail("bad_plan_create", st);
+        mx_cross_attn_desc bad{};
+        bad.struct_size = sizeof(bad);
+        bad.abi_version = MX_ABI_VERSION;
+        bad.dtype = MX_DTYPE_BF16;
+        bad.seq_q = 2; bad.seq_kv = 2; bad.num_heads = 4; bad.num_kv_heads = 3; bad.head_dim = 8;
+        bad.scale = 0.5f;
+        st = mx_plan_add_cross_attn(bad_plan, &bad);
+        mx_plan_destroy(bad_plan);
+        if (st == MX_STATUS_OK) return fail("gqa geometry validation expected rejection", MX_ERR_INTERNAL_BUG);
+        std::printf("GQA CrossAttn invalid num_kv_heads rejected: status=%d\n", static_cast<int>(st));
+    }
+
     // 4. Audit P1-04: Spatial-Tiled Causal Conv3d BF16 vs FP32 CPU reference
     {
         constexpr int ci = 3, co = 4, T = 3, H = 19, W = 18, kt = 2, kh = 3, kw = 3, ph = 1, pw = 1;

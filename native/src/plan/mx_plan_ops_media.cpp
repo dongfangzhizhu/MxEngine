@@ -480,13 +480,22 @@ mx_status add_conv1d(mx_plan plan, const mx_conv1d_desc* desc) {
 mx_status add_cross_attn(mx_plan plan, const mx_cross_attn_desc* desc) {
     mx_status st = validate_plan_add(plan, desc, "mx_cross_attn_desc abi mismatch");
     if (st != MX_STATUS_OK) return st;
-    int64_t q_n = 0, kv_n = 0;
+    const int32_t kv_heads = desc->num_kv_heads > 0 ? desc->num_kv_heads : desc->num_heads;
+    if (desc->seq_q <= 0 || desc->seq_kv <= 0 || desc->num_heads <= 0 || desc->head_dim <= 0 ||
+        kv_heads <= 0 || kv_heads > desc->num_heads || (desc->num_heads % kv_heads) != 0) {
+        mx::detail::set_last_error("invalid cross_attn head geometry (num_heads/num_kv_heads/head_dim)");
+        return MX_ERR_INVALID_ARGUMENT;
+    }
+    int64_t q_n = 0, kv_n = 0, bias_n = 0;
     if (!mul3_i64_safe(desc->seq_q, desc->num_heads, desc->head_dim, &q_n) ||
-        !mul3_i64_safe(desc->seq_kv, desc->num_heads, desc->head_dim, &kv_n) ||
+        !mul3_i64_safe(desc->seq_kv, kv_heads, desc->head_dim, &kv_n) ||
         !buf_fits(plan->ctx, desc->q, q_n, sizeof(uint16_t)) ||
         !buf_fits(plan->ctx, desc->k, kv_n, sizeof(uint16_t)) ||
         !buf_fits(plan->ctx, desc->v, kv_n, sizeof(uint16_t)) ||
-        !buf_fits(plan->ctx, desc->out, q_n, sizeof(uint16_t))) {
+        !buf_fits(plan->ctx, desc->out, q_n, sizeof(uint16_t)) ||
+        (desc->attn_bias &&
+         (!mul3_i64_safe(desc->num_heads, desc->seq_q, desc->seq_kv, &bias_n) ||
+          !buf_fits(plan->ctx, desc->attn_bias, bias_n, sizeof(float))))) {
         mx::detail::set_last_error("invalid cross_attn args or buffer bounds exceeded");
         return MX_ERR_INVALID_ARGUMENT;
     }
@@ -494,6 +503,7 @@ mx_status add_cross_attn(mx_plan plan, const mx_cross_attn_desc* desc) {
     op.kind = PlanOpKind::CrossAttn;
     op.segment_id = desc->segment_id;
     op.cross_attn = *desc;
+    op.cross_attn.num_kv_heads = kv_heads;
     plan->ops.push_back(op);
     return MX_STATUS_OK;
 }

@@ -555,20 +555,28 @@ public static class MxGraphCpuInterpreter
                     int seqQ = opLower == "sdpa" ? AttrInt("seq") : AttrInt("seq_q");
                     int seqKv = opLower == "sdpa" ? AttrInt("seq") : AttrInt("seq_kv");
                     int heads = AttrInt("num_heads"), hd = AttrInt("head_dim");
+                    int rawKv = opLower == "sdpa" ? heads : AttrInt("num_kv_heads", 0);
+                    int kvHeads = rawKv > 0 ? rawKv : heads;
+                    if (heads <= 0 || hd <= 0 || kvHeads <= 0 || kvHeads > heads || (heads % kvHeads) != 0)
+                        throw new InvalidDataException(
+                            $"cross_attn num_kv_heads={kvHeads} must divide num_heads={heads} (GQA).");
+                    int group = heads / kvHeads;
                     float sc = AttrFloat("scale", 0f);
                     if (sc <= 0f) sc = 1.0f / MathF.Sqrt(hd);
                     double[] scores = new double[seqKv];
                     int hidden = heads * hd;
+                    int kvHidden = kvHeads * hd;
                     for (int h = 0; h < heads; h++)
                     {
                         int hOff = h * hd;
+                        int kvOff = (h / group) * hd;
                         for (int iq = 0; iq < seqQ; iq++)
                         {
                             double maxS = double.NegativeInfinity;
                             for (int ik = 0; ik < seqKv; ik++)
                             {
                                 double dot = 0.0;
-                                for (int d = 0; d < hd; d++) dot += (double)q[iq * hidden + hOff + d] * k[ik * hidden + hOff + d];
+                                for (int d = 0; d < hd; d++) dot += (double)q[iq * hidden + hOff + d] * k[ik * kvHidden + kvOff + d];
                                 double score = dot * sc;
                                 if (attnBias is not null) score += attnBias[h * seqQ * seqKv + iq * seqKv + ik];
                                 scores[ik] = score;
@@ -579,7 +587,7 @@ public static class MxGraphCpuInterpreter
                             for (int d = 0; d < hd; d++)
                             {
                                 double acc = 0.0;
-                                for (int ik = 0; ik < seqKv; ik++) acc += (scores[ik] / sumE) * v[ik * hidden + hOff + d];
+                                for (int ik = 0; ik < seqKv; ik++) acc += (scores[ik] / sumE) * v[ik * kvHidden + kvOff + d];
                                 y[iq * hidden + hOff + d] = (float)acc;
                             }
                         }

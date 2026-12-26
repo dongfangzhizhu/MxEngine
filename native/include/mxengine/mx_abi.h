@@ -868,7 +868,7 @@ typedef struct mx_cross_attn_desc {
     int32_t  head_dim;
     int32_t  segment_id;
     float    scale;
-    uint32_t reserved_u32;
+    int32_t  num_kv_heads;        /* 0 or negative => num_heads; GQA KV head count otherwise (divides num_heads) */
     mx_buf   q;
     mx_buf   k;
     mx_buf   v;

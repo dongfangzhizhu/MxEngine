@@ -714,19 +714,32 @@ public static class MxGraphPlanCompiler
                     int seqQ = AttrInt("seq_q");
                     int seqKv = AttrInt("seq_kv");
                     int numHeads = AttrInt("num_heads");
+                    int numKvHeadsAttr = AttrInt("num_kv_heads", 0);
+                    if (seqQ <= 0 || seqKv <= 0 || numHeads <= 0 || hd <= 0)
+                        throw new InvalidDataException(
+                            $"cross_attn requires positive seq_q/seq_kv/num_heads/head_dim; got [{seqQ},{seqKv},{numHeads},{hd}].");
+                    int numKvHeads = numKvHeadsAttr > 0 ? numKvHeadsAttr : numHeads;
+                    if (numKvHeads > numHeads || (numHeads % numKvHeads) != 0)
+                        throw new InvalidDataException(
+                            $"cross_attn num_kv_heads={numKvHeads} must divide num_heads={numHeads} (GQA).");
                     float sc = AttrFloat("scale", 0f);
                     if (sc <= 0f) sc = 1.0f / MathF.Sqrt(Math.Max(1, hd));
+                    IGpuBuffer kBuf = Arg("k"), vBuf = Arg("v");
+                    ulong kvNeed = checked((ulong)seqKv * (ulong)numKvHeads * (ulong)hd * sizeof(ushort));
+                    if (kBuf.SizeBytes < kvNeed || vBuf.SizeBytes < kvNeed)
+                        throw new InvalidDataException(
+                            $"cross_attn k/v buffers have {kBuf.SizeBytes}/{vBuf.SizeBytes} bytes but [{seqKv},{numKvHeads},{hd}] bf16 requires {kvNeed}.");
                     IGpuBuffer? attnBias = OptArg("attn_bias");
-                    if (attnBias is not null && seqQ > 0 && seqKv > 0 && numHeads > 0)
+                    if (attnBias is not null)
                     {
-                        // attn_bias is F32 [num_heads, seq_q, seq_kv]; reject undersized buffers at compile time
+                        // attn_bias is F32 [num_heads, seq_q, seq_kv] (per query head); reject undersized buffers at compile time
                         // instead of letting the tiled kernel read out of bounds.
                         ulong need = checked((ulong)numHeads * (ulong)seqQ * (ulong)seqKv * sizeof(float));
                         if (attnBias.SizeBytes < need)
                             throw new InvalidDataException(
                                 $"cross_attn attn_bias buffer has {attnBias.SizeBytes} bytes but [{numHeads},{seqQ},{seqKv}] f32 requires {need}.");
                     }
-                    pb.AddCrossAttn(Arg("q"), Arg("k"), Arg("v"), Arg("y"), seqQ, seqKv, numHeads, hd, sc, attnBias, seg);
+                    pb.AddCrossAttn(Arg("q"), kBuf, vBuf, Arg("y"), seqQ, seqKv, numHeads, numKvHeads, hd, sc, attnBias, seg);
                     break;
                 }
 

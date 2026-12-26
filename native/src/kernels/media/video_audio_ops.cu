@@ -204,6 +204,7 @@ __global__ void cross_attn_bf16_tiled_kernel(
     int32_t seq_q,
     int32_t seq_kv,
     int32_t num_heads,
+    int32_t num_kv_heads,
     int32_t head_dim,
     float scale)
 {
@@ -215,7 +216,12 @@ __global__ void cross_attn_bf16_tiled_kernel(
     const int32_t h = blockIdx.y;
     if (h >= num_heads) return;
 
+    // GQA: group query heads over shared KV heads (num_kv_heads == num_heads => MHA).
+    const int32_t kv_heads = (num_kv_heads > 0) ? num_kv_heads : num_heads;
+    const int32_t group = num_heads / kv_heads;
+    const int32_t kv_h = h / (group > 0 ? group : 1);
     const int32_t stride_tok = num_heads * head_dim;
+    const int32_t stride_kv = kv_heads * head_dim;
     const int32_t smem_stride = head_dim + 4; // bank-conflict padding
 
     extern __shared__ __nv_bfloat16 smem[];
@@ -246,7 +252,7 @@ __global__ void cross_attn_bf16_tiled_kernel(
         for (int32_t idx = tid; idx < total_load; idx += blockDim.x) {
             int32_t tk = idx / head_dim;
             int32_t d = idx - tk * head_dim;
-            int64_t g_off = static_cast<int64_t>(kv_base + tk) * stride_tok + h * head_dim + d;
+            int64_t g_off = static_cast<int64_t>(kv_base + tk) * stride_kv + kv_h * head_dim + d;
             s_k[tk * smem_stride + d] = k[g_off];
             s_v[tk * smem_stride + d] = v[g_off];
         }
@@ -580,9 +586,11 @@ mx_status launch_conv1d(
 mx_status launch_cross_attn_bf16(
     cudaStream_t stream, const void* q, const void* k, const void* v,
     const float* attn_bias, void* out,
-    int32_t seq_q, int32_t seq_kv, int32_t num_heads, int32_t head_dim, float scale) noexcept
+    int32_t seq_q, int32_t seq_kv, int32_t num_heads, int32_t num_kv_heads, int32_t head_dim, float scale) noexcept
 {
-    if (head_dim <= 0 || head_dim > 256 || seq_q <= 0 || seq_kv <= 0 || num_heads <= 0) {
+    const int32_t kv_heads = num_kv_heads > 0 ? num_kv_heads : num_heads;
+    if (head_dim <= 0 || head_dim > 256 || seq_q <= 0 || seq_kv <= 0 || num_heads <= 0 ||
+        kv_heads <= 0 || kv_heads > num_heads || (num_heads % kv_heads) != 0) {
         return MX_ERR_UNSUPPORTED;
     }
     dim3 grid((seq_q + kCrossAttnTileQ - 1) / kCrossAttnTileQ, num_heads, 1);
@@ -594,7 +602,7 @@ mx_status launch_cross_attn_bf16(
         static_cast<const __nv_bfloat16*>(v),
         attn_bias,
         static_cast<__nv_bfloat16*>(out),
-        seq_q, seq_kv, num_heads, head_dim, scale);
+        seq_q, seq_kv, num_heads, kv_heads, head_dim, scale);
     return mx::detail::map_cuda_error(cudaGetLastError(), "cross_attn_bf16_tiled_kernel");
 }
 

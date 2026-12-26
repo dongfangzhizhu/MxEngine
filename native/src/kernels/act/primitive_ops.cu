@@ -42,6 +42,9 @@ __device__ __forceinline__ float to_f32<float>(float v) { return v; }
 template <>
 __device__ __forceinline__ float to_f32<__nv_bfloat16>(__nv_bfloat16 v) { return __bfloat162float(v); }
 
+template <>
+__device__ __forceinline__ float to_f32<uint8_t>(uint8_t v) { return static_cast<float>(v); }
+
 template <typename T>
 __device__ __forceinline__ T from_f32(float v);
 
@@ -423,6 +426,9 @@ mx_status launch_elem_cast(
     } else if (in_dtype == MX_DTYPE_F32 && out_dtype == MX_DTYPE_F32) {
         elem_cast_kernel<float, float><<<blocks, kThreads, 0, stream>>>(
             static_cast<const float*>(src), static_cast<float*>(dst), count);
+    } else if (in_dtype == MX_DTYPE_U8 && out_dtype == MX_DTYPE_F32) {
+        elem_cast_kernel<uint8_t, float><<<blocks, kThreads, 0, stream>>>(
+            static_cast<const uint8_t*>(src), static_cast<float*>(dst), count);
     } else if (in_dtype == MX_DTYPE_BF16 && out_dtype == MX_DTYPE_BF16) {
         elem_cast_kernel<__nv_bfloat16, __nv_bfloat16><<<blocks, kThreads, 0, stream>>>(
             static_cast<const __nv_bfloat16*>(src), static_cast<__nv_bfloat16*>(dst), count);

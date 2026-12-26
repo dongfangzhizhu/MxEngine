@@ -1359,7 +1359,7 @@ public sealed class AuditF6f11c9GatesTests
             public void AddGqaSdpa(IGpuBuffer q, IGpuBuffer k, IGpuBuffer v, IGpuBuffer y, int seqLen, int numQHeads, int numKvHeads, int headDim, bool isCausal = false, int segmentId = 0) => _ops++;
             public void AddGqaAttnCache(IGpuBuffer qAndGate, IGpuBuffer kIn, IGpuBuffer vIn, IGpuBuffer qNormW, IGpuBuffer kNormW, IGpuBuffer kCache, IGpuBuffer vCache, IGpuBuffer y, int seqLen, int startPos, int capacity, bool isCausal = true, IGpuBuffer? posBufI32 = null, int segmentId = 0) => _ops++;
             public void AddLogitsGemvBf16(IGpuBuffer xBf16, IGpuBuffer tableBf16, IGpuBuffer outBf16, int rows, int k, int segmentId = 0) => _ops++;
-            public void AddCrossAttn(IGpuBuffer q, IGpuBuffer k, IGpuBuffer v, IGpuBuffer y, int seqQ, int seqKv, int numHeads, int headDim, float scale, IGpuBuffer? attnBias = null, int segmentId = 0) => _ops++;
+            public void AddCrossAttn(IGpuBuffer q, IGpuBuffer k, IGpuBuffer v, IGpuBuffer y, int seqQ, int seqKv, int numHeads, int numKvHeads, int headDim, float scale, IGpuBuffer? attnBias = null, int segmentId = 0) => _ops++;
             public void AddGroupNorm(IGpuBuffer x, IGpuBuffer weight, IGpuBuffer bias, IGpuBuffer y, int c, int h, int w, int numGroups = 32, bool applySilu = false, float eps = 1e-6f, int segmentId = 0) => _ops++;
             public void AddConv2d(IGpuBuffer x, IGpuBuffer weight, IGpuBuffer? bias, IGpuBuffer y, int cIn, int cOut, int h, int w, int kSize, int pad, int segmentId = 0) => _ops++;
             public void AddConv2dStride2(IGpuBuffer x, IGpuBuffer weight, IGpuBuffer? bias, IGpuBuffer y, int cIn, int cOut, int h, int w, int segmentId = 0, int pad = 0) => _ops++;

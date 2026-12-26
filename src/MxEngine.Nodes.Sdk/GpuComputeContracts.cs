@@ -527,10 +527,10 @@ public interface IGpuPlanBuilder : IDisposable
     /// <summary>Appends a BF16 logits GEMV op for autoregressive LM head projection.</summary>
     void AddLogitsGemvBf16(IGpuBuffer xBf16, IGpuBuffer tableBf16, IGpuBuffer outBf16, int rows, int k, int segmentId = 0);
 
-    /// <summary>Appends a shared-memory KV-tiled multi-head cross-attention op.</summary>
+    /// <summary>Appends a shared-memory KV-tiled cross-attention op (GQA capable: <paramref name="numKvHeads"/> 0 or equal to <paramref name="numHeads"/> means MHA).</summary>
     void AddCrossAttn(
         IGpuBuffer q, IGpuBuffer k, IGpuBuffer v, IGpuBuffer y,
-        int seqQ, int seqKv, int numHeads, int headDim, float scale,
+        int seqQ, int seqKv, int numHeads, int numKvHeads, int headDim, float scale,
         IGpuBuffer? attnBias = null, int segmentId = 0);
 
     // --- 2D / 3D / 1D Convolutions, VAE & Audio Ops (Audit E04) ---

@@ -689,7 +689,7 @@ mx_status execute_ops_range(mx_plan_t* plan, size_t op_begin, size_t op_end) noe
                     op.cross_attn.attn_bias ? static_cast<const float*>(op.cross_attn.attn_bias->ptr) : nullptr,
                     op.cross_attn.out->ptr,
                     op.cross_attn.seq_q, op.cross_attn.seq_kv,
-                    op.cross_attn.num_heads, op.cross_attn.head_dim, op.cross_attn.scale);
+                    op.cross_attn.num_heads, op.cross_attn.num_kv_heads, op.cross_attn.head_dim, op.cross_attn.scale);
                 nvtxRangePop();
                 break;
             case PlanOpKind::Snake:
