@@ -69,7 +69,8 @@ public static class MxGraphPlanCompiler
             // packing, with explicit external-visibility boundary pins.
             (ulong unaliasedActBytes, ulong plannedActBytes, HashSet<string> externalBuffers) =
                 AllocateActivationBuffersWithLivenessArena(
-                    gpu, document, scheduledOps, dims, stringTemplates, buffers, ownedBuffers);
+                    gpu, document, scheduledOps, dims, stringTemplates, buffers, ownedBuffers,
+                    weights, weightOverrides);
 
             var helperCache = new HelperBufferCache(gpu, ownedBuffers);
 
@@ -710,9 +711,22 @@ public static class MxGraphPlanCompiler
                 case "cross_attn":
                 {
                     int hd = AttrInt("head_dim");
+                    int seqQ = AttrInt("seq_q");
+                    int seqKv = AttrInt("seq_kv");
+                    int numHeads = AttrInt("num_heads");
                     float sc = AttrFloat("scale", 0f);
                     if (sc <= 0f) sc = 1.0f / MathF.Sqrt(Math.Max(1, hd));
-                    pb.AddCrossAttn(Arg("q"), Arg("k"), Arg("v"), Arg("y"), AttrInt("seq_q"), AttrInt("seq_kv"), AttrInt("num_heads"), hd, sc, OptArg("attn_bias"), seg);
+                    IGpuBuffer? attnBias = OptArg("attn_bias");
+                    if (attnBias is not null && seqQ > 0 && seqKv > 0 && numHeads > 0)
+                    {
+                        // attn_bias is F32 [num_heads, seq_q, seq_kv]; reject undersized buffers at compile time
+                        // instead of letting the tiled kernel read out of bounds.
+                        ulong need = checked((ulong)numHeads * (ulong)seqQ * (ulong)seqKv * sizeof(float));
+                        if (attnBias.SizeBytes < need)
+                            throw new InvalidDataException(
+                                $"cross_attn attn_bias buffer has {attnBias.SizeBytes} bytes but [{numHeads},{seqQ},{seqKv}] f32 requires {need}.");
+                    }
+                    pb.AddCrossAttn(Arg("q"), Arg("k"), Arg("v"), Arg("y"), seqQ, seqKv, numHeads, hd, sc, attnBias, seg);
                     break;
                 }
 
@@ -1542,7 +1556,9 @@ public static class MxGraphPlanCompiler
         Dictionary<string, int> dims,
         IReadOnlyDictionary<string, string>? stringTemplates,
         Dictionary<string, IGpuBuffer> buffers,
-        List<IGpuBuffer> ownedBuffers)
+        List<IGpuBuffer> ownedBuffers,
+        IGpuWeightStore? weights,
+        IReadOnlyDictionary<string, IGpuBuffer>? weightOverrides)
     {
         var metas = new List<BufferPlanMeta>(document.Buffers.Count);
         var aliasParents = new HashSet<string>(StringComparer.Ordinal);
@@ -1739,10 +1755,36 @@ public static class MxGraphPlanCompiler
         // Bind explicit alias buffers after parents exist.
         foreach (BufferPlanMeta m in aliases)
         {
-            if (!buffers.TryGetValue(m.Def.AliasOf!, out IGpuBuffer? parent))
-                throw new KeyNotFoundException($"Buffer '{m.Def.Name}' alias_of '{m.Def.AliasOf}' not declared yet.");
+            // Audit P1-4 residual: `alias_of: "w:<tensor>"` creates a zero-copy slice view over a weight
+            // store tensor (batched constant weight operands / weight sub-views) without copying to VRAM.
+            IGpuBuffer parent;
+            string aliasParent = m.Def.AliasOf!;
+            if (aliasParent.StartsWith("w:", StringComparison.Ordinal))
+            {
+                string weightName = aliasParent[2..];
+                IGpuBuffer? wbuf = null;
+                if (weightOverrides is not null && weightOverrides.TryGetValue(weightName, out IGpuBuffer? ov)) wbuf = ov;
+                else if (weights is not null && weights.HasWeight(weightName)) wbuf = weights.GetWeight(weightName);
+                if (wbuf is null)
+                    throw new KeyNotFoundException($"Buffer '{m.Def.Name}' alias_of weight '{weightName}' not found.");
+                parent = wbuf;
+            }
+            else if (!buffers.TryGetValue(aliasParent, out IGpuBuffer? parentBuf))
+            {
+                throw new KeyNotFoundException($"Buffer '{m.Def.Name}' alias_of '{aliasParent}' not declared yet.");
+            }
+            else
+            {
+                parent = parentBuf;
+            }
             long offElems = string.IsNullOrWhiteSpace(m.Def.OffsetElems) ? 0L : EvalIntExpr(m.Def.OffsetElems!, dims);
+            if (offElems < 0) throw new InvalidDataException($"Buffer '{m.Def.Name}' alias_of '{aliasParent}' has negative offset_elems={offElems}.");
             ulong offBytes = checked((ulong)offElems * DTypeBytes(m.DType));
+            if (offBytes > parent.SizeBytes || m.Bytes > parent.SizeBytes - offBytes)
+            {
+                throw new InvalidDataException(
+                    $"Buffer '{m.Def.Name}' alias slice [offset_bytes={offBytes}, size_bytes={m.Bytes}] exceeds parent '{aliasParent}' size_bytes={parent.SizeBytes}.");
+            }
             if (offBytes == 0 && m.Bytes == parent.SizeBytes)
             {
                 buffers[m.Def.Name] = parent;

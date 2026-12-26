@@ -50,7 +50,30 @@ public static class MxGraphCpuInterpreter
             dtypes[bdef.Name] = bdef.DType.ToLowerInvariant();
             if (!string.IsNullOrWhiteSpace(bdef.AliasOf))
             {
-                buffers[bdef.Name] = buffers[bdef.AliasOf!];
+                string aliasParent = bdef.AliasOf!;
+                if (aliasParent.StartsWith("w:", StringComparison.Ordinal))
+                {
+                    // Weight alias slice (`alias_of: "w:<tensor>"`, offset_elems): read-only sub-view copy
+                    // of the host weight array for CPU reference execution (Audit P1-4 residual).
+                    string weightName = aliasParent[2..];
+                    if (weights is null || !weights.TryGetValue(weightName, out float[]? wParent))
+                        throw new KeyNotFoundException($"Weight '{weightName}' not found for alias buffer '{bdef.Name}'.");
+                    long offElems = string.IsNullOrWhiteSpace(bdef.OffsetElems) ? 0L : EvalInt(bdef.OffsetElems!, dims);
+                    if (offElems < 0 || offElems > wParent.Length || elems > wParent.Length - offElems)
+                        throw new InvalidDataException(
+                            $"Alias buffer '{bdef.Name}' slice [{offElems},{offElems + elems}) exceeds weight '{weightName}' length {wParent.Length}.");
+                    float[] view = new float[checked((int)elems)];
+                    Array.Copy(wParent, offElems, view, 0, elems);
+                    buffers[bdef.Name] = view;
+                }
+                else if (!buffers.TryGetValue(aliasParent, out float[]? aliasParentBuf))
+                {
+                    throw new KeyNotFoundException($"Alias buffer '{bdef.Name}' parent '{aliasParent}' not declared.");
+                }
+                else
+                {
+                    buffers[bdef.Name] = aliasParentBuf;
+                }
             }
             else
             {
@@ -240,6 +263,57 @@ public static class MxGraphCpuInterpreter
                                 _ => throw new NotSupportedException($"Unsupported op_kind '{kind}'."),
                             };
                         }
+                    }
+                    break;
+                }
+                case "elem_binary_nd":
+                {
+                    float[] a = Arg("a"), b = Arg("b"), y = Arg("y");
+                    int rank = AttrInt("rank", 3);
+                    if (rank < 1 || rank > 8)
+                        throw new InvalidDataException($"elem_binary_nd rank {rank} outside [1, 8].");
+                    int[] aSh = ReadIntArray(op, "a_shape", dims, rank);
+                    int[] bSh = ReadIntArray(op, "b_shape", dims, rank);
+                    int[] oSh = ReadIntArray(op, "out_shape", dims, rank);
+                    int total = 1;
+                    int[] aStride = new int[rank];
+                    int[] bStride = new int[rank];
+                    int aMul = 1, bMul = 1;
+                    for (int d = rank - 1; d >= 0; --d)
+                    {
+                        if (oSh[d] <= 0) throw new InvalidDataException($"elem_binary_nd non-positive out_shape[{d}]={oSh[d]}.");
+                        if (aSh[d] != 1 && aSh[d] != oSh[d])
+                            throw new InvalidDataException($"elem_binary_nd a_shape[{d}]={aSh[d]} incompatible with out_shape[{d}]={oSh[d]}.");
+                        if (bSh[d] != 1 && bSh[d] != oSh[d])
+                            throw new InvalidDataException($"elem_binary_nd b_shape[{d}]={bSh[d]} incompatible with out_shape[{d}]={oSh[d]}.");
+                        aStride[d] = aMul;
+                        bStride[d] = bMul;
+                        aMul *= aSh[d];
+                        bMul *= bSh[d];
+                        total = checked(total * oSh[d]);
+                    }
+                    if (total > y.Length) throw new InvalidDataException($"elem_binary_nd output shape exceeds destination buffer ({total} > {y.Length}).");
+                    string ndKind = AttrStr("op_kind", "add").ToLowerInvariant();
+                    for (int idx = 0; idx < total; ++idx)
+                    {
+                        int rem = idx, aOff = 0, bOff = 0;
+                        for (int d = rank - 1; d >= 0; --d)
+                        {
+                            int coord = rem % oSh[d];
+                            rem /= oSh[d];
+                            if (aSh[d] != 1) aOff += coord * aStride[d];
+                            if (bSh[d] != 1) bOff += coord * bStride[d];
+                        }
+                        if (aOff >= a.Length || bOff >= b.Length)
+                            throw new InvalidDataException("elem_binary_nd broadcast index exceeds source buffer length.");
+                        y[idx] = ndKind switch
+                        {
+                            "add" => a[aOff] + b[bOff],
+                            "sub" => a[aOff] - b[bOff],
+                            "mul" => a[aOff] * b[bOff],
+                            "div" => a[aOff] / b[bOff],
+                            _ => throw new NotSupportedException($"Unsupported op_kind '{ndKind}'."),
+                        };
                     }
                     break;
                 }
@@ -477,6 +551,7 @@ public static class MxGraphCpuInterpreter
                 case "cross_attn":
                 {
                     float[] q = Arg("q"), k = Arg("k"), v = Arg("v"), y = Arg("y");
+                    float[]? attnBias = OptArg("attn_bias");
                     int seqQ = opLower == "sdpa" ? AttrInt("seq") : AttrInt("seq_q");
                     int seqKv = opLower == "sdpa" ? AttrInt("seq") : AttrInt("seq_kv");
                     int heads = AttrInt("num_heads"), hd = AttrInt("head_dim");
@@ -494,7 +569,9 @@ public static class MxGraphCpuInterpreter
                             {
                                 double dot = 0.0;
                                 for (int d = 0; d < hd; d++) dot += (double)q[iq * hidden + hOff + d] * k[ik * hidden + hOff + d];
-                                scores[ik] = dot * sc;
+                                double score = dot * sc;
+                                if (attnBias is not null) score += attnBias[h * seqQ * seqKv + iq * seqKv + ik];
+                                scores[ik] = score;
                                 if (scores[ik] > maxS) maxS = scores[ik];
                             }
                             double sumE = 0.0;
@@ -624,6 +701,22 @@ public static class MxGraphCpuInterpreter
     private static string ReadStr(MxGraphOpDef op, string key, string def) =>
         op.Attrs is not null && op.Attrs.TryGetValue(key, out JsonElement el) && el.ValueKind == JsonValueKind.String
             ? el.GetString() ?? def : def;
+
+    private static int[] ReadIntArray(MxGraphOpDef op, string key, Dictionary<string, int> dims, int rank)
+    {
+        if (op.Attrs is null || !op.Attrs.TryGetValue(key, out JsonElement el) || el.ValueKind != JsonValueKind.Array)
+            throw new InvalidDataException($"MxGraph op '{op.Op}' missing integer array attr '{key}'.");
+        if (el.GetArrayLength() < rank)
+            throw new InvalidDataException($"MxGraph op '{op.Op}' attr '{key}' has {el.GetArrayLength()} entries, expected {rank}.");
+        int[] result = new int[rank];
+        int i = 0;
+        foreach (JsonElement item in el.EnumerateArray())
+        {
+            if (i >= rank) break;
+            result[i++] = item.ValueKind == JsonValueKind.Number ? item.GetInt32() : checked((int)EvalInt(item.GetString()!, dims));
+        }
+        return result;
+    }
 
     private static long EvalInt(string expr, Dictionary<string, int> dims)
     {
