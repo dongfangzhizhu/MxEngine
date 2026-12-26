@@ -1815,6 +1815,10 @@ typedef struct mx_device_caps {
 
 MX_API mx_status mx_query_device_caps(int32_t device_index, mx_device_caps* out_caps);
 MX_API mx_status mx_ctx_get_stream(mx_ctx ctx, int32_t stream_kind, void** out_stream);
+/* P0-3: Record a caller-owned CUDA stream against the buffer's stored allocation so its eventual
+ * release (mx_buf_free) orders after work queued on that stream. The caller must keep the stream
+ * alive until the buffer is freed at least once after this call; runtime-owned streams (e.g. mx_comm
+ * streams) are tracked with an explicit liveness token and may be destroyed before buffer release. */
 MX_API mx_status mx_buf_record_stream(mx_ctx ctx, mx_buf buf, void* cuda_stream);
 MX_API mx_status mx_ctx_trim_pool(mx_ctx ctx, uint64_t min_keep_bytes);
 

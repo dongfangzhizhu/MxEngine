@@ -71,15 +71,20 @@ mx_status map_cublas_error(cublasStatus_t err, const char* context) noexcept {
 }
 
 mx_status record_stream_on_storage(mx_ctx_t* ctx, mx_storage_t* storage, cudaStream_t stream,
-                                   int32_t stream_device_index) noexcept {
+                                   int32_t stream_device_index,
+                                   std::shared_ptr<mx_stream_liveness_t> liveness) noexcept {
     if (ctx == nullptr || storage == nullptr || stream == nullptr) return MX_ERR_INVALID_ARGUMENT;
     if (stream == ctx->compute_stream) return MX_STATUS_OK; // compute_stream is the release stream
     const int32_t stream_device = stream_device_index >= 0 ? stream_device_index : ctx->device_index;
     std::lock_guard<std::mutex> lock(ctx->alloc_mutex);
-    for (const mx_recorded_stream_t& existing : storage->recorded_streams) {
-        if (existing.stream == stream && existing.device_index == stream_device) return MX_STATUS_OK;
+    for (mx_recorded_stream_t& existing : storage->recorded_streams) {
+        if (existing.stream == stream && existing.device_index == stream_device) {
+            // P0-3: Bind the runtime-owned stream's liveness token if an earlier untracked entry exists.
+            if (existing.liveness == nullptr && liveness != nullptr) existing.liveness = std::move(liveness);
+            return MX_STATUS_OK;
+        }
     }
-    storage->recorded_streams.push_back(mx_recorded_stream_t{stream_device, stream});
+    storage->recorded_streams.push_back(mx_recorded_stream_t{stream_device, stream, std::move(liveness)});
     return MX_STATUS_OK;
 }
 
@@ -98,6 +103,10 @@ mx_status sync_recorded_streams(mx_ctx_t* ctx, mx_storage_t* storage) noexcept {
     for (const mx_recorded_stream_t& rec : streams) {
         cudaStream_t s = rec.stream;
         if (s == nullptr || s == ctx->compute_stream) continue;
+        // P0-3: Skip runtime-owned streams already destroyed by their owner (e.g. mx_comm_destroy).
+        // Linux CUDA 13 segfaults on a destroyed stream handle instead of returning an error, so this
+        // explicit token check must happen before any CUDA call.
+        if (rec.liveness != nullptr && !rec.liveness->alive.load(std::memory_order_acquire)) continue;
         if (rec.device_index != ctx->device_index) {
             // Cross-device peer stream (e.g. mx_comm_copy_peer_async): ctx->release_sync_event is bound to
             // the owner context's device, so drain the foreign stream on its own device instead.
@@ -117,6 +126,12 @@ mx_status sync_recorded_streams(mx_ctx_t* ctx, mx_storage_t* storage) noexcept {
             continue;
         }
         cudaError_t err = cudaEventRecord(ctx->release_sync_event, s);
+        if (err == cudaErrorInvalidResourceHandle) {
+            // P0-3: Fallback for untracked caller-owned streams destroyed before release (Windows returns
+            // this error; runtime-owned streams are skipped via the liveness token above on all platforms).
+            (void)cudaGetLastError();
+            continue;
+        }
         if (err != cudaSuccess) {
             if (saved_device >= 0) (void)cudaSetDevice(saved_device);
             return map_cuda_error(err, "cudaEventRecord(record_stream)");
@@ -364,6 +379,13 @@ MX_API mx_status mx_ctx_create(const mx_ctx_options* options, mx_ctx* out_ctx) {
     if (ctx->release_threshold_bytes > ctx->vram_budget_bytes) {
         ctx->release_threshold_bytes = ctx->vram_budget_bytes;
     }
+    // P0-3: MX_POOL_WEIGHT uses a bounded stream-ordered host-side block cache instead of a
+    // cudaMemPool: mx_buf_export_ipc_handle requires cudaMalloc-backed pointers (probing
+    // cudaIpcGetMemHandle on mempool allocations poisons CUDA 13 / WDDM contexts). Freed weight
+    // blocks are kept for reuse (no cudaFree/cudaMalloc on weight reload / LoRA swap) up to the
+    // budget-linked cache cap, counted against the VRAM budget, evicted on pressure and trimmed by
+    // mx_ctx_trim_pool / mx_ctx_destroy.
+    ctx->weight_cache_cap_bytes = ctx->release_threshold_bytes;
     int mempool_supported = 0;
     if (cudaDeviceGetAttribute(&mempool_supported, cudaDevAttrMemoryPoolsSupported, options->device_index) == cudaSuccess &&
         mempool_supported != 0) {
@@ -376,11 +398,6 @@ MX_API mx_status mx_ctx_create(const mx_ctx_options* options, mx_ctx* out_ctx) {
             (void)cudaMemPoolSetAttribute(ctx->activation_mempool, cudaMemPoolAttrReleaseThreshold, &ctx->release_threshold_bytes);
             ctx->has_mempool = true;
         }
-        // P0-3 / H02: MX_POOL_WEIGHT intentionally stays on synchronous cudaMalloc/cudaFree because
-        // mx_buf_export_ipc_handle (cross-process shared host context) requires cudaMalloc-backed
-        // pointers; probing cudaIpcGetMemHandle on mempool allocations poisons the CUDA context on
-        // CUDA 13 / WDDM. A future IPC-safe VMM shareable-handle path can enable a weight mempool.
-        ctx->weight_mempool_ipc_ok = false;
     }
 
     *out_ctx = ctx;
@@ -532,10 +549,8 @@ MX_API mx_status mx_ctx_trim_pool(mx_ctx ctx, uint64_t min_keep_bytes) {
         st = mx::detail::map_cuda_error(cudaMemPoolTrimTo(ctx->activation_mempool, static_cast<size_t>(min_keep_bytes)), "cudaMemPoolTrimTo(activation)");
         if (st != MX_STATUS_OK) return st;
     }
-    if (ctx->weight_mempool != nullptr) {
-        st = mx::detail::map_cuda_error(cudaMemPoolTrimTo(ctx->weight_mempool, static_cast<size_t>(min_keep_bytes)), "cudaMemPoolTrimTo(weight)");
-    }
-    return st;
+    // P0-3: trim idle cached weight blocks (cudaFree) down to the caller-provided retention budget.
+    return mx::detail::trim_weight_cache(ctx, min_keep_bytes);
 }
 
 } // extern "C"

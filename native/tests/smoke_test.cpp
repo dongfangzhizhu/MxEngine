@@ -965,6 +965,10 @@ int main() {
         mx_buf_copy_d2h_async(ctx, h_out.data(), d_b, 1024 * sizeof(float), 0);
         mx_ctx_sync(ctx);
         bool comm_ok = (std::fabs(h_out[0] - 2.0f) < 1e-4f && std::fabs(h_out[1023] - 2048.0f) < 1e-3f);
+        // P0-3: d_a/d_b now have record_stream entries for the comm stream. Destroying the comm marks its
+        // liveness token dead before cudaStreamDestroy; freeing the buffers afterwards must skip the stale
+        // handle without touching libcudart (Linux CUDA 13 segfaults on cudaEventRecord with a destroyed
+        // stream handle instead of returning cudaErrorInvalidResourceHandle).
         mx_comm_destroy(comm);
         mx_buf_free(ctx, d_b); mx_buf_free(ctx, d_a);
         std::printf("Dual-Stream Offload Prefetch + Multi-GPU Comm AllReduce (H03, backend=%s): %s\n",
@@ -1064,6 +1068,7 @@ int main() {
             const bool reuse2_ok = (std::memcmp(h_read.data(), h_pat3.data(), static_cast<size_t>(kPoolBytes)) == 0);
 
             if ((st = mx_buf_free(ctx, d_keep)) != MX_STATUS_OK) return fail("xs free d_keep", st);
+
             if ((st = mx_buf_free(ctx, d_reuse2)) != MX_STATUS_OK) return fail("xs free reuse2", st);
             if ((st = mx_buf_free(ctx, d_reuse1)) != MX_STATUS_OK) return fail("xs free reuse1", st);
             if (!keep_ok || !reuse1_ok || !reuse2_ok) {
@@ -1075,6 +1080,7 @@ int main() {
 
         // (b) Repeated release/re-allocate of the same size keeps contents intact and CUDA error-free.
         {
+            if ((st = mx_ctx_trim_pool(ctx, 0)) != MX_STATUS_OK) return fail("xs pre-b trim", st);
             bool loop_ok = true;
             for (int it = 0; it < 32 && loop_ok; ++it) {
                 mx_buf b = nullptr;
@@ -1154,6 +1160,110 @@ int main() {
             static_cast<int>(st_small), static_cast<int>(st_bad_abi),
             static_cast<int>(st_null), static_cast<int>(st_range));
         if (!contract_ok) return fail("mx_query_device_caps contract", MX_ERR_INTERNAL_BUG);
+    }
+
+    // 17) Audit P0-3 residual: MX_POOL_WEIGHT stream-ordered block cache
+    //     (pooled reuse, budget-linked eviction, trim, IPC-export exclusion)
+    {
+        mx_ctx_options wopts{};
+        wopts.struct_size = sizeof(wopts);
+        wopts.abi_version = MX_ABI_VERSION;
+        wopts.device_index = 0;
+        wopts.vram_budget_bytes = 64ULL * 1024ULL * 1024ULL;
+        mx_ctx wctx = nullptr;
+        if ((st = mx_ctx_create(&wopts, &wctx)) != MX_STATUS_OK) return fail("wpool ctx create", st);
+
+        constexpr uint64_t kSmall = 2ULL * 1024ULL * 1024ULL;
+        const size_t nSmall = static_cast<size_t>(kSmall / sizeof(uint32_t));
+        std::vector<uint32_t> patA(nSmall), patB(nSmall), readBack(nSmall, 0u);
+        for (size_t i = 0; i < nSmall; ++i) {
+            patA[i] = 0x11110000u ^ static_cast<uint32_t>(i * 2654435761u);
+            patB[i] = 0x22220000u ^ static_cast<uint32_t>(i * 40503u + 7u);
+        }
+
+        // (a) free + re-alloc same size returns the exact cached block (no cudaMalloc) with data isolation.
+        {
+            mx_buf wa = nullptr, wb = nullptr;
+            if ((st = mx_buf_alloc(wctx, MX_POOL_WEIGHT, kSmall, &wa)) != MX_STATUS_OK) return fail("wpool alloc A", st);
+            const void* const ptrA = wa->ptr;
+            if ((st = mx_buf_copy_h2d_async(wctx, wa, patA.data(), kSmall, 0)) != MX_STATUS_OK) return fail("wpool h2d A", st);
+            if ((st = mx_buf_free(wctx, wa)) != MX_STATUS_OK) return fail("wpool free A", st);
+            const bool cached = wctx->weight_cached_bytes == kSmall;
+            if ((st = mx_buf_alloc(wctx, MX_POOL_WEIGHT, kSmall, &wb)) != MX_STATUS_OK) return fail("wpool alloc B", st);
+            const bool reused = wb->ptr == ptrA;
+            const bool released_from_cache = wctx->weight_cached_bytes == 0;
+            if ((st = mx_buf_copy_h2d_async(wctx, wb, patB.data(), kSmall, 0)) != MX_STATUS_OK) return fail("wpool h2d B", st);
+            if ((st = mx_buf_copy_d2h_async(wctx, readBack.data(), wb, kSmall, 0)) != MX_STATUS_OK) return fail("wpool d2h B", st);
+            if ((st = mx_ctx_sync(wctx)) != MX_STATUS_OK) return fail("wpool sync B", st);
+            const bool isolated = std::memcmp(readBack.data(), patB.data(), static_cast<size_t>(kSmall)) == 0;
+            if ((st = mx_buf_free(wctx, wb)) != MX_STATUS_OK) return fail("wpool free B", st);
+
+            mx_mem_stats stats{};
+            stats.struct_size = sizeof(stats);
+            stats.abi_version = MX_ABI_VERSION;
+            if ((st = mx_ctx_mem_stats(wctx, &stats)) != MX_STATUS_OK) return fail("wpool mem stats", st);
+            const bool live_ok = stats.weight_current_bytes == 0;
+            if (!cached || !reused || !released_from_cache || !isolated || !live_ok) {
+                std::fprintf(stderr,
+                    "wpool(a) cached=%d reused=%d released=%d isolated=%d live=%llu\n",
+                    cached ? 1 : 0, reused ? 1 : 0, released_from_cache ? 1 : 0, isolated ? 1 : 0,
+                    static_cast<unsigned long long>(stats.weight_current_bytes));
+                return fail("weight pool cache reuse semantics", MX_ERR_INTERNAL_BUG);
+            }
+            std::printf("Weight Pool Cache Reuse (P0-3d): PASSED (pointer reused, data isolated, live bytes=%llu)\n",
+                static_cast<unsigned long long>(stats.weight_current_bytes));
+        }
+
+        // (b) budget pressure evicts idle cached weight blocks instead of failing spuriously.
+        {
+            if ((st = mx_ctx_trim_pool(wctx, 0)) != MX_STATUS_OK) return fail("wpool pre-b trim", st);
+            constexpr uint64_t k32 = 32ULL * 1024ULL * 1024ULL;
+            constexpr uint64_t k24 = 24ULL * 1024ULL * 1024ULL;
+            constexpr uint64_t k16 = 16ULL * 1024ULL * 1024ULL;
+            mx_buf cacheBlk = nullptr, live = nullptr, need = nullptr;
+            if ((st = mx_buf_alloc(wctx, MX_POOL_WEIGHT, k32, &cacheBlk)) != MX_STATUS_OK) return fail("wpool alloc 32M", st);
+            if ((st = mx_buf_free(wctx, cacheBlk)) != MX_STATUS_OK) return fail("wpool free 32M", st);
+            if (wctx->weight_cached_bytes != k32) return fail("wpool 32M not cached", MX_ERR_INTERNAL_BUG);
+            if ((st = mx_buf_alloc(wctx, MX_POOL_WEIGHT, k24, &live)) != MX_STATUS_OK) return fail("wpool alloc 24M", st);
+            // live 24M + cached 32M = 56M <= 64M budget, so the cache must still be intact here.
+            if (wctx->weight_cached_bytes != k32) return fail("wpool cache evicted too early", MX_ERR_INTERNAL_BUG);
+            // 56M + 16M = 72M > 64M budget: must evict the idle 32M cached block and succeed.
+            if ((st = mx_buf_alloc(wctx, MX_POOL_WEIGHT, k16, &need)) != MX_STATUS_OK) return fail("wpool alloc 16M under pressure", st);
+            if (wctx->weight_cached_bytes != 0) return fail("wpool cached bytes after eviction", MX_ERR_INTERNAL_BUG);
+            if ((st = mx_buf_free(wctx, live)) != MX_STATUS_OK) return fail("wpool free 24M", st);
+            if ((st = mx_buf_free(wctx, need)) != MX_STATUS_OK) return fail("wpool free 16M", st);
+            // Idle 24M + 16M are cached again; trim must return them and allocation still works afterwards.
+            const uint64_t cachedAfterFree = wctx->weight_cached_bytes;
+            if ((st = mx_ctx_trim_pool(wctx, 0)) != MX_STATUS_OK) return fail("wpool trim 0", st);
+            if (wctx->weight_cached_bytes != 0 || cachedAfterFree == 0) return fail("wpool trim did not flush cache", MX_ERR_INTERNAL_BUG);
+            mx_buf afterTrim = nullptr;
+            if ((st = mx_buf_alloc(wctx, MX_POOL_WEIGHT, kSmall, &afterTrim)) != MX_STATUS_OK) return fail("wpool alloc after trim", st);
+            if ((st = mx_buf_free(wctx, afterTrim)) != MX_STATUS_OK) return fail("wpool free after trim", st);
+            std::printf("Weight Pool Budget Eviction + Trim (P0-3e): PASSED (evicted 32 MiB cache under pressure, trim flushed %llu B)\n",
+                static_cast<unsigned long long>(cachedAfterFree));
+        }
+
+        // (c) IPC-exported weight blocks are never returned to the block cache (peer may still map them).
+        {
+            mx_buf wa = nullptr, wb = nullptr, wc = nullptr;
+            if ((st = mx_buf_alloc(wctx, MX_POOL_WEIGHT, kSmall, &wa)) != MX_STATUS_OK) return fail("wpool ipc alloc A", st);
+            const void* const ptrA = wa->ptr;
+            if ((st = mx_buf_free(wctx, wa)) != MX_STATUS_OK) return fail("wpool ipc free A", st);
+            if ((st = mx_buf_alloc(wctx, MX_POOL_WEIGHT, kSmall, &wb)) != MX_STATUS_OK) return fail("wpool ipc alloc B", st);
+            if (wb->ptr != ptrA) return fail("wpool ipc expected cached reuse", MX_ERR_INTERNAL_BUG);
+            mx_ipc_mem_handle handle{};
+            st = mx_buf_export_ipc_handle(wctx, wb, &handle);
+            if (st != MX_STATUS_OK) return fail("wpool export ipc handle", st);
+            if (wb->storage == nullptr || !wb->storage->ipc_exported) return fail("wpool exported flag not set", MX_ERR_INTERNAL_BUG);
+            if ((st = mx_buf_free(wctx, wb)) != MX_STATUS_OK) return fail("wpool ipc free B", st);
+            if (wctx->weight_cached_bytes != 0) return fail("wpool exported block must not be cached", MX_ERR_INTERNAL_BUG);
+            if ((st = mx_buf_alloc(wctx, MX_POOL_WEIGHT, kSmall, &wc)) != MX_STATUS_OK) return fail("wpool ipc alloc C", st);
+            if ((st = mx_buf_free(wctx, wc)) != MX_STATUS_OK) return fail("wpool ipc free C", st);
+            std::printf("Weight Pool IPC Export Exclusion (P0-3f): PASSED (exported block released, not cached)\n");
+        }
+
+        if (cudaGetLastError() != cudaSuccess) return fail("wpool CUDA error after section 17", MX_ERR_CUDA_RECOVERABLE);
+        mx_ctx_destroy(wctx);
     }
 
     mx_ctx_destroy(ctx);

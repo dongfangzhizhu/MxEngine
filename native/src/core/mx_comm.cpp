@@ -58,10 +58,13 @@ const NcclRuntime& get_nccl_runtime() noexcept {
 // P0-3: Record a comm-owned auxiliary stream against the buffer's owning context storage so the async
 // memory pool waits for in-flight comm work before recycling the allocation at mx_buf_free time.
 // stream_device is the device that owns `stream` (comm streams live on a single rank's device; buffers
-// read/written across P2P may be owned by a context on a different device).
-void record_comm_stream_on_buf(mx_buf buf, cudaStream_t stream, int32_t stream_device) noexcept {
+// read/written across P2P may be owned by a context on a different device). The stream's liveness token
+// is shared with mx_comm_t so buffer release after mx_comm_destroy skips the destroyed handle without
+// calling into libcudart (Linux CUDA 13 segfaults on destroyed stream handles).
+void record_comm_stream_on_buf(mx_buf buf, cudaStream_t stream, int32_t stream_device,
+                               const std::shared_ptr<mx_stream_liveness_t>& liveness) noexcept {
     if (buf == nullptr || buf->owner == nullptr || buf->storage == nullptr) return;
-    (void)mx::detail::record_stream_on_storage(buf->owner, buf->storage, stream, stream_device);
+    (void)mx::detail::record_stream_on_storage(buf->owner, buf->storage, stream, stream_device, liveness);
 }
 
 } // namespace
@@ -69,6 +72,7 @@ void record_comm_stream_on_buf(mx_buf buf, cudaStream_t stream, int32_t stream_d
 struct mx_comm_t {
     std::vector<int32_t> device_indices;
     std::vector<cudaStream_t> streams;
+    std::vector<std::shared_ptr<mx_stream_liveness_t>> stream_liveness;
     std::vector<ncclComm_t> nccl_comms;
     bool using_nccl = false;
     bool p2p_enabled = false;
@@ -83,7 +87,16 @@ struct mx_comm_t {
         for (size_t i = 0; i < streams.size(); ++i) {
             if (streams[i]) {
                 cudaSetDevice(device_indices[i]);
-                cudaStreamDestroy(streams[i]);
+                // P0-3: Drain in-flight comm work before destroying the stream. Buffers touched by a comm
+                // stream keep a record_stream entry pointing at this handle; synchronizing here guarantees
+                // that once the handle is destroyed (and stale records are skipped on free) no comm work
+                // can still be pending on the buffer. Mark the liveness token dead before destroying the
+                // handle so later mx_buf_free never passes a destroyed stream to libcudart.
+                (void)cudaStreamSynchronize(streams[i]);
+                if (i < stream_liveness.size() && stream_liveness[i]) {
+                    stream_liveness[i]->alive.store(false, std::memory_order_release);
+                }
+                (void)cudaStreamDestroy(streams[i]);
             }
         }
     }
@@ -117,6 +130,7 @@ MX_API mx_status mx_comm_create(int32_t num_devices, const int32_t* device_indic
     }
     comm->device_indices.assign(device_indices, device_indices + num_devices);
     comm->streams.resize(static_cast<size_t>(num_devices), nullptr);
+    comm->stream_liveness.resize(static_cast<size_t>(num_devices));
 
     for (int32_t i = 0; i < num_devices; ++i) {
         st = mx::detail::map_cuda_error(cudaSetDevice(comm->device_indices[i]), "cudaSetDevice(comm)");
@@ -124,6 +138,7 @@ MX_API mx_status mx_comm_create(int32_t num_devices, const int32_t* device_indic
         st = mx::detail::map_cuda_error(
             cudaStreamCreateWithFlags(&comm->streams[i], cudaStreamNonBlocking), "cudaStreamCreate(comm)");
         if (st != MX_STATUS_OK) { delete comm; return st; }
+        comm->stream_liveness[i] = std::make_shared<mx_stream_liveness_t>();
     }
 
     // Enable hardware CUDA Peer-to-Peer across all distinct device pairs
@@ -199,8 +214,8 @@ MX_API mx_status mx_comm_copy_peer_async(
     const int32_t src_dev = comm->device_indices[src_rank];
     // P0-3: comm->streams[dst_rank] is a distinct stream from every ctx->compute_stream; record it on
     // both buffers (dst is written, src is read by the peer copy) before enqueuing the async copy.
-    record_comm_stream_on_buf(dst_buf, comm->streams[dst_rank], dst_dev);
-    record_comm_stream_on_buf(src_buf, comm->streams[dst_rank], dst_dev);
+    record_comm_stream_on_buf(dst_buf, comm->streams[dst_rank], dst_dev, comm->stream_liveness[dst_rank]);
+    record_comm_stream_on_buf(src_buf, comm->streams[dst_rank], dst_dev, comm->stream_liveness[dst_rank]);
     cudaError_t err = cudaMemcpyPeerAsync(
         dst_buf->ptr, dst_dev,
         src_buf->ptr, src_dev,
@@ -231,7 +246,7 @@ MX_API mx_status mx_comm_all_reduce_f32(
         if (nccl.group_start() != kNcclSuccess) return MX_ERR_CUDA_RECOVERABLE;
         for (int32_t r = 0; r < num_ranks; ++r) {
             cudaSetDevice(comm->device_indices[r]);
-            record_comm_stream_on_buf(rank_bufs[r], comm->streams[r], comm->device_indices[r]);
+            record_comm_stream_on_buf(rank_bufs[r], comm->streams[r], comm->device_indices[r], comm->stream_liveness[r]);
             if (nccl.all_reduce(
                     rank_bufs[r]->ptr, rank_bufs[r]->ptr,
                     static_cast<size_t>(count), kNcclFloat32, kNcclSum,
@@ -258,7 +273,7 @@ MX_API mx_status mx_comm_all_reduce_f32(
     // P0-3: all reduce/broadcast peer copies and the add kernel run on comm->streams[0] (root device),
     // which is a distinct stream from the buffers' owner compute streams: record it on every rank buffer.
     for (int32_t r = 0; r < num_ranks; ++r) {
-        record_comm_stream_on_buf(rank_bufs[r], comm->streams[0], root_dev);
+        record_comm_stream_on_buf(rank_bufs[r], comm->streams[0], root_dev, comm->stream_liveness[0]);
     }
 
     float* tmp_peer = nullptr;
